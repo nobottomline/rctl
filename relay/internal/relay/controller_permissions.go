@@ -51,6 +51,11 @@ func (s *server) handleUpdateControllerPermissions(w http.ResponseWriter, r *htt
 	_ = json.Unmarshal([]byte(previous), &oldScopes)
 	normalizedOld, _ := normalizeControllerScopes(oldScopes)
 	oldJSON, _ := json.Marshal(normalizedOld)
+	// Checked after the revision so a stale editor reloads instead of being
+	// told it touched a membership it never saw change.
+	if containsRelayAdmin(normalizedOld) != containsRelayAdmin(scopes) && !requireBrowserForRelayAdmin(w, r) {
+		return
+	}
 	changed := string(oldJSON) != string(encoded)
 	if changed {
 		res, err := s.db.ExecContext(r.Context(), `UPDATE controllers SET scopes_json=?,authorization_revision=authorization_revision+1 WHERE id=? AND status='active' AND authorization_revision=?`, string(encoded), id, revision)

@@ -141,19 +141,38 @@ ORDER BY last_seen_at DESC`, now)
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": out})
 }
 
+// controllerAuditPageMax bounds one audit page for a native controller, which
+// pages with before_id instead of loading the whole history like the browser.
+const controllerAuditPageMax = 500
+
 func (s *server) handleListAudit(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
 	limit := 100
-	if v := r.URL.Query().Get("limit"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 20000 {
+	if v := query.Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if _, controller := controllerFromContext(r.Context()); controller {
+			if err == nil && n > 0 {
+				limit = min(n, controllerAuditPageMax)
+			}
+		} else if err == nil && n > 0 && n <= 20000 {
 			limit = n
 		}
+	}
+	where, args := "", []any{}
+	if v := query.Get("before_id"); v != "" {
+		beforeID, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || beforeID < 1 {
+			writeErr(w, http.StatusBadRequest, "invalid_before_id")
+			return
+		}
+		where, args = "WHERE id<?\n", append(args, beforeID)
 	}
 	rows, err := s.db.QueryContext(r.Context(), `
 SELECT id, ts, event, ip, session_id, method, path, detail,
        actor_kind, actor_id, actor_label, actor_ua, actor_hints, actor_touch
 FROM audit_log
-ORDER BY id DESC
-LIMIT ?`, limit)
+`+where+`ORDER BY id DESC
+LIMIT ?`, append(args, limit)...)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "audit_list_failed")
 		return

@@ -8,35 +8,33 @@ import (
 	"mime"
 	"net"
 	"net/http"
-	"strings"
 	"time"
 )
 
 // The relay forwards only the supervisor's small fixed API, never an arbitrary
-// URL or command. Cookie auth, CSRF checks, and admin rate limits wrap this route.
-func (s *server) handleHostUpdates(w http.ResponseWriter, r *http.Request) {
+// URL or command. Each route names its supervisor path when it is registered,
+// so the forwarded action never depends on how the request URL was spelled.
+func (s *server) handleHostUpdateStatus(w http.ResponseWriter, r *http.Request) {
+	s.forwardHostUpdate(w, r, "/status")
+}
+
+func (s *server) hostUpdateAction(path string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		s.forwardHostUpdate(w, r, path)
+	}
+}
+
+func (s *server) forwardHostUpdate(w http.ResponseWriter, r *http.Request, path string) {
 	if s.cfg.HostUpdateSocket == "" {
 		writeErr(w, http.StatusServiceUnavailable, "host_updates_not_managed")
 		return
 	}
-	path := "/status"
 	if r.Method == http.MethodPost {
-		// The same-origin check (sibling-origin CSRF) runs in the route
-		// middleware; this handler only validates the forwarded body's type.
+		// Origin and authentication run in the route middleware; this handler
+		// only validates the forwarded body's type.
 		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 		if err != nil || mediaType != "application/json" {
 			writeErr(w, http.StatusForbidden, "invalid_update_origin")
-			return
-		}
-		switch strings.TrimPrefix(r.URL.Path, "/api/admin/updates/") {
-		case "check":
-			path = "/check"
-		case "install":
-			path = "/install"
-		case "policy":
-			path = "/policy"
-		default:
-			writeErr(w, http.StatusNotFound, "not_found")
 			return
 		}
 	}

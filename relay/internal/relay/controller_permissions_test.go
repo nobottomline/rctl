@@ -35,7 +35,7 @@ func TestControllerPermissionsLifecycle(t *testing.T) {
 	}
 	for _, body := range []string{
 		`{"scopes":[],"expected_revision":1}`,
-		`{"scopes":["relay.admin"],"expected_revision":1}`,
+		`{"scopes":["relay.owner"],"expected_revision":1}`,
 		`{"scopes":["screen.view"]}`,
 		`{"scopes":["screen.view"],"expected_revision":1} {}`,
 		`{"scopes":["screen.view"],"expected_revision":1,"extra":true}`,

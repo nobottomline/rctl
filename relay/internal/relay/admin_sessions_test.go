@@ -66,7 +66,10 @@ type sessionListResponse struct {
 	} `json:"sessions"`
 }
 
-func newAdminSessionTestServer(t *testing.T) adminSessionTestServer {
+// newAdminSessionTestServer builds a relay on an in-memory database. configure
+// runs before routes are registered, because route middleware captures its
+// rate-limit budgets at registration.
+func newAdminSessionTestServer(t *testing.T, configure ...func(*config)) adminSessionTestServer {
 	t.Helper()
 	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
@@ -86,6 +89,9 @@ func newAdminSessionTestServer(t *testing.T) adminSessionTestServer {
 		db:      db,
 		devices: make(map[string]*deviceConn),
 		limiter: newRateLimiter(5 * time.Minute),
+	}
+	for _, apply := range configure {
+		apply(&s.cfg)
 	}
 	if err := s.migrate(context.Background()); err != nil {
 		t.Fatal(err)
