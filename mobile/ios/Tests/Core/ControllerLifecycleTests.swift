@@ -64,7 +64,7 @@ final class ControllerLifecycleTests: XCTestCase {
         let profile = try XCTUnwrap(fixture.model.profile)
         fixture.model.syncClientProfile(for: profile)
         try await request("/api/controller/me/client").respond(#"{"ok":true}"#)
-        // Grace period for a write that must not happen (as in the original).
+        // Grace period for a write that must not happen.
         try await Task.sleep(seconds: 0.03)
         XCTAssertNil(fixture.profiles.reportedClientProfile(relayID: fixture.relayID))
         fixture.model.syncClientProfile(for: profile, force: true)
@@ -127,7 +127,7 @@ final class ControllerLifecycleTests: XCTestCase {
             pending.fail(URLError(.networkConnectionLost))
             if attempt == 0 { await connect.value }
         }
-        // The original waited a fixed 100 ms for the last failure to land.
+        // Wait for the final failure to settle after exhausting the retry budget.
         let deadline = CoreTestDeadline(seconds: 3)
         while model.state == .signaling, deadline.hasTimeRemaining {
             try await Task.sleep(seconds: 0.01)

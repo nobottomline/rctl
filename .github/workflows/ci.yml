@@ -152,6 +152,7 @@ jobs:
       - name: Build native dependencies
         if: steps.webrtc-cache.outputs.cache-hit != 'true'
         run: |
+          brew install cmake ninja
           python3 -m venv "$RUNNER_TEMP/rctl-venv"
           . "$RUNNER_TEMP/rctl-venv/bin/activate"
           pip install --disable-pip-version-check jsonschema jinja2

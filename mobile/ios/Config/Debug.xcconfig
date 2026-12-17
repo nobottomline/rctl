@@ -1,5 +1,3 @@
-// Optional per-machine signing settings (DEVELOPMENT_TEAM). The file is git-ignored.
-#include? "Local.xcconfig"
 #include "Base.xcconfig"
 
 SWIFT_OPTIMIZATION_LEVEL = -Onone
@@ -8,3 +6,6 @@ GCC_PREPROCESSOR_DEFINITIONS = DEBUG=1 $(inherited)
 ENABLE_TESTABILITY = YES
 DEBUG_INFORMATION_FORMAT = dwarf
 ONLY_ACTIVE_ARCH = YES
+
+// Optional per-machine signing overrides (DEVELOPMENT_TEAM). The file is git-ignored.
+#include? "Local.xcconfig"

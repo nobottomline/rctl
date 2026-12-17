@@ -1,7 +1,7 @@
 import UIKit
 
-/// Non-blocking notification (sonner-style): stacked cards, swipe to dismiss,
-/// auto-hide. Lives in a pass-through overlay above all content.
+/// Non-blocking stacked notification toast: swipe to dismiss, auto-hide,
+/// presented in a pass-through overlay above all content.
 ///
 /// Each window scene gets one overlay window above the app window (never key,
 /// never first responder, touches pass through everywhere except on toasts).
