@@ -11,6 +11,14 @@ is intentionally unauthenticated in the current protocol. It exposes screen and
 camera viewing, input injection, file operations, application actions, and a
 root terminal. Anyone who can reach the port can control the device.
 
+The service does refuse browser-borne cross-origin access, which a visited web
+page could otherwise drive on a LAN device: `/ws/term` and `/ws/signal` reject a
+WebSocket handshake whose `Origin` does not name the same host and port as its
+`Host` header, and `/stream` sends no CORS header. Clients that send no
+`Origin` (curl, native controllers, the relay's loopback hop) are unaffected.
+This is not authentication; any client that can reach the port still has full
+control.
+
 This is an explicit product constraint, not an accidental missing middleware:
 
 - never port-forward `8080`, publish it through a reverse proxy, or expose it on

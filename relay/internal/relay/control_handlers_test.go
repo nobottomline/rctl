@@ -90,6 +90,7 @@ func TestControlPageInjectsRelayPaths(t *testing.T) {
 		`window.RCTL_STREAM_BASE="/stream/devices/approved-ipad";`,
 		`window.RCTL_TERM_WS_BASE="/term/devices/approved-ipad";`,
 		`window.RCTL_RELAY_DEVICE_ID="approved-ipad";`,
+		`window.RCTL_RELAY_TUNNEL_MAX_BODY=2097152;`,
 		`fetch('/v1/info')`,
 	} {
 		if !strings.Contains(got, want) {
@@ -127,7 +128,7 @@ func newControlPageTestServer(t *testing.T) controlPageTestServer {
 	t.Cleanup(func() { _ = db.Close() })
 
 	s := &server{
-		cfg:     config{WebDir: webDir},
+		cfg:     config{WebDir: webDir, TunnelMaxBody: 2 << 20},
 		db:      db,
 		devices: make(map[string]*deviceConn),
 		limiter: newRateLimiter(5 * time.Minute),

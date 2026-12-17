@@ -68,6 +68,9 @@ such as `ping` are supplied by the device's packages, not emulated by the termin
 ## Safety rules
 
 - Closing the WebSocket closes the PTY and sends `SIGHUP` to the child shell.
+- A handshake carrying an `Origin` for another host or port is refused with
+  `403` before the upgrade, so other web pages cannot open the terminal through
+  a LAN visitor's browser. Origin-less clients are allowed.
 - Output is streamed; commands are not logged by default.
 - The terminal is root-equivalent. It must remain LAN/private until auth and
   internet transport are implemented.
