@@ -86,21 +86,18 @@ func (s *server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
-	sessionID := ""
-	if c, err := r.Cookie("rctl_session"); err == nil {
-		id, _, ok := strings.Cut(c.Value, ".")
-		if ok {
-			sessionID = id
-			_, _ = s.db.ExecContext(r.Context(), `DELETE FROM sessions WHERE id=?`, sessionID)
-		}
+	sessionID, _ := adminSessionFromContext(r.Context())
+	if sessionID != "" {
+		_, _ = s.db.ExecContext(r.Context(), `DELETE FROM sessions WHERE id=?`, sessionID)
 	}
 	s.audit(r, "admin_logout", "session_id", sessionID)
 	s.clearSessionCookie(w)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+// A controller caller holds no browser session, so no row is current for it.
 func (s *server) handleListSessions(w http.ResponseWriter, r *http.Request) {
-	currentID, _, _ := parseSessionCookie(r)
+	currentID, _ := adminSessionFromContext(r.Context())
 	now := time.Now().Unix()
 	_, _ = s.db.ExecContext(r.Context(), `DELETE FROM sessions WHERE expires_at<?`, now)
 	rows, err := s.db.QueryContext(r.Context(), `
@@ -138,7 +135,7 @@ ORDER BY last_seen_at DESC`, now)
 		item.UserAgent = ua.String
 		item.ClientHints = ch.String
 		item.TouchPoints = int(tp.Int64)
-		item.Current = item.ID == currentID
+		item.Current = currentID != "" && item.ID == currentID
 		out = append(out, item)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": out})
@@ -209,9 +206,11 @@ LIMIT ?`, limit)
 	writeJSON(w, http.StatusOK, map[string]any{"audit": out})
 }
 
+// Only a browser caller can revoke its own session; a controller never sets or
+// clears a cookie because it has none.
 func (s *server) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	currentID, _, _ := parseSessionCookie(r)
+	currentID, _ := adminSessionFromContext(r.Context())
 	res, err := s.db.ExecContext(r.Context(), `DELETE FROM sessions WHERE id=?`, id)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "session_revoke_failed")
@@ -221,15 +220,16 @@ func (s *server) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "session_not_found")
 		return
 	}
-	if id == currentID {
+	current := currentID != "" && id == currentID
+	if current {
 		s.clearSessionCookie(w)
 	}
-	s.audit(r, "admin_session_revoked", "session_id", id, "current_revoked", id == currentID)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "current_revoked": id == currentID})
+	s.audit(r, "admin_session_revoked", "session_id", id, "current_revoked", current)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "current_revoked": current})
 }
 
 func (s *server) handleRevokeOtherSessions(w http.ResponseWriter, r *http.Request) {
-	currentID, _, ok := parseSessionCookie(r)
+	currentID, ok := adminSessionFromContext(r.Context())
 	if !ok {
 		writeErr(w, http.StatusUnauthorized, "unauthorized")
 		return
@@ -251,9 +251,12 @@ func (s *server) handleRevokeAllSessions(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	n, _ := res.RowsAffected()
-	s.clearSessionCookie(w)
+	_, browser := adminSessionFromContext(r.Context())
+	if browser {
+		s.clearSessionCookie(w)
+	}
 	s.audit(r, "admin_all_sessions_revoked", "revoked", n)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "revoked": n, "current_revoked": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "revoked": n, "current_revoked": browser})
 }
 
 func (s *server) clearSessionCookie(w http.ResponseWriter) {
