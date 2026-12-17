@@ -325,7 +325,9 @@ token and use `make package-relay` instead.
 
 - DNS `A`/`AAAA` record points to the VPS.
 - Only ports 80 and 443 are public; relay port 8080 is bound to `127.0.0.1`.
-- `RCTL_RELAY_PUBLIC_URL` is the final `https://` domain.
+- `RCTL_RELAY_PUBLIC_URL` is the final `https://` origin that browsers use,
+  with no path, query, fragment, or credentials; the relay refuses to start
+  otherwise.
 - `RCTL_RELAY_ALLOW_INSECURE=0`.
 - `RCTL_RELAY_TRUST_PROXY_HEADERS=1` only when using a proxy config that
   overwrites `X-Forwarded-For` and `X-Real-IP`.
@@ -620,6 +622,8 @@ using an untrusted network. See [recovery for both package lanes](SECURITY.md#lo
 - Do not use URL query parameters for browser secrets.
 - Enrollment tokens should be short-lived and single-use.
 - Browser auth should use an admin login and `HttpOnly Secure SameSite` cookies.
+- SameSite does not stop sibling-subdomain requests, so admin routes enforce a
+  same-origin check. See [Admin origin policy](#admin-origin-policy).
 - The relay must support revoking browser sessions and devices.
 - Rate-limit login, enrollment, and device claim attempts.
 - Leave `RCTL_RELAY_TRUST_PROXY_HEADERS=0` unless the relay is reachable only
@@ -629,6 +633,37 @@ using an untrusted network. See [recovery for both package lanes](SECURITY.md#lo
   - `RCTL_RELAY_ADMIN_MAX` / `RCTL_RELAY_ADMIN_WINDOW`
   - `RCTL_RELAY_DEVICE_MAX` / `RCTL_RELAY_DEVICE_WINDOW`
 - Keep reverse-proxy or firewall rate limits as an outer layer too.
+
+### Admin origin policy
+
+`RCTL_RELAY_PUBLIC_URL` is the only origin the admin UI and the admin-opened
+control page work from. The relay canonicalizes it the way browsers serialize
+`Origin`: lowercase scheme and host, compressed IPv6 in brackets, no trailing
+slash, and no default port (`https://rctl.example.com:443/` becomes
+`https://rctl.example.com`; `https://[::1]:8443` stays as is).
+
+Every admin-authenticated `POST`, the admin login, the device tunnels
+(`/proxy`, `/stream`, `/term`, `/signal`, `/client`), and `/control` reject a
+browser request with `403 origin_rejected` when:
+
+- its `Origin` differs from the canonical public origin. Opening the admin page
+  through a LAN address, another hostname, or another port therefore fails at
+  login: with `PublicURL=https://rctl.example.com`, a page loaded from
+  `http://192.168.1.20:8080` or `http://localhost:8080` cannot sign in, and
+  `127.0.0.1` and `localhost` are different origins;
+- `Origin` is present but empty, or repeated;
+- `Sec-Fetch-Site` is `cross-site`, including a link to `/control/devices/...`
+  followed from another site;
+- on tunnels and `/control` only, `Sec-Fetch-Site` is `same-site`. A page on a
+  sibling subdomain such as `https://admin.example.com` cannot open, redirect
+  to, or fetch `https://rctl.example.com/control/devices/...`, even though the
+  session cookie would be sent.
+
+Requests without `Origin` and Fetch Metadata (curl, the setup wizard, release
+scripts) and address-bar or bookmark navigation (`Sec-Fetch-Site: none`) are
+unaffected. Guest routes apply the same comparison but always require
+`Origin`. Behind a reverse proxy or the Vite dev server, set `PublicURL` to the
+address in the browser's address bar, not the backend's listen address.
 
 ## Git Hygiene
 

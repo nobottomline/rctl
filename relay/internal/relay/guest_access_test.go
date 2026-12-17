@@ -484,3 +484,33 @@ func TestGuestAdvancedRightsRequireCurrentOperationsDevice(t *testing.T) {
 		t.Fatal("downgraded device accepted operations")
 	}
 }
+
+// Guest routes share the admin origin comparison: the configured URL is
+// canonicalized, while a missing, empty, repeated, or sibling Origin fails.
+func TestGuestOriginUsesCanonicalPublicURL(t *testing.T) {
+	f := newGuestFixture(t)
+	f.s.cfg.PublicURL = "https://Relay.Example.invalid:443/"
+	for _, tc := range []struct {
+		name    string
+		origins []string
+		want    int
+	}{
+		{"canonical origin", []string{"https://relay.example.invalid"}, 200},
+		{"missing origin", nil, 403},
+		{"empty origin", []string{""}, 403},
+		{"repeated origin", []string{"https://relay.example.invalid", "https://relay.example.invalid"}, 403},
+		{"sibling origin", []string{"https://sibling.example.invalid"}, 403},
+		{"literal configured value", []string{"https://Relay.Example.invalid:443"}, 403},
+	} {
+		r := httptest.NewRequest("POST", "/api/guest/prepare", strings.NewReader(`{}`))
+		if tc.origins != nil {
+			r.Header["Origin"] = tc.origins
+		}
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		f.mux.ServeHTTP(w, r)
+		if w.Code != tc.want {
+			t.Errorf("%s: status %d, want %d (%s)", tc.name, w.Code, tc.want, w.Body.String())
+		}
+	}
+}

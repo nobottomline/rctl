@@ -116,9 +116,10 @@ func (s *server) guestRoutes(mux *http.ServeMux) {
 func (s *server) guestOrigin(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		origin := r.Header.Get("Origin")
-		expected := strings.TrimSuffix(s.cfg.PublicURL, "/")
-		if origin == "" || origin != expected || r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+		// Guest routes are browser-only, so unlike admin routes an Origin is
+		// mandatory; the comparison itself is the shared admin one.
+		origins := r.Header.Values("Origin")
+		if len(origins) != 1 || !s.publicOriginMatches(origins[0]) || r.Header.Get("Sec-Fetch-Site") == "cross-site" {
 			writeErr(w, 403, "origin_rejected")
 			return
 		}
