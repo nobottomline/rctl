@@ -1,0 +1,545 @@
+// A stand-in relay API for `npm run dev:fixtures`: serves /api/admin/*, the
+// /proxy/devices/* endpoints the admin UI reads, and /control/devices/* from
+// the invented state in fixture-data.ts. Mutations change that in-memory
+// state, so flows can be walked end to end; a restart resets everything.
+//
+// The plugin applies to `vite serve` only and is added to the config only in
+// the `fixtures` mode, so `vite build` never sees it.
+
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { Plugin } from 'vite'
+import { createFixtureState, DEVICE_TARGET, hex, relayStatus, token, type FixtureState } from './fixture-data'
+import type { ControllerScope } from '../src/types'
+import type { GuestPermission } from '../src/lib/guestPermissions.generated'
+
+const COOKIE = 'rctl_fixture_session'
+// Typing this secret on the sign-in screen shows the rejected state.
+const REJECTED_SECRET = 'wrong'
+
+type Handler = (ctx: Ctx) => unknown | Promise<unknown>
+interface Ctx {
+  req: IncomingMessage
+  res: ServerResponse
+  params: Record<string, string>
+  query: URLSearchParams
+  body: Record<string, unknown>
+  state: FixtureState
+  session: string | null
+}
+
+class HttpError extends Error {
+  status: number
+  constructor(status: number, message: string) {
+    super(message)
+    this.status = status
+  }
+}
+
+const now = () => Math.floor(Date.now() / 1000)
+const ok = { ok: true }
+
+function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  return new Promise((resolve) => {
+    let raw = ''
+    req.on('data', (chunk) => (raw += chunk))
+    req.on('end', () => {
+      try {
+        resolve(raw ? (JSON.parse(raw) as Record<string, unknown>) : {})
+      } catch {
+        resolve({})
+      }
+    })
+  })
+}
+
+function cookie(req: IncomingMessage, name: string): string | null {
+  const header = req.headers.cookie || ''
+  for (const part of header.split(';')) {
+    const [k, ...v] = part.trim().split('=')
+    if (k === name) return decodeURIComponent(v.join('='))
+  }
+  return null
+}
+
+function find<T extends { id: string }>(items: T[], id: string, what: string): T {
+  const item = items.find((i) => i.id === id)
+  if (!item) throw new HttpError(404, `${what}_not_found`)
+  return item
+}
+
+function record(state: FixtureState, ctx: Ctx, event: string, detail?: Record<string, unknown>) {
+  const session = state.sessions.find((s) => s.id === ctx.session)
+  const nextId = (state.audit[0]?.id ?? 0) + 1
+  state.audit.unshift({
+    id: nextId,
+    ts: now(),
+    event,
+    ip: session?.ip || '127.0.0.1',
+    session_id: session?.id,
+    method: ctx.req.method || 'POST',
+    path: (ctx.req.url || '').split('?')[0],
+    detail: detail ? JSON.stringify(detail) : undefined,
+    actor_kind: 'admin',
+    actor_id: session?.id,
+    actor_ua: session?.user_agent,
+    actor_touch: session?.touch_points,
+  })
+}
+
+const routes: Array<{ method: string; pattern: string; auth?: false; handler: Handler }> = []
+const route = (method: string, pattern: string, handler: Handler, auth?: false) =>
+  routes.push({ method, pattern, handler, auth })
+
+function match(pattern: string, path: string): Record<string, string> | null {
+  const a = pattern.split('/')
+  const b = path.split('/')
+  if (a.length !== b.length) return null
+  const params: Record<string, string> = {}
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].startsWith(':')) params[a[i].slice(1)] = decodeURIComponent(b[i])
+    else if (a[i] !== b[i]) return null
+  }
+  return params
+}
+
+// ── Auth ─────────────────────────────────────────────────────────────────────
+
+route(
+  'POST',
+  '/api/admin/login',
+  ({ body, req, res, state }) => {
+    const secret = typeof body.secret === 'string' ? body.secret : ''
+    if (!secret || secret === REJECTED_SECRET) throw new HttpError(401, 'invalid_secret')
+    const id = hex(32)
+    const t = now()
+    state.sessions.unshift({
+      id,
+      current: true,
+      created_at: t,
+      expires_at: t + 30 * 86400,
+      last_seen_at: t,
+      ip: '127.0.0.1',
+      user_agent: String(req.headers['user-agent'] || ''),
+      client_hints: req.headers['sec-ch-ua'] ? String(req.headers['sec-ch-ua']) : undefined,
+      touch_points: Number(req.headers['x-rctl-touch'] || 0),
+    })
+    res.setHeader('Set-Cookie', `${COOKIE}=${id}; Path=/; HttpOnly; SameSite=Strict`)
+    return ok
+  },
+  false,
+)
+
+route('POST', '/api/admin/logout', ({ res, state, session }) => {
+  state.sessions = state.sessions.filter((s) => s.id !== session)
+  res.setHeader('Set-Cookie', `${COOKIE}=; Path=/; Max-Age=0`)
+  return ok
+})
+
+// ── Relay ────────────────────────────────────────────────────────────────────
+
+route('GET', '/api/admin/status', ({ state }) => relayStatus(state))
+
+route('GET', '/api/admin/updates', ({ state }) => state.hostUpdates)
+route('POST', '/api/admin/updates/check', ({ state }) => {
+  state.hostUpdates = { ...state.hostUpdates, checked_at: now(), phase: 'idle' }
+  return state.hostUpdates
+})
+route('POST', '/api/admin/updates/policy', ({ state, body }) => {
+  const automatic = typeof body.automatic === 'boolean' ? body.automatic : state.hostUpdates.policy.automatic
+  const hour = typeof body.hour_utc === 'number' ? body.hour_utc : state.hostUpdates.policy.hour_utc
+  state.hostUpdates = { ...state.hostUpdates, policy: { automatic, hour_utc: hour } }
+  return state.hostUpdates
+})
+route('POST', '/api/admin/updates/install', ({ state, body }) => {
+  const target = String(body.version || state.hostUpdates.latest || '')
+  const started = now()
+  state.hostUpdates = { ...state.hostUpdates, phase: 'downloading', target, job: { target, phase: 'downloading', started_at: started } }
+  // Walk the phases the real updater reports, then settle on success.
+  const phases = ['installing', 'succeeded'] as const
+  phases.forEach((phase, i) =>
+    setTimeout(() => {
+      const done = phase === 'succeeded'
+      state.hostUpdates = {
+        ...state.hostUpdates,
+        phase: done ? 'idle' : phase,
+        installed: done ? target : state.hostUpdates.installed,
+        available: done ? false : state.hostUpdates.available,
+        job: { target, phase, started_at: started, completed_at: done ? now() : undefined },
+      }
+    }, 4000 * (i + 1)),
+  )
+  return state.hostUpdates
+})
+
+route('GET', '/api/admin/audit', ({ state, query }) => {
+  const limit = Math.max(1, Math.min(Number(query.get('limit')) || 100, 10000))
+  return { audit: state.audit.slice(0, limit) }
+})
+
+// ── Devices ──────────────────────────────────────────────────────────────────
+
+route('GET', '/api/admin/devices', ({ state }) => ({
+  devices: state.devices
+    .map(({ local_access: _local, info: _info, ...d }) => d)
+    .sort((a, b) => b.updated_at - a.updated_at),
+}))
+
+route('POST', '/api/admin/devices/:id/approve', (ctx) => {
+  const d = find(ctx.state.devices, ctx.params.id, 'device')
+  if (d.status !== 'pending') throw new HttpError(409, 'device_not_pending')
+  Object.assign(d, { status: 'approved', approved_at: now(), updated_at: now() })
+  record(ctx.state, ctx, 'admin_device_approved', { device_id: d.id })
+  return ok
+})
+route('POST', '/api/admin/devices/:id/revoke', (ctx) => {
+  const d = find(ctx.state.devices, ctx.params.id, 'device')
+  Object.assign(d, { status: 'revoked', online: false, revoked_at: now(), updated_at: now(), update_available: false })
+  record(ctx.state, ctx, 'admin_device_revoked', { device_id: d.id })
+  return ok
+})
+route('POST', '/api/admin/devices/:id/delete', (ctx) => {
+  find(ctx.state.devices, ctx.params.id, 'device')
+  ctx.state.devices = ctx.state.devices.filter((d) => d.id !== ctx.params.id)
+  record(ctx.state, ctx, 'admin_device_deleted', { device_id: ctx.params.id })
+  return ok
+})
+route('POST', '/api/admin/devices/:id/update', (ctx) => {
+  const d = find(ctx.state.devices, ctx.params.id, 'device')
+  if (!d.online) throw new HttpError(409, 'device_offline')
+  const job_id = hex(32)
+  ctx.state.updateJobs.set(d.id, { job_id, started: now(), from: d.package_version || '', to: DEVICE_TARGET })
+  record(ctx.state, ctx, 'admin_device_update_started', { device_id: d.id, target: DEVICE_TARGET })
+  ctx.res.statusCode = 202
+  return { accepted: true, job_id }
+})
+
+// The device-side endpoints the admin UI reaches through the relay tunnel.
+route('GET', '/proxy/devices/:id/v1/deviceinfo', ({ state, params }) => {
+  const d = find(state.devices, params.id, 'device')
+  if (!d.online) throw new HttpError(502, 'device_offline')
+  return {
+    name: d.name,
+    model: d.info.model,
+    model_id: d.info.model_id,
+    ios: d.info.ios,
+    build: d.info.build,
+    battery: `${40 + (d.name.length * 7) % 60}%`,
+    battery_state: 'charging',
+    brightness: 0.62,
+    cpu: 'arm64',
+    memory: '3.0 GB',
+    storage: '41.2 GB free of 64 GB',
+    uptime: '6d 4h',
+    udid: '00008020-000A1B2C3D4E5F60',
+    serial: 'FXAMPLE0001',
+  }
+})
+route('GET', '/proxy/devices/:id/v1/diagnostics', ({ state, params }) => {
+  const d = find(state.devices, params.id, 'device')
+  if (!d.online) throw new HttpError(502, 'device_offline')
+  return {
+    categories: [
+      {
+        title: 'Runtime',
+        fields: [
+          { label: 'Daemon', value: d.daemon_version || 'unknown' },
+          { label: 'Package scheme', value: d.features.includes('update.transactional.rootless') ? 'rootless' : 'rootful' },
+          { label: 'Capture', value: 'SpringBoard · H.264' },
+        ],
+      },
+      {
+        title: 'Network',
+        fields: [
+          { label: 'Local access', value: d.local_access ? 'LAN + relay' : 'Relay only' },
+          { label: 'Relay link', value: 'connected · 38 ms' },
+          { label: 'Wi-Fi', value: 'Home network' },
+        ],
+      },
+    ],
+  }
+})
+route('GET', '/proxy/devices/:id/v1/local_access', ({ state, params }) => {
+  const d = find(state.devices, params.id, 'device')
+  return { enabled: d.local_access, mode: d.local_access ? 'lan' : 'relay-only', listen: d.local_access ? '0.0.0.0:8080' : '127.0.0.1:8080', restarting: false }
+})
+route('POST', '/proxy/devices/:id/v1/confirmation', () => ({ token: hex(24) }))
+route('POST', '/proxy/devices/:id/v1/local_access', ({ state, params, body }) => {
+  const d = find(state.devices, params.id, 'device')
+  d.local_access = body.enabled === true
+  return { enabled: d.local_access, mode: d.local_access ? 'lan' : 'relay-only', listen: d.local_access ? '0.0.0.0:8080' : '127.0.0.1:8080', restarting: true }
+})
+route('POST', '/proxy/devices/:id/v1/respring', () => ok)
+route('GET', '/proxy/devices/:id/v1/update_status', ({ state, params }) => {
+  const d = find(state.devices, params.id, 'device')
+  const job = state.updateJobs.get(d.id)
+  if (!job) return { phase: 'idle', terminal: true }
+  const elapsed = now() - job.started
+  const phase = elapsed < 5 ? 'downloading' : elapsed < 12 ? 'installing' : elapsed < 16 ? 'verifying' : 'succeeded'
+  if (phase === 'succeeded' && d.package_version !== job.to) {
+    Object.assign(d, { package_version: job.to, daemon_version: job.to, update_available: false })
+  }
+  return { job_id: job.job_id, phase, from_version: job.from, to_version: job.to, terminal: phase === 'succeeded', updated_at: now() }
+})
+
+// ── Enrollment ───────────────────────────────────────────────────────────────
+
+route('GET', '/api/admin/enrollments', ({ state }) => ({ enrollments: state.enrollments }))
+route('POST', '/api/admin/enrollments', (ctx) => {
+  const ttl = Number(ctx.body.ttl_seconds) || 86400
+  const t = now()
+  const expires = ttl < 0 ? 4102444800 : t + ttl
+  ctx.state.enrollments.unshift({ id: token('enr'), label: String(ctx.body.label || ''), status: 'active', created_at: t, expires_at: expires })
+  record(ctx.state, ctx, 'admin_enrollment_created', { label: ctx.body.label || '' })
+  ctx.res.statusCode = 201
+  return {
+    token: `${token('enr')}.${hex(40)}`,
+    expires_at: new Date(expires * 1000).toISOString().replace(/\.\d+Z$/, 'Z'),
+    relay_url: `ws://${ctx.req.headers.host}/device`,
+  }
+})
+route('POST', '/api/admin/enrollments/:id/revoke', (ctx) => {
+  const e = find(ctx.state.enrollments, ctx.params.id, 'enrollment')
+  Object.assign(e, { status: 'revoked', revoked_at: now() })
+  record(ctx.state, ctx, 'admin_enrollment_revoked', { enrollment_id: e.id })
+  return ok
+})
+route('POST', '/api/admin/enrollments/:id/delete', (ctx) => {
+  ctx.state.enrollments = ctx.state.enrollments.filter((e) => e.id !== ctx.params.id)
+  record(ctx.state, ctx, 'admin_enrollment_deleted', { enrollment_id: ctx.params.id })
+  return ok
+})
+route('POST', '/api/admin/enrollments/clear-history', (ctx) => {
+  const before = ctx.state.enrollments.length
+  ctx.state.enrollments = ctx.state.enrollments.filter((e) => e.status === 'active')
+  const deleted = before - ctx.state.enrollments.length
+  record(ctx.state, ctx, 'admin_enrollment_history_cleared', { deleted })
+  return { ok: true, deleted }
+})
+route('POST', '/api/admin/device-package', (ctx) => {
+  const name = String(ctx.body.device_name || 'device')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '')
+  const arch = ctx.body.architecture === 'iphoneos-arm64' ? 'iphoneos-arm64' : 'iphoneos-arm'
+  ctx.state.enrollments.unshift({ id: token('enr'), label: String(ctx.body.device_name || ''), status: 'active', created_at: now(), expires_at: now() + 86400 })
+  record(ctx.state, ctx, 'admin_device_package_created', { device_name: ctx.body.device_name, architecture: arch })
+  ctx.res.setHeader('Content-Type', 'application/octet-stream')
+  ctx.res.setHeader('Content-Disposition', `attachment; filename="rctl-relay-${name || 'device'}-fixture_${arch}.deb"`)
+  return Buffer.from('Fixture package. Not installable.\n')
+})
+
+// ── Sessions ─────────────────────────────────────────────────────────────────
+
+route('GET', '/api/admin/sessions', ({ state, session }) => ({
+  sessions: state.sessions
+    .map((s) => ({ ...s, current: s.id === session, last_seen_at: s.id === session ? now() : s.last_seen_at }))
+    .sort((a, b) => b.last_seen_at - a.last_seen_at),
+}))
+route('POST', '/api/admin/sessions/:id/revoke', (ctx) => {
+  find(ctx.state.sessions, ctx.params.id, 'session')
+  ctx.state.sessions = ctx.state.sessions.filter((s) => s.id !== ctx.params.id)
+  record(ctx.state, ctx, 'admin_session_revoked', { session_id: ctx.params.id })
+  return { ok: true, current_revoked: ctx.params.id === ctx.session }
+})
+route('POST', '/api/admin/sessions/revoke-others', (ctx) => {
+  const revoked = ctx.state.sessions.filter((s) => s.id !== ctx.session).length
+  ctx.state.sessions = ctx.state.sessions.filter((s) => s.id === ctx.session)
+  record(ctx.state, ctx, 'admin_other_sessions_revoked', { revoked })
+  return { ok: true, revoked }
+})
+route('POST', '/api/admin/sessions/revoke-all', (ctx) => {
+  const revoked = ctx.state.sessions.length
+  ctx.state.sessions = []
+  return { ok: true, revoked, current_revoked: true }
+})
+
+// ── Controllers ──────────────────────────────────────────────────────────────
+
+route('GET', '/api/admin/controllers', ({ state }) => ({ controllers: state.controllers }))
+route('POST', '/api/admin/controller-pairings', (ctx) => {
+  const ttl = Number(ctx.body.ttl_seconds) || 600
+  record(ctx.state, ctx, 'controller_pairing_created', { name: ctx.body.name })
+  ctx.res.statusCode = 201
+  return {
+    pairing: {
+      v: 1,
+      origin: `http://${ctx.req.headers.host}`,
+      pairing_id: token('pair'),
+      secret: hex(43),
+      expires_at: now() + ttl,
+      protocol_major: 1,
+      relay_id: token('relay'),
+    },
+  }
+})
+route('POST', '/api/admin/controller-pairings/:id/revoke', () => ok)
+route('POST', '/api/admin/controllers/:id/rename', (ctx) => {
+  const c = find(ctx.state.controllers, ctx.params.id, 'controller')
+  const name = String(ctx.body.name || '').trim()
+  if (!name) throw new HttpError(400, 'invalid_name')
+  c.name = name
+  record(ctx.state, ctx, 'controller_renamed', { controller_id: c.id, name })
+  return { ok: true, name }
+})
+route('POST', '/api/admin/controllers/:id/permissions', (ctx) => {
+  const c = find(ctx.state.controllers, ctx.params.id, 'controller')
+  if (Number(ctx.body.expected_revision) !== (c.authorization_revision ?? 0))
+    throw new HttpError(409, 'authorization_revision_conflict')
+  const scopes = (Array.isArray(ctx.body.scopes) ? ctx.body.scopes : []) as ControllerScope[]
+  const changed = scopes.join() !== c.scopes.join()
+  if (changed) {
+    c.scopes = scopes
+    c.authorization_revision = (c.authorization_revision ?? 0) + 1
+    record(ctx.state, ctx, 'controller_permissions_changed', { controller_id: c.id, revision: c.authorization_revision })
+  }
+  return { ok: true, scopes: c.scopes, authorization_revision: c.authorization_revision, changed }
+})
+route('POST', '/api/admin/controllers/:id/revoke', (ctx) => {
+  const c = find(ctx.state.controllers, ctx.params.id, 'controller')
+  Object.assign(c, { status: 'revoked', revoked_at: now(), presence: 'offline', open_sessions: 0 })
+  record(ctx.state, ctx, 'controller_revoked', { controller_id: c.id })
+  return ok
+})
+route('POST', '/api/admin/controllers/:id/delete', (ctx) => {
+  ctx.state.controllers = ctx.state.controllers.filter((c) => c.id !== ctx.params.id)
+  record(ctx.state, ctx, 'controller_deleted', { controller_id: ctx.params.id })
+  return ok
+})
+route('POST', '/api/admin/controllers/clear-history', (ctx) => {
+  const before = ctx.state.controllers.length
+  ctx.state.controllers = ctx.state.controllers.filter((c) => c.status === 'active')
+  const deleted = before - ctx.state.controllers.length
+  record(ctx.state, ctx, 'controller_history_cleared', { deleted })
+  return { ok: true, deleted }
+})
+
+// ── Guest access ─────────────────────────────────────────────────────────────
+
+route('GET', '/api/admin/guest-grants', ({ state }) => ({
+  grants: state.grants,
+  permissions: [...new Set(state.grants.flatMap((g) => g.permissions))],
+}))
+route('POST', '/api/admin/guest-grants', (ctx) => {
+  const d = find(ctx.state.devices, String(ctx.body.device_id || ''), 'device')
+  const id = token('gst')
+  const t = now()
+  const ttl = Number(ctx.body.ttl_seconds) || 3600
+  ctx.state.grants.unshift({
+    id,
+    device_id: d.id,
+    device_name: d.name,
+    label: String(ctx.body.label || ''),
+    permissions: (ctx.body.permissions || []) as GuestPermission[],
+    authorization_revision: 1,
+    expires_at: t + ttl,
+    created_at: t,
+    claim_deadline: t + 15 * 60,
+    status: 'invited',
+    connections: 0,
+    allow_direct: ctx.body.allow_direct === true,
+  })
+  record(ctx.state, ctx, 'guest_grant_created', { grant_id: id, device_id: d.id })
+  ctx.res.statusCode = 201
+  return {
+    id,
+    invitation_url: `http://${ctx.req.headers.host}/share/${id}#${hex(43)}`,
+    expires_at: t + ttl,
+    claim_deadline: t + 15 * 60,
+    authorization_revision: 1,
+  }
+})
+route('POST', '/api/admin/guest-grants/:id/permissions', (ctx) => {
+  const g = find(ctx.state.grants, ctx.params.id, 'guest_grant')
+  if (Number(ctx.body.expected_revision) !== g.authorization_revision)
+    throw new HttpError(409, 'authorization_revision_conflict')
+  const permissions = (ctx.body.permissions || []) as GuestPermission[]
+  const changed = permissions.join() !== g.permissions.join()
+  if (changed) {
+    g.permissions = permissions
+    g.authorization_revision += 1
+    record(ctx.state, ctx, 'guest_permissions_changed', { grant_id: g.id })
+  }
+  return { ok: true, changed, authorization_revision: g.authorization_revision, permissions, disconnect_confirmed: true }
+})
+route('POST', '/api/admin/guest-grants/revoke-all', (ctx) => {
+  for (const g of ctx.state.grants)
+    if (g.status === 'active' || g.status === 'invited') Object.assign(g, { status: 'revoked', connections: 0 })
+  record(ctx.state, ctx, 'guest_access_revoked', { all: true })
+  return { ok: true, disconnect_confirmed: true }
+})
+route('POST', '/api/admin/guest-grants/:id/revoke', (ctx) => {
+  const g = find(ctx.state.grants, ctx.params.id, 'guest_grant')
+  Object.assign(g, { status: 'revoked', connections: 0 })
+  record(ctx.state, ctx, 'guest_access_revoked', { grant_id: g.id })
+  return { ok: true, disconnect_confirmed: true }
+})
+route('POST', '/api/admin/guest-grants/:id/delete', (ctx) => {
+  ctx.state.grants = ctx.state.grants.filter((g) => g.id !== ctx.params.id)
+  record(ctx.state, ctx, 'guest_grant_deleted', { grant_id: ctx.params.id })
+  return ok
+})
+
+// ── Plugin ───────────────────────────────────────────────────────────────────
+
+const CONTROL_PAGE = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Fixture device</title>
+<body style="font:15px system-ui;display:grid;place-items:center;min-height:90vh;color:#555">
+<p>Fixture mode has no device to control.</p>`
+
+export function fixtureApi(options: { latency?: number } = {}): Plugin {
+  const state = createFixtureState()
+  const latency = options.latency ?? 160
+  return {
+    name: 'rctl-admin-fixture-api',
+    apply: 'serve',
+    configureServer(server) {
+      server.middlewares.use(async (req, res, next) => {
+        const url = new URL(req.url || '/', 'http://fixture.invalid')
+        const path = url.pathname
+        if (path.startsWith('/control/devices/')) {
+          res.setHeader('Content-Type', 'text/html; charset=utf-8')
+          res.end(CONTROL_PAGE)
+          return
+        }
+        if (!path.startsWith('/api/') && !path.startsWith('/proxy/')) return next()
+
+        const method = req.method || 'GET'
+        let entry: (typeof routes)[number] | undefined
+        let params: Record<string, string> | null = null
+        for (const r of routes) {
+          if (r.method !== method) continue
+          params = match(r.pattern, path)
+          if (params) {
+            entry = r
+            break
+          }
+        }
+        const send = (status: number, body: unknown) => {
+          res.statusCode = status
+          if (Buffer.isBuffer(body)) {
+            res.end(body)
+            return
+          }
+          res.setHeader('Content-Type', 'application/json')
+          res.end(JSON.stringify(body))
+        }
+        await new Promise((r) => setTimeout(r, latency * (0.6 + Math.random() * 0.8)))
+        if (!entry || !params) return send(404, { error: 'not_found' })
+
+        const raw = cookie(req, COOKIE)
+        const session = raw && state.sessions.some((s) => s.id === raw) ? raw : null
+        if (entry.auth !== false && !session) return send(401, { error: 'unauthorized' })
+
+        try {
+          const body = method === 'GET' ? {} : await readBody(req)
+          res.statusCode = 200
+          const result = await entry.handler({ req, res, params, query: url.searchParams, body, state, session })
+          send(res.statusCode, result)
+        } catch (err) {
+          if (err instanceof HttpError) send(err.status, { error: err.message })
+          else send(500, { error: err instanceof Error ? err.message : 'fixture_error' })
+        }
+      })
+    },
+  }
+}
