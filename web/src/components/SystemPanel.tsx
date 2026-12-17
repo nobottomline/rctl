@@ -398,7 +398,7 @@ export default function SystemPanel({ onClose }: { onClose: () => void }) {
           </Hint>
         )}
         {filtered == null ? (
-          <Hint>{busy[tab] ? 'Loading…' : ''}</Hint>
+          busy[tab] && <Hint>Loading…</Hint>
         ) : filtered.length === 0 ? (
           !loadErrors[tab] && <Hint>{q ? 'No matches' : 'Nothing here'}</Hint>
         ) : (

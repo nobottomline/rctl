@@ -54,12 +54,7 @@ export default function GuestControl() {
   useEffect(() => {
     if (!view || ended) return
     setKeyboard(false)
-    const previous = document.activeElement
     panel.current?.querySelector<HTMLElement>('[data-panel-title]')?.focus()
-    return () => {
-      if (previous instanceof HTMLElement && previous !== document.body && previous.isConnected && previous.getClientRects().length) previous.focus()
-      else controlsButton.current?.focus()
-    }
   }, [view, ended])
 
   const show = (next: GuestTool | 'access') => { setView(next); setControlsExpanded(false) }
@@ -242,15 +237,6 @@ export default function GuestControl() {
   const screen = guestHas('screen.view')
   const viewOnly = access.permissions.length === 1 && screen
   const closePanel = () => setView(null)
-  const trapPanel = (event: React.KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closePanel(); return }
-    if (event.key !== 'Tab') return
-    const elements = [...event.currentTarget.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [tabindex="0"]')].filter(element => element.getClientRects().length > 0 && element.tabIndex >= 0)
-    if (!elements.length) return
-    const first = elements[0], last = elements[elements.length - 1]
-    if (event.shiftKey && (document.activeElement === first || !elements.includes(document.activeElement as HTMLElement))) { event.preventDefault(); last.focus() }
-    else if (!event.shiftKey && (document.activeElement === last || !elements.includes(document.activeElement as HTMLElement))) { event.preventDefault(); first.focus() }
-  }
   const panelTitle = <h2 id="guest-panel-title" data-panel-title tabIndex={-1}>{view === 'access' ? 'Your access' : activeTool?.label}</h2>
   return <main className={`guest-control${screen ? '' : ' guest-tools-only'}`}>
     <div ref={stage} className="guest-stage" aria-label="Device screen" tabIndex={guestHas('input.keyboard') ? 0 : undefined} style={{ touchAction: guestHas('input.touch') ? 'none' : 'auto' }}>
@@ -283,8 +269,8 @@ export default function GuestControl() {
         {tools.length > 0 && <section><h3>Tools</h3><div className="guest-launchers">{tools.map(tool => { const Icon = toolIcons[tool.id]; return <button key={tool.id} title={tool.description} onClick={() => show(tool.id)}><Icon size={19} />{tool.label}</button> })}</div></section>}
         <footer><button onClick={() => show('access')}><ShieldCheck size={14} />Permissions</button><button className="guest-end-button" disabled={leaving} onClick={() => void leave()}><LogOut size={14} />End access</button></footer>
       </aside>
-      <div ref={panel} hidden={!view} role="dialog" aria-modal={view ? true : undefined} aria-labelledby="guest-panel-title" onKeyDown={trapPanel}>
-        <Sheet title={panelTitle} onClose={closePanel} wide={view !== 'access'} toolbar={view !== 'access' && <nav className="guest-tool-nav" aria-label="Permitted tools">{tools.map(tool => { const Icon = toolIcons[tool.id]; return <button key={tool.id} aria-current={view === tool.id ? 'page' : undefined} onClick={() => show(tool.id)}><Icon size={15} />{tool.label}</button> })}</nav>}>
+      <div ref={panel} hidden={!view}>
+        <Sheet active={Boolean(view)} title={panelTitle} onClose={closePanel} wide={view !== 'access'} toolbar={view !== 'access' && <nav className="guest-tool-nav" aria-label="Permitted tools">{tools.map(tool => { const Icon = toolIcons[tool.id]; return <button key={tool.id} aria-current={view === tool.id ? 'page' : undefined} onClick={() => show(tool.id)}><Icon size={15} />{tool.label}</button> })}</nav>}>
           {view === 'access' && <section className="guest-access-panel"><div className="guest-access-heading"><ShieldCheck size={24} /><div><h3>{access.label}</h3><p>Temporary device access</p></div></div><p>The owner can change permissions or end this session at any time.</p><div className="guest-access-time"><Clock3 size={16} />{guestTime(seconds)} remaining</div>{[...new Set(GUEST_PERMISSIONS.filter(p => access.permissions.includes(p.id)).map(p => p.group))].map(group => <section key={group}><h4>{group}</h4><ul>{GUEST_PERMISSIONS.filter(p => p.group === group && access.permissions.includes(p.id)).map(p => <li key={p.id}>{p.label}</li>)}</ul></section>)}<button className="guest-end-button" disabled={leaving} onClick={() => void leave()}><LogOut size={16} />{leaving ? 'Ending access…' : 'End my access'}</button></section>}
           {tools.length > 0 && <div hidden={view === 'access'}><GuestWorkspace visible={Boolean(activeTool)} section={activeTool?.id ?? tools[0].id} engine={engine} operations={operations} ready={toolsReady} audio={audio} microphone={microphone} talk={talk} onActivity={setActivities} /></div>}
         </Sheet>

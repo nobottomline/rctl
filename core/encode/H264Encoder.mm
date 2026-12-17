@@ -91,8 +91,13 @@ static void emit_annexb(rctl_encoder *e, CMSampleBufferRef sb, bool keyframe) {
                                             : kCMTimeZero;
     int64_t pts_us = ptsScaled.value;
     // An allocation failure mid-frame would leave a NAL hole in an otherwise
-    // decodable stream; drop the frame instead of shipping the corruption.
-    if (ok && e->cb && out.p && out.len) e->cb(out.p, out.len, keyframe, pts_us, e->ctx);
+    // decodable stream; drop the frame instead of shipping the corruption, and
+    // request an IDR keyframe so subsequent P-frames do not reference it.
+    if (!ok) {
+        rctl_encoder_request_keyframe(e);
+    } else if (e->cb && out.p && out.len) {
+        e->cb(out.p, out.len, keyframe, pts_us, e->ctx);
+    }
     free(out.p);
 }
 

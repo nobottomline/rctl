@@ -23,7 +23,6 @@ export default function FilesPanel({ transfer, onClose }: { transfer: FileTransf
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null)
   const [deleting, setDeleting] = useState(false)
   const [deleteError, setDeleteError] = useState('')
-  const pathRef = useRef('/')
   const fileInput = useRef<HTMLInputElement>(null)
   const loadSequence = useRef(0)
   // The folder the user last asked for, plus the busy mirror and a pending
@@ -58,7 +57,6 @@ export default function FilesPanel({ transfer, onClose }: { transfer: FileTransf
     } else {
       setLoadError(false)
       const resolved = j.path || dir
-      pathRef.current = resolved
       setPath(resolved)
       setEntries(j.entries || [])
     }

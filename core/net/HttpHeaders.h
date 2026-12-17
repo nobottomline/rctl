@@ -73,7 +73,10 @@ static inline int rctl_http_fields_valid(const char *request, const char *end) {
         if (!next || next > end) return 0;      // unterminated field line
         const void *raw_colon = memchr(line, ':', (size_t)(next - line));
         const char *colon = (const char *)raw_colon;
-        if (!colon || (colon > line && (colon[-1] == ' ' || colon[-1] == '\t'))) return 0;
+        if (!colon || colon == line) return 0;
+        for (const char *f = line; f < colon; f++) {
+            if (*f == ' ' || *f == '\t') return 0;
+        }
         line = next;
     }
 }

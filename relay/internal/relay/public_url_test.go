@@ -78,6 +78,8 @@ func TestLoadConfigRejectsNonOriginPublicURL(t *testing.T) {
 		"https://admin:secret@rctl.example.com",
 		"https://admin@rctl.example.com",
 		"https://[::1]:443/admin",
+		"https://[fe80::1%25en0]",
+		"https://[::ffff:1.2.3.4]",
 		"https://rctl.example.com:99999",
 		"ftp://rctl.example.com",
 		"rctl.example.com",

@@ -1205,13 +1205,16 @@ extern "C" void rctl_webrtc_set_orientation(uint8_t orientation) {
 static std::shared_ptr<rtc::DataChannel> files_channel_for(void *sender_token) {
     const auto filesId = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sender_token));
     if (!filesId) return nullptr;
-    std::lock_guard<std::mutex> lk(g_files_mtx);
-    auto it = g_files_channels.find(filesId);
-    if (it == g_files_channels.end()) return nullptr;
-    auto dc = it->second.lock();
-    if (!dc) {
-        g_files_channels.erase(it);
-        return nullptr;
+    std::shared_ptr<rtc::DataChannel> dc;
+    {
+        std::lock_guard<std::mutex> lk(g_files_mtx);
+        auto it = g_files_channels.find(filesId);
+        if (it == g_files_channels.end()) return nullptr;
+        dc = it->second.lock();
+        if (!dc) {
+            g_files_channels.erase(it);
+            return nullptr;
+        }
     }
     return dc->isOpen() ? dc : nullptr;
 }
