@@ -171,6 +171,13 @@ func validatePublicURL(raw string) error {
 		return errors.New("RCTL_RELAY_PUBLIC_URL must not contain a query")
 	case u.Fragment != "", strings.Contains(raw, "#"):
 		return errors.New("RCTL_RELAY_PUBLIC_URL must not contain a fragment")
+	case strings.Contains(u.Hostname(), "%"):
+		return errors.New("RCTL_RELAY_PUBLIC_URL must not contain an IPv6 zone identifier")
+	}
+	if host := u.Hostname(); strings.Contains(host, ":") {
+		if ip := net.ParseIP(host); ip != nil && ip.To4() != nil {
+			return errors.New("RCTL_RELAY_PUBLIC_URL must not use an IPv4-mapped IPv6 literal")
+		}
 	}
 	if p := u.Port(); p != "" {
 		if n, err := strconv.Atoi(p); err != nil || n < 1 || n > 65535 {

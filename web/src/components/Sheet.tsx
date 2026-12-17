@@ -8,15 +8,20 @@ import { cn } from '../lib/cn'
 // already gone (owner launch buttons unmount with the control center, menu
 // items unmount with their overlay), to the nearest still-visible dialog's
 // title, falling back to the owner's controls toggle.
+function visibleDialogs(): HTMLElement[] {
+  return [...document.querySelectorAll<HTMLElement>('[role="dialog"]:not([hidden])')]
+    .filter((dialog) => !dialog.closest('[hidden]') && dialog.getClientRects().length > 0)
+}
+
 function restoreFocusTo(opener: HTMLElement | null) {
-  if (opener && opener !== document.body && opener.isConnected) {
+  if (opener && opener !== document.body && opener.isConnected && opener.getClientRects().length > 0) {
     opener.focus()
     return
   }
   // Effect cleanups flush after the DOM removal, so the dialog that just
   // closed is already detached: the last remaining visible dialog is the
   // sheet it was stacked on (or a sibling overlay above one).
-  const dialogs = [...document.querySelectorAll<HTMLElement>('[role="dialog"]:not([hidden])')]
+  const dialogs = visibleDialogs()
   for (const dialog of [...dialogs].reverse()) {
     const title = dialog.querySelector<HTMLElement>('[data-sheet-title]')
     if (title) {
@@ -26,7 +31,7 @@ function restoreFocusTo(opener: HTMLElement | null) {
     dialog.focus()
     if (document.activeElement !== document.body) return
   }
-  document.querySelector<HTMLElement>('button[aria-label="controls"]')?.focus()
+  document.querySelector<HTMLElement>('button[aria-label="controls"], button[aria-label="Controls"]')?.focus()
 }
 
 // Tab-cycle members: real interactive elements only. Full-screen backdrops
@@ -43,15 +48,21 @@ function focusCycle(surface: HTMLElement): HTMLElement[] {
     .filter((element) => element.getClientRects().length > 0 && element.getAttribute('tabindex') !== '-1')
 }
 
-function useDialogKeys(surface: React.RefObject<HTMLElement | null>, onClose: () => void, guardClose?: () => boolean) {
-  // The listener is registered once; keep the callbacks current across renders
-  // so guardClose sees the busy/deleting/removing state of the render that
-  // actually matters, not the first one.
+function useDialogKeys(
+  surface: React.RefObject<HTMLElement | null>,
+  onClose: () => void,
+  guardClose?: () => boolean,
+  active = true,
+) {
+  // The listener is registered once while active; keep the callbacks current
+  // across renders so guardClose sees the busy/deleting/removing state of the
+  // render that actually matters, not the first one.
   const onCloseRef = useRef(onClose)
   onCloseRef.current = onClose
   const guardRef = useRef(guardClose)
   guardRef.current = guardClose
   useEffect(() => {
+    if (!active) return
     const opener = document.activeElement as HTMLElement | null
     if (surface.current) {
       const focusables = focusCycle(surface.current)
@@ -65,8 +76,10 @@ function useDialogKeys(surface: React.RefObject<HTMLElement | null>, onClose: ()
     // listener honors their preventDefault.
     const onKey = (event: KeyboardEvent) => {
       if (event.defaultPrevented) return // a child widget already consumed the key
-      const dialogs = [...document.querySelectorAll<HTMLElement>('[role="dialog"]:not([hidden])')]
-      if (dialogs[dialogs.length - 1] !== surface.current) return
+      const current = surface.current
+      if (!current || current.closest('[hidden]') || current.getClientRects().length === 0) return
+      const dialogs = visibleDialogs()
+      if (dialogs[dialogs.length - 1] !== current) return
       if (event.key === 'Escape') {
         // Nested overlays stack above their sheet: only the topmost visible
         // dialog reacts to Escape, so a confirm dialog closes by itself and
@@ -103,7 +116,7 @@ function useDialogKeys(surface: React.RefObject<HTMLElement | null>, onClose: ()
     }
     // The surface ref is stable for the lifetime of the overlay.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [active])
 }
 
 // A modal overlay stacked on top of a Sheet (confirm dialogs, media viewer,
@@ -152,6 +165,7 @@ export function Sheet({
   children,
   dim = true,
   wide = false,
+  active = true,
 }: {
   title: ReactNode
   onClose: () => void
@@ -159,12 +173,13 @@ export function Sheet({
   children: ReactNode
   dim?: boolean // focused tasks dim the video; the control center keeps it visible
   wide?: boolean // content-dense panels (Console) get a wider desktop card
+  active?: boolean // false while kept mounted inside a hidden container
 }) {
   const dialog = useRef<HTMLDivElement>(null)
   // Sheets stack (a control-center sheet under a task sheet), so each needs
   // its own title id for aria-labelledby.
   const titleId = useId()
-  useDialogKeys(dialog, onClose)
+  useDialogKeys(dialog, onClose, undefined, active)
 
   return (
     <div className="fixed inset-0 z-40 flex flex-col sm:items-center sm:justify-center sm:p-4">
@@ -176,9 +191,9 @@ export function Sheet({
       />
       <div
         ref={dialog}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
+        role={active ? 'dialog' : undefined}
+        aria-modal={active ? 'true' : undefined}
+        aria-labelledby={active ? titleId : undefined}
         tabIndex={-1}
         className={cn(
           'relative z-10 mt-auto flex h-[88dvh] w-full flex-col overflow-hidden rounded-t-2xl outline-none',

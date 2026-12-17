@@ -21,6 +21,12 @@ int main() {
     assert(!rctl_http_fields_valid(lastBad, strstr(lastBad, "\r\n\r\n")));
     const char *loneBad = "POST / HTTP/1.1\r\nContent-Length : 5\r\n\r\n";
     assert(!rctl_http_fields_valid(loneBad, strstr(loneBad, "\r\n\r\n")));
+    const char *emptyName = "POST / HTTP/1.1\r\n: 5\r\n\r\n";
+    assert(!rctl_http_fields_valid(emptyName, strstr(emptyName, "\r\n\r\n")));
+    const char *leadingSpaceName = "POST / HTTP/1.1\r\n Content-Length: 5\r\n\r\n";
+    assert(!rctl_http_fields_valid(leadingSpaceName, strstr(leadingSpaceName, "\r\n\r\n")));
+    const char *innerSpaceName = "POST / HTTP/1.1\r\nContent Length: 5\r\n\r\n";
+    assert(!rctl_http_fields_valid(innerSpaceName, strstr(innerSpaceName, "\r\n\r\n")));
     const char *noFields = "POST / HTTP/1.1\r\n\r\n";
     assert(rctl_http_fields_valid(noFields, strstr(noFields, "\r\n\r\n")));
     // Bare CR or LF anywhere in the block (including the request line) is

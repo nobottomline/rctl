@@ -343,6 +343,7 @@ static void files_upload_close_locked(void) {
 
 typedef struct { char path[1024]; void *sender; files_get_state *state; } files_get_arg;
 static void *files_get_worker(void *a) {
+    @autoreleasepool {
     files_get_arg *arg = (files_get_arg *)a;
     void *const sender = arg->sender;
     files_get_state *const state = arg->state;
@@ -386,6 +387,7 @@ static void *files_get_worker(void *a) {
     files_get_unregister(state);
     free(state);
     free(arg);
+    }
     return NULL;
 }
 
@@ -453,13 +455,13 @@ static void on_files_message(const uint8_t *data, size_t len, int is_binary, voi
     } else if ([op isEqualToString:@"put_eof"]) {
         pthread_mutex_lock(&gFilesLock);
         if (!gFilesUpload || sender != gFilesUploadOwner) {
-            // Not this channel's upload: its put was refused or failed and the
-            // client already received that error.
             pthread_mutex_unlock(&gFilesLock);
+            rctl_webrtc_files_send_text_to(sender, "{\"op\":\"err\",\"msg\":\"transfer not active\"}");
             return;
         }
         long bytes = gFilesUploadBytes;
-        int closed = fclose(gFilesUpload) == 0;
+        int write_err = ferror(gFilesUpload) != 0;
+        int closed = fclose(gFilesUpload) == 0 && !write_err;
         gFilesUpload = NULL;
         files_upload_close_locked();
         pthread_mutex_unlock(&gFilesLock);
@@ -1693,7 +1695,7 @@ static char *rest_handler(void *ctx, const char *method, const char *content_typ
             NSString *s = clip ? ([NSString stringWithUTF8String:clip] ?: @"") : @"";
             free(clip);
             NSData *jd = [NSJSONSerialization dataWithJSONObject:@{@"text": s} options:0 error:nil];
-            char *out = (char *)malloc(jd.length + 1);
+            char *out = jd ? (char *)malloc(jd.length + 1) : NULL;
             if (!out) { *status = 500; return strdup("{\"error\":\"out_of_memory\"}"); }
             memcpy(out, jd.bytes, jd.length); out[jd.length] = 0;
             return out;

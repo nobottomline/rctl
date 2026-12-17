@@ -106,6 +106,7 @@ export default function MediaPanel({ transfer, onClose }: { transfer: FileTransf
   // current results.
   const [next, setNext] = useState<{ cursor: number; q: string; kind: Kind } | null>(null)
   const [busy, setBusy] = useState(false)
+  const [loadError, setLoadError] = useState<{ cursor: number; refresh: boolean } | null>(null)
   const [selected, setSelected] = useState<Asset | null>(null)
   const [generation, setGeneration] = useState(0)
   const [menu, setMenu] = useState<Menu | null>(null)
@@ -207,20 +208,25 @@ export default function MediaPanel({ transfer, onClose }: { transfer: FileTransf
   const load = async (cursor = 0, refresh = false) => {
     const request = ++requestSequence.current
     setBusy(true)
+    setLoadError(null)
     const params = new URLSearchParams({ type: kind, cursor: String(cursor), limit: String(PAGE_SIZE) })
     if (query.trim()) params.set('q', query.trim())
     if (refresh) params.set('refresh', '1')
     const page = await apiJSON<Page>(`/v1/media?${params}`)
     if (request !== requestSequence.current) return
     if (page) {
+      setLoadError(null)
       setItems((old) => (cursor ? [...old, ...page.items] : page.items))
       setTotal(page.total)
       setNext(page.next == null ? null : { cursor: page.next, q: query.trim(), kind })
       if (refresh) setGeneration((v) => v + 1)
-    } else if (!cursor) {
-      setItems([])
-      setTotal(0)
-      setNext(null)
+    } else {
+      setLoadError({ cursor, refresh })
+      if (!cursor && !refresh) {
+        setItems([])
+        setTotal(0)
+        setNext(null)
+      }
     }
     setBusy(false)
   }
@@ -276,8 +282,22 @@ export default function MediaPanel({ transfer, onClose }: { transfer: FileTransf
   return (
     <>
       <Sheet title={<span>{title} <span className="ml-1 font-mono text-[11px] font-normal text-muted">{total}</span></span>} onClose={onClose} toolbar={toolbar} wide>
+        {loadError && items.length > 0 && (
+          <div className="flex items-center justify-between gap-2 border-b border-line bg-fg/5 px-3 py-2 text-[12px] text-muted">
+            <span>Couldn't load media.</span>
+            <button className="underline text-fg" onClick={() => load(loadError.cursor, loadError.refresh)}>Retry</button>
+          </div>
+        )}
         {busy && items.length === 0 ? (
           <Empty><LoaderCircle className="size-5 animate-spin" />Loading library</Empty>
+        ) : loadError && items.length === 0 ? (
+          <Empty>
+            <ImageIcon className="size-5" />
+            <span>
+              Couldn't load media.{' '}
+              <button className="underline text-fg" onClick={() => load(loadError.cursor, loadError.refresh)}>Retry</button>
+            </span>
+          </Empty>
         ) : items.length === 0 ? (
           <Empty><ImageIcon className="size-5" />{emptyLabel}</Empty>
         ) : (
