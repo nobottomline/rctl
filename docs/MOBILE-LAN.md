@@ -8,9 +8,9 @@ Bonjour discovery and a persistent LAN/Relay indicator are implemented alongside
 the direct-IP flow. [Delivery and qualification](MOBILE-LAN-PLAN.md) track the
 remaining physical matrix and the separate [authenticated pairing gate](../protocol/local-auth-v1.md).
 
-The iOS controller is now the UIKit app in `mobile/ios/UIKitController`. App-level
-evidence dated 2026-09-10 below was collected with the earlier SwiftUI build
-(`RctlMobile`, since removed). Device-side, package, and Mac-side results still
+The iOS controller is now the UIKit app in `mobile/ios` (`Rctl.xcodeproj`).
+App-level evidence dated 2026-09-10 below was collected with the earlier
+SwiftUI build (`RctlMobile`, since removed). Device-side, package, and Mac-side results still
 apply; results that went through the app qualify that SwiftUI build only. Its
 app tests were ported to the UIKit controller and pass there, but the physical
 and simulator checks have not been repeated with it.

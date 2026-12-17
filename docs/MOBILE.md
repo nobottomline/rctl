@@ -167,13 +167,13 @@ rctl/
   mobile/
     README.md
     ios/
-      Config/                 # ignored Local.xcconfig for signing
+      Rctl.xcodeproj
+      App/                    # Application, Core, DesignSystem, Features
+      Config/                 # reviewed xcconfigs; ignored Local.xcconfig
       Modules/                # RctlProtocol, RctlClient, RctlRealtime
-      UIKitController/
-        RctlUIKit.xcodeproj
-        App/                  # Application, Core, DesignSystem, Features
-        Tests/
-        UITests/
+      Tests/
+      UITests/
+      Tools/                  # app icon renderer, Lucide icon generator
     android/
       app/
       core/
@@ -202,7 +202,7 @@ screens and observable domain models. Long-lived connection objects live in
 models and sessions, never in a view or view controller.
 
 ```text
-RctlUIKit
+Rctl
   AppEnvironment (per scene)
     ControllerAppModel        relay profiles, credentials, devices, presence
     LocalDevicesModel         saved and discovered LAN devices
@@ -239,10 +239,10 @@ in a normal application database; secrets and media content may not.
 ### Why UIKit
 
 Decision (2026-12): the controller is UIKit only. The earlier SwiftUI app
-(`RctlMobile`, iOS 16+) and the UIKit rewrite lived side by side under
-different bundle identifiers, and neither was released. The SwiftUI app is
-removed and the UIKit app takes the canonical `com.greatlove.rctl.controller`
-identifiers. The SwiftUI build's qualification records remain in
+(`RctlMobile`, iOS 16+) and a UIKit app lived side by side under different
+bundle identifiers, and neither was released. The SwiftUI app is removed; the
+UIKit app is the `Rctl` project with the canonical `com.greatlove.rctl`
+bundle identifier. The SwiftUI build's qualification records remain in
 [MOBILE-LAN.md](MOBILE-LAN.md) as evidence for that build only.
 
 - **Reach.** The controller is meant for whatever phone the owner has, often an
@@ -270,7 +270,7 @@ cross-platform UI toolkit (rejected in the decision above).
 Invariants: the app consumes only the local packages and no third-party UI
 framework; models are the only callers of the packages and change only with a
 matching lifecycle test; launch does no network, discovery or WebRTC work
-before the first frame. The [controller README](../mobile/ios/UIKitController/README.md)
+before the first frame. The [controller README](../mobile/ios/README.md)
 holds the design system, performance rules and test coverage.
 
 ### iOS visual system
@@ -412,7 +412,7 @@ The implemented iOS slice uses `RemoteSessionModel` for user intent and
 `RctlRealtimeSession` for transport ownership. It now enforces explicit Control
 re-arming, decoded-frame freshness, bounded input scheduling, three automatic
 reconnect attempts, continuous selected-route diagnostics, and bounded relay
-HTTP reads. See the [controller reliability contract](../mobile/ios/UIKitController/README.md#connection-reliability)
+HTTP reads. See the [controller reliability contract](../mobile/ios/README.md#connection-reliability)
 for thresholds, cancellation semantics, verification, and remaining physical
 qualification. This does not implement the future audio/PiP/background features
 described below.

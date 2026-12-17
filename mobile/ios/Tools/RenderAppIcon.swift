@@ -2,7 +2,7 @@
 // artwork is reproducible without a design tool:
 //
 //   swiftc -O -o /tmp/render-icon mobile/ios/Tools/RenderAppIcon.swift
-//   /tmp/render-icon mobile/ios/UIKitController/App/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png
+//   /tmp/render-icon mobile/ios/App/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png
 //
 // The motif (tablet outline, touch point, ripple rings on ink with a terracotta
 // wash) matches `RCBrandMark` in the app.

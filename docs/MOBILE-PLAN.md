@@ -65,7 +65,7 @@ The canonical iOS build is Apple's Xcode build system:
   manifest, and non-secret entitlements;
 - keep project/target settings small and put reviewed settings in layered
   `Base.xcconfig`, `Debug.xcconfig`, and `Release.xcconfig` files under
-  `UIKitController/Config`;
+  `mobile/ios/Config`;
 - optionally include an ignored `Local.xcconfig` for a developer team or local
   experiment; release builds never depend on it;
 - use local Swift packages for real compile boundaries, beginning with
@@ -101,10 +101,10 @@ media quality are qualified on Simulator and physical devices.
 mobile/
   README.md
   ios/
-    Config/                     # ignored Local.xcconfig (signing team)
-    UIKitController/            # native iOS application
-      RctlUIKit.xcodeproj/      # checked-in app graph and shared scheme
-      Config/                   # reviewed build settings
+    Rctl.xcodeproj/             # checked-in app graph and shared scheme
+    App/                        # native iOS application sources
+    Config/                     # reviewed build settings; ignored Local.xcconfig
+    Tests/, UITests/            # hosted unit and real-touch UI tests
     Modules/
       RctlProtocol/             # native Swift wire models and validation
       RctlClient/               # controller identity and signed relay client

@@ -115,8 +115,8 @@ one-line caption. There is no hero card, emblem, marketing heading, or explainer
 tiles; the ambient canvas is the only expressive element. The header carries the
 brand mark, the `rctl` wordmark, refresh when a relay profile exists, and an add
 menu.
-The product name shown to the user is `rctl`; `RctlUIKit` remains only the
-Xcode project, target, and scheme name.
+The product name shown to the user is `rctl`; `Rctl` is the Xcode project,
+target, scheme, and Swift module name.
 
 ### Pairing
 

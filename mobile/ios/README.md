@@ -1,55 +1,425 @@
-# iOS Controller
+# rctl for iOS
 
-The iOS controller is a UIKit application for iOS 13 and later, written in
-Swift 6 with strict concurrency. It owns its views, rendering and lifecycle
-directly, including WebRTC rendering and media integration. It does not wrap
-the browser UI in a WebView. The app lives in `UIKitController/`; see
-[its README](UIKitController/README.md) for the product contract, architecture,
-design language and tests.
+The native iOS controller for rctl devices, shown to users as `rctl`. It is a
+UIKit application for iOS 13 and later on iPhone and iPad, written in Swift 6
+with strict concurrency. It owns its views, rendering and lifecycle directly,
+including WebRTC rendering and media integration, and does not wrap the
+browser UI in a WebView. [docs/MOBILE.md](../../docs/MOBILE.md#why-uikit)
+records why the controller is UIKit rather than SwiftUI.
 
-The Devices screen supports opt-in Bonjour discovery and manual private IP/port
-connections, independently of relay pairing. Discovery validates DNS-SD results
-before connecting; it does not authenticate ownership. LAN/Relay stays visible
-throughout a session. A public LAN-only device package works
-without a VPS. See [controller usage](UIKitController/README.md#local-network)
-and the [LAN security and qualification notes](../../docs/MOBILE-LAN.md).
+The Devices screen supports saved local addresses and opt-in Bonjour discovery
+without relay setup, alongside authenticated relay pairing. Both paths share
+the native WebRTC implementation:
 
-Multiple relay profiles are supported through the Relay menu, with isolated
-credentials and explicit server selection. Existing single-profile installs
-migrate without losing pairing. Saved relay count has no fixed product limit;
-network work is limited to the selected relay and bounded local discovery.
+- scan or paste the relay admin's one-time controller pairing JSON;
+- create and retain the P-256 controller identity in Keychain;
+- renew sender-constrained refresh credentials and keep access credentials in
+  memory only;
+- list only approved devices through signed controller requests;
+- open scoped screen or camera signaling over WSS;
+- negotiate WebRTC, render decoded H.264 through Core Image/Metal, and report
+  DataChannel state;
+- render fixed-framebuffer video upright from the versioned state channel;
+- map bounded multitouch through aspect-fit and orientation transforms;
+- require an explicit `Control` mode before forwarding touches or system actions;
+- keep source, safety mode, Home, and session tools reachable at phone widths;
+- type bounded ASCII text and send Escape, Tab, Return, deletion, and arrow keys
+  through the scoped control channel;
+- send Home, lock, volume, Control Center, and Notification Center commands over
+  the scoped control channel, with confirmation for device lock.
 
-The checked-in modules are:
+| | |
+|---|---|
+| Project / scheme | `Rctl.xcodeproj` / `Rctl` (tests: `RctlTests`, real-touch smoke tests: `RctlUITests`) |
+| Bundle ID | `com.greatlove.rctl` (tests: `.tests`, UI tests: `.uitests`) |
+| Display name | `rctl` |
+| Deployment target | iOS 13.0, iPhone + iPad, Swift 6, strict concurrency, warnings as errors |
+| Dependencies | Local packages only. No third-party UI frameworks (launch time, binary size). |
+| Icons | Lucide (same set as the web client), generated to native paths: `Tools/icons` |
+
+## Packages
+
+The app consumes three local Swift packages:
 
 - `Modules/RctlProtocol`: bounded native models for the shared wire contracts;
 - `Modules/RctlClient`: QR pairing validation, P-256 request proofs,
   Secure Enclave/Keychain identity, refresh credential storage, and relay auth;
 - `Modules/RctlRealtime`: vendor-isolated signaling, PeerConnection lifecycle,
-  bounded DataChannels, and hardware-accelerated video rendering backed by an exact,
-  checksum-verified XCFramework.
+  bounded DataChannels, and hardware-accelerated video rendering backed by an
+  exact, checksum-verified XCFramework.
 
-`UIKitController/RctlUIKit.xcodeproj` is the checked-in application graph; its
-shared `RctlUIKit` scheme builds the app and runs both test targets. Run
-package tests with `make mobile-ios-test`, build the app with
-`make mobile-ios-build`, run unit, lifecycle and UI tests on an isolated
-simulator with `make mobile-ios-app-test`, or run all checks with
-`make mobile-test`.
+Ordinary contributors need Xcode and the repository only. The sole generated
+media dependency is fetched at an exact revision as a checksum-verified
+immutable artifact. No relay origin, pairing payload, controller credential,
+signing identity, or captured media is stored in the project.
 
-Apple signing is machine-local. Copy `Config/Local.xcconfig.example` to
-`Config/Local.xcconfig` and set `DEVELOPMENT_TEAM`, or select a team in Xcode
-and move the resulting value into that ignored file. Never commit a personal
-team identifier or provisioning material. Product identifiers use the
-`com.greatlove.rctl` namespace; `nobottomline` is reserved for GitHub and GHCR
-coordinates.
+## Signing
 
-Ordinary contributors need Xcode and the repository only. The project consumes
-local Swift packages; the sole generated media dependency is fetched at an
-exact revision as a checksum-verified immutable artifact. No relay origin,
-pairing payload, controller credential, signing identity, or captured media is
-stored in the project.
+Signing is machine-local. Debug and Release include the git-ignored
+`Config/Local.xcconfig`; copy `Config/Local.xcconfig.example` there and set
+`DEVELOPMENT_TEAM`, or select a team in Xcode and move the resulting value into
+that file. Never commit a team ID or provisioning material. Product identifiers
+use the `com.greatlove.rctl` namespace; `nobottomline` is reserved for GitHub
+and GHCR coordinates.
 
-Build settings live in reviewed `.xcconfig` files under
-`UIKitController/Config`, the scheme is shared, and automation calls
-`xcodebuild`. Bazel and project generators are not required unless the
-measured project graph later crosses the migration criteria in
-`docs/MOBILE-PLAN.md`.
+## Build and test
+
+From the repository root:
+
+```sh
+make mobile-ios-test       # protocol fixtures and the three package test suites
+make mobile-ios-build      # Debug simulator + Release device builds, no signing
+make mobile-ios-app-test   # unit, lifecycle and UI tests on a disposable simulator
+make mobile-test           # all of the above
+```
+
+`scripts/test-mobile-ios.sh` creates its own simulator, runs the shared
+scheme with ad-hoc signing (needed by Keychain; no Apple account), and deletes
+only that simulator afterward. Extra arguments go to `xcodebuild`, for example
+`-only-testing:RctlTests`. The equivalent commands from this directory:
+
+```sh
+# Simulator build (no signing)
+xcodebuild -project Rctl.xcodeproj -scheme Rctl -configuration Debug \
+  -destination 'generic/platform=iOS Simulator' -derivedDataPath .derivedData \
+  CODE_SIGNING_ALLOWED=NO build
+
+# Unit + lifecycle + UI tests on a disposable simulator (ad-hoc signing for Keychain)
+xcodebuild -project Rctl.xcodeproj -scheme Rctl -configuration Debug \
+  -destination "platform=iOS Simulator,id=<udid>" -derivedDataPath .derivedData \
+  -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= test
+```
+
+Create and delete your own simulator for tests (`xcrun simctl create …`);
+never reuse or erase a personal one. The WebRTC binary package is resolved
+into `.derivedData/SourcePackages`; seed it from another checkout with an APFS
+clone (`cp -cR`) instead of downloading it again.
+
+Build settings live in reviewed `.xcconfig` files under `Config/`, the scheme
+is shared, and automation calls `xcodebuild`. Bazel and project generators are
+not required unless the measured project graph later crosses the migration
+criteria in [MOBILE-PLAN.md](../../docs/MOBILE-PLAN.md).
+
+## Connection Reliability
+
+The shared LAN/Relay session has a bounded recovery policy, not an always-on
+background connection:
+
+- Transient failures retry at most three times, after 1, 2, and 4 seconds. Each
+  attempt repeats the capabilities/authentication preparation and replaces the
+  old peer. The budget resets only on an explicit new connection or foreground
+  resume, not on a brief successful connection. Certificate/authentication
+  failures during HTTP preparation, protocol rejection, and input congestion
+  do not trigger this recovery loop. Transport signaling failures use the same
+  bounded budget and must pass HTTP preparation again before opening a socket.
+- Every connection, interruption, suspension, and recovery returns to **View**.
+  Re-entering **Control** always requires an explicit action.
+- A decoded-frame observer samples frame arrival at most every 250 ms; a
+  500 ms watchdog marks video stale after 3 seconds without frames and disables
+  control. After 15 seconds without frames the peer fails and can reconnect.
+  Frame time, session generation, and track identity are checked; a delayed
+  first-frame notification alone cannot authorize input. This detects decoder
+  progress, not proof that the GPU presented the frame.
+- Sent touches and held keys are tracked by the transport. Leaving Control
+  cancels queued input and sends their releases independently of the UI mode.
+  Release delivery is best effort when the channel has already failed; it is
+  not a guarantee of remote cleanup after network loss or process termination.
+- Keyboard batches are admitted atomically, with a 10.5-second total scheduling
+  window. The shared input queue permits at most 1,024 messages / 64 KiB, has
+  one timer and coalesced drain work, and invalidates old queued generations.
+  WebRTC's buffered bytes are limited to 64 KiB. Only intermediate touch moves
+  may be dropped under backpressure; failure to send other input ends control
+  visibly instead of silently losing a press or release.
+- Session Controls displays per-second decoded FPS, video bitrate, interval
+  packet loss, ICE RTT, and the selected Direct/TURN media route. Unavailable
+  metrics remain unknown, not zero. The route is separate from LAN/Relay access:
+  relay signaling can still negotiate direct media.
+- Relay JSON reads enforce the 1 MiB bound while receiving, including error
+  bodies. Declared oversize responses and redirects are rejected, cancellation
+  aborts the task, and a 20-second total deadline bounds slow responses.
+
+Closed and failed sessions show an explicit end/reconnect state, not an endless
+loading indicator. Physical network handoff, forced TURN, long-running camera
+sessions, and release delivery during an active gesture remain release gates.
+
+## Devices And Pairing
+
+Devices is the root of one `RCNavigationController`; pairing, the scanner, the
+local-device editor, and the remote session are pushes with a working back
+button and edge swipe. The screen draws the ambient background described in
+[MOBILE-DESIGN.md](../../docs/MOBILE-DESIGN.md) and follows the Appearance
+setting; the scanner and the remote stage are always dark. Saved local devices
+show a best-effort reachability chip from the bounded capabilities probe, or
+`Discovered` while their exact address is advertised; relay devices show
+online, update, and compatibility state, and an unavailable relay device
+explains why when tapped.
+
+`Nearby` renders the opt-in discovery flow with explicit searching, empty,
+permission-denied, unavailable, resolving, and checking states, and keeps
+`Add by address` and `Stop` reachable in every state. Selecting a device
+re-resolves it, then a decision sheet offers `Open in View mode`, `Save
+device`, or a confirmed address replacement for a saved entry; the editor's
+`Update address` mode shows the current and found addresses before anything
+changes. LAN/Relay stays visible in the session header and Session Controls.
+
+Pairing opens an intro with the three relay-admin steps, then a full-screen
+scanner whose reticle follows the detected code, confirms a lock-on, and claims
+the code in place. Non-pairing QR codes are rejected locally, a failed claim
+ignores the same payload briefly, and paste plus torch are always available.
+
+The Relay menu supports **Add relay** and switching between saved servers,
+with a checkmark on the selected server. There is no fixed saved-relay count
+limit. Each server keeps its own Keychain identity; device lists and volatile
+tokens belong to the selected profile only. Removing one profile preserves the
+others. **Delete relay** is the single destructive action: it revokes the
+selected controller on its relay, then removes the profile and keys from the
+phone. Local deletion waits for the relay's acknowledgement. When the relay
+cannot confirm (offline, or the controller was already revoked from relay
+admin, which the app recognizes by a rejected refresh credential) the app says
+so and offers **Delete anyway**; nothing is removed until that choice. A
+controller deleted only locally stays listed in relay admin until revoked there.
+
+After pairing the app reports a bounded device profile to the relay (protocol
+and schema version, install channel, the capability tokens this build supports,
+hardware identifier and marketing name, iOS version and build, app version,
+device name, locale, time zone, screen, CPU count and memory) and re-sends it
+when that profile changes. Only a matching schema acknowledgement confirms
+synchronization; older relays are retried at most every five foreground
+minutes. The foreground heartbeat carries battery level and state, Low Power
+Mode, thermal state, network type with metered/Low Data flags, the phone's
+private Wi-Fi address, and memory available to the app. Disk space and boot
+uptime are not collected for automatic reporting. Release install channel is
+unknown rather than guessed. No vendor, advertising or hardware serial
+identifiers leave the phone. Because iOS 16+ returns a bare "iPhone" as the
+device name to apps without Apple's entitlement, a new controller is named
+after its marketing model by default. Relay admin shows last-reported values
+with their age in the controller's detail card. These reports are linked to a
+persistent controller ID and are not anonymous.
+
+Current controller name and permissions are refreshed from `/api/controller/me`
+on refresh, heartbeat and session preparation. Identity and pairing credentials
+are preserved. If permissions change during a negotiated session, it closes;
+reconnection starts in View and never automatically starts camera or Control.
+
+The selected relay receives a signed heartbeat every 30 seconds while the app
+is active, including during a remote session. Backgrounding or switching relays
+lets the old 90-second lease expire. Admin shows authorization separately from
+Online/Offline and open signaling sessions. Legacy clients without heartbeats
+have unknown presence. See [controller lifecycle](../../protocol/controller-lifecycle-v1.md).
+
+The original single-profile store migrates automatically. Re-pairing an
+already saved relay is rejected before making a claim; select its profile
+instead. A session cannot reconnect through a different selected relay.
+
+## Local Network
+
+Choose **Add local device**, enter its private IP (port 8080 by default), and
+optionally name it. Connect checks device capabilities, saves the address, and
+opens video in View mode. Control requires an explicit mode change. Long-press a
+saved device to edit or remove it; separate devices may share a port.
+
+The public LAN-only `.deb` is sufficient. No VPS, domain, certificate setup,
+controller identity, or relay enrollment is needed. The current unauthenticated
+HTTP/WS device API is for trusted networks only. Relay credentials are never
+sent to LAN; relay failures never automatically fall back to local control.
+Manual entry accepts only private IPv4 and bracketed IPv6 ULA literals; Bonjour
+resolves and validates private IPv4 before connecting. Link-local IPv6 is not
+implemented. See [MOBILE-LAN.md](../../docs/MOBILE-LAN.md) for qualification
+limits.
+
+Simulator supports paste pairing and validates application lifecycle, but
+physical devices are required to qualify QR capture, hardware decode, and
+network behavior. Debug builds launched with
+`RCTL_CONTROLLER_ALLOW_INSECURE_LOOPBACK=1` or `--rctl-allow-insecure-loopback`
+may pair only to an explicit loopback HTTP relay origin. Release builds ignore
+both relay opt-ins and require HTTPS for relay profiles. Explicit validated LAN
+connections are a separate path.
+
+## Release Qualification
+
+Before distributing the application, verify on a physical controller iPhone and
+controlled iPad:
+
+1. QR claim, process restart, Keychain restore, and refresh recovery.
+2. Screen and camera H.264 rendering over direct ICE and TURN relay paths.
+3. Expected scoped DataChannels and rejection of unavailable scopes.
+4. Touch, paced text input, special keys, and mode gating in foreground apps.
+5. Repeated connect, mode switch, background/foreground, and force-close cleanup.
+6. At least 30 minutes of video with frame, thermal, memory, and reconnect data.
+7. Launch, scrolling and pushes on the oldest supported phone (iOS 13 on
+   `arm64`), not only on a current iPad.
+
+The current product slice does not yet implement Unicode clipboard input, audio
+consumers, files, or statistics export. These are tracked product increments;
+a successful build is not a release qualification.
+
+## Regression Tests
+
+`make mobile-ios-app-test` runs both test targets on a temporary simulator.
+Xcode, Node.js, and an installed iOS simulator runtime are required. By
+default the newest iOS 16+ runtime is used; `RCTL_IOS_TEST_RUNTIME=15.5`
+selects an exact installed runtime the app supports (iOS 13+), for example to
+exercise back-deployed Swift concurrency.
+
+`RctlTests` holds HTTP responses with `URLProtocol` on per-test sessions
+and uses isolated Keychain and UserDefaults namespaces. It covers profile
+removal during refresh/device-list requests, stale operation cleanup, shared
+concurrent refresh, terminal control cleanup, fresh-frame control gating, the
+three-attempt recovery budget, retry cancellation on background, and explicit
+control re-arming after interruption. LAN tests cover bounded capability reads,
+cancellation, address persistence/deduplication, invalid saved data, and
+credential isolation. Design-system and screen tests cover layout, menus,
+dialogs, sheets, render coalescing, and color contrast. By default no real
+relay or physical device is contacted.
+
+`RctlUITests` drives the app through the system event pipeline: taps,
+long presses, press-and-drag menu selection, typing, pull to refresh, and sheet
+swipes. It uses Debug launch arguments and seeded launch-argument defaults, so
+it never touches stored data or the network.
+
+Set `RCTL_LAN_TEST_ADDRESS` to an owned device's private address to opt into
+real LAN video, live Direct-route diagnostics, and suspend/resume testing
+(no touch or keyboard input).
+
+Realtime package tests also exercise foreign PeerConnection callbacks through a
+loopback WebSocket endpoint and invalidate already queued main-thread events.
+Pure-state regressions cover input admission, ordered release generation,
+cancelled keyboard batches, frame freshness, and statistics counter resets.
+Client tests cover exact/oversized/unknown-length/error responses and
+cancellation; a real loopback HTTP server verifies header rejection and
+redirect refusal after only one body byte, without waiting for the advertised
+body to complete. Peer ownership checks happen on the transport queue; public
+start/stop invalidate event delivery synchronously, and the app receives events
+directly on MainActor. Refresh results are committed only to the profile
+generation that requested them.
+
+Refresh keeps the sender-constrained secret stable while renewing its
+inactivity expiry and replacing the access token. A process that dies before
+committing the response to Keychain can safely repeat the operation with a
+fresh signed nonce.
+
+## Debug Launch Arguments
+
+Release builds ignore these; Debug handles them in
+`App/Application/DebugLaunch.swift`:
+
+- `--rctl-route=pair|scan|local|edit|save|replace|first-local|remote|gallery`
+- `--rctl-push=local|pair` — animated push 1.5 s after launch with a black marker (latency measurement)
+- `--rctl-appearance=system|warm|console`
+- `--rctl-demo` — screens that support it render synthetic fixtures (no network, no stored data)
+- `--rctl-scanner-demo` — scripted QR detections in the scanner (`--rctl-scanner-demo-script=idle` keeps it searching)
+- `--rctl-scanner-state=denied|unavailable`, `--rctl-pairing-action=paste|claim-invalid` — camera-less scanner states and pairing actions without network
+- `--rctl-editor-error` / `--rctl-editor-pending` — local device editor error and checking states without network (`--rctl-editor-focus=address|name` focuses a field)
+- `--rctl-remote-demo=connecting|live|control|camera|failed|reconnecting|stalled|ended|keyboard|tools|lock|source-menu|missing|cycle` with `--rctl-route=remote` (`--rctl-remote-demo-path=relay`, `--rctl-remote-demo-orientation=landscape`) — remote session states without a connection
+- `--rctl-demo=first-run|nearby-denied|nearby-searching|nearby-empty|relay-loading`, `--rctl-demo-menu=<menu or dialog>`, `--rctl-demo-sheet`, `--rctl-demo-cycle`, `--rctl-scroll=<pt>` — Devices screen fixtures, menus and states
+- `--rctl-allow-insecure-loopback` / `RCTL_CONTROLLER_ALLOW_INSECURE_LOOPBACK=1` — loopback HTTP relay for tests
+
+## Architecture
+
+```
+Rctl.xcodeproj   Checked-in app graph and the shared `Rctl` scheme
+Config/          Reviewed Base/Debug/Release settings; ignored Local.xcconfig
+Modules/         RctlProtocol, RctlClient, RctlRealtime (local Swift packages)
+Tools/           App icon renderer and the Lucide icon generator
+App/
+  Application/   AppDelegate, SceneDelegate, AppEnvironment, AppRouter, RCNavigationController, DebugLaunch
+  Core/          Domain models (auth, presence, LAN, sessions)
+  DesignSystem/
+    Tokens/      RCColor, RCTypography, RCSpace/RCRadius/RCLayout, RCMotion, RCShadow, RCHaptics, RCAppearance
+    Foundation/  RCView/RCControl base classes, RCLabel, RenderScheduler
+    Icons/       RCIconGlyph (generated), RCIcon, RCIconView
+    Components/  Buttons, indicators, surfaces, lists, inputs, chrome (top bar, ambient, refresh)
+    Overlays/    RCMenu, RCContextMenuInteraction, RCSheet, RCDialog, RCToast
+  Features/      Devices, Pairing, LocalDevice, Remote, Gallery (DEBUG)
+  Resources/     Info.plist, assets, launch screen, privacy manifest
+Tests/           XCTest target (hosted)
+UITests/         XCUITest smoke tests with real taps, long presses, typing and swipes
+```
+
+The project uses Xcode file-system synchronized groups: every file under
+`App/`, `Tests/` and `UITests/` is part of its target automatically. Do not add file
+references to `project.pbxproj`.
+
+**Models.** `Core/` holds `ObservableObject` models (`ControllerAppModel`,
+`LocalDevicesModel`, `RemoteSessionModel`, …) with revision and cancellation
+logic. They are the only place that talks to the packages. Their behavior is covered by the lifecycle tests; change
+them only with a matching test.
+
+**Screens** are `RCViewController` subclasses created by `AppRouter` from a
+typed `AppRoute`. Each receives the scene's `AppEnvironment` (models, router,
+appearance, lifecycle). Screens observe models through `RenderScheduler`,
+which coalesces `objectWillChange` into one `render()` per run-loop turn; a
+screen's `render()` diffs the new state into existing views and never
+recreates the hierarchy. Pure "view state" builders (model → display values)
+are kept free of UIKit so they can be unit-tested.
+
+**Navigation.** One `RCNavigationController` rooted at Devices, bar hidden,
+edge-swipe back preserved (`allowsInteractivePop` lets a screen veto it).
+Status bar style, home indicator and deferred screen edges follow the top
+screen. Pairing success pops to Devices (`AppRouter.startObservingPairing`).
+
+**Presence and global errors.** `AppEnvironment` owns the presence heartbeat
+(runs while the scene is active and a relay is selected, restarts on identity
+change) and presents `presentedError` / local-device errors as dialogs.
+
+## Design language
+
+"Warm instrument": calm grounds, precise hairlines, one signal color, motion
+that explains cause and effect. A small set of composable primitives on
+semantic tokens; no decoration without a job.
+
+- **Palette.** The web client's two token sets (`web/src/index.css`):
+  *Warm* (parchment, ink, terracotta signal, sage online) and *Console*
+  (charcoal, amber signal, green online). Front-door screens follow the
+  Appearance setting (System / Warm / Console); the remote stage and camera
+  scanner are always Console on black. Use `RCColor` tokens only. Grounds
+  and fills match the web exactly; text is native-only WCAG AA: a slightly
+  deeper `textTertiary`, and `successText` / `accentText` / `dangerText` for
+  tone text and glyphs on soft washes (badges, callouts, destructive rows).
+  `textQuaternary` is for placeholders, disabled items and decoration only.
+  `Tests/Tokens/RCColorContrastTests` enforces the ratios and documents the
+  one exception (labels on the Warm terracotta fill, raised under Increase
+  Contrast).
+- **Type.** San Francisco with tightened tracking on large sizes; SF Mono for
+  addresses and metrics; tabular digits for live numbers. `RCTextStyle`
+  covers everything; all styles support Dynamic Type with sane caps.
+- **Shape.** Continuous corners: 12 controls, 16 cards, 20 menus/toasts,
+  26 sheets/dialogs. 1 px hairline borders (`line`), strong borders
+  (`lineStrong`) only on inputs and secondary buttons.
+- **Depth.** Two quiet elevations: cards (contact + soft ambient shadow) and
+  overlays (menus, dialogs, sheets). Shadows always from explicit paths. No
+  glassmorphism and no blur over animated content.
+- **Icons.** Lucide, 2 px optical stroke at 24 pt (thinner at small sizes),
+  tinted by tokens. Every icon-only control has an accessibility label.
+- **Motion.** Springs from `RCMotion` (`standard`, `snappy`, `smooth`,
+  `bouncy`), interruptible property animators, Core Animation for anything
+  continuous. Press feedback within 1 frame. Under Reduce Motion movement
+  becomes a short crossfade. Haptics follow `RCHaptics` semantics.
+- **Layout.** 20 pt gutters, 620 pt readable column on wide screens, 44 pt
+  minimum hit targets, content respects safe areas and the keyboard.
+
+## Performance rules
+
+1. No work on the main thread that scales with time: continuous effects run
+   on the render server (Core Animation) and pause off-screen.
+2. Never rebuild view hierarchies on state change; diff into existing views.
+   Frame-based layout (`layoutSubviews` + `sizeThatFits`) in lists and in
+   chrome that updates frequently; Auto Layout only in static forms.
+3. Shadows need `shadowPath`; no `masksToBounds` + `cornerRadius` on views
+   with shadows; avoid offscreen passes (masks, group opacity on big trees,
+   `shouldRasterize` on changing content).
+4. Resolve dynamic colors into layers in `updateAppearance()`; wrap
+   non-animated layer writes in `withoutImplicitAnimations`.
+5. Cache fonts (`RCTypography`), icon paths/images (`RCIcon`), and text
+   measurements that are reused during layout.
+6. The video path (`RctlRemoteVideoView`) is owned by RctlRealtime; the
+   remote screen must not add layers, blurs or transforms above the video
+   that force recomposition every frame beyond simple opaque chrome.
+7. Launch does no network, discovery or WebRTC work before first frame.
+
+## Accessibility
+
+VoiceOver labels, traits and values on every control; state is never color
+alone (badges have text); Dynamic Type through `RCLabel`/`RCTypography`;
+Reduce Motion honored by all motion helpers; 44 pt targets; `View` mode
+blocks all remote input and is the default after every (re)connection.

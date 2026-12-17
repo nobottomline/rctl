@@ -39,7 +39,7 @@ selection=$(xcrun simctl list runtimes --json | node -e '
     process.exit(1);
 ')
 read -r runtime device_type <<< "$selection"
-simulator=$(xcrun simctl create "rctl Controller Tests" "$device_type" "$runtime")
+simulator=$(xcrun simctl create "rctl iOS Tests" "$device_type" "$runtime")
 xcrun simctl boot "$simulator"
 xcrun simctl bootstatus "$simulator" -b
 if [[ -n "${RCTL_LAN_TEST_ADDRESS:-}" ]]; then
@@ -49,7 +49,7 @@ fi
 
 # Ad-hoc simulator signing supplies the application identity needed by Keychain.
 # No Apple account, development team, device, or provisioning profile is used.
-xcodebuild -project mobile/ios/UIKitController/RctlUIKit.xcodeproj -scheme RctlUIKit \
+xcodebuild -project mobile/ios/Rctl.xcodeproj -scheme Rctl \
     -configuration Debug -destination "platform=iOS Simulator,id=$simulator" \
-    -parallel-testing-enabled NO -derivedDataPath mobile/ios/UIKitController/.derivedData \
+    -parallel-testing-enabled NO -derivedDataPath mobile/ios/.derivedData \
     CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= test "$@"
