@@ -17,6 +17,81 @@ func (s *server) withAdmin(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// withAdminOrigin rejects browser-borne cross-site and sibling-origin requests
+// on admin-authenticated routes. SameSite=Strict cookies still ride along when
+// a related subdomain drives a form, fetch, or WebSocket handshake against the
+// relay, so any Origin a browser supplies must equal PublicURL. API clients
+// that send no Origin (curl, the setup wizard) are unaffected. Mutating device
+// GETs through the tunnels are additionally guarded by withTunnelOrigin,
+// because a no-cors cross-site GET carries neither header.
+func (s *server) withAdminOrigin(next http.HandlerFunc) http.HandlerFunc {
+	return s.guardOrigin(false, next)
+}
+
+func (s *server) withTunnelOrigin(next http.HandlerFunc) http.HandlerFunc {
+	return s.guardOrigin(true, next)
+}
+
+// guardOrigin rejects browser-borne cross-site and sibling-origin requests.
+// Mutating device GETs through the tunnels are reachable by a no-cors fetch
+// that sends no Origin header — only Fetch Metadata marks it as not
+// same-origin — so tunnel routes run in strict mode, which also rejects
+// "Sec-Fetch-Site: same-site". Browsers without Fetch Metadata (pre-16.4
+// Safari) keep working for same-origin use but stay outside this check; that
+// residual risk is accepted because such browsers cannot be distinguished
+// from the Origin-less API clients the setup wizard and release scripts need.
+func (s *server) guardOrigin(strict bool, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		site := r.Header.Get("Sec-Fetch-Site")
+		if site == "cross-site" || (strict && site == "same-site") {
+			writeErr(w, http.StatusForbidden, "origin_rejected")
+			return
+		}
+		if !s.requestOriginAllowed(r) {
+			writeErr(w, http.StatusForbidden, "origin_rejected")
+			return
+		}
+		next(w, r)
+	}
+}
+
+// requestOriginAllowed reports whether an Origin-bearing browser request
+// matches the configured public origin. An absent header means a non-browser
+// client; an explicit empty value or a repeated header is not a state any
+// browser produces and fails closed.
+func (s *server) requestOriginAllowed(r *http.Request) bool {
+	origins := r.Header.Values("Origin")
+	switch len(origins) {
+	case 0:
+		return true
+	case 1:
+		return s.publicOriginMatches(origins[0])
+	default:
+		return false
+	}
+}
+
+// publicOriginMatches compares a browser Origin value with the canonical
+// public origin. Browsers always serialize Origin canonically, so the request
+// value is compared verbatim; only the configured URL is normalized, which
+// also covers servers built without loadConfig.
+func (s *server) publicOriginMatches(origin string) bool {
+	return origin != "" && origin == canonicalPublicURL(s.cfg.PublicURL)
+}
+
+// adminWrite wraps a state-changing admin route with the same-origin CSRF
+// check, the admin session check, and the admin rate limit.
+func (s *server) adminWrite(next http.HandlerFunc) http.HandlerFunc {
+	return s.withAdminOrigin(s.withAdmin(s.withRateLimit("admin", s.cfg.AdminLimit, next)))
+}
+
+// adminTunnel wraps an admin-authenticated tunneling route (HTTP proxy, media
+// stream, terminal, signal, or client WebSocket) with the strict CSRF origin
+// check, the admin session check, and the tunnel rate limit.
+func (s *server) adminTunnel(next http.HandlerFunc) http.HandlerFunc {
+	return s.withTunnelOrigin(s.withAdmin(s.withRateLimit("tunnel", s.cfg.TunnelLimit, next)))
+}
+
 func (s *server) validSession(r *http.Request) bool {
 	sessionID, secret, ok := parseSessionCookie(r)
 	if !ok {

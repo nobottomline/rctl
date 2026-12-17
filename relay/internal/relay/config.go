@@ -3,6 +3,7 @@ package relay
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"regexp"
@@ -96,6 +97,10 @@ func loadConfig() (config, error) {
 		TunnelLimit:      loadRateLimit("RCTL_RELAY_TUNNEL", 240, time.Minute),
 		ControllerLimit:  loadRateLimit("RCTL_RELAY_CONTROLLER", 20, time.Minute),
 	}
+	if err := validatePublicURL(cfg.PublicURL); err != nil {
+		return cfg, err
+	}
+	cfg.PublicURL = canonicalPublicURL(cfg.PublicURL)
 	cfg.CookieSecure = strings.HasPrefix(cfg.PublicURL, "https://")
 	if cfg.HostUpdateSocket != "" && !strings.HasPrefix(cfg.HostUpdateSocket, "/") {
 		return cfg, errors.New("RCTL_RELAY_HOST_UPDATE_SOCKET must be absolute")
@@ -145,6 +150,70 @@ func loadConfig() (config, error) {
 		return cfg, errors.New("RCTL_RELAY_ROOTLESS_PACKAGE must be an absolute container path")
 	}
 	return cfg, nil
+}
+
+// validatePublicURL rejects RCTL_RELAY_PUBLIC_URL values that cannot be a
+// browser origin. The relay serves from the root of its origin, and the value
+// is compared with the Origin header and embedded in device packages, so a
+// path, query, fragment, or credentials would otherwise be silently dropped
+// and the deployment would serve a different URL than the operator wrote.
+func validatePublicURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	switch {
+	case err != nil, u.Host == "", u.Hostname() == "",
+		u.Scheme != "http" && u.Scheme != "https":
+		return errors.New("RCTL_RELAY_PUBLIC_URL must be an absolute http(s) URL with a host")
+	case u.User != nil:
+		return errors.New("RCTL_RELAY_PUBLIC_URL must not contain credentials")
+	case u.Path != "" && u.Path != "/", u.RawPath != "":
+		return errors.New("RCTL_RELAY_PUBLIC_URL must not contain a path; the relay serves from the origin root")
+	case u.RawQuery != "", u.ForceQuery:
+		return errors.New("RCTL_RELAY_PUBLIC_URL must not contain a query")
+	case u.Fragment != "", strings.Contains(raw, "#"):
+		return errors.New("RCTL_RELAY_PUBLIC_URL must not contain a fragment")
+	}
+	if p := u.Port(); p != "" {
+		if n, err := strconv.Atoi(p); err != nil || n < 1 || n > 65535 {
+			return errors.New("RCTL_RELAY_PUBLIC_URL has an invalid port")
+		}
+	}
+	return nil
+}
+
+// canonicalPublicURL serializes the configured public origin the way a
+// browser sends it in the Origin header: lowercase scheme and host, no path or
+// trailing slash, a decimal port, and no default port (browsers omit :443 on
+// https and :80 on http, so "https://rctl.example.com:443" must compare equal
+// to "https://rctl.example.com" or every admin login would fail the
+// same-origin check). IPv6 literals keep their brackets and use the
+// compressed form browsers emit. loadConfig validates the value first; for a
+// value that does not parse, the input is returned unchanged.
+func canonicalPublicURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return raw
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
+		host = ip.String()
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port := u.Port(); port != "" {
+		// Compare the port numerically: a browser serializes ":0443" as the
+		// default https port and drops it from the Origin header.
+		n, err := strconv.Atoi(port)
+		switch {
+		case err != nil:
+			host += ":" + port
+		case (scheme == "https" && n == 443) || (scheme == "http" && n == 80):
+		default:
+			host += ":" + strconv.Itoa(n)
+		}
+	}
+	return scheme + "://" + host
 }
 
 func getenv(key, fallback string) string {
