@@ -72,7 +72,7 @@ final class LocalDeviceTests: XCTestCase {
         let probe = Task { await model.probeReachability() }
         var requests: [CoreRequestStub] = []
         for _ in 0..<4 { requests.append(try await pendingRequest()) }
-        // Grace period for a fifth request that must not start (as in the original).
+        // Grace period for a fifth request that must not start.
         try await Task.sleep(seconds: 0.06)
         XCTAssertNil(CoreRequestStub.requests.take("/v1/capabilities"))
         model.setForeground(false)

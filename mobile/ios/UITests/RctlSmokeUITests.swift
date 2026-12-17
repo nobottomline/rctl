@@ -146,18 +146,20 @@ final class RctlSmokeUITests: XCTestCase {
         let app = launch()
         let add = app.buttons["add-device-menu"]
         XCTAssertTrue(add.waitForExistence(timeout: 10))
+        let addFrame = add.frame
+        let addCenter = CGPoint(x: addFrame.midX, y: addFrame.midY)
         // Learn where the item sits (placement is deterministic), then close the menu.
         add.tap()
         let item = app.buttons["Add local device"].firstMatch
         XCTAssertTrue(item.waitForExistence(timeout: 5))
-        let itemCenter = CGPoint(x: item.frame.midX, y: item.frame.midY)
-        let addCenter = CGPoint(x: add.frame.midX, y: add.frame.midY)
+        let itemFrame = item.frame
+        let itemCenter = CGPoint(x: itemFrame.midX, y: itemFrame.midY)
         // The open menu is accessibility-modal, so `add` cannot be tapped as an
         // element until it closes (XCUITest fails to scroll it into view). Close
         // the menu the way a person does: tap the scrim well below the panel,
         // whose last row is the item.
         let outside = app.windows.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.85))
-        XCTAssertGreaterThan(outside.screenPoint.y, item.frame.maxY + 44, "The dismissal tap must land outside the menu")
+        XCTAssertGreaterThan(outside.screenPoint.y, itemFrame.maxY + 44, "The dismissal tap must land outside the menu")
         outside.tap()
         let closed = NSPredicate(format: "exists == false")
         expectation(for: closed, evaluatedWith: item)

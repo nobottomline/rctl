@@ -95,7 +95,7 @@ final class CoreOfflineURLProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
-/// iOS 13-compatible replacement for the originals' `ContinuousClock` deadlines.
+/// iOS 13-compatible monotonic deadline helper for polling async test state.
 struct CoreTestDeadline {
     private let end: TimeInterval
 
