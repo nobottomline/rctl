@@ -18,7 +18,7 @@ struct RemoteTouchEvent: Equatable {
 /// Finger allocation and move throttling for the remote viewport, independent
 /// of UIKit. `Key` identifies a platform touch (e.g. `ObjectIdentifier(UITouch)`).
 ///
-/// Rules (matching the SwiftUI controller's viewport):
+/// Rules:
 /// - fingers are the lowest free id in `0...10`; extra touches are ignored;
 /// - a touch begins only inside the video content (unclamped mapping);
 /// - moves are clamped to the content and sent at most every 1/60 s per touch;

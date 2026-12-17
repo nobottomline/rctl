@@ -4,11 +4,10 @@ import RctlRealtime
 import XCTest
 @testable import RctlUIKit
 
-/// Port of `mobile/ios/ControllerTests/ControllerLifecycleTests.swift` against
-/// the UIKit app's `Core` models. Test names and assertions are unchanged;
-/// iOS 16 clock/duration APIs are replaced with iOS 13 equivalents, models
-/// that the original built with `ControllerAppModel()` use an isolated model,
-/// and positive assertions after a fixed delay await their condition instead.
+/// Relay lifecycle regressions for the `Core` models: profiles, refresh,
+/// revocation, presence and session recovery. Every model uses isolated
+/// Keychain and UserDefaults namespaces, and positive assertions await their
+/// condition rather than a fixed delay.
 @MainActor
 final class ControllerLifecycleTests: XCTestCase {
     func testAccessRefreshKeepsPairingAndClosesNegotiatedSession() async throws {

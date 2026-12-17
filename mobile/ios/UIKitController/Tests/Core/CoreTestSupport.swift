@@ -108,9 +108,9 @@ struct CoreTestDeadline {
 
 extension XCTestCase {
     /// A `ControllerAppModel` with a private UserDefaults suite, Keychain
-    /// namespace and an offline URLSession. It replaces the originals'
-    /// `ControllerAppModel()`, whose defaults would share the hosted app's
-    /// standard defaults, real Keychain namespace and shared URLSession.
+    /// namespace and an offline URLSession. A plain `ControllerAppModel()`
+    /// would share the hosted app's standard defaults, real Keychain namespace
+    /// and shared URLSession.
     @MainActor
     func makeIsolatedControllerAppModel() -> ControllerAppModel {
         let suite = "rctl.tests.isolated.\(UUID().uuidString)"

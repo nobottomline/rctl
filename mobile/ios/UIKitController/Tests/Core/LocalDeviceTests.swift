@@ -5,11 +5,9 @@ import UIKit
 import XCTest
 @testable import RctlUIKit
 
-/// Port of `mobile/ios/ControllerTests/LocalDeviceTests.swift` against the
-/// UIKit app's `Core` models. Test names and assertions are unchanged except
-/// `testLocalScreensRenderWithoutRelay`: the original rendered SwiftUI screens
-/// into attachments, so it now proves the model state those screens render
-/// from works without a relay. iOS 16 clock APIs use iOS 13 equivalents.
+/// LAN behavior of the `Core` models. `testLocalScreensRenderWithoutRelay`
+/// proves the model state the local screens render from works without a
+/// relay; screen rendering itself is covered by the feature-area tests.
 @MainActor
 final class LocalDeviceTests: XCTestCase {
     private let capabilities = #"{"component":"daemon","product":"rctl","daemon":{"version":"test"},"browser":{"version":"test"},"protocol":{"major":1,"minor":1},"features":["screen.webrtc"]}"#
@@ -109,10 +107,9 @@ final class LocalDeviceTests: XCTestCase {
         model.setForeground(false)
     }
 
-    /// The original hosted the SwiftUI local screens (device list without a
-    /// relay, add/save-discovered/replace-address editors, nearby sheet and
-    /// opt-in section) and attached screenshots. UIKit screens belong to their
-    /// feature areas, so this keeps the model-level invariant they depend on:
+    /// The local screens (device list without a relay, add/save-discovered/
+    /// replace-address editors, nearby sheet and opt-in section) belong to
+    /// their feature areas, so this keeps the model-level invariant they depend on:
     /// with no relay profile, local state loads, edits and opens a LAN session
     /// without any relay request or relay store change.
     func testLocalScreensRenderWithoutRelay() async throws {

@@ -204,7 +204,7 @@ test-rootless-paths:
 		-framework Foundation -o /tmp/rctl-update-policy-test
 	@/tmp/rctl-update-policy-test
 
-.PHONY: protocol-generate protocol-check mobile-ios-test mobile-ios-app-test mobile-ios-build mobile-ios-uikit-build mobile-ios-uikit-test mobile-test
+.PHONY: protocol-generate protocol-check mobile-ios-test mobile-ios-app-test mobile-ios-build mobile-test
 protocol-generate:
 	@node protocol/generate.mjs
 
@@ -218,14 +218,6 @@ mobile-ios-test: protocol-check
 	@swift test --package-path mobile/ios/Modules/RctlRealtime
 
 mobile-ios-build:
-	@xcodebuild -project mobile/ios/RctlMobile.xcodeproj -scheme 'RCTL Controller' \
-		-configuration Debug -destination 'generic/platform=iOS Simulator' \
-		-derivedDataPath mobile/ios/.derivedData CODE_SIGNING_ALLOWED=NO build
-
-mobile-ios-app-test:
-	@bash scripts/test-mobile-ios.sh
-
-mobile-ios-uikit-build:
 	@xcodebuild -project mobile/ios/UIKitController/RctlUIKit.xcodeproj -scheme RctlUIKit \
 		-configuration Debug -destination 'generic/platform=iOS Simulator' \
 		-derivedDataPath mobile/ios/UIKitController/.derivedData CODE_SIGNING_ALLOWED=NO build
@@ -233,10 +225,10 @@ mobile-ios-uikit-build:
 		-configuration Release -destination 'generic/platform=iOS' \
 		-derivedDataPath mobile/ios/UIKitController/.derivedData CODE_SIGNING_ALLOWED=NO build
 
-mobile-ios-uikit-test:
-	@bash scripts/test-mobile-ios-uikit.sh
+mobile-ios-app-test:
+	@bash scripts/test-mobile-ios.sh
 
-mobile-test: mobile-ios-test mobile-ios-build mobile-ios-app-test mobile-ios-uikit-build mobile-ios-uikit-test
+mobile-test: mobile-ios-test mobile-ios-build mobile-ios-app-test
 
 .PHONY: test-update-signing-key
 test-update-signing-key:

@@ -1,8 +1,9 @@
 # Native Mobile Product Design
 
-Status: design direction for the planned iOS and Android controllers. This
-document defines product behavior and visual constraints; it is not evidence
-that the application hosts or realtime media path have shipped.
+Status: design direction for the iOS controller (implemented in UIKit, not
+released) and the planned Android controller. This document defines product
+behavior and visual constraints; it is not evidence that the application hosts
+or realtime media path have shipped.
 
 ## Direction
 
@@ -62,11 +63,12 @@ feature ownership.
 ### Devices
 
 `Devices` is the product's front door and is allowed to be expressive where the
-control surface is not: a warm parchment canvas with two soft color washes and
-a slowly drifting constellation of particles, sharing the web client's `.warm`
-theme (terracotta signal on cream, sage for healthy state). Content sits on
-translucent parchment surfaces so the field stays visible without competing
-with rows.
+control surface is not: a calm canvas with soft color blooms, paper grain
+(Warm) or a faint grid (Console), and a sparse field of slowly drifting motes.
+It uses the web client's two token sets: Warm (terracotta signal on parchment,
+sage for healthy state) and Console (amber signal on charcoal, green for
+healthy state). Content sits on quiet card surfaces so the backdrop stays
+visible without competing with rows.
 
 Each row contains the device name, its address or build detail, one semantic
 status chip (dot plus text, never color alone), and a chevron. Local rows show
@@ -99,13 +101,12 @@ device…`. Saving or replacing pushes the local-device editor in `Save device`
 or `Update address` mode; the latter shows the current and found addresses side
 by side and states that only `Replace address and connect` changes the entry.
 
-Every destination is a push in one `NavigationStack` (pairing intro, scanner,
-local-device editor, control), so the system back gesture and button always
-work; the nearby decision sheet is the one transient surface and never carries
-a destination itself. The stack root owns the presentation style:
-parchment screens are light; the scanner and the media stage are dark. A pushed
-view cannot override an ancestor's `preferredColorScheme`, so the scheme is
-decided once from the current route rather than per screen.
+Every destination is a push in one navigation stack (pairing intro, scanner,
+local-device editor, control), so the back button and edge swipe always work;
+the nearby decision sheet is the one transient surface and never carries a
+destination itself. Front-door screens follow the Appearance setting (System,
+Warm, or Console); the scanner and the media stage are always dark. The top
+screen decides status bar style, home indicator, and deferred screen edges.
 
 The first-run state is deliberately quiet and has the same shape as the
 populated screen: the title with `No devices yet.`, the `Nearby` group with its
@@ -114,8 +115,8 @@ one-line caption. There is no hero card, emblem, marketing heading, or explainer
 tiles; the ambient canvas is the only expressive element. The header carries the
 brand mark, the `rctl` wordmark, refresh when a relay profile exists, and an add
 menu.
-The product name shown to the user is `rctl`; `RCTL Controller` remains only
-the Xcode target and scheme name.
+The product name shown to the user is `rctl`; `RctlUIKit` remains only the
+Xcode project, target, and scheme name.
 
 ### Pairing
 
@@ -154,7 +155,8 @@ row exposes Escape, Tab, Return, Backspace, Forward Delete, and arrows. Text is
 sent only on an explicit command; unsupported input remains in the composer with
 an actionable error instead of partially mutating the controlled device.
 
-Use SF Symbols on iOS and Material Symbols on Android for familiar actions.
+Use the Lucide set shared with the web client on iOS and Material Symbols on
+Android for familiar actions.
 Icon buttons have stable 44-point/48-dp targets, accessibility labels, selected
 state, and a tooltip on pointer-capable devices. Text buttons are reserved for
 commands whose meaning cannot be represented safely by a familiar symbol.
@@ -206,43 +208,40 @@ destructive color exclusively.
 
 ## Visual System
 
-Use platform system typography, Dynamic Type/font scaling, semantic system
-separators, materials, and navigation components. Do not ship a third-party UI
-kit or custom font. The application has two deliberate appearances: the warm
-parchment theme for Devices, pairing, and editors, and a black media stage for
-control and the camera scanner. Parchment screens stay light regardless of the
-system appearance because the palette is part of the product identity; the
-stage stays dark.
+Use platform system typography and Dynamic Type/font scaling. Do not ship a
+third-party UI kit or custom font. Devices, pairing, and editors follow the
+Appearance setting: Match system picks Warm in light mode and Console in dark
+mode, or the user fixes one. Control and the camera scanner always use a
+black media stage.
 
-The palette mirrors the web client's `.warm` theme: ink text on cream and
-parchment surfaces, terracotta as the signal color for the primary commit
-action, focused control, and attention, sage for healthy/online, and a muted
-red for destructive/error. Every status also has text or an icon. Platform
+The palettes mirror the web client's Warm and Console themes. Warm uses ink
+text on cream and parchment surfaces, terracotta as the signal color for the
+primary commit action, focused control, and attention, sage for healthy/online,
+and a muted red for destructive/error; Console uses the same roles with amber
+and green on charcoal. Every status also has text or an icon. Platform
 accessibility contrast, Increase Contrast, Differentiate Without Color, and
 Reduce Motion override decoration.
 
-Decoration is confined to the ambient canvas behind the parchment screens: two
-soft radial color washes and a constellation particle field. The field is a
-pure function of time with no accumulated state, is seeded per canvas size so
-rotation does not re-roll it, pauses when its screen is not visible or the
-scene is inactive, and freezes under Reduce Motion. Surfaces are translucent
-parchment with a hairline border and a soft shadow, at most one level deep; do
-not nest surfaces, and do not bring the canvas or decorative gradients into
-the operational control UI. For performance the surfaces use a plain fill,
-never a system material: a blur over a canvas that changes every frame is
-re-rendered every frame and makes pushes stutter on device. Shadows are cast
-by the background shape rather than by composited content so they are
-rasterized once, and the particle field stays static for the first moments
-after a screen appears or resumes so it never competes with a transition.
+Decoration is confined to the ambient backdrop behind the front-door screens.
+Its motion runs on the render server with seeded phases, waits a moment after a
+screen appears or resumes so it never competes with a transition, and freezes
+when its screen is not visible, the scene is inactive, an overlay is up, or the
+window has been idle. Reduce Motion, Low Power Mode, and a serious thermal
+state show the same composition, still. Surfaces have a hairline border and a
+soft shadow, at most one level deep; do not nest surfaces, and do not bring the
+backdrop or decorative gradients into the operational control UI. For
+performance the surfaces use a plain fill, never a system material: a blur over
+animated content is re-rendered every frame and makes pushes stutter on device.
+Shadows use explicit paths so they are rasterized once.
 
-Spacing follows each platform's native rhythm. Buttons are capsules: ink for
-the default primary action, terracotta for the commit action of a flow, and an
-outlined parchment secondary. Icon buttons have stable 44-point targets.
+Spacing follows each platform's native rhythm. Buttons use continuous
+rounded corners: a filled primary, the signal color for the commit action of a
+flow, and an outlined secondary. Icon buttons have stable 44-point targets.
 
 Motion communicates lifecycle: connection transition, controls appearing,
 pushes, the scanner reticle following a code, and successful state change. It
-is short, interruptible, and omitted under Reduce Motion. The particle field
-and the first-run emblem halo are the only ambient animations.
+is short, interruptible, and becomes a short crossfade under Reduce Motion.
+The ambient backdrop is the only ambient animation.
 
 ## Shared Tokens, Native Components
 
@@ -255,10 +254,13 @@ motion.immediate / motion.standard
 icon.home / icon.keyboard / icon.rotate / icon.audio / icon.mic / icon.camera
 ```
 
-iOS implements them in Swift and `Assets.xcassets`; Android implements them in
-Kotlin and resources. Typography, navigation, sheets, context menus, haptics,
-safe areas, and accessibility remain platform-native. Pixel identity between
-iOS and Android is not a goal; behavioral and semantic parity is.
+iOS implements them in Swift tokens (`RCColor`, `RCTypography`, `RCLayout`,
+`RCMotion`); Android implements them in Kotlin and resources. Typography,
+navigation, haptics, safe areas, and accessibility remain platform-native. On
+iOS, menus, sheets, and dialogs are rctl components because iOS 13 lacks the
+system versions the product needs; they keep VoiceOver escape, modal focus,
+and Dynamic Type. Pixel identity between iOS and Android is not a goal;
+behavioral and semantic parity is.
 
 ## Required States And Validation
 

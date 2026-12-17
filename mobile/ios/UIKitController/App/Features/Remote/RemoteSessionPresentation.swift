@@ -28,9 +28,8 @@ enum RemoteTone: Equatable, Sendable {
     case tertiary
 }
 
-/// Display values for the session chrome, derived from a snapshot. Mirrors the
-/// SwiftUI controller's `connectionLabel`, `connectionColor`, mode chip and
-/// session overlay rules.
+/// Display values for the session chrome, derived from a snapshot: connection
+/// label and tone, mode chip and session overlay rules.
 struct RemoteSessionPresentation: Equatable {
     enum InterruptionKind: Equatable, Sendable {
         /// The session was closed (explicitly, by suspension, or by the peer).

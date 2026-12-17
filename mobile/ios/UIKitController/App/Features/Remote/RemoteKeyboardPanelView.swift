@@ -175,7 +175,7 @@ final class RemoteKeyboardPanelView: RCSurfaceView, UITextViewDelegate {
     // MARK: UITextViewDelegate
 
     func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
-        // The return key sends, like the SwiftUI field's submit; pasted newlines are kept.
+        // The return key sends; pasted newlines are kept.
         guard text == "\n" else { return true }
         sendDraft()
         return false

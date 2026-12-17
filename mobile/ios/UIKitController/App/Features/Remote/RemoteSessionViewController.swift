@@ -11,7 +11,7 @@ enum RemoteSessionTarget: Equatable {
 
 /// Full-screen remote screen/camera session on the black stage.
 ///
-/// Lifecycle (parity with the SwiftUI controller):
+/// Lifecycle:
 /// - connects on first appearance; suspends when the scene resigns active and
 ///   resumes when it becomes active again, only while this screen is in the stack;
 /// - disconnects when popped or removed from the stack;
@@ -84,7 +84,7 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
             path = RemoteAccessPathPresentation(.lan(device.address))
         case let .relay(deviceID):
             route = .relayControl(deviceID: deviceID)
-            // The name is captured once, like the SwiftUI screen. A device that
+            // The name is captured once. A device that
             // is gone at creation shows an explanation and never connects.
             relayDevice = environment.appModel.devices.first { $0.id == deviceID }
             if let relayDevice {
@@ -179,7 +179,7 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
         center.addObserver(self, selector: #selector(keyboardWillChangeFrame(_:)), name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
         center.addObserver(self, selector: #selector(keyboardWillChangeFrame(_:)), name: UIResponder.keyboardWillHideNotification, object: nil)
 
-        // Only changes matter (like SwiftUI's onChange(of: scenePhase)); the
+        // Only changes matter; the
         // first appearance connects on its own.
         lifecycleObservation = environment.lifecycle.$isActive
             .dropFirst()
