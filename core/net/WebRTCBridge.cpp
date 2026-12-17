@@ -99,6 +99,10 @@ struct Session {
     std::shared_ptr<rtc::DataChannel> pointer;
     std::shared_ptr<rtc::DataChannel> pointerMotion;
     std::shared_ptr<rtc::DataChannel> filesDc;
+    // Generation id of the files channel, handed to the daemon as its opaque
+    // sender token. An id that is retired on close cannot be confused with a
+    // later channel, unlike a pointer whose address may be reused.
+    uint64_t filesId = 0;
     std::shared_ptr<rtc::DataChannel> guestOperations;
     bool guest = false;
     std::atomic<int> talkRoute{0};
@@ -174,10 +178,15 @@ static uint8_t g_orientation = 1;
 static OpusEncoder *g_micEnc = nullptr;
 static std::vector<int16_t> g_micPcm;
 // File transfer rides its own reliable+ordered "files" DataChannel (P2P, so it
-// bypasses the relay's body cap and streams any size). One transfer at a time, so
-// a single active channel is enough for the daemon to send replies/chunks back.
-static std::shared_ptr<rtc::DataChannel> g_files_dc;
-static void (*g_files_cb)(const uint8_t *data, size_t len, int is_binary) = nullptr;
+// bypasses the relay's body cap and streams any size). Each session's channel is
+// registered under a generation id; the daemon replies to the id that sent the
+// request, so a second session can never receive another session's bytes.
+// The registry has its own lock: the daemon polls it for backpressure while
+// streaming, and must not contend with g_mtx on the media path.
+static std::mutex g_files_mtx;
+static std::map<uint64_t, std::weak_ptr<rtc::DataChannel>> g_files_channels;  // guarded by g_files_mtx
+static uint64_t g_next_files_id = 1;  // 0 is never a valid token; guarded by g_files_mtx
+static void (*g_files_cb)(const uint8_t *data, size_t len, int is_binary, void *sender_token) = nullptr;
 static std::chrono::steady_clock::time_point g_lastPli{};
 static std::chrono::steady_clock::time_point g_lastCameraPli{};
 
@@ -325,6 +334,10 @@ static void destroy_session(std::shared_ptr<Session> dead) {
     if (dead->pointer) dead->pointer->resetCallbacks();
     if (dead->pointerMotion) dead->pointerMotion->resetCallbacks();
     if (dead->filesDc) dead->filesDc->resetCallbacks();
+    if (dead->filesId) {
+        std::lock_guard<std::mutex> lk(g_files_mtx);
+        g_files_channels.erase(dead->filesId);
+    }
     if (dead->audioDc) dead->audioDc->resetCallbacks();
     if (dead->micIn)   dead->micIn->resetCallbacks();
     if (dead->roomMic) dead->roomMic->resetCallbacks();
@@ -364,7 +377,6 @@ static void destroy_session(std::shared_ptr<Session> dead) {
                                   [sp](const std::shared_ptr<rtc::DataChannel> &d) { return d.get() == sp; }),
                               g_state_dcs.end());
         }
-        if (dead->filesDc && g_files_dc && g_files_dc.get() == dead->filesDc.get()) g_files_dc.reset();
     }
     auto viewerCb = dead->camera ? g_camera_viewer_cb : g_viewer_cb;
     if (lastGone && viewerCb) viewerCb(false);
@@ -999,23 +1011,26 @@ static void start_session(const std::string &id, const json &ice, bool camera,
     // File transfer channel: the browser sends JSON control (get/put) + raw binary
     // chunks; we reply with JSON + raw binary chunks, all P2P. Reliable+ordered
     // (default) so bytes cannot drop or reorder.
-    // Legacy file replies currently use one process-global active channel and
-    // transfer state. Do not expose that ownership model to independently scoped
-    // native controllers: a concurrent session could otherwise receive another
-    // controller's bytes. Native files stay fail-closed until the v2 channel is
-    // session-owned end to end. Admin-browser and LAN sessions remain unchanged.
+    // Replies are routed to the requesting channel, but v1 still has one
+    // process-global upload slot in the daemon and no transfer ids. Do not expose
+    // it to independently scoped native controllers; native files stay
+    // fail-closed until the v2 channel is session-owned end to end.
+    // Admin-browser and LAN sessions remain unchanged.
     if (!permissions.scoped && (permissions.filesRead || permissions.filesWrite)) {
         auto filesDc = pc->createDataChannel("files");
         sess->filesDc = filesDc;
-        rtc::DataChannel *fptr = filesDc.get();
-        filesDc->onOpen([id, fptr]() {
-            std::lock_guard<std::mutex> lk(g_mtx);
-            auto it = g_sessions.find(id);
-            if (it == g_sessions.end() || !it->second->filesDc || it->second->filesDc.get() != fptr) return;
-            g_files_dc = it->second->filesDc;
+        uint64_t filesId = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_files_mtx);
+            filesId = g_next_files_id++;
+            g_files_channels[filesId] = filesDc;
+        }
+        sess->filesId = filesId;
+        void *token = reinterpret_cast<void *>(static_cast<uintptr_t>(filesId));
+        filesDc->onOpen([id]() {
             wlog("session " + id + " files channel open");
         });
-        filesDc->onMessage([permissions](rtc::message_variant msg) {
+        filesDc->onMessage([permissions, token](rtc::message_variant msg) {
             if (!g_files_cb) return;
             if (std::holds_alternative<std::string>(msg)) {
                 const std::string &s = std::get<std::string>(msg);
@@ -1027,16 +1042,16 @@ static void start_session(const std::string &id, const json &ice, bool camera,
                     return;
                 }
                 if (!rctl::webRTCFilesMessageAllowed(permissions, false, operation)) return;
-                g_files_cb(reinterpret_cast<const uint8_t *>(s.data()), s.size(), 0);
+                g_files_cb(reinterpret_cast<const uint8_t *>(s.data()), s.size(), 0, token);
             } else {
                 if (!rctl::webRTCFilesMessageAllowed(permissions, true, "")) return;
                 const auto &b = std::get<rtc::binary>(msg);
-                g_files_cb(reinterpret_cast<const uint8_t *>(b.data()), b.size(), 1);
+                g_files_cb(reinterpret_cast<const uint8_t *>(b.data()), b.size(), 1, token);
             }
         });
-        filesDc->onClosed([fptr]() {
-            std::lock_guard<std::mutex> lk(g_mtx);
-            if (g_files_dc && g_files_dc.get() == fptr) g_files_dc.reset();
+        filesDc->onClosed([filesId]() {
+            std::lock_guard<std::mutex> lk(g_files_mtx);
+            g_files_channels.erase(filesId);
         });
     }
 
@@ -1165,7 +1180,7 @@ extern "C" void rctl_webrtc_set_input_cb(void (*touch)(int, int, double, double)
 }
 extern "C" void rctl_webrtc_set_pointer_cb(rctl_pointer_request cb) { g_pointer_cb = cb; }
 
-extern "C" void rctl_webrtc_set_files_cb(void (*cb)(const uint8_t *, size_t, int)) {
+extern "C" void rctl_webrtc_set_files_cb(void (*cb)(const uint8_t *, size_t, int, void *)) {
     g_files_cb = cb;
 }
 
@@ -1184,28 +1199,44 @@ extern "C" void rctl_webrtc_set_orientation(uint8_t orientation) {
     }
 }
 
-extern "C" void rctl_webrtc_files_send_text(const char *s) {
-    if (!s) return;
-    std::shared_ptr<rtc::DataChannel> dc;
-    { std::lock_guard<std::mutex> lk(g_mtx); dc = g_files_dc; }
-    if (dc && dc->isOpen()) { try { dc->send(std::string(s)); } catch (...) {} }
+// A retired or closed channel resolves to nothing. There is deliberately no
+// fallback to another session's channel: a misrouted reply is worse than a
+// client-side timeout.
+static std::shared_ptr<rtc::DataChannel> files_channel_for(void *sender_token) {
+    const auto filesId = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sender_token));
+    if (!filesId) return nullptr;
+    std::lock_guard<std::mutex> lk(g_files_mtx);
+    auto it = g_files_channels.find(filesId);
+    if (it == g_files_channels.end()) return nullptr;
+    auto dc = it->second.lock();
+    if (!dc) {
+        g_files_channels.erase(it);
+        return nullptr;
+    }
+    return dc->isOpen() ? dc : nullptr;
 }
 
-extern "C" void rctl_webrtc_files_send_binary(const uint8_t *data, size_t len) {
+extern "C" void rctl_webrtc_files_send_text_to(void *sender_token, const char *s) {
+    if (!s) return;
+    if (auto dc = files_channel_for(sender_token)) { try { dc->send(std::string(s)); } catch (...) {} }
+}
+
+extern "C" void rctl_webrtc_files_send_binary_to(void *sender_token, const uint8_t *data, size_t len) {
     if (!data || !len) return;
-    std::shared_ptr<rtc::DataChannel> dc;
-    { std::lock_guard<std::mutex> lk(g_mtx); dc = g_files_dc; }
-    if (dc && dc->isOpen()) {
+    if (auto dc = files_channel_for(sender_token)) {
         rtc::binary b(reinterpret_cast<const std::byte *>(data),
                       reinterpret_cast<const std::byte *>(data + len));
         try { dc->send(std::move(b)); } catch (...) {}
     }
 }
 
-extern "C" uint64_t rctl_webrtc_files_buffered(void) {
-    std::shared_ptr<rtc::DataChannel> dc;
-    { std::lock_guard<std::mutex> lk(g_mtx); dc = g_files_dc; }
+extern "C" uint64_t rctl_webrtc_files_buffered_for(void *sender_token) {
+    auto dc = files_channel_for(sender_token);
     return dc ? (uint64_t)dc->bufferedAmount() : 0;
+}
+
+extern "C" bool rctl_webrtc_files_channel_alive(void *sender_token) {
+    return files_channel_for(sender_token) != nullptr;
 }
 
 static void authorization_tick(double now) {

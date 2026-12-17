@@ -295,49 +295,109 @@ static void on_webrtc_key(int page, int usage, int down) {
 }
 
 // ---- File transfer over the WebRTC "files" DataChannel (P2P, bypasses the relay) ----
-// Wire format: JSON control strings + raw binary chunks. One transfer at a time.
+// Wire format (files-v1): JSON control strings + raw binary chunks.
 //   browser -> {op:get,path}          ; we reply {op:get_meta,name,size} + chunks + {op:get_eof}
 //   browser -> {op:put,path,size} + chunks + {op:put_eof}  ; we reply {op:put_ok,bytes}
+// The bridge tags each message with an opaque sender token for the channel that
+// sent it, and every reply is addressed to that token, so concurrent sessions
+// never receive each other's bytes. There is one upload slot, owned by the
+// channel that opened it: other channels cannot append to, finish, or cancel
+// it, and are refused while the owner is alive and active. Downloads run per
+// request and are cancelled only by their own channel.
 static FILE *gFilesUpload = NULL;
 static long gFilesUploadBytes = 0;
+static void *gFilesUploadOwner = NULL;
+static double gFilesUploadActivity = 0;
 static pthread_mutex_t gFilesLock = PTHREAD_MUTEX_INITIALIZER;
-static volatile int gFilesCancel = 0;
+// An owner that sent nothing for this long abandoned its upload (the browser
+// gave up without a cancel); another channel may take the slot over.
+static const double kFilesUploadIdleSecs = 30;
 
-typedef struct { char path[1024]; } files_get_arg;
+typedef struct files_get_state {
+    void *owner;     // sender token of the requesting channel
+    int cancel;      // set under gFilesLock, read with __atomic loads
+    struct files_get_state *next;
+} files_get_state;
+static files_get_state *gFilesGets = NULL;   // active downloads, guarded by gFilesLock
+
+static double files_clock(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+static void files_get_unregister(files_get_state *state) {
+    pthread_mutex_lock(&gFilesLock);
+    for (files_get_state **p = &gFilesGets; *p; p = &(*p)->next) {
+        if (*p == state) { *p = state->next; break; }
+    }
+    pthread_mutex_unlock(&gFilesLock);
+}
+
+static void files_upload_close_locked(void) {
+    if (gFilesUpload) fclose(gFilesUpload);
+    gFilesUpload = NULL;
+    gFilesUploadOwner = NULL;
+    gFilesUploadBytes = 0;
+}
+
+typedef struct { char path[1024]; void *sender; files_get_state *state; } files_get_arg;
 static void *files_get_worker(void *a) {
     files_get_arg *arg = (files_get_arg *)a;
+    void *const sender = arg->sender;
+    files_get_state *const state = arg->state;
     struct stat st;
+    FILE *f = NULL;
     if (stat(arg->path, &st) != 0 || S_ISDIR(st.st_mode)) {
-        rctl_webrtc_files_send_text("{\"op\":\"err\",\"msg\":\"not found\"}"); free(arg); return NULL;
+        rctl_webrtc_files_send_text_to(sender, "{\"op\":\"err\",\"msg\":\"not found\"}");
+    } else if (!(f = fopen(arg->path, "rb"))) {
+        rctl_webrtc_files_send_text_to(sender, "{\"op\":\"err\",\"msg\":\"cannot open\"}");
+    } else {
+        const char *base = strrchr(arg->path, '/'); base = base ? base + 1 : arg->path;
+        NSString *nm = [NSString stringWithUTF8String:base] ?: @"file";
+        NSData *jd = [NSJSONSerialization dataWithJSONObject:@{@"op":@"get_meta", @"name":nm, @"size":@((long long)st.st_size)}
+                                                     options:0 error:nil];
+        char *meta = jd ? (char *)malloc(jd.length + 1) : NULL;
+        const size_t CHUNK = 64 * 1024;
+        uint8_t *buf = meta ? (uint8_t *)malloc(CHUNK) : NULL;
+        if (!meta || !buf) {
+            rctl_webrtc_files_send_text_to(sender, "{\"op\":\"err\",\"msg\":\"out of memory\"}");
+        } else {
+            memcpy(meta, jd.bytes, jd.length); meta[jd.length] = 0;
+            rctl_webrtc_files_send_text_to(sender, meta);
+            size_t n;
+            while ((n = fread(buf, 1, CHUNK, f)) > 0) {
+                // Backpressure: don't let the SCTP send buffer balloon in memory.
+                // A closed channel reports nothing buffered; the liveness check
+                // then stops streaming the rest of the file to nobody.
+                while (rctl_webrtc_files_buffered_for(sender) > (512u << 10) &&
+                       !__atomic_load_n(&state->cancel, __ATOMIC_RELAXED))
+                    usleep(2000);
+                if (__atomic_load_n(&state->cancel, __ATOMIC_RELAXED) ||
+                    !rctl_webrtc_files_channel_alive(sender))
+                    break;
+                rctl_webrtc_files_send_binary_to(sender, buf, n);
+            }
+            rctl_webrtc_files_send_text_to(sender, __atomic_load_n(&state->cancel, __ATOMIC_RELAXED)
+                ? "{\"op\":\"get_eof\",\"cancelled\":true}" : "{\"op\":\"get_eof\"}");
+        }
+        free(buf); free(meta); fclose(f);
     }
-    FILE *f = fopen(arg->path, "rb");
-    if (!f) { rctl_webrtc_files_send_text("{\"op\":\"err\",\"msg\":\"cannot open\"}"); free(arg); return NULL; }
-    const char *base = strrchr(arg->path, '/'); base = base ? base + 1 : arg->path;
-    NSString *nm = [NSString stringWithUTF8String:base] ?: @"file";
-    NSData *jd = [NSJSONSerialization dataWithJSONObject:@{@"op":@"get_meta", @"name":nm, @"size":@((long long)st.st_size)}
-                                                 options:0 error:nil];
-    char *meta = (char *)malloc(jd.length + 1); memcpy(meta, jd.bytes, jd.length); meta[jd.length] = 0;
-    rctl_webrtc_files_send_text(meta); free(meta);
-    const size_t CHUNK = 64 * 1024;
-    uint8_t *buf = (uint8_t *)malloc(CHUNK);
-    gFilesCancel = 0;
-    size_t n;
-    while (buf && (n = fread(buf, 1, CHUNK, f)) > 0) {
-        // Backpressure: don't let the SCTP send buffer balloon in memory.
-        while (rctl_webrtc_files_buffered() > (512u << 10) && !gFilesCancel) usleep(2000);
-        if (gFilesCancel) break;
-        rctl_webrtc_files_send_binary(buf, n);
-    }
-    free(buf); fclose(f);
-    rctl_webrtc_files_send_text(gFilesCancel ? "{\"op\":\"get_eof\",\"cancelled\":true}" : "{\"op\":\"get_eof\"}");
+    files_get_unregister(state);
+    free(state);
     free(arg);
     return NULL;
 }
 
-static void on_files_message(const uint8_t *data, size_t len, int is_binary) {
-    if (is_binary) {                       // upload chunk -> append to the open file
+static void on_files_message(const uint8_t *data, size_t len, int is_binary, void *sender) {
+    if (is_binary) {                       // upload chunk -> append to the owner's open file
         pthread_mutex_lock(&gFilesLock);
-        if (gFilesUpload) { fwrite(data, 1, len, gFilesUpload); gFilesUploadBytes += (long)len; }
+        // Chunks from any other channel are dropped: they must not interleave
+        // into the owner's file, and that channel's own put was already refused.
+        if (gFilesUpload && sender == gFilesUploadOwner) {
+            gFilesUploadBytes += (long)fwrite(data, 1, len, gFilesUpload);
+            gFilesUploadActivity = files_clock();
+        }
         pthread_mutex_unlock(&gFilesLock);
         return;
     }
@@ -346,31 +406,74 @@ static void on_files_message(const uint8_t *data, size_t len, int is_binary) {
     if (![e isKindOfClass:[NSDictionary class]]) return;
     NSString *op = e[@"op"];
     if ([op isEqualToString:@"get"]) {
-        NSString *p = e[@"path"]; if (![p isKindOfClass:[NSString class]]) return;
+        NSString *p = e[@"path"]; if (![p isKindOfClass:[NSString class]] || !p.UTF8String) return;
         files_get_arg *arg = (files_get_arg *)calloc(1, sizeof(*arg));
-        if (!arg) return;
+        files_get_state *state = (files_get_state *)calloc(1, sizeof(*state));
+        if (!arg || !state) {
+            free(arg); free(state);
+            rctl_webrtc_files_send_text_to(sender, "{\"op\":\"err\",\"msg\":\"out of memory\"}");
+            return;
+        }
         strncpy(arg->path, p.UTF8String, sizeof(arg->path) - 1);
-        pthread_t t; if (pthread_create(&t, NULL, files_get_worker, arg) == 0) pthread_detach(t); else free(arg);
-    } else if ([op isEqualToString:@"put"]) {
-        NSString *p = e[@"path"]; if (![p isKindOfClass:[NSString class]]) return;
+        arg->sender = sender;
+        arg->state = state;
+        state->owner = sender;
         pthread_mutex_lock(&gFilesLock);
-        if (gFilesUpload) fclose(gFilesUpload);
-        gFilesUpload = fopen(p.UTF8String, "wb");
-        gFilesUploadBytes = 0;
-        int ok = gFilesUpload != NULL;
+        state->next = gFilesGets;
+        gFilesGets = state;
         pthread_mutex_unlock(&gFilesLock);
-        if (!ok) rctl_webrtc_files_send_text("{\"op\":\"err\",\"msg\":\"cannot write\"}");
+        pthread_t t;
+        if (pthread_create(&t, NULL, files_get_worker, arg) == 0) {
+            pthread_detach(t);
+        } else {
+            files_get_unregister(state);
+            free(state); free(arg);
+            rctl_webrtc_files_send_text_to(sender, "{\"op\":\"err\",\"msg\":\"busy\"}");
+        }
+    } else if ([op isEqualToString:@"put"]) {
+        NSString *p = e[@"path"]; if (![p isKindOfClass:[NSString class]] || !p.UTF8String) return;
+        pthread_mutex_lock(&gFilesLock);
+        // Reclaim a slot whose owner closed its channel or went idle, so a
+        // reconnecting session is never locked out by an abandoned upload.
+        if (gFilesUpload && sender != gFilesUploadOwner &&
+            (!rctl_webrtc_files_channel_alive(gFilesUploadOwner) ||
+             files_clock() - gFilesUploadActivity > kFilesUploadIdleSecs))
+            files_upload_close_locked();
+        if (gFilesUpload && sender != gFilesUploadOwner) {
+            pthread_mutex_unlock(&gFilesLock);
+            rctl_webrtc_files_send_text_to(sender, "{\"op\":\"err\",\"msg\":\"transfer in progress\"}");
+            return;
+        }
+        files_upload_close_locked();       // the owner restarting its own upload
+        gFilesUpload = fopen(p.UTF8String, "wb");
+        int ok = gFilesUpload != NULL;
+        if (ok) { gFilesUploadOwner = sender; gFilesUploadActivity = files_clock(); }
+        pthread_mutex_unlock(&gFilesLock);
+        if (!ok) rctl_webrtc_files_send_text_to(sender, "{\"op\":\"err\",\"msg\":\"cannot write\"}");
     } else if ([op isEqualToString:@"put_eof"]) {
         pthread_mutex_lock(&gFilesLock);
+        if (!gFilesUpload || sender != gFilesUploadOwner) {
+            // Not this channel's upload: its put was refused or failed and the
+            // client already received that error.
+            pthread_mutex_unlock(&gFilesLock);
+            return;
+        }
         long bytes = gFilesUploadBytes;
-        if (gFilesUpload) { fclose(gFilesUpload); gFilesUpload = NULL; }
+        int closed = fclose(gFilesUpload) == 0;
+        gFilesUpload = NULL;
+        files_upload_close_locked();
         pthread_mutex_unlock(&gFilesLock);
+        if (!closed) {
+            rctl_webrtc_files_send_text_to(sender, "{\"op\":\"err\",\"msg\":\"cannot write\"}");
+            return;
+        }
         char out[96]; snprintf(out, sizeof out, "{\"op\":\"put_ok\",\"bytes\":%ld}", bytes);
-        rctl_webrtc_files_send_text(out);
+        rctl_webrtc_files_send_text_to(sender, out);
     } else if ([op isEqualToString:@"cancel"]) {
-        gFilesCancel = 1;
         pthread_mutex_lock(&gFilesLock);
-        if (gFilesUpload) { fclose(gFilesUpload); gFilesUpload = NULL; }
+        for (files_get_state *state = gFilesGets; state; state = state->next)
+            if (state->owner == sender) __atomic_store_n(&state->cancel, 1, __ATOMIC_RELAXED);
+        if (gFilesUpload && sender == gFilesUploadOwner) files_upload_close_locked();
         pthread_mutex_unlock(&gFilesLock);
     }
 }

@@ -566,15 +566,24 @@ static void route_request(rctl_http_server *s, int fd, char *req, ssize_t n, cha
     if (strncmp(req, "GET /v1/pull_stream?", 20) == 0) {
         stream_file_download(fd, req);
         close(fd);
+    } else if ((strncmp(req, "GET /ws/term", 12) == 0 || strncmp(req, "GET /ws/signal", 14) == 0) &&
+               !rctl_http_ws_origin_allowed(req, hdr_end)) {
+        // A WebSocket handshake is not subject to CORS: without this check any
+        // web page could open the root terminal or WebRTC signaling on a LAN
+        // device. Origin-less native and CLI clients are not browser-borne.
+        send_text(fd, "403 Forbidden", "text/plain", "origin rejected");
+        close(fd);
     } else if (strncmp(req, "GET /ws/term", 12) == 0) {
         rctl_term_handle_ws(fd, req);
     } else if (strncmp(req, "GET /ws/signal", 14) == 0) {
         rctl_signal_handle_ws(fd, req);
     } else if (strncmp(req, "GET /stream", 11) == 0) {
+        // No CORS header: the control page reads /stream from its own origin,
+        // and other sites must not read the screen through a visitor's browser.
         const char *h =
             "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
             "Transfer-Encoding: chunked\r\nCache-Control: no-cache\r\n"
-            "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+            "Connection: close\r\n\r\n";
         if (!send_full(fd, h, strlen(h))) { close(fd); return; }
         struct timeval tv = { 1, 0 }; // drop a stalled (e.g. dropped-Wi-Fi) client fast
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
