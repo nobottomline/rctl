@@ -1,27 +1,23 @@
 # iOS Controller
 
-The iOS controller uses Swift 6 and SwiftUI for product UI, with UIKit-owned
-WebRTC rendering, Picture in Picture, and lifecycle-sensitive media integration.
-It does not wrap the browser UI in a WebView.
+The iOS controller is a UIKit application for iOS 13 and later, written in
+Swift 6 with strict concurrency. It owns its views, rendering and lifecycle
+directly, including WebRTC rendering and media integration. It does not wrap
+the browser UI in a WebView. The app lives in `UIKitController/`; see
+[its README](UIKitController/README.md) for the product contract, architecture,
+design language and tests.
 
 The Devices screen supports opt-in Bonjour discovery and manual private IP/port
 connections, independently of relay pairing. Discovery validates DNS-SD results
 before connecting; it does not authenticate ownership. LAN/Relay stays visible
 throughout a session. A public LAN-only device package works
-without a VPS. See [controller usage](Controller/README.md#local-network) and
-the [LAN security and qualification notes](../../docs/MOBILE-LAN.md).
+without a VPS. See [controller usage](UIKitController/README.md#local-network)
+and the [LAN security and qualification notes](../../docs/MOBILE-LAN.md).
 
 Multiple relay profiles are supported through the Relay menu, with isolated
 credentials and explicit server selection. Existing single-profile installs
 migrate without losing pairing. Saved relay count has no fixed product limit;
 network work is limited to the selected relay and bounded local discovery.
-
-`UIKitController/` holds a UIKit rewrite of the controller for iOS 13 and
-later, with a custom design system, the same packages and the ported
-lifecycle tests plus real-touch UI tests. It installs next to this app under
-its own bundle identifier; see [its README](UIKitController/README.md). Build
-and test it with `make mobile-ios-uikit-build` and `make mobile-ios-uikit-test`.
-The packages support iOS 13 for it; this SwiftUI app still targets iOS 16.
 
 The checked-in modules are:
 
@@ -32,11 +28,12 @@ The checked-in modules are:
   bounded DataChannels, and hardware-accelerated video rendering backed by an exact,
   checksum-verified XCFramework.
 
-`RctlMobile.xcodeproj` is the checked-in application graph. Its shared
-`RCTL Controller` scheme builds the native application in `Controller/`. Run
+`UIKitController/RctlUIKit.xcodeproj` is the checked-in application graph; its
+shared `RctlUIKit` scheme builds the app and runs both test targets. Run
 package tests with `make mobile-ios-test`, build the app with
-`make mobile-ios-build`, run isolated simulator lifecycle tests with
-`make mobile-ios-app-test`, or run all checks with `make mobile-test`.
+`make mobile-ios-build`, run unit, lifecycle and UI tests on an isolated
+simulator with `make mobile-ios-app-test`, or run all checks with
+`make mobile-test`.
 
 Apple signing is machine-local. Copy `Config/Local.xcconfig.example` to
 `Config/Local.xcconfig` and set `DEVELOPMENT_TEAM`, or select a team in Xcode
@@ -51,7 +48,8 @@ exact revision as a checksum-verified immutable artifact. No relay origin,
 pairing payload, controller credential, signing identity, or captured media is
 stored in the project.
 
-Build settings live in reviewed `.xcconfig` files, schemes and test plans are
-shared, and automation calls `xcodebuild`. Bazel and project generators are not
-required unless the measured project graph later crosses the migration criteria
-in `docs/MOBILE-PLAN.md`.
+Build settings live in reviewed `.xcconfig` files under
+`UIKitController/Config`, the scheme is shared, and automation calls
+`xcodebuild`. Bazel and project generators are not required unless the
+measured project graph later crosses the migration criteria in
+`docs/MOBILE-PLAN.md`.

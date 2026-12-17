@@ -1,8 +1,8 @@
 # RctlRealtime
 
-Native WebRTC boundary for RCTL Controller.
-No SwiftUI view owns a peer connection. `RctlRealtimeSession` owns signaling,
-offer/answer negotiation, bounded pre-offer ICE candidates, connection
+Native WebRTC boundary for the iOS controller.
+No view or view controller owns a peer connection. `RctlRealtimeSession` owns
+signaling, offer/answer negotiation, bounded pre-offer ICE candidates, connection
 generations, remote tracks, DataChannels, timeouts, and deterministic cleanup.
 `RctlRemoteVideoView` keeps transport and hardware decode in WebRTC, then
 presents its decoded `CVPixelBuffer` through a bounded Core Image/Metal surface.

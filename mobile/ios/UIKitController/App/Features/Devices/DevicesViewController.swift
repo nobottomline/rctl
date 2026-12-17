@@ -13,7 +13,7 @@ import UIKit
 /// skeleton ↔ rows, notices) fades the old state out before the new one fades
 /// in (`DevicesViewState.switches`), so two states never overlap.
 ///
-/// Lifecycle mirrors the SwiftUI screen: discovery and reachability probes run
+/// Lifecycle: discovery and reachability probes run
 /// only while this screen is visible and the scene is active; a push pauses
 /// them (and the ambient backdrop) as it starts.
 @MainActor
@@ -184,7 +184,7 @@ final class DevicesViewController: RCViewController, UIScrollViewDelegate {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in MainActor.assumeIsolated { self?.updateForeground() } }
             .store(in: &cancellables)
-        // `.task(id: devices)` in the SwiftUI screen: re-probe whenever the saved list changes.
+        // Re-probe whenever the saved list changes.
         localDevices.$devices
             .removeDuplicates()
             .dropFirst()

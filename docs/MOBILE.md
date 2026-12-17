@@ -1,7 +1,7 @@
 # Native Mobile Controller Architecture
 
 Status: architecture in implementation. The iOS contract, identity, realtime
-modules, and the first RCTL Controller product slice exist; Android and public
+modules, and the first iOS controller product slice exist; Android and public
 mobile distribution remain planned. This document does not describe a released
 mobile binary.
 
@@ -11,7 +11,7 @@ Build two native controller applications around one versioned wire contract:
 
 | Surface | Primary stack | Platform media and integration |
 |---|---|---|
-| iOS | Swift 6, SwiftUI, structured concurrency | UIKit interop, upstream WebRTC Objective-C SDK, AVFoundation, AVKit, LocalAuthentication, Keychain, PhotosUI |
+| iOS | Swift 6, UIKit, structured concurrency | upstream WebRTC Objective-C SDK, Core Image/Metal, AVFoundation, AVKit, LocalAuthentication, Keychain, PhotosUI |
 | Android | Kotlin, Jetpack Compose, coroutines/Flow | upstream WebRTC Android SDK, Android Views interop, AudioTrack/AudioRecord, PiP, Keystore, BiometricPrompt, Storage Access Framework |
 | Browser | existing React/Vite client | browser WebRTC/WebCodecs; remains supported |
 | Controlled iPad | existing Objective-C++/C++ runtime | libdatachannel remains inside `rctld` |
@@ -41,12 +41,13 @@ latency-sensitive remote viewport surrounded by platform integration:
 - secure per-controller credentials and biometric authorization;
 - reconnection across Wi-Fi/cellular transitions and app suspension.
 
-SwiftUI and Compose are appropriate for navigation, device lists, settings,
-files, media, terminal chrome and control surfaces. The realtime viewport is a
-platform view hosted inside the declarative hierarchy. Apple supports UIKit
-views through `UIViewRepresentable`; Android supports View components through
-Compose `AndroidView`. This keeps libwebrtc's renderer and lifecycle out of the
-normal declarative rendering loop without giving up native application UI.
+On iOS the whole application is UIKit, so the realtime viewport is an ordinary
+view in the same hierarchy as its chrome; the reasons are recorded under
+[iOS Architecture](#ios-architecture). On Android, Compose is appropriate for
+navigation, device lists, settings, files, media, terminal chrome and control
+surfaces, and the realtime viewport is a View hosted through Compose
+`AndroidView`. Either way libwebrtc's renderer and lifecycle stay out of a
+declarative rendering loop without giving up native application UI.
 
 A WebView wrapper is rejected as the product architecture. It would preserve
 the mobile browser limitations that motivate this work, complicate native media
@@ -166,12 +167,13 @@ rctl/
   mobile/
     README.md
     ios/
-      RctlMobile.xcodeproj
-      App/
-      Features/
-      Platform/
-      Realtime/
-      Tests/
+      Config/                 # ignored Local.xcconfig for signing
+      Modules/                # RctlProtocol, RctlClient, RctlRealtime
+      UIKitController/
+        RctlUIKit.xcodeproj
+        App/                  # Application, Core, DesignSystem, Features
+        Tests/
+        UITests/
     android/
       app/
       core/
@@ -195,42 +197,28 @@ reproducibility and never contains relay origins, credentials or personal data.
 
 ## iOS Architecture
 
-Use a SwiftUI application shell with feature modules and unidirectional state.
-Keep long-lived connection objects outside view identity.
+The iOS controller is a UIKit application for iOS 13 and later with feature
+screens and observable domain models. Long-lived connection objects live in
+models and sessions, never in a view or view controller.
 
 ```text
-RctlMobileApp
-  AppModel
-    RelayStore
-    ControllerCredentialStore
-    DeviceRepository
-    SessionCoordinator
+RctlUIKit
+  AppEnvironment (per scene)
+    ControllerAppModel        relay profiles, credentials, devices, presence
+    LocalDevicesModel         saved and discovered LAN devices
+    AppRouter                 typed routes, one navigation stack
   Features
-    Devices
-    RemoteControl
-    Files
-    Photos
-    Terminal
-    Settings
-  Realtime
-    SignalingClient
-    ScreenPeer
-    CameraPeer
-    AudioPipeline
-    FileChannel
-    InputMapper
-  Platform
-    KeychainIdentity
-    BiometricGate
-    RemoteVideoView
-    PictureInPictureController
-    BackgroundTransferStore
+    Devices / Pairing / LocalDevice / Remote
+  DesignSystem
+    tokens, components, menus, sheets, dialogs, RenderScheduler
+  Packages
+    RctlProtocol / RctlClient / RctlRealtime
 ```
 
 Keep transport and hardware decode in the upstream WebRTC Objective-C SDK. The
 pinned SDK's Metal view accepted decoded frames without presenting them during
 physical-device validation, so the controller uses a bounded Core Image/Metal
-surface for decoded `CVPixelBuffer` presentation inside `UIViewRepresentable`.
+surface for decoded `CVPixelBuffer` presentation in the remote session screen.
 PiP requires a dedicated renderer path compatible with `AVSampleBufferDisplayLayer` and
 `AVPictureInPictureVideoCallViewController`; implement it after the base renderer
 passes media qualification. Do not make a custom `MTKView` the default merely because
@@ -248,6 +236,43 @@ actions use LocalAuthentication at the point of use, not only at application
 launch. Ordinary display names, relay metadata and cached capabilities may live
 in a normal application database; secrets and media content may not.
 
+### Why UIKit
+
+Decision (2026-12): the controller is UIKit only. The earlier SwiftUI app
+(`RctlMobile`, iOS 16+) and the UIKit rewrite lived side by side under
+different bundle identifiers, and neither was released. The SwiftUI app is
+removed and the UIKit app takes the canonical `com.greatlove.rctl.controller`
+identifiers. The SwiftUI build's qualification records remain in
+[MOBILE-LAN.md](MOBILE-LAN.md) as evidence for that build only.
+
+- **Reach.** The controller is meant for whatever phone the owner has, often an
+  old one. UIKit reaches iOS 13; the SwiftUI app needed iOS 16 for
+  `NavigationStack`, and back-porting it would have meant a second navigation
+  model.
+- **Responsiveness.** Screens diff new state into existing views and
+  `RenderScheduler` coalesces model changes into one `render()` per run-loop
+  turn. Lists and frequently updated chrome use frame-based layout. Nothing
+  re-evaluates a view tree on state change, so press feedback, pushes and
+  live metrics do not compete with the video surface.
+- **Render control.** The video view, touch mapping, overlays and their layer
+  costs (shadow paths, no blur over moving content, no offscreen passes) are
+  explicit rather than inferred from view identity. Video presentation and
+  touch input follow the same view geometry.
+- **One app to qualify.** Two controllers with one product contract doubled
+  the testing surface and invited behavior drift.
+
+Alternatives considered: keeping SwiftUI with UIKit islands for the viewport
+(rejected: iOS 16 floor, and the chrome around the viewport would still be
+re-rendered by view identity); SwiftUI back-deployed to iOS 13 (rejected: no
+`NavigationStack`, and older navigation APIs would need a second model); a
+cross-platform UI toolkit (rejected in the decision above).
+
+Invariants: the app consumes only the local packages and no third-party UI
+framework; models are the only callers of the packages and change only with a
+matching lifecycle test; launch does no network, discovery or WebRTC work
+before the first frame. The [controller README](../mobile/ios/UIKitController/README.md)
+holds the design system, performance rules and test coverage.
+
 ### iOS visual system
 
 The controller uses a small RCTL-owned visual layer instead of styling every
@@ -256,13 +281,15 @@ states, haptics, and domain glyphs live beside the feature that owns them. The
 remote viewport uses the same charcoal, amber, mint, and danger semantics as the
 web operator console without copying browser layout into a native application.
 
-Use native SwiftUI/UIKit behavior for navigation, menus, sheets, focus,
-accessibility, Dynamic Type, and destructive confirmations. SF Symbols are the
-default for standard Apple actions whose meaning users already know. RCTL-owned
-glyphs or reviewed asset-catalog icons are appropriate for product-specific
-concepts; an external icon or component package must have a pinned stable
-release, an acceptable license, accessibility support, and clear maintenance
-value. Appearance alone is not enough reason to add a runtime dependency.
+Navigation uses one UIKit navigation stack with the system back gesture.
+Menus, sheets and dialogs are rctl components built on UIKit, because iOS 13
+lacks the system menu and sheet behavior the product needs; they keep platform
+behavior for VoiceOver (escape, modal focus), Dynamic Type, haptics and
+destructive confirmations. Icons are the Lucide set shared with the web client,
+generated to native paths at build time, not a runtime dependency. An external
+icon or component package must have a pinned stable release, an acceptable
+license, accessibility support, and clear maintenance value. Appearance alone
+is not enough reason to add a runtime dependency.
 
 The live viewport keeps only frequent actions in its persistent chrome. Source,
 `View` / `Control`, Home, and session tools remain reachable at phone widths;
@@ -385,7 +412,7 @@ The implemented iOS slice uses `RemoteSessionModel` for user intent and
 `RctlRealtimeSession` for transport ownership. It now enforces explicit Control
 re-arming, decoded-frame freshness, bounded input scheduling, three automatic
 reconnect attempts, continuous selected-route diagnostics, and bounded relay
-HTTP reads. See the [controller reliability contract](../mobile/ios/Controller/README.md#connection-reliability)
+HTTP reads. See the [controller reliability contract](../mobile/ios/UIKitController/README.md#connection-reliability)
 for thresholds, cancellation semantics, verification, and remaining physical
 qualification. This does not implement the future audio/PiP/background features
 described below.
@@ -456,8 +483,9 @@ full target text, confirmation token and optional biometric gate.
 Share design tokens such as semantic colors, spacing, icon names and motion
 durations as data, not cross-platform UI code. Each platform applies its native
 typography, accessibility, safe-area, keyboard and navigation behavior. Custom
-visual components are justified by the remote-control workflow, not by a desire
-to hide standard system controls.
+visual components are justified by the remote-control workflow or by a missing
+system control on the oldest supported OS, not by a desire to hide standard
+system controls.
 
 ## Performance Contract
 
@@ -587,8 +615,8 @@ Do not call the mobile architecture validated until all of these pass:
 
 ## References
 
-- Apple UIKit integration with SwiftUI:
-  <https://developer.apple.com/documentation/SwiftUI/UIKit-integration>
+- Apple UIKit:
+  <https://developer.apple.com/documentation/uikit>
 - Apple Picture in Picture for video calls:
   <https://developer.apple.com/documentation/avkit/adopting-picture-in-picture-for-video-calls>
 - Apple Keychain Services:

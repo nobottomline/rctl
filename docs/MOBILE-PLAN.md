@@ -34,10 +34,12 @@ cross-repository conformance tests mandatory.
 
 ## Native Stack
 
-Native does not mean UIKit-only or Android Views-only.
+Each platform picks the native UI toolkit that fits its constraints.
 
-- iOS uses Swift 6 and SwiftUI for application UI. Upstream WebRTC renderers,
-  PiP surfaces, and other lifecycle-sensitive views are hosted through UIKit.
+- iOS uses Swift 6 and UIKit for the whole application, iOS 13 and later.
+  Upstream WebRTC renderers, PiP surfaces, and other lifecycle-sensitive views
+  are ordinary views in the same hierarchy. The reasons are recorded in
+  [MOBILE.md](MOBILE.md#why-uikit).
 - Android uses Kotlin and Jetpack Compose for application UI. Upstream WebRTC
   renderers are hosted through `AndroidView` and platform media APIs.
 - iOS keeps H.264 transport and hardware decode in upstream WebRTC, then uses a
@@ -62,7 +64,8 @@ The canonical iOS build is Apple's Xcode build system:
 - commit the `.xcodeproj`, shared schemes, test plans, asset catalogs, privacy
   manifest, and non-secret entitlements;
 - keep project/target settings small and put reviewed settings in layered
-  `Base.xcconfig`, `Debug.xcconfig`, and `Release.xcconfig` files;
+  `Base.xcconfig`, `Debug.xcconfig`, and `Release.xcconfig` files under
+  `UIKitController/Config`;
 - optionally include an ignored `Local.xcconfig` for a developer team or local
   experiment; release builds never depend on it;
 - use local Swift packages for real compile boundaries, beginning with
@@ -85,12 +88,12 @@ maintenance cost. Re-evaluate Bazel only if mobile builds become a large
 multi-language graph whose clean-build time and remote-cache economics justify
 owning a second Apple build system.
 
-Design remains independent of this choice. SwiftUI previews and physical-device
-previews use production components and fixture services; UIKit hosts WebRTC and
-PiP surfaces; `Assets.xcassets` owns images/colors; semantic design tokens live
-in Swift rather than a third-party theme framework. Snapshot and UI tests cover
-stable component states, while interaction and media quality are qualified on
-Simulator and physical devices.
+Design remains independent of this choice. A Debug-only gallery and
+`--rctl-demo` launch arguments render production components with synthetic
+fixtures; `Assets.xcassets` owns images; semantic design tokens live in Swift
+rather than a third-party theme framework. Unit tests cover component layout
+and states, XCUITests drive real taps, presses and swipes, and interaction and
+media quality are qualified on Simulator and physical devices.
 
 ## Monorepo Layout
 
@@ -98,9 +101,10 @@ Simulator and physical devices.
 mobile/
   README.md
   ios/
-    RctlMobile.xcodeproj/       # checked-in app graph and shared schemes
-    Config/                     # reviewed build settings
-    Controller/                 # native iOS application
+    Config/                     # ignored Local.xcconfig (signing team)
+    UIKitController/            # native iOS application
+      RctlUIKit.xcodeproj/      # checked-in app graph and shared scheme
+      Config/                   # reviewed build settings
     Modules/
       RctlProtocol/             # native Swift wire models and validation
       RctlClient/               # controller identity and signed relay client
@@ -256,9 +260,9 @@ Then add files, Photos, camera/recording, PiP, terminal, update, and destructive
 system actions. Destructive actions display the full normalized target, request
 the existing one-time confirmation token, and optionally require biometrics.
 
-The application shell is SwiftUI. The remote video surface and PiP bridge are
-UIKit-owned. Long-lived PeerConnections and audio engines belong to a session
-coordinator, never SwiftUI view identity.
+The application is UIKit, including the remote video surface and PiP bridge.
+Long-lived PeerConnections and audio engines belong to a session coordinator,
+never to a view or view controller.
 
 ## Phase 5: Android Parity
 
@@ -295,6 +299,7 @@ Root convenience commands orchestrate but do not merge toolchains:
 make protocol-check
 make mobile-ios-test
 make mobile-ios-build
+make mobile-ios-app-test
 make mobile-test
 ```
 
@@ -332,13 +337,13 @@ The implemented foundation now includes:
 - a vendor-isolated `RctlRealtime` module pinned to a checksum-verified upstream
   WebRTC XCFramework, with H.264 capability tests, bounded native signaling,
   generation-safe cleanup, scoped DataChannels, and platform rendering;
-- a checked-in Xcode project and RCTL Controller product slice covering QR/paste
-  pairing, Keychain restore, approved-device discovery, screen/camera sessions,
-  channel visibility, and a bounded control command;
-- root and CI checks covering all three Swift packages and the application
-  target.
+- a checked-in Xcode project and UIKit controller product slice covering
+  QR/paste pairing, Keychain restore, approved-device discovery, screen/camera
+  sessions, channel visibility, and a bounded control command;
+- root and CI checks covering all three Swift packages, the application build,
+  and its unit, lifecycle and UI tests on an isolated simulator.
 
-The WebRTC integration remains release-gated until RCTL Controller renders the real iPad
+The WebRTC integration remains release-gated until the controller renders the real iPad
 H.264 screen and camera streams, exercises scoped DataChannels, and passes the
 lifecycle, network-path, and sustained-runtime checks in Phase 3. A successful
 Simulator launch is not that qualification.

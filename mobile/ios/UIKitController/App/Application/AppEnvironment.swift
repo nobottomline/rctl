@@ -48,8 +48,8 @@ final class AppLifecycle: ObservableObject {
 }
 
 /// Keeps the selected relay's presence heartbeat running while the scene is
-/// active (including during remote sessions), exactly like the SwiftUI
-/// root's `.task(id:)`: identity or activity changes restart or cancel it.
+/// active (including during remote sessions); identity or activity changes
+/// restart or cancel it.
 @MainActor
 private final class PresenceCoordinator {
     private struct Identity: Equatable {

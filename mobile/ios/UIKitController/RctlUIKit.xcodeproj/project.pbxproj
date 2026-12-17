@@ -383,7 +383,7 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 0.2.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.greatlove.rctl.controller.uikit;
+				PRODUCT_BUNDLE_IDENTIFIER = com.greatlove.rctl.controller;
 				PRODUCT_NAME = RctlUIKit;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;
@@ -404,7 +404,7 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 0.2.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.greatlove.rctl.controller.uikit;
+				PRODUCT_BUNDLE_IDENTIFIER = com.greatlove.rctl.controller;
 				PRODUCT_NAME = RctlUIKit;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;
@@ -418,7 +418,7 @@
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				GENERATE_INFOPLIST_FILE = YES;
-				PRODUCT_BUNDLE_IDENTIFIER = com.greatlove.rctl.controller.uikit.tests;
+				PRODUCT_BUNDLE_IDENTIFIER = com.greatlove.rctl.controller.tests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/RctlUIKit.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/RctlUIKit";
 			};
@@ -429,7 +429,7 @@
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				GENERATE_INFOPLIST_FILE = YES;
-				PRODUCT_BUNDLE_IDENTIFIER = com.greatlove.rctl.controller.uikit.tests;
+				PRODUCT_BUNDLE_IDENTIFIER = com.greatlove.rctl.controller.tests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/RctlUIKit.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/RctlUIKit";
 			};
@@ -439,7 +439,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				GENERATE_INFOPLIST_FILE = YES;
-				PRODUCT_BUNDLE_IDENTIFIER = com.greatlove.rctl.controller.uikit.uitests;
+				PRODUCT_BUNDLE_IDENTIFIER = com.greatlove.rctl.controller.uitests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				TEST_TARGET_NAME = RctlUIKit;
 			};
@@ -449,7 +449,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				GENERATE_INFOPLIST_FILE = YES;
-				PRODUCT_BUNDLE_IDENTIFIER = com.greatlove.rctl.controller.uikit.uitests;
+				PRODUCT_BUNDLE_IDENTIFIER = com.greatlove.rctl.controller.uitests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				TEST_TARGET_NAME = RctlUIKit;
 			};

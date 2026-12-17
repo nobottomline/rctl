@@ -15,7 +15,7 @@ final class RemoteSessionPresentationTests: XCTestCase {
         return snapshot
     }
 
-    // MARK: Connection label and tone (SwiftUI connectionLabel / connectionColor)
+    // MARK: Connection label and tone
 
     func testConnectionLabelsForEveryState() {
         let expectations: [(RctlRealtimeConnectionState, Bool, String, RemoteTone)] = [
