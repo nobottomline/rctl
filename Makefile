@@ -218,12 +218,12 @@ mobile-ios-test: protocol-check
 	@swift test --package-path mobile/ios/Modules/RctlRealtime
 
 mobile-ios-build:
-	@xcodebuild -project mobile/ios/UIKitController/RctlUIKit.xcodeproj -scheme RctlUIKit \
+	@xcodebuild -project mobile/ios/Rctl.xcodeproj -scheme Rctl \
 		-configuration Debug -destination 'generic/platform=iOS Simulator' \
-		-derivedDataPath mobile/ios/UIKitController/.derivedData CODE_SIGNING_ALLOWED=NO build
-	@xcodebuild -project mobile/ios/UIKitController/RctlUIKit.xcodeproj -scheme RctlUIKit \
+		-derivedDataPath mobile/ios/.derivedData CODE_SIGNING_ALLOWED=NO build
+	@xcodebuild -project mobile/ios/Rctl.xcodeproj -scheme Rctl \
 		-configuration Release -destination 'generic/platform=iOS' \
-		-derivedDataPath mobile/ios/UIKitController/.derivedData CODE_SIGNING_ALLOWED=NO build
+		-derivedDataPath mobile/ios/.derivedData CODE_SIGNING_ALLOWED=NO build
 
 mobile-ios-app-test:
 	@bash scripts/test-mobile-ios.sh

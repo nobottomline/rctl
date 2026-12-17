@@ -6,7 +6,7 @@ in `protocol/`. The iOS protocol, identity, realtime modules, and the first
 controller product slice are implemented; public mobile distribution remains
 release-gated and Android is still planned.
 
-- `ios/`: UIKit application (`ios/UIKitController/`, iOS 13+, own design
+- `ios/`: UIKit application (`ios/Rctl.xcodeproj`, iOS 13+, own design
   system) and the local Swift packages it consumes.
 - `android/`: Kotlin/Compose application with Android View-hosted realtime media.
 

@@ -22,7 +22,7 @@ protocol/node_modules/
 # Debug captures (may contain the device's screen — never commit)
 *.png
 # App icon artwork is source, not captured media.
-!mobile/ios/UIKitController/App/Resources/Assets.xcassets/**/*.png
+!mobile/ios/App/Resources/Assets.xcassets/**/*.png
 *.h264
 *.bin
 .playwright-mcp/
