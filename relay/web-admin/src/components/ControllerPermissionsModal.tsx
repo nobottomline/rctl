@@ -4,8 +4,8 @@ import { toast } from 'sonner'
 import { api, ApiError } from '../lib/api'
 import { SCOPE_OPTIONS } from '../lib/scopes'
 import type { Controller } from '../types'
-import { Button } from './ui/Button'
-import { Modal } from './ui/Modal'
+import { Button } from './legacy/Button'
+import { Modal } from './legacy/Modal'
 
 export function ControllerPermissionsModal({ controller, current, onClose, onReload, onChanged }: {
   controller: Controller

@@ -2,9 +2,9 @@ import { useState } from 'react'
 import { Search } from 'lucide-react'
 import { GUEST_PERMISSIONS, type GuestPermission } from '../lib/guestPermissions.generated'
 import { cn } from '../lib/cn'
-import { Button } from './ui/Button'
-import { Checkbox } from './ui/Checkbox'
-import { Field } from './ui/Field'
+import { Button } from './legacy/Button'
+import { Checkbox } from './legacy/Checkbox'
+import { Field } from './legacy/Field'
 
 const groups = [...new Set(GUEST_PERMISSIONS.map((permission) => permission.group))]
 const basic = new Set<string>(['screen.view', 'input.touch', 'input.keyboard', 'input.button.home', 'input.button.lock', 'input.button.volume', 'input.button.system_ui'])

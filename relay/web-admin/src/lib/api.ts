@@ -27,10 +27,13 @@ interface EnrollmentsResponse {
 
 export class ApiError extends Error {
   status: number
+  /** The relay's error code (`device_offline`), also kept as `message`. */
+  code: string
   constructor(message: string, status: number) {
     super(message)
     this.name = 'ApiError'
     this.status = status
+    this.code = message
   }
 }
 

@@ -24,9 +24,9 @@ import {
   WifiOff,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { Modal } from './ui/Modal'
-import { Button } from './ui/Button'
-import { DetailSection, DetailField } from './ui/Detail'
+import { Modal } from './legacy/Modal'
+import { Button } from './legacy/Button'
+import { DetailSection, DetailField } from './legacy/Detail'
 import { auditLabel } from './ActivityPanel'
 import { concernsController } from '../lib/actors'
 import { fmtAbs, fmtBytes, fmtRel, shortId } from '../lib/format'

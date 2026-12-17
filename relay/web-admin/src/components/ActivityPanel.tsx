@@ -1,87 +1,28 @@
 import { useMemo, useRef, useState, type ComponentType } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import {
-  AlertTriangle,
-  Ban,
   Check,
   ChevronDown,
   Clock,
-  Download,
   History,
-  KeyRound,
-  LogIn,
-  LogOut,
-  Package,
-  Pencil,
-  Plus,
-  Power,
-  PlugZap,
-  QrCode,
-  Radio,
-  RefreshCw,
   Search,
-  ShieldCheck,
   Smartphone,
-  Trash2,
   User,
   X,
   Zap,
   type LucideProps,
 } from 'lucide-react'
-import { Menu, MenuItem, MenuLabel, MenuSeparator } from './ui/Menu'
-import { Panel } from './Shell'
+import { Menu, MenuItem, MenuLabel, MenuSeparator } from './legacy/Menu'
+import { Panel } from './legacy/Panel'
 import { fmtRel, humanizeEvent, shortId } from '../lib/format'
 import { actorContext, describeActor } from '../lib/actors'
 import { cn } from '../lib/cn'
+import { AUDIT_META, auditLabel, type Tone } from '../lib/audit'
 import type { AuditEntry, Controller, Session } from '../types'
 
-type Tone = 'online' | 'danger' | 'signal' | 'muted'
+const META = AUDIT_META
 
-// Curated labels for every event the relay emits. Anything new falls back to
-// humanizeEvent so the feed never shows a raw snake_case identifier.
-const META: Record<string, { label: string; tone: Tone; icon: ComponentType<LucideProps> }> = {
-  admin_login_succeeded: { label: 'Admin signed in', tone: 'online', icon: LogIn },
-  admin_login_failed: { label: 'Failed sign-in attempt', tone: 'danger', icon: AlertTriangle },
-  admin_logout: { label: 'Admin signed out', tone: 'muted', icon: LogOut },
-  admin_device_approved: { label: 'Device approved', tone: 'online', icon: ShieldCheck },
-  admin_device_revoked: { label: 'Device access revoked', tone: 'danger', icon: Ban },
-  admin_device_deleted: { label: 'Device deleted', tone: 'danger', icon: Trash2 },
-  admin_device_update_started: { label: 'Device update started', tone: 'signal', icon: Download },
-  admin_device_package_created: { label: 'Device package created', tone: 'signal', icon: Package },
-  admin_device_package_failed: { label: 'Device package failed', tone: 'danger', icon: AlertTriangle },
-  admin_device_package_download_interrupted: { label: 'Package download interrupted', tone: 'muted', icon: AlertTriangle },
-  admin_enrollment_created: { label: 'Enrollment token created', tone: 'signal', icon: Plus },
-  admin_enrollment_revoked: { label: 'Enrollment token revoked', tone: 'danger', icon: Ban },
-  admin_enrollment_deleted: { label: 'Enrollment token deleted', tone: 'danger', icon: Trash2 },
-  admin_enrollment_history_cleared: { label: 'Enrollment history cleared', tone: 'danger', icon: Trash2 },
-  admin_session_revoked: { label: 'Session revoked', tone: 'danger', icon: LogOut },
-  admin_other_sessions_revoked: { label: 'Other sessions revoked', tone: 'danger', icon: LogOut },
-  admin_all_sessions_revoked: { label: 'All sessions revoked', tone: 'danger', icon: LogOut },
-  controller_pairing_created: { label: 'Controller pairing code created', tone: 'signal', icon: QrCode },
-  controller_pairing_revoked: { label: 'Controller pairing code closed', tone: 'muted', icon: Ban },
-  controller_paired: { label: 'Controller paired', tone: 'online', icon: Smartphone },
-  controller_access_refreshed: { label: 'Controller renewed access', tone: 'muted', icon: RefreshCw },
-  controller_client_updated: { label: 'Controller profile updated', tone: 'muted', icon: Smartphone },
-  controller_renamed: { label: 'Controller renamed', tone: 'muted', icon: Pencil },
-  controller_permissions_changed: { label: 'Controller permissions changed', tone: 'signal', icon: ShieldCheck },
-  controller_revoked: { label: 'Controller access revoked', tone: 'danger', icon: Ban },
-  controller_self_revoked: { label: 'Controller revoked its access', tone: 'danger', icon: Ban },
-  controller_deleted: { label: 'Controller deleted from history', tone: 'danger', icon: Trash2 },
-  controller_history_cleared: { label: 'Controller history cleared', tone: 'danger', icon: Trash2 },
-  device_connected: { label: 'Device connected', tone: 'online', icon: PlugZap },
-  device_disconnected: { label: 'Device disconnected', tone: 'muted', icon: Power },
-  device_enrollment_claimed: { label: 'Enrollment claimed', tone: 'signal', icon: KeyRound },
-  device_secret_authenticated: { label: 'Device authenticated', tone: 'online', icon: ShieldCheck },
-  device_auth_failed: { label: 'Device auth failed', tone: 'danger', icon: AlertTriangle },
-  device_protocol_rejected: { label: 'Device rejected: protocol mismatch', tone: 'danger', icon: AlertTriangle },
-  webrtc_signal_open: { label: 'Live control session', tone: 'signal', icon: Radio },
-  history_retention_applied: { label: 'Old history auto-cleared', tone: 'muted', icon: History },
-}
-
-// Human label for an audit event, reused by the session/controller detail lists.
-export function auditLabel(event: string): string {
-  return META[event]?.label ?? humanizeEvent(event)
-}
+export { auditLabel }
 
 const toneText: Record<Tone, string> = {
   online: 'text-online',
