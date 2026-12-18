@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -13,14 +14,65 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      run_all: ${{ steps.filter.outputs.run_all }}
+      tailnet_probe: ${{ steps.filter.outputs.tailnet_probe }}
+      relay: ${{ steps.filter.outputs.relay }}
+      relay_go: ${{ steps.filter.outputs.relay_go }}
+      protocol: ${{ steps.filter.outputs.protocol }}
+      workflows: ${{ steps.filter.outputs.workflows }}
+      scripts: ${{ steps.filter.outputs.scripts }}
+      web: ${{ steps.filter.outputs.web }}
+      web_admin: ${{ steps.filter.outputs.web_admin }}
+      container: ${{ steps.filter.outputs.container }}
+      mobile_ios: ${{ steps.filter.outputs.mobile_ios }}
+      mobile_ios_app: ${{ steps.filter.outputs.mobile_ios_app }}
+      native_host: ${{ steps.filter.outputs.native_host }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Classify changed paths
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+          FORCED_PUSH: ${{ github.event.forced }}
+          FORCE_ALL: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'ci:full') }}
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/ci_changed_jobs.py \
+            --event-name "$EVENT_NAME" \
+            --base-sha "$BASE_SHA" \
+            --head-sha "$HEAD_SHA" \
+            --before-sha "$BEFORE_SHA" \
+            --after-sha "$AFTER_SHA" \
+            --forced "$FORCED_PUSH" \
+            --force-all "$FORCE_ALL"
+
   tailnet-probe:
+    needs: changes
+    if: needs.changes.outputs.tailnet_probe == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          persist-credentials: false
+      - id: go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: tools/tailnet-probe/go.mod
           cache-dependency-path: tools/tailnet-probe/go.sum
+      - name: Restore Go analysis tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/bin/govulncheck
+          key: go-govulncheck-v1.7.0-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}
       - name: Test isolated tailnet probe
         working-directory: tools/tailnet-probe
         run: |
@@ -31,118 +83,217 @@ jobs:
       - name: Scan reachable Go vulnerabilities
         working-directory: tools/tailnet-probe
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@v1.7.0
+          command -v govulncheck >/dev/null || go install golang.org/x/vuln/cmd/govulncheck@v1.7.0
           govulncheck ./...
 
   relay:
+    needs: changes
+    if: always() && !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.relay == 'true')
     runs-on: ubuntu-24.04
     steps:
+      - name: Fail closed if change detection failed
+        if: needs.changes.result != 'success'
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+        run: |
+          echo "The changes job did not succeed (result=$CHANGES_RESULT); refusing to skip required checks." >&2
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          persist-credentials: false
+      - id: go
+        if: needs.changes.outputs.relay_go == 'true' || needs.changes.outputs.workflows == 'true'
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: relay/go.mod
           cache-dependency-path: relay/go.sum
+      - name: Restore Go analysis tools
+        if: needs.changes.outputs.relay_go == 'true' || needs.changes.outputs.workflows == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/go/bin/govulncheck
+            ~/go/bin/actionlint
+          key: go-tools-govulncheck-v1.7.0-actionlint-v1.7.12-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}
       - name: Test and vet relay
+        if: needs.changes.outputs.relay_go == 'true'
         working-directory: relay
         run: |
           go test ./...
           go vet ./...
+      - if: needs.changes.outputs.protocol == 'true'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: protocol/package-lock.json
       - name: Verify generated protocol sources
+        if: needs.changes.outputs.protocol == 'true'
         run: |
           node protocol/generate.mjs --check
           npm ci --prefix protocol
           npm test --prefix protocol
       - name: Scan reachable Go vulnerabilities
+        if: needs.changes.outputs.relay_go == 'true'
         working-directory: relay
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@v1.7.0
+          command -v govulncheck >/dev/null || go install golang.org/x/vuln/cmd/govulncheck@v1.7.0
           govulncheck ./...
       - name: Lint GitHub Actions workflows
+        if: needs.changes.outputs.workflows == 'true'
         run: |
-          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          command -v actionlint >/dev/null || go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
           actionlint
       - name: Cross-build setup wizard
+        if: needs.changes.outputs.relay_go == 'true'
         working-directory: relay
         run: |
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/rctl-setup-amd64 ./cmd/rctl-setup
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /tmp/rctl-setup-arm64 ./cmd/rctl-setup
       - name: Validate bootstrap shell
+        if: needs.changes.outputs.scripts == 'true'
         run: sh -n scripts/install.sh
       - name: Test release and deploy scripts
+        if: needs.changes.outputs.scripts == 'true'
         run: |
           bash scripts/test_release_tooling.sh
           bash scripts/test_release_scripts.sh
       - name: Test package staging
+        if: needs.changes.outputs.scripts == 'true'
         run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_stage_package.py
+      - name: Test CI path filter
+        if: needs.changes.outputs.scripts == 'true' || needs.changes.outputs.protocol == 'true'
+        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_ci_changed_jobs.py
 
-  web:
+  web-control:
+    name: web (web)
+    needs: changes
+    if: needs.changes.outputs.web == 'true'
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        project: [web, relay/web-admin]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: ${{ matrix.project }}/package-lock.json
+          cache-dependency-path: web/package-lock.json
       - name: Install dependencies
-        working-directory: ${{ matrix.project }}
+        working-directory: web
+        run: npm ci
+      - name: Test control client
+        working-directory: web
+        run: npm test
+      - name: Build client
+        working-directory: web
+        run: npm run build
+
+  web-admin:
+    name: web (relay/web-admin)
+    needs: changes
+    if: needs.changes.outputs.web_admin == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: relay/web-admin/package-lock.json
+      - name: Install dependencies
+        working-directory: relay/web-admin
         run: npm ci
       - name: Lint and test admin client
-        if: matrix.project == 'relay/web-admin'
         working-directory: relay/web-admin
         run: |
           npm run lint
           node --experimental-strip-types --test tests/*.test.mjs
-      - name: Test control client
-        if: matrix.project == 'web'
-        working-directory: web
-        run: npm test
       - name: Build client
-        working-directory: ${{ matrix.project }}
+        working-directory: relay/web-admin
         run: npm run build
 
   mobile-ios-contracts:
+    needs: changes
+    if: needs.changes.outputs.mobile_ios == 'true'
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Verify generated protocol sources
         run: node protocol/generate.mjs --check
+      - name: Fingerprint the Xcode toolchain
+        id: toolchain
+        run: echo "xcode=$(xcodebuild -version | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      - name: Restore libghostty-vt build cache
+        if: hashFiles('scripts/build-libghostty-vt.sh') != ''
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            mobile/ios/.derivedData/libghostty-vt
+            mobile/ios/.derivedData/tools
+          key: libghostty-vt-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-libghostty-vt.sh') }}
+          restore-keys: |
+            libghostty-vt-${{ runner.os }}-${{ runner.arch }}-
+      - name: Build libghostty-vt artifact
+        if: hashFiles('scripts/build-libghostty-vt.sh') != ''
+        run: bash scripts/build-libghostty-vt.sh
+      - name: Restore SwiftPM caches
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/Library/Caches/org.swift.swiftpm
+            mobile/ios/.derivedData/SourcePackages
+            mobile/ios/Modules/*/.build
+          key: ios-spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.xcode }}-${{ hashFiles('mobile/ios/Rctl.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'mobile/ios/Modules/*/Package.swift', 'mobile/ios/Modules/*/Sources/**', 'mobile/ios/Modules/*/Tests/**') }}
+          restore-keys: |
+            ios-spm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.xcode }}-
       - name: Test native iOS packages
         run: |
-          swift test --package-path mobile/ios/Modules/RctlProtocol
-          swift test --package-path mobile/ios/Modules/RctlClient
-          swift test --package-path mobile/ios/Modules/RctlRealtime
-      - name: Test device relay configuration lifecycle
-        run: |
-          xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -Icore \
-            tests/RelayInstallTest.mm core/config/RelayInstall.mm -framework Foundation -o /tmp/rctl-relay-install-test
-          /tmp/rctl-relay-install-test
-      - name: Build the iOS controller
-        run: |
-          xcodebuild -project mobile/ios/Rctl.xcodeproj -scheme Rctl \
-            -configuration Debug -destination 'generic/platform=iOS Simulator' \
-            -derivedDataPath mobile/ios/.derivedData CODE_SIGNING_ALLOWED=NO build
+          for manifest in mobile/ios/Modules/*/Package.swift; do
+            pkg_dir="$(dirname "$manifest")"
+            echo "::group::swift test $pkg_dir"
+            swift test --package-path "$pkg_dir"
+            echo "::endgroup::"
+          done
       - name: Test the iOS controller on an isolated simulator
+        if: needs.changes.outputs.mobile_ios_app == 'true'
         run: bash scripts/test-mobile-ios.sh
 
   native-host-tests:
+    needs: changes
+    if: needs.changes.outputs.native_host == 'true'
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 25
+    env:
+      THEOS_COMMIT: 5280bd038207e14f8bd76f5417aa2fe641c03228
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore pinned Theos
+        id: theos-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/theos
+          key: theos-${{ runner.os }}-${{ runner.arch }}-${{ env.THEOS_COMMIT }}
       - name: Install pinned Theos and host tools
         env:
-          THEOS_COMMIT: 5280bd038207e14f8bd76f5417aa2fe641c03228
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_ENV_HINTS: "1"
         run: |
           brew install dpkg
-          git clone --filter=blob:none --no-checkout https://github.com/theos/theos.git "$RUNNER_TEMP/theos"
-          git -C "$RUNNER_TEMP/theos" checkout "$THEOS_COMMIT"
-          git -C "$RUNNER_TEMP/theos" submodule update --init --recursive
+          if [ ! -d "$RUNNER_TEMP/theos/makefiles" ]; then
+            rm -rf "$RUNNER_TEMP/theos"
+            git clone --filter=blob:none --no-checkout https://github.com/theos/theos.git "$RUNNER_TEMP/theos"
+            git -C "$RUNNER_TEMP/theos" checkout "$THEOS_COMMIT"
+            git -C "$RUNNER_TEMP/theos" submodule update --init --recursive
+          fi
           echo "THEOS=$RUNNER_TEMP/theos" >> "$GITHUB_ENV"
       # The tree is fully determined by the pinned refs in build-ios.sh, its
       # patches, and the toolchain, so only an exact key match is reused.
@@ -157,21 +308,40 @@ jobs:
           key: webrtc-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.xcode }}-${{ hashFiles('third_party/webrtc/build-ios.sh', 'third_party/webrtc/apply-patches.sh', 'third_party/webrtc/patches/**') }}
       - name: Build native dependencies
         if: steps.webrtc-cache.outputs.cache-hit != 'true'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_ENV_HINTS: "1"
         run: |
           brew install cmake ninja
           python3 -m venv "$RUNNER_TEMP/rctl-venv"
           . "$RUNNER_TEMP/rctl-venv/bin/activate"
           pip install --disable-pip-version-check jsonschema jinja2
-          make deps
+          third_party/webrtc/build-ios.sh
       - name: Run the host test suite
         run: make test
 
   container:
+    needs: changes
+    if: needs.changes.outputs.container == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Build relay image
-        run: docker build --tag rctl-relay:ci --build-arg VERSION=ci --build-arg COMMIT="$GITHUB_SHA" -f relay/Dockerfile .
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: relay/Dockerfile
+          load: true
+          tags: rctl-relay:ci
+          build-args: |
+            VERSION=ci
+            COMMIT=${{ github.sha }}
+          cache-from: type=gha,scope=ci-relay
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=ci-relay' || '' }}
       - name: Smoke-test relay image
         run: |
           docker run --detach --rm --name rctl-relay-ci --publish 127.0.0.1:18081:8080 \

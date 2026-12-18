@@ -3,6 +3,8 @@
 #include "security/DestructiveActions.h"
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
 
 static void expect_path_denied(const char *path) {
     char reason[96] = {};
@@ -31,7 +33,9 @@ int main(void) {
 
         NSString *status = @"Package: essential.test\nEssential: yes\nStatus: install ok installed\n\n"
                             "Package: ordinary.test\nStatus: install ok installed\n\n";
-        NSString *path = @"/tmp/rctl-destructive-status";
+        char tmpDir[] = "/tmp/rctl-destructive-test.XXXXXX";
+        assert(mkdtemp(tmpDir) != nullptr);
+        NSString *path = [[NSString stringWithUTF8String:tmpDir] stringByAppendingPathComponent:@"status"];
         assert([status writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]);
         assert(!rctl_destructive_package_allowed("com.greatlove.rctl", path.fileSystemRepresentation,
                                                  reason, sizeof(reason)));
@@ -41,6 +45,8 @@ int main(void) {
                                                 reason, sizeof(reason)));
         assert(!rctl_destructive_package_allowed("not-installed", path.fileSystemRepresentation,
                                                  reason, sizeof(reason)));
+        unlink(path.fileSystemRepresentation);
+        rmdir(tmpDir);
 
         int statusCode = 200;
         char *issued = rctl_destructive_issue("respring", "SpringBoard", &statusCode);
