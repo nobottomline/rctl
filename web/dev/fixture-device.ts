@@ -591,14 +591,16 @@ function attachControl(channel: RTCDataChannel) {
   }
 }
 
-// Both peers live in this page, so loopback always reaches the other one.
-// Host addresses are often mDNS names that sandboxed or headless browsers
-// cannot resolve, or interfaces (VPN, containers) that do not route to self.
+// Both peers live in this page. Each host candidate goes over as it is and
+// as a loopback copy: mDNS names that sandboxed or headless browsers cannot
+// resolve need the copy, while browsers whose sockets are bound to interface
+// addresses only connect on the original. ICE keeps whichever pair works.
 const loopback = (candidate: string) => {
   const fields = candidate.split(' ')
   if (fields[7] === 'host' && fields.length > 7) fields[4] = '127.0.0.1'
   return fields.join(' ')
 }
+const variants = (candidate: string) => [...new Set([candidate, loopback(candidate)])]
 
 // WebKit exposes no host candidate at all until the page has captured media,
 // and two in-page peers then never meet. Probe once; if nothing gathers and
@@ -657,7 +659,9 @@ function peer(kind: 'screen' | 'camera' | 'operations', withReady: boolean): Han
         }
       }
       connection.onicecandidate = (event) => {
-        if (event.candidate?.candidate) socket.deliver(JSON.stringify({ kind: 'candidate', payload: { candidate: loopback(event.candidate.candidate), mid: event.candidate.sdpMid || '0' } }))
+        if (!event.candidate?.candidate) return
+        for (const candidate of variants(event.candidate.candidate))
+          socket.deliver(JSON.stringify({ kind: 'candidate', payload: { candidate, mid: event.candidate.sdpMid || '0' } }))
       }
       await connection.setLocalDescription(await connection.createOffer())
       socket.deliver(JSON.stringify({ kind: 'offer', payload: { sdp: connection.localDescription!.sdp } }))
@@ -678,9 +682,11 @@ function peer(kind: 'screen' | 'camera' | 'operations', withReady: boolean): Han
         }
         for (const candidate of pending.splice(0)) await pc.addIceCandidate(candidate).catch(() => {})
       } else if (message.kind === 'candidate' && message.payload.candidate) {
-        const candidate = { candidate: loopback(message.payload.candidate), sdpMid: message.payload.mid || '0' }
-        if (remote) await pc.addIceCandidate(candidate).catch(() => {})
-        else pending.push(candidate)
+        for (const text of variants(message.payload.candidate)) {
+          const candidate = { candidate: text, sdpMid: message.payload.mid || '0' }
+          if (remote) await pc.addIceCandidate(candidate).catch(() => {})
+          else pending.push(candidate)
+        }
       }
     },
     close() { pc?.close(); pc = null },
