@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"time"
 
 	debversion "github.com/knqyf263/go-deb-version"
 )
@@ -27,7 +26,7 @@ type deviceReply struct {
 // deviceHTTPRaw sends one fixed request over the authenticated device
 // connection and returns the device's status and body, whatever the status.
 func (s *server) deviceHTTPRaw(ctx context.Context, dc *deviceConn, method, path string, body []byte) (deviceReply, error) {
-	requestID := "http_" + randomHex(12)
+	requestID := randomPrefixedID("http_", 12)
 	responseCh := make(chan httpTunnelResponse, 1)
 	if !dc.registerHTTP(requestID, responseCh) {
 		return deviceReply{}, errDeviceBusy
@@ -38,15 +37,17 @@ func (s *server) deviceHTTPRaw(ctx context.Context, dc *deviceConn, method, path
 	defer dc.unregisterHTTP(requestID)
 	request := httpTunnelRequest{
 		Type: "http_request", ID: requestID, Method: method, Path: path,
-		Headers: map[string]string{"accept": "application/json", "content-type": "application/json"},
+		Headers: httpTunnelHeaders{Accept: "application/json", ContentType: "application/json"},
 		Body:    base64.StdEncoding.EncodeToString(body),
 	}
-	writeCtx, cancel := context.WithTimeout(ctx, s.cfg.WriteTimeout)
+	writeCtx, cancel := context.WithTimeout(ctx, s.writeTimeout())
 	err := dc.writeJSON(writeCtx, request)
 	cancel()
 	if err != nil {
 		return deviceReply{}, err
 	}
+	timer := acquireTimer(s.tunnelTimeout())
+	defer releaseTimer(timer)
 	select {
 	case response := <-responseCh:
 		if response.Error == "device_response_too_large" {
@@ -60,7 +61,7 @@ func (s *server) deviceHTTPRaw(ctx context.Context, dc *deviceConn, method, path
 			return deviceReply{}, errDeviceResponseInvalid
 		}
 		return deviceReply{Status: response.Status, Body: raw}, nil
-	case <-time.After(s.cfg.TunnelTimeout):
+	case <-timer.C:
 		return deviceReply{}, errDeviceTimeout
 	case <-ctx.Done():
 		return deviceReply{}, ctx.Err()
@@ -114,7 +115,7 @@ func (s *server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var compatibilityError string
-	_ = s.db.QueryRowContext(r.Context(), `SELECT COALESCE(compatibility_error, '') FROM devices WHERE id=?`, deviceID).Scan(&compatibilityError)
+	_ = s.readerDB().QueryRowContext(r.Context(), `SELECT COALESCE(compatibility_error, '') FROM devices WHERE id=?`, deviceID).Scan(&compatibilityError)
 	if compatibilityError != "" {
 		writeErr(w, http.StatusConflict, compatibilityError)
 		return

@@ -5,8 +5,8 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/sha256"
-	"crypto/subtle"
 	"crypto/x509"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -23,7 +24,98 @@ const (
 	controllerClockSkew     = 90 * time.Second
 	controllerNonceLifetime = 3 * time.Minute
 	controllerProofBodyMax  = 1 << 20
+	maxControllerKeyCache   = 256
+	controllerNoncePruneSec = 30
 )
+
+// base64.RawURLEncoding.EncodeToString(sha256.Sum256(nil)[:])
+const emptyBodySHA256B64 = "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU"
+
+type cachedControllerKey struct {
+	der        []byte
+	key        *ecdsa.PublicKey
+	scopesJSON string
+	scopes     map[string]struct{}
+}
+
+type controllerKeyCache struct {
+	mu      sync.RWMutex
+	entries map[string]cachedControllerKey
+}
+
+func (c *controllerKeyCache) lookupOrParse(controllerID string, der []byte, scopesJSON string) (*ecdsa.PublicKey, map[string]struct{}, error) {
+	c.mu.RLock()
+	entry, ok := c.entries[controllerID]
+	c.mu.RUnlock()
+	if ok && bytes.Equal(entry.der, der) {
+		if entry.scopesJSON == scopesJSON {
+			return entry.key, entry.scopes, nil
+		}
+		scopes, err := parseScopeSet(scopesJSON)
+		if err != nil {
+			return nil, nil, err
+		}
+		c.mu.Lock()
+		if cur, still := c.entries[controllerID]; still && bytes.Equal(cur.der, der) {
+			cur.scopesJSON = scopesJSON
+			cur.scopes = scopes
+			c.entries[controllerID] = cur
+		}
+		c.mu.Unlock()
+		return entry.key, scopes, nil
+	}
+
+	parsed, err := x509.ParsePKIXPublicKey(der)
+	if err != nil {
+		return nil, nil, err
+	}
+	publicKey, ok := parsed.(*ecdsa.PublicKey)
+	if !ok {
+		return nil, nil, errors.New("invalid controller key")
+	}
+	scopes, err := parseScopeSet(scopesJSON)
+	if err != nil {
+		return nil, nil, err
+	}
+	derCopy := append([]byte(nil), der...)
+	c.mu.Lock()
+	if c.entries == nil {
+		c.entries = make(map[string]cachedControllerKey, 16)
+	} else if len(c.entries) >= maxControllerKeyCache {
+		if _, exists := c.entries[controllerID]; !exists {
+			for evictID := range c.entries {
+				delete(c.entries, evictID)
+				break
+			}
+		}
+	}
+	c.entries[controllerID] = cachedControllerKey{
+		der:        derCopy,
+		key:        publicKey,
+		scopesJSON: scopesJSON,
+		scopes:     scopes,
+	}
+	c.mu.Unlock()
+	return publicKey, scopes, nil
+}
+
+func (c *controllerKeyCache) delete(controllerID string) {
+	c.mu.Lock()
+	delete(c.entries, controllerID)
+	c.mu.Unlock()
+}
+
+func parseScopeSet(scopesJSON string) (map[string]struct{}, error) {
+	var scopes []string
+	if json.Unmarshal([]byte(scopesJSON), &scopes) != nil {
+		return nil, errors.New("invalid stored scopes")
+	}
+	set := make(map[string]struct{}, len(scopes))
+	for _, scope := range scopes {
+		set[scope] = struct{}{}
+	}
+	return set, nil
+}
 
 type controllerPrincipal struct {
 	AuthorizationRevision int64
@@ -83,82 +175,172 @@ func (s *server) authenticateControllerRequest(r *http.Request, kind string, now
 		return controllerPrincipal{}, errors.New("wrong token kind")
 	}
 
+	nowUnix := now.Unix()
 	var principal controllerPrincipal
 	var secretHash, storedKind, scopesJSON, status string
 	var publicKeyDER []byte
 	var expiresAt int64
-	err := s.db.QueryRowContext(r.Context(), `
-SELECT t.secret_hash,t.kind,t.expires_at,t.generation,c.id,c.name,c.platform,c.public_key_der,c.scopes_json,c.status,c.authorization_revision
+	var lastSeenAt sql.NullInt64
+	selectStmt, err := s.cachedStmt(s.readerDB(), stmtControllerAuthSelect, `
+SELECT t.secret_hash,t.kind,t.expires_at,t.generation,c.id,c.name,c.platform,c.public_key_der,c.scopes_json,c.status,c.authorization_revision,c.last_seen_at
 FROM controller_tokens t JOIN controllers c ON c.id=t.controller_id
-WHERE t.id=? AND t.revoked_at IS NULL AND c.status='active'`, tokenID).Scan(
+WHERE t.id=? AND t.revoked_at IS NULL AND c.status='active'`)
+	if err != nil {
+		return controllerPrincipal{}, errors.New("invalid token")
+	}
+	err = selectStmt.QueryRowContext(r.Context(), tokenID).Scan(
 		&secretHash, &storedKind, &expiresAt, &principal.Generation, &principal.ControllerID,
-		&principal.Name, &principal.Platform, &publicKeyDER, &scopesJSON, &status, &principal.AuthorizationRevision)
-	if err != nil || storedKind != kind || status != "active" || expiresAt < now.Unix() ||
-		subtle.ConstantTimeCompare([]byte(secretHash), []byte(hmacToken(s.cfg.SessionSecret, token))) != 1 {
+		&principal.Name, &principal.Platform, &publicKeyDER, &scopesJSON, &status, &principal.AuthorizationRevision, &lastSeenAt)
+	if err != nil || storedKind != kind || status != "active" || expiresAt < nowUnix ||
+		!hmacTokenMatch(secretHash, s.cfg.SessionSecret, token) {
 		return controllerPrincipal{}, errors.New("invalid token")
 	}
 	principal.TokenID = tokenID
 	principal.TokenExpires = expiresAt
 
-	timestamp, err := strconv.ParseInt(r.Header.Get("X-RCTL-Timestamp"), 10, 64)
+	tsHeader := r.Header.Get("X-RCTL-Timestamp")
+	timestamp, err := strconv.ParseInt(tsHeader, 10, 64)
 	if err != nil || absDuration(now.Sub(time.Unix(timestamp, 0))) > controllerClockSkew {
 		return controllerPrincipal{}, errors.New("invalid timestamp")
 	}
 	nonce := r.Header.Get("X-RCTL-Nonce")
-	nonceBytes, err := base64.RawURLEncoding.DecodeString(nonce)
-	if err != nil || len(nonceBytes) < 16 || len(nonceBytes) > 32 {
+	if len(nonce) == 0 || len(nonce) > 64 {
 		return controllerPrincipal{}, errors.New("invalid nonce")
 	}
-	signature, err := base64.RawURLEncoding.DecodeString(r.Header.Get("X-RCTL-Signature"))
-	if err != nil || len(signature) == 0 || len(signature) > 128 {
+	var nonceRaw [64]byte
+	var nonceBuf [48]byte
+	nonceLen, err := base64.RawURLEncoding.Decode(nonceBuf[:], nonceRaw[:copy(nonceRaw[:], nonce)])
+	if err != nil || nonceLen < 16 || nonceLen > 32 {
+		return controllerPrincipal{}, errors.New("invalid nonce")
+	}
+	sigHeader := r.Header.Get("X-RCTL-Signature")
+	if len(sigHeader) == 0 || len(sigHeader) > 192 {
 		return controllerPrincipal{}, errors.New("invalid signature")
 	}
-	body, err := readControllerProofBody(r)
+	var sigRaw [192]byte
+	var sigBuf [144]byte
+	sigLen, err := base64.RawURLEncoding.Decode(sigBuf[:], sigRaw[:copy(sigRaw[:], sigHeader)])
+	if err != nil || sigLen == 0 || sigLen > 128 {
+		return controllerPrincipal{}, errors.New("invalid signature")
+	}
+	signature := sigBuf[:sigLen]
+
+	bodyHashB64 := emptyBodySHA256B64
+	if r.Body != nil && r.Body != http.NoBody {
+		body, err := readControllerProofBody(r)
+		if err != nil {
+			return controllerPrincipal{}, err
+		}
+		if len(body) > 0 {
+			bodyHash := sha256.Sum256(body)
+			var b64Buf [43]byte
+			base64.RawURLEncoding.Encode(b64Buf[:], bodyHash[:])
+			bodyHashB64 = string(b64Buf[:])
+		}
+	}
+
+	canonicalQuery := ""
+	if r.URL.RawQuery != "" {
+		queryValues, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil {
+			return controllerPrincipal{}, err
+		}
+		canonicalQuery, err = canonicalControllerQuery(queryValues)
+		if err != nil {
+			return controllerPrincipal{}, err
+		}
+	}
+
+	publicKey, scopeSet, err := s.controllerKeys.lookupOrParse(principal.ControllerID, publicKeyDER, scopesJSON)
 	if err != nil {
 		return controllerPrincipal{}, err
 	}
-	queryValues, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil {
-		return controllerPrincipal{}, err
-	}
-	canonicalQuery, err := canonicalControllerQuery(queryValues)
-	if err != nil {
-		return controllerPrincipal{}, err
-	}
-	bodyHash := sha256.Sum256(body)
-	message := controllerRequestProofMessage(
-		tokenID, timestamp, nonce, r.Method, r.URL.EscapedPath(), canonicalQuery,
-		base64.RawURLEncoding.EncodeToString(bodyHash[:]),
+
+	digest := controllerRequestProofDigest(
+		tokenID, timestamp, nonce, r.Method, r.URL.EscapedPath(), canonicalQuery, bodyHashB64,
 	)
-	parsed, err := x509.ParsePKIXPublicKey(publicKeyDER)
-	if err != nil {
-		return controllerPrincipal{}, err
-	}
-	publicKey, ok := parsed.(*ecdsa.PublicKey)
-	if !ok {
-		return controllerPrincipal{}, errors.New("invalid controller key")
-	}
-	digest := sha256.Sum256(message)
 	if !ecdsa.VerifyASN1(publicKey, digest[:], signature) {
 		return controllerPrincipal{}, errors.New("invalid proof")
 	}
 
-	_, _ = s.db.ExecContext(r.Context(), `DELETE FROM controller_nonces WHERE expires_at<?`, now.Unix())
-	if _, err := s.db.ExecContext(r.Context(), `INSERT INTO controller_nonces(controller_id,nonce,expires_at) VALUES(?,?,?)`,
-		principal.ControllerID, nonce, now.Add(controllerNonceLifetime).Unix()); err != nil {
+	// Amortize expired-nonce table sweeps across requests (at most once per 30s).
+	// On a unique constraint collision, fall back to a targeted expired-row delete
+	// so nonce expiry semantics remain exact to the second.
+	if prev := s.lastNoncePrune.Load(); nowUnix-prev >= controllerNoncePruneSec {
+		if s.lastNoncePrune.CompareAndSwap(prev, nowUnix) {
+			if pruneStmt, err := s.cachedStmt(s.db, stmtControllerNoncePrune, `DELETE FROM controller_nonces WHERE expires_at<?`); err == nil {
+				_, _ = pruneStmt.ExecContext(r.Context(), nowUnix)
+			}
+		}
+	}
+	insertNonceStmt, err := s.cachedStmt(s.db, stmtControllerNonceInsert, `INSERT INTO controller_nonces(controller_id,nonce,expires_at) VALUES(?,?,?)`)
+	if err != nil {
 		return controllerPrincipal{}, errors.New("replayed nonce")
 	}
-	var scopes []string
-	if json.Unmarshal([]byte(scopesJSON), &scopes) != nil {
-		return controllerPrincipal{}, errors.New("invalid stored scopes")
+	nonceExpiry := now.Add(controllerNonceLifetime).Unix()
+	if _, err := insertNonceStmt.ExecContext(r.Context(), principal.ControllerID, nonce, nonceExpiry); err != nil {
+		delStmt, delErr := s.cachedStmt(s.db, stmtControllerNonceDeleteExpired, `DELETE FROM controller_nonces WHERE controller_id=? AND nonce=? AND expires_at<?`)
+		if delErr != nil {
+			return controllerPrincipal{}, errors.New("replayed nonce")
+		}
+		res, delErr := delStmt.ExecContext(r.Context(), principal.ControllerID, nonce, nowUnix)
+		if delErr != nil {
+			return controllerPrincipal{}, errors.New("replayed nonce")
+		}
+		if deleted, _ := res.RowsAffected(); deleted == 0 {
+			return controllerPrincipal{}, errors.New("replayed nonce")
+		}
+		if _, err := insertNonceStmt.ExecContext(r.Context(), principal.ControllerID, nonce, nonceExpiry); err != nil {
+			return controllerPrincipal{}, errors.New("replayed nonce")
+		}
 	}
-	principal.Scopes = make(map[string]struct{}, len(scopes))
-	for _, scope := range scopes {
-		principal.Scopes[scope] = struct{}{}
+
+	principal.Scopes = scopeSet
+	if !lastSeenAt.Valid || nowUnix-lastSeenAt.Int64 >= 60 {
+		if updStmt, err := s.cachedStmt(s.db, stmtControllerLastSeenUpdate, `UPDATE controllers SET last_seen_at=? WHERE id=? AND (last_seen_at IS NULL OR last_seen_at<?)`); err == nil {
+			_, _ = updStmt.ExecContext(r.Context(), nowUnix, principal.ControllerID, nowUnix-60)
+		}
 	}
-	_, _ = s.db.ExecContext(r.Context(), `UPDATE controllers SET last_seen_at=? WHERE id=? AND (last_seen_at IS NULL OR last_seen_at<?)`,
-		now.Unix(), principal.ControllerID, now.Add(-time.Minute).Unix())
 	return principal, nil
+}
+
+func controllerRequestProofDigest(tokenID string, timestamp int64, nonce, method, escapedPath, query, bodyHash string) [sha256.Size]byte {
+	sc := hmacScratchPool.Get().(*hmacScratch)
+	sc.h.Reset()
+	sc.writeString("rctl-request-v1\n")
+	sc.writeString(tokenID)
+	sc.writeString("\n")
+	tsBytes := strconv.AppendInt(sc.buf[:0], timestamp, 10)
+	_, _ = sc.h.Write(tsBytes)
+	sc.writeString("\n")
+	sc.writeString(nonce)
+	sc.writeString("\n")
+	if isAllUpperASCII(method) {
+		sc.writeString(method)
+	} else {
+		sc.writeString(strings.ToUpper(method))
+	}
+	sc.writeString("\n")
+	sc.writeString(escapedPath)
+	sc.writeString("\n")
+	sc.writeString(query)
+	sc.writeString("\n")
+	sc.writeString(bodyHash)
+	sc.h.Sum(sc.sum[:0])
+	sum := sc.sum
+	clear(sc.sum[:])
+	clear(sc.buf[:])
+	hmacScratchPool.Put(sc)
+	return sum
+}
+
+func isAllUpperASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'a' && s[i] <= 'z' {
+			return false
+		}
+	}
+	return true
 }
 
 func readControllerProofBody(r *http.Request) ([]byte, error) {

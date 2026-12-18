@@ -47,12 +47,18 @@ const (
 func validControllerSignalMessage(message signalClientMessage) bool {
 	switch message.Kind {
 	case "answer":
+		if valid, handled := fastValidSignalPayload("answer", message.Payload); handled {
+			return valid
+		}
 		var payload struct {
 			SDP *string `json:"sdp"`
 		}
 		return json.Unmarshal(message.Payload, &payload) == nil &&
 			payload.SDP != nil && len(*payload.SDP) > 0 && len(*payload.SDP) <= signalSDPMaxBytes
 	case "candidate":
+		if valid, handled := fastValidSignalPayload("candidate", message.Payload); handled {
+			return valid
+		}
 		var payload struct {
 			Candidate *string `json:"candidate"`
 			MID       *string `json:"mid"`
@@ -155,7 +161,7 @@ func (s *server) handleSignalWS(w http.ResponseWriter, r *http.Request) {
 	ws.SetReadLimit(s.cfg.ReadLimitBytes)
 	defer ws.Close(websocket.StatusNormalClosure, "")
 
-	sessionID := "sig_" + randomHex(12)
+	sessionID := randomPrefixedID("sig_", 12)
 	sessionContext := r.Context()
 	var guestConn *guestConnection
 	if isGuest {
@@ -200,10 +206,13 @@ func (s *server) handleSignalWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	eventCh := make(chan signalTunnelEvent, 32)
-	dc.registerSignal(sessionID, eventCh)
+	if !dc.registerSignal(sessionID, eventCh) {
+		_ = ws.Close(websocket.StatusGoingAway, "device offline")
+		return
+	}
 	defer func() {
 		defer dc.unregisterSignal(sessionID)
-		cancelCtx, cancel := context.WithTimeout(context.Background(), min(s.cfg.WriteTimeout, 2*time.Second))
+		cancelCtx, cancel := context.WithTimeout(context.Background(), min(s.writeTimeout(), 2*time.Second))
 		err := dc.writeJSON(cancelCtx, signalTunnelEvent{Type: "webrtc_signal", ID: sessionID, Kind: "close"})
 		if err == nil && guestConn != nil {
 			// The device confirms retirement after input/channel teardown. Never mark a
@@ -225,7 +234,7 @@ func (s *server) handleSignalWS(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		cancel()
-		if err != nil {
+		if err != nil && dc.ws != nil {
 			// This exact transport can no longer deliver revocations. Disconnect
 			// it so the daemon drops all sessions owned by it, not a replacement.
 			_ = dc.ws.CloseNow()
@@ -237,7 +246,7 @@ func (s *server) handleSignalWS(w http.ResponseWriter, r *http.Request) {
 	// the browser in "ready". Nil when TURN/STUN isn't configured (host-only ICE).
 	ice := s.iceServersJSON(sessionID)
 
-	openCtx, cancel := context.WithTimeout(sessionContext, s.cfg.WriteTimeout)
+	openCtx, cancel := context.WithTimeout(sessionContext, s.writeTimeout())
 	open := signalOpenPayload{Role: role, ICE: ice, Scopes: scopes, AuthorizationRevision: principal.AuthorizationRevision}
 	if isGuest {
 		open.AccessMode = "guest-v1"
@@ -250,7 +259,8 @@ func (s *server) handleSignalWS(w http.ResponseWriter, r *http.Request) {
 	err = dc.writeJSON(openCtx, signalTunnelEvent{Type: "webrtc_signal", ID: sessionID, Kind: "open", Payload: openPayload})
 	cancel()
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, "device_write_failed")
+		// Response is already hijacked by websocket.Accept; close the WS cleanly.
+		_ = ws.Close(websocket.StatusInternalError, "device write failed")
 		return
 	}
 	_ = wsjsonWrite(sessionContext, ws, signalClientMessage{Kind: "ready", Payload: ice})
@@ -265,7 +275,6 @@ func (s *server) handleSignalWS(w http.ResponseWriter, r *http.Request) {
 
 	readDone := make(chan struct{})
 	readContext, stopRead := context.WithCancel(r.Context())
-	defer stopRead()
 	go func() {
 		defer close(readDone)
 		for {
@@ -280,7 +289,7 @@ func (s *server) handleSignalWS(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			out := signalTunnelEvent{Type: "webrtc_signal", ID: sessionID, Kind: msg.Kind, Payload: msg.Payload}
-			writeCtx, cancel := context.WithTimeout(sessionContext, s.cfg.WriteTimeout)
+			writeCtx, cancel := context.WithTimeout(sessionContext, s.writeTimeout())
 			err = dc.writeJSON(writeCtx, out)
 			cancel()
 			if err != nil {
@@ -294,8 +303,15 @@ func (s *server) handleSignalWS(w http.ResponseWriter, r *http.Request) {
 	// native authorization challenges are deliberately not sent to the browser.
 	// Ping waits must never block grant cancellation or device-event forwarding.
 	heartbeatContext, stopHeartbeat := context.WithCancel(sessionContext)
-	defer stopHeartbeat()
-	heartbeatDone := signalHeartbeat(heartbeatContext, ws, s.cfg.HeartbeatEvery, s.cfg.WriteTimeout)
+	heartbeatDone := signalHeartbeat(heartbeatContext, ws, s.cfg.HeartbeatEvery, s.writeTimeout())
+	defer func() {
+		stopHeartbeat()
+		stopRead()
+		<-readDone
+		if heartbeatDone != nil {
+			<-heartbeatDone
+		}
+	}()
 	for {
 		select {
 		case event, ok := <-eventCh:
@@ -329,7 +345,7 @@ func (s *server) handleSignalWS(w http.ResponseWriter, r *http.Request) {
 				}
 				// Never forward challenges to a controller. Only this authenticated
 				// device transport can renew its session's current grant.
-				ctx, cancel := context.WithTimeout(sessionContext, s.cfg.WriteTimeout)
+				ctx, cancel := context.WithTimeout(sessionContext, s.writeTimeout())
 				err := dc.writeJSON(ctx, signalTunnelEvent{Type: "webrtc_signal", ID: sessionID, Kind: "authorization_renew", Payload: renewal})
 				cancel()
 				if err != nil {
@@ -337,7 +353,7 @@ func (s *server) handleSignalWS(w http.ResponseWriter, r *http.Request) {
 				}
 				continue
 			}
-			writeCtx, cancel := context.WithTimeout(sessionContext, s.cfg.WriteTimeout)
+			writeCtx, cancel := context.WithTimeout(sessionContext, s.writeTimeout())
 			err := wsjsonWrite(writeCtx, ws, signalClientMessage{Kind: event.Kind, Payload: event.Payload})
 			cancel()
 			if err != nil {
@@ -465,10 +481,17 @@ func controllerSignalScopes(r *http.Request, role string) ([]string, string, boo
 	return scopes, principal.ControllerID, true
 }
 
-func (dc *deviceConn) registerSignal(id string, ch chan signalTunnelEvent) {
+func (dc *deviceConn) registerSignal(id string, ch chan signalTunnelEvent) bool {
 	dc.mu.Lock()
+	defer dc.mu.Unlock()
+	if dc.closed {
+		return false
+	}
+	if dc.pendingSignal == nil {
+		dc.pendingSignal = make(map[string]chan signalTunnelEvent)
+	}
 	dc.pendingSignal[id] = ch
-	dc.mu.Unlock()
+	return true
 }
 
 func (dc *deviceConn) unregisterSignal(id string) {
@@ -477,17 +500,19 @@ func (dc *deviceConn) unregisterSignal(id string) {
 	dc.mu.Unlock()
 }
 
-func (dc *deviceConn) sendSignalEvent(id string, ch chan signalTunnelEvent, event signalTunnelEvent) {
+func (dc *deviceConn) sendSignalEvent(id string, event signalTunnelEvent, terminal bool) {
+	dc.mu.Lock()
+	ch := dc.pendingSignal[id]
+	if ch == nil || dc.closed {
+		dc.mu.Unlock()
+		return
+	}
 	select {
 	case ch <- event:
+		if terminal {
+			delete(dc.pendingSignal, id)
+		}
 	default:
-		dc.closeSignal(id, ch)
-	}
-}
-
-func (dc *deviceConn) closeSignal(id string, ch chan signalTunnelEvent) {
-	dc.mu.Lock()
-	if dc.pendingSignal[id] == ch {
 		delete(dc.pendingSignal, id)
 		close(ch)
 	}

@@ -1,16 +1,18 @@
 package relay
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
 	"math"
-	"net"
 	"net/http"
-	"regexp"
+	"net/netip"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -38,10 +40,10 @@ const (
 
 type clientField struct {
 	kind     fieldKind
-	maxRunes int     // strings: per value; lists: per token
-	maxItems int     // lists
-	maximum  float64 // optional numeric upper bound
-	values   string  // optional space-separated string enum
+	maxRunes int      // strings: per value; lists: per token
+	maxItems int      // lists
+	maximum  float64  // optional numeric upper bound
+	values   []string // optional allowed string enum
 }
 
 // Identity and capabilities: what this controller is and what this build of the
@@ -75,17 +77,32 @@ var controllerClientFields = map[string]clientField{
 // foreground heartbeat.
 var controllerTelemetryFields = map[string]clientField{
 	"battery_level":          {kind: kindNumber, maximum: 100},
-	"battery_state":          {kind: kindString, maxRunes: 16, values: "unplugged charging full unknown"},
+	"battery_state":          {kind: kindString, maxRunes: 16, values: []string{"unplugged", "charging", "full", "unknown"}},
 	"low_power":              {kind: kindBool},
-	"thermal":                {kind: kindString, maxRunes: 16, values: "nominal fair serious critical unknown"},
-	"network":                {kind: kindString, maxRunes: 16, values: "wifi cellular wired none unknown"},
+	"thermal":                {kind: kindString, maxRunes: 16, values: []string{"nominal", "fair", "serious", "critical", "unknown"}},
+	"network":                {kind: kindString, maxRunes: 16, values: []string{"wifi", "cellular", "wired", "none", "unknown"}},
 	"network_expensive":      {kind: kindBool},   // NWPath.isExpensive (hotspot / cellular)
 	"network_constrained":    {kind: kindBool},   // NWPath.isConstrained (Low Data Mode)
 	"lan_ip":                 {kind: kindIP},     // private address on the local network
 	"memory_available_bytes": {kind: kindNumber}, // memory the app may still allocate
 }
 
-var listToken = regexp.MustCompile(`^[a-z0-9][a-z0-9_.:-]*$`)
+func isValidListToken(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	c0 := s[0]
+	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= '0' && c0 <= '9')) {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == ':' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
 
 type controllerClientRequest struct {
 	Client map[string]any `json:"client"`
@@ -95,130 +112,197 @@ type controllerPresenceRequest struct {
 	Telemetry map[string]any `json:"telemetry"`
 }
 
+type sanitizedField struct {
+	key  string
+	kind fieldKind
+	str  string
+	num  int64
+	flag bool
+	list []string
+}
+
+var clientFieldBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 512)
+		return &b
+	},
+}
+
+func appendJSONEncodedString(dst []byte, s string) []byte {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c >= 0x7f || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
+			encoded, _ := json.Marshal(s)
+			return append(dst, encoded...)
+		}
+	}
+	dst = append(dst, '"')
+	dst = append(dst, s...)
+	dst = append(dst, '"')
+	return dst
+}
+
 // sanitizeClientFields keeps known keys with valid, bounded values; returns the
 // canonical JSON (sorted keys) or an error when a known key carries garbage.
 func sanitizeClientFields(input map[string]any, allowed map[string]clientField) (string, error) {
 	if len(input) > controllerClientMaxFields {
 		return "", errors.New("too many fields")
 	}
-	out := make(map[string]any, len(input))
+	var fields [controllerClientMaxFields]sanitizedField
+	count := 0
 	for key, raw := range input {
 		spec, ok := allowed[key]
 		if !ok || raw == nil { // unknown keys are dropped; explicit null clears
 			continue
 		}
-		value, err := sanitizeClientValue(key, raw, spec)
+		item, keep, err := sanitizeClientField(key, raw, spec)
 		if err != nil {
 			return "", err
 		}
-		if value != nil {
-			out[key] = value
+		if keep {
+			fields[count] = item
+			count++
 		}
 	}
-	if len(out) == 0 {
+	if count == 0 {
 		return "", nil
 	}
-	keys := make([]string, 0, len(out))
-	for key := range out {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	ordered := make([]string, 0, len(keys))
-	for _, key := range keys {
-		encoded, err := json.Marshal(out[key])
-		if err != nil {
-			return "", err
+	// Insertion sort over at most 32 entries: zero allocations and cache-friendly.
+	for i := 1; i < count; i++ {
+		cur := fields[i]
+		j := i - 1
+		for j >= 0 && fields[j].key > cur.key {
+			fields[j+1] = fields[j]
+			j--
 		}
-		name, _ := json.Marshal(key)
-		ordered = append(ordered, string(name)+":"+string(encoded))
+		fields[j+1] = cur
 	}
-	return "{" + strings.Join(ordered, ",") + "}", nil
+	bp := clientFieldBufPool.Get().(*[]byte)
+	buf := (*bp)[:0]
+	buf = append(buf, '{')
+	for i := 0; i < count; i++ {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = appendJSONEncodedString(buf, fields[i].key)
+		buf = append(buf, ':')
+		switch fields[i].kind {
+		case kindString, kindIP:
+			buf = appendJSONEncodedString(buf, fields[i].str)
+		case kindNumber:
+			buf = strconv.AppendInt(buf, fields[i].num, 10)
+		case kindBool:
+			buf = strconv.AppendBool(buf, fields[i].flag)
+		case kindList:
+			buf = append(buf, '[')
+			for j, tok := range fields[i].list {
+				if j > 0 {
+					buf = append(buf, ',')
+				}
+				buf = appendJSONEncodedString(buf, tok)
+			}
+			buf = append(buf, ']')
+		}
+	}
+	buf = append(buf, '}')
+	out := string(buf)
+	if cap(buf) <= 16<<10 {
+		*bp = buf[:0]
+		clientFieldBufPool.Put(bp)
+	}
+	return out, nil
 }
 
-func sanitizeClientValue(key string, raw any, spec clientField) (any, error) {
+func sanitizeClientField(key string, raw any, spec clientField) (sanitizedField, bool, error) {
 	switch spec.kind {
 	case kindString:
 		value, ok := raw.(string)
 		if !ok {
-			return nil, errors.New("expected string for " + key)
+			return sanitizedField{}, false, errors.New("expected string for " + key)
 		}
-		bounded, err := boundedClientString(key, value, spec.maxRunes)
-		if err == nil && bounded != nil && spec.values != "" && !slices.Contains(strings.Fields(spec.values), bounded.(string)) {
-			return nil, errors.New("invalid value for " + key)
+		bounded, keep, err := boundedClientString(key, value, spec.maxRunes)
+		if err != nil {
+			return sanitizedField{}, false, err
 		}
-		return bounded, err
+		if !keep {
+			return sanitizedField{}, false, nil
+		}
+		if len(spec.values) > 0 && !slices.Contains(spec.values, bounded) {
+			return sanitizedField{}, false, errors.New("invalid value for " + key)
+		}
+		return sanitizedField{key: key, kind: kindString, str: bounded}, true, nil
 	case kindNumber:
 		value, ok := raw.(float64)
 		if !ok || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 || value > 1<<53 || value != math.Trunc(value) {
-			return nil, errors.New("invalid number for " + key)
+			return sanitizedField{}, false, errors.New("invalid number for " + key)
 		}
 		if spec.maximum > 0 && value > spec.maximum {
-			return nil, errors.New("number out of range for " + key)
+			return sanitizedField{}, false, errors.New("number out of range for " + key)
 		}
-		return int64(value), nil
+		return sanitizedField{key: key, kind: kindNumber, num: int64(value)}, true, nil
 	case kindBool:
 		switch value := raw.(type) {
 		case bool:
-			return value, nil
+			return sanitizedField{key: key, kind: kindBool, flag: value}, true, nil
 		case string: // first-generation clients sent "true"/"false"
 			if value == "true" || value == "false" {
-				return value == "true", nil
+				return sanitizedField{key: key, kind: kindBool, flag: value == "true"}, true, nil
 			}
 		}
-		return nil, errors.New("expected boolean for " + key)
+		return sanitizedField{}, false, errors.New("expected boolean for " + key)
 	case kindList:
 		items, ok := raw.([]any)
 		if !ok || len(items) > spec.maxItems {
-			return nil, errors.New("invalid list for " + key)
+			return sanitizedField{}, false, errors.New("invalid list for " + key)
 		}
-		seen := make(map[string]struct{}, len(items))
+		if len(items) == 0 {
+			return sanitizedField{}, false, nil
+		}
 		tokens := make([]string, 0, len(items))
 		for _, item := range items {
 			token, ok := item.(string)
-			if !ok || utf8.RuneCountInString(token) > spec.maxRunes || !listToken.MatchString(token) {
-				return nil, errors.New("invalid token in " + key)
+			if !ok || len(token) > spec.maxRunes || !isValidListToken(token) {
+				return sanitizedField{}, false, errors.New("invalid token in " + key)
 			}
-			if _, dup := seen[token]; dup {
-				continue
-			}
-			seen[token] = struct{}{}
 			tokens = append(tokens, token)
 		}
 		sort.Strings(tokens)
-		if len(tokens) == 0 {
-			return nil, nil
-		}
-		return tokens, nil
+		tokens = slices.Compact(tokens)
+		return sanitizedField{key: key, kind: kindList, list: tokens}, true, nil
 	case kindIP:
 		value, ok := raw.(string)
 		if !ok {
-			return nil, errors.New("expected string for " + key)
+			return sanitizedField{}, false, errors.New("expected string for " + key)
 		}
 		value = strings.TrimSpace(value)
 		if value == "" {
-			return nil, nil
+			return sanitizedField{}, false, nil
 		}
-		ip := net.ParseIP(value)
-		if ip == nil || !ip.IsPrivate() {
-			return nil, errors.New("invalid ip for " + key)
+		addr, err := netip.ParseAddr(value)
+		if err != nil || addr.Zone() != "" {
+			return sanitizedField{}, false, errors.New("invalid ip for " + key)
 		}
-		return ip.String(), nil
+		unmapped := addr.Unmap()
+		if !unmapped.IsPrivate() {
+			return sanitizedField{}, false, errors.New("invalid ip for " + key)
+		}
+		return sanitizedField{key: key, kind: kindIP, str: unmapped.String()}, true, nil
 	}
-	return nil, errors.New("unsupported field " + key)
+	return sanitizedField{}, false, errors.New("unsupported field " + key)
 }
 
-func boundedClientString(key, value string, maxRunes int) (any, error) {
+func boundedClientString(key, value string, maxRunes int) (string, bool, error) {
 	value = strings.TrimSpace(value)
 	if !utf8.ValidString(value) || strings.ContainsAny(value, "\x00\r\n\t") {
-		return nil, errors.New("invalid string for " + key)
+		return "", false, errors.New("invalid string for " + key)
 	}
-	if utf8.RuneCountInString(value) > maxRunes {
-		return nil, errors.New("value too long for " + key)
+	if len(value) > maxRunes && utf8.RuneCountInString(value) > maxRunes {
+		return "", false, errors.New("value too long for " + key)
 	}
 	if value == "" {
-		return nil, nil
+		return "", false, nil
 	}
-	return value, nil
+	return value, true, nil
 }
 
 func (s *server) handleUpdateControllerClient(w http.ResponseWriter, r *http.Request) {
@@ -258,6 +342,9 @@ WHERE id=? AND status='active'`, nullIfEmpty(clientJSON), now.Unix(), s.clientIP
 // readControllerTelemetry parses the optional presence body. Returns nil JSON for
 // an absent/empty body (legacy heartbeat) and an error for a malformed one.
 func readControllerTelemetry(r *http.Request) (any, error) {
+	if r.Body == nil || r.Body == http.NoBody {
+		return nil, nil
+	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, controllerClientBodyMax+1))
 	if err != nil {
 		return nil, err
@@ -265,7 +352,7 @@ func readControllerTelemetry(r *http.Request) (any, error) {
 	if len(body) > controllerClientBodyMax {
 		return nil, errors.New("telemetry too large")
 	}
-	if len(strings.TrimSpace(string(body))) == 0 {
+	if len(bytes.TrimSpace(body)) == 0 {
 		return nil, nil
 	}
 	var req controllerPresenceRequest

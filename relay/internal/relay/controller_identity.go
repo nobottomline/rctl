@@ -6,13 +6,13 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"crypto/x509"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -111,19 +111,22 @@ func normalizeControllerScopes(input []string) ([]string, error) {
 	if len(input) == 0 || len(input) > len(controllerScopes) {
 		return nil, errors.New("invalid scope count")
 	}
-	seen := make(map[string]struct{}, len(input))
-	for _, scope := range input {
+	sortedUnique := true
+	for i, scope := range input {
 		if _, ok := controllerScopes[scope]; !ok {
 			return nil, errors.New("unknown controller scope")
 		}
-		seen[scope] = struct{}{}
+		if i > 0 && scope <= input[i-1] {
+			sortedUnique = false
+		}
 	}
-	out := make([]string, 0, len(seen))
-	for scope := range seen {
-		out = append(out, scope)
+	out := make([]string, len(input))
+	copy(out, input)
+	if sortedUnique {
+		return out, nil
 	}
 	sort.Strings(out)
-	return out, nil
+	return slices.Compact(out), nil
 }
 
 func (s *server) relayIdentity(ctx context.Context) (string, error) {
@@ -306,7 +309,7 @@ func (s *server) handleClaimControllerPairing(w http.ResponseWriter, r *http.Req
 SELECT secret_hash,scopes_json,expires_at,used_at,revoked_at FROM controller_pairings WHERE id=?`, id).
 		Scan(&secretHash, &scopesJSON, &expiresAt, &usedAt, &revokedAt)
 	if err != nil || usedAt.Valid || revokedAt.Valid || expiresAt < now.Unix() ||
-		subtle.ConstantTimeCompare([]byte(secretHash), []byte(hmacToken(s.cfg.SessionSecret, id+"."+req.Secret))) != 1 {
+		!hmacTokenMatch(secretHash, s.cfg.SessionSecret, id, ".", req.Secret) {
 		writeErr(w, http.StatusUnauthorized, "pairing_unavailable")
 		return
 	}
@@ -408,7 +411,7 @@ VALUES(?,?,?,?,?,?,?)`, accessID, controllerID, "access",
 }
 
 func (s *server) handleListControllers(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.db.QueryContext(r.Context(), `
+	rows, err := s.readerDB().QueryContext(r.Context(), `
 SELECT id,name,platform,scopes_json,status,created_at,last_seen_at,revoked_at,heartbeat_at,
        public_key_sha256,paired_ip,last_ip,user_agent,
        client_json,client_updated_at,telemetry_json,telemetry_updated_at,authorization_revision
@@ -418,6 +421,15 @@ FROM controllers ORDER BY created_at DESC`)
 		return
 	}
 	defer rows.Close()
+	s.controllerSignalsMu.Lock()
+	var signalCounts map[string]int
+	if len(s.controllerSignals) > 0 {
+		signalCounts = make(map[string]int, len(s.controllerSignals))
+		for cid, sigs := range s.controllerSignals {
+			signalCounts[cid] = len(sigs)
+		}
+	}
+	s.controllerSignalsMu.Unlock()
 	type item struct {
 		AuthorizationRevision int64    `json:"authorization_revision"`
 		ID                    string   `json:"id"`
@@ -479,9 +491,7 @@ FROM controllers ORDER BY created_at DESC`)
 			v.HeartbeatAt = &heartbeat.Int64
 		}
 		if v.Status == "active" {
-			s.controllerSignalsMu.Lock()
-			v.OpenSessions = len(s.controllerSignals[v.ID])
-			s.controllerSignalsMu.Unlock()
+			v.OpenSessions = signalCounts[v.ID]
 		}
 		out = append(out, v)
 	}
@@ -548,6 +558,7 @@ func (s *server) handleDeleteController(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusInternalServerError, "controller_delete_failed")
 		return
 	}
+	s.controllerKeys.delete(id)
 	s.audit(r, "controller_deleted", "controller_id", id, "controller_name", name, "platform", platform)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -576,32 +587,44 @@ func (s *server) handleRevokeCurrentController(w http.ResponseWriter, r *http.Re
 
 func (s *server) revokeController(w http.ResponseWriter, r *http.Request, id, event string) {
 	s.controllerGrantsMu.Lock()
-	defer s.controllerGrantsMu.Unlock()
 	now := time.Now().Unix()
 	tx, err := s.db.BeginTx(r.Context(), nil)
 	if err != nil {
+		s.controllerGrantsMu.Unlock()
 		writeErr(w, http.StatusInternalServerError, "controller_revoke_failed")
 		return
 	}
-	defer tx.Rollback()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
 	res, err := tx.ExecContext(r.Context(), `UPDATE controllers SET status='revoked',revoked_at=?,authorization_revision=authorization_revision+1 WHERE id=? AND status='active'`, now, id)
 	if err != nil {
+		s.controllerGrantsMu.Unlock()
 		writeErr(w, http.StatusInternalServerError, "controller_revoke_failed")
 		return
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
+		s.controllerGrantsMu.Unlock()
 		writeErr(w, http.StatusNotFound, "controller_not_found")
 		return
 	}
 	if _, err = tx.ExecContext(r.Context(), `UPDATE controller_tokens SET revoked_at=? WHERE controller_id=? AND revoked_at IS NULL`, now, id); err != nil {
+		s.controllerGrantsMu.Unlock()
 		writeErr(w, http.StatusInternalServerError, "controller_revoke_failed")
 		return
 	}
 	if err = tx.Commit(); err != nil {
+		s.controllerGrantsMu.Unlock()
 		writeErr(w, http.StatusInternalServerError, "controller_revoke_failed")
 		return
 	}
+	committed = true
+	s.controllerKeys.delete(id)
 	s.closeControllerSignals(id)
+	s.controllerGrantsMu.Unlock()
 	s.audit(r, event, "controller_id", id)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

@@ -2,13 +2,137 @@ package relay
 
 import (
 	"context"
+	"database/sql"
+	"runtime"
 	"strings"
 )
+
+type stmtID int
+
+const (
+	stmtValidSessionSelect stmtID = iota
+	stmtValidSessionUpdate
+	stmtDeviceApproved
+	stmtDeviceBySecret
+	stmtControllerAuthSelect
+	stmtControllerNonceInsert
+	stmtControllerNoncePrune
+	stmtControllerNonceDeleteExpired
+	stmtControllerLastSeenUpdate
+	stmtAuditInsert
+	stmtAuditTrim
+	stmtGuestAuthSelect
+	stmtGuestGrantCurrent
+	stmtControllerGrantCurrent
+	stmtCount
+)
+
+type cachedStmt struct {
+	db   *sql.DB
+	stmt *sql.Stmt
+}
+
+func (s *server) cachedStmt(db *sql.DB, id stmtID, query string) (*sql.Stmt, error) {
+	if e := s.stmts[id].Load(); e != nil && e.db == db {
+		return e.stmt, nil
+	}
+	s.stmtMu.Lock()
+	defer s.stmtMu.Unlock()
+	if e := s.stmts[id].Load(); e != nil && e.db == db {
+		return e.stmt, nil
+	}
+	st, err := db.Prepare(query)
+	if err != nil {
+		return nil, err
+	}
+	if prev := s.stmts[id].Swap(&cachedStmt{db: db, stmt: st}); prev != nil {
+		_ = prev.stmt.Close()
+	}
+	return st, nil
+}
+
+func (s *server) closePreparedStmts() {
+	s.stmtMu.Lock()
+	defer s.stmtMu.Unlock()
+	for i := range s.stmts {
+		if prev := s.stmts[i].Swap(nil); prev != nil {
+			_ = prev.stmt.Close()
+		}
+	}
+}
+
+func escapeSQLiteURIPath(path string) string {
+	r := strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23")
+	return r.Replace(path)
+}
+
+// openRelayDB opens a serialized writer pool (MaxOpenConns=1, avoiding SQLite
+// SQLITE_BUSY write-upgrade contention) and, for file-backed databases, a
+// concurrent read-only WAL pool so read-heavy paths (session auth, device
+// checks, controller auth, admin queries) never queue behind writes.
+func openRelayDB(path string) (writeDB, readDB *sql.DB, err error) {
+	if path == ":memory:" || strings.HasPrefix(path, "file:") {
+		writeDB, err = sql.Open("sqlite", path)
+		if err != nil {
+			return nil, nil, err
+		}
+		writeDB.SetMaxOpenConns(1)
+		writeDB.SetMaxIdleConns(1)
+		writeDB.SetConnMaxLifetime(0)
+		return writeDB, nil, nil
+	}
+
+	escaped := escapeSQLiteURIPath(path)
+	writeDSN := "file:" + escaped +
+		"?_pragma=busy_timeout(5000)" +
+		"&_pragma=journal_mode(WAL)" +
+		"&_pragma=synchronous(NORMAL)" +
+		"&_pragma=foreign_keys(1)" +
+		"&_pragma=temp_store(MEMORY)" +
+		"&_pragma=cache_size(-16000)"
+	writeDB, err = sql.Open("sqlite", writeDSN)
+	if err != nil {
+		return nil, nil, err
+	}
+	writeDB.SetMaxOpenConns(1)
+	writeDB.SetMaxIdleConns(1)
+	writeDB.SetConnMaxLifetime(0)
+	// Ensure the file exists and WAL mode is active before opening readers.
+	if err = writeDB.Ping(); err != nil {
+		_ = writeDB.Close()
+		return nil, nil, err
+	}
+
+	readDSN := "file:" + escaped +
+		"?_pragma=busy_timeout(5000)" +
+		"&_pragma=query_only(1)" +
+		"&_pragma=temp_store(MEMORY)" +
+		"&_pragma=cache_size(-8000)"
+	readDB, err = sql.Open("sqlite", readDSN)
+	if err != nil {
+		_ = writeDB.Close()
+		return nil, nil, err
+	}
+	readers := max(4, runtime.NumCPU())
+	readDB.SetMaxOpenConns(readers)
+	readDB.SetMaxIdleConns(readers)
+	readDB.SetConnMaxLifetime(0)
+	if err = readDB.Ping(); err != nil {
+		_ = readDB.Close()
+		_ = writeDB.Close()
+		return nil, nil, err
+	}
+	return writeDB, readDB, nil
+}
 
 func (s *server) migrate(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, `
 PRAGMA journal_mode=WAL;
+PRAGMA synchronous=NORMAL;
+PRAGMA busy_timeout=5000;
 PRAGMA foreign_keys=ON;
+PRAGMA temp_store=MEMORY;
+PRAGMA cache_size=-16000;
 
 CREATE TABLE IF NOT EXISTS devices (
 	id TEXT PRIMARY KEY,
@@ -186,8 +310,25 @@ CREATE INDEX IF NOT EXISTS idx_controller_nonces_expiry ON controller_nonces(exp
 			return e
 		}
 	}
-	if _, err := s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_audit_log_actor ON audit_log(actor_id)`); err != nil {
-		return err
+	for _, idx := range []string{
+		`CREATE INDEX IF NOT EXISTS idx_audit_log_actor ON audit_log(actor_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_audit_log_missing_actor ON audit_log(id) WHERE actor_kind IS NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_devices_secret_status ON devices(device_secret_hash, status, id) WHERE device_secret_hash IS NOT NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_enrollments_revoked_at ON enrollments(revoked_at) WHERE revoked_at IS NOT NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_enrollments_used_at ON enrollments(used_at) WHERE used_at IS NOT NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_enrollments_active_expires ON enrollments(expires_at) WHERE revoked_at IS NULL AND used_at IS NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_controllers_revoked_at ON controllers(revoked_at) WHERE status='revoked' AND revoked_at IS NOT NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_guest_grants_device ON guest_grants(device_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_guest_grants_active_expiry ON guest_grants(expires_at) WHERE revoked_at IS NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_guest_grants_revoked_at ON guest_grants(revoked_at) WHERE revoked_at IS NOT NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_guest_grants_unclaimed_deadline ON guest_grants(claim_deadline) WHERE claimed_at IS NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_guest_sessions_ended_at ON guest_sessions(ended_at, grant_id) WHERE ended_at IS NOT NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_guest_claims_expiry ON guest_claims(expires_at)`,
+	} {
+		if _, err := s.db.ExecContext(ctx, idx); err != nil {
+			return err
+		}
 	}
 	return s.backfillAuditActors(ctx)
 }

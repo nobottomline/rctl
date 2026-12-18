@@ -2,7 +2,6 @@ package relay
 
 import (
 	"context"
-	"crypto/subtle"
 	"net/http"
 	"strings"
 	"time"
@@ -83,12 +82,22 @@ func (s *server) requestOriginAllowed(r *http.Request) bool {
 	}
 }
 
+func (s *server) canonicalPublicOrigin() string {
+	raw := s.cfg.PublicURL
+	if cached := s.publicOrigin.Load(); cached != nil && cached.raw == raw {
+		return cached.canonical
+	}
+	canon := canonicalPublicURL(raw)
+	s.publicOrigin.Store(&cachedPublicOrigin{raw: raw, canonical: canon})
+	return canon
+}
+
 // publicOriginMatches compares a browser Origin value with the canonical
 // public origin. Browsers always serialize Origin canonically, so the request
 // value is compared verbatim; only the configured URL is normalized, which
 // also covers servers built without loadConfig.
 func (s *server) publicOriginMatches(origin string) bool {
-	return origin != "" && origin == canonicalPublicURL(s.cfg.PublicURL)
+	return origin != "" && origin == s.canonicalPublicOrigin()
 }
 
 // adminWrite wraps a state-changing admin route with the same-origin CSRF
@@ -128,11 +137,15 @@ func (s *server) validSessionToken(r *http.Request, sessionID, secret string) bo
 	now := time.Now().Unix()
 	var secretHash string
 	var expiresAt, lastSeen int64
-	err := s.db.QueryRowContext(r.Context(), `SELECT secret_hash, expires_at, last_seen_at FROM sessions WHERE id=?`, sessionID).Scan(&secretHash, &expiresAt, &lastSeen)
+	stmt, err := s.cachedStmt(s.readerDB(), stmtValidSessionSelect, `SELECT secret_hash, expires_at, last_seen_at FROM sessions WHERE id=?`)
+	if err != nil {
+		return false
+	}
+	err = stmt.QueryRowContext(r.Context(), sessionID).Scan(&secretHash, &expiresAt, &lastSeen)
 	if err != nil || expiresAt < now {
 		return false
 	}
-	if subtle.ConstantTimeCompare([]byte(secretHash), []byte(hmacToken(s.cfg.SessionSecret, secret))) != 1 {
+	if !hmacTokenMatch(secretHash, s.cfg.SessionSecret, secret) {
 		return false
 	}
 	if now-lastSeen >= 60 { // refresh last_seen at most once a minute, not on every request
@@ -144,9 +157,10 @@ func (s *server) validSessionToken(r *http.Request, sessionID, secret string) bo
 		if len(hints) > 256 {
 			hints = hints[:256]
 		}
-		_, _ = s.db.ExecContext(r.Context(),
-			`UPDATE sessions SET last_seen_at=?, client_hints=COALESCE(NULLIF(client_hints,''), ?), touch_points=COALESCE(touch_points, ?) WHERE id=?`,
-			now, hints, touchHeader(r), sessionID)
+		if upd, err := s.cachedStmt(s.db, stmtValidSessionUpdate,
+			`UPDATE sessions SET last_seen_at=?, client_hints=COALESCE(NULLIF(client_hints,''), ?), touch_points=COALESCE(touch_points, ?) WHERE id=?`); err == nil {
+			_, _ = upd.ExecContext(r.Context(), now, hints, touchHeader(r), sessionID)
+		}
 	}
 	return true
 }

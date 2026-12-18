@@ -4,6 +4,7 @@ import (
 	"embed"
 	"io/fs"
 	"net/http"
+	"sync"
 )
 
 // webdist holds the built admin SPA (relay/web-admin). It is committed so the
@@ -13,12 +14,27 @@ import (
 //go:embed all:webdist
 var webAdminEmbed embed.FS
 
+var (
+	adminFSOnce    sync.Once
+	adminDistFS    fs.FS
+	adminIndexData []byte
+	adminIndexErr  error
+)
+
+func initAdminAssets() {
+	adminFSOnce.Do(func() {
+		sub, err := fs.Sub(webAdminEmbed, "webdist")
+		if err != nil {
+			panic(err)
+		}
+		adminDistFS = sub
+		adminIndexData, adminIndexErr = fs.ReadFile(sub, "index.html")
+	})
+}
+
 func adminFS() fs.FS {
-	sub, err := fs.Sub(webAdminEmbed, "webdist")
-	if err != nil {
-		panic(err)
-	}
-	return sub
+	initAdminAssets()
+	return adminDistFS
 }
 
 // handleAdminAssets serves the embedded SPA under /admin/ (assets resolve at
@@ -44,12 +60,14 @@ func (s *server) handleAdminRoot(w http.ResponseWriter, r *http.Request) {
 	serveAdminIndex(w, r, adminFS())
 }
 
-func serveAdminIndex(w http.ResponseWriter, r *http.Request, dist fs.FS) {
-	data, err := fs.ReadFile(dist, "index.html")
-	if err != nil {
+func serveAdminIndex(w http.ResponseWriter, r *http.Request, _ fs.FS) {
+	initAdminAssets()
+	if adminIndexErr != nil {
 		writeErr(w, http.StatusInternalServerError, "admin_ui_missing")
 		return
 	}
 	w.Header().Set("Cache-Control", "no-cache")
-	writeText(w, http.StatusOK, "text/html; charset=utf-8", string(data))
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(adminIndexData)
 }
