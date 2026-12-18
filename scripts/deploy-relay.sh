@@ -477,9 +477,8 @@ cmd_apply() {
   fi
   mv -f "$BIN.new" "$BIN"
   mv -f "$WEB_DIR/.index.html.new" "$WEB_DIR/index.html"
-  systemctl start "$UNIT"
 
-  if wait_healthy "$want"; then
+  if systemctl start "$UNIT" && wait_healthy "$want"; then
     log "service active; loopback and public checks report $want"
     prune "$keep"
     echo "BACKUP=${dir#"$P"}"
@@ -515,8 +514,7 @@ cmd_rollback() {
   systemctl stop "$UNIT"
   copy_db_stopped "$safety" || { systemctl start "$UNIT" || true; fail "database copy failed; nothing was restored"; }
   restore "$dir"
-  systemctl start "$UNIT"
-  if [[ "$want" != unknown ]] && wait_healthy "$want"; then
+  if systemctl start "$UNIT" && [[ "$want" != unknown ]] && wait_healthy "$want"; then
     log "rolled back to $want"
     echo "BACKUP=${safety#"$P"}"
     echo "DEPLOYED_VERSION=$want"

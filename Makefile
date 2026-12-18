@@ -81,6 +81,7 @@ verify-update-key:
 .PHONY: test-release-scripts
 test-release-scripts:
 	@bash scripts/test_release_scripts.sh
+	@bash scripts/test_release_tooling.sh
 
 .PHONY: test-personalize
 test-personalize:

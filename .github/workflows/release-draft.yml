@@ -117,8 +117,8 @@ jobs:
                 echo "$lane_name rollback release not found: $rt" >&2
                 exit 1
               }
-              [[ "$(printf '%s' "$rel_meta" | jq -r '.isDraft == false and .isPrerelease == false')" == true ]] || {
-                echo "$lane_name rollback tag must be a published stable release (not draft or prerelease): $rt" >&2
+              [[ "$(printf '%s' "$rel_meta" | jq -r '.isDraft == false')" == true ]] || {
+                echo "$lane_name rollback tag must be a published release (not a draft): $rt" >&2
                 exit 1
               }
               gh release verify "$rt" >/dev/null || {
@@ -340,7 +340,7 @@ jobs:
             [[ -n "$rollback_tag" ]] || continue
             printf '%s\n' "$rollback_tag" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
             test "$rollback_tag" != "$TARGET_TAG"
-            test "$(gh release view "$rollback_tag" --json isDraft,isPrerelease --jq '.isDraft == false and .isPrerelease == false')" = true
+            test "$(gh release view "$rollback_tag" --json isDraft --jq '.isDraft == false')" = true
             rollback_version="${rollback_tag#v}"
             test -z "${seen_versions[$rollback_version]:-}"
             seen_versions[$rollback_version]=1

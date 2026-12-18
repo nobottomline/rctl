@@ -140,7 +140,7 @@ behavior does not drift between modes. See [docs/ARCHITECTURE.md](docs/ARCHITECT
 | Review trust boundaries, LAN policy, and recovery | [docs/SECURITY.md](docs/SECURITY.md) |
 | Understand process ownership and wire protocols | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [protocol/README.md](protocol/README.md) |
 | Build, test, or work on the native iOS controller | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) · [mobile/ios/README.md](mobile/ios/README.md) |
-| Release qualification and publication gates | [docs/QUALIFICATION.md](docs/QUALIFICATION.md) |
+| Cut a release, preview, or relay candidate | [docs/RELEASING.md](docs/RELEASING.md) · [docs/QUALIFICATION.md](docs/QUALIFICATION.md) |
 | Full documentation index | [docs/README.md](docs/README.md) |
 
 ## Build From Source

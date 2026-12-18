@@ -299,6 +299,9 @@ case "\$1" in
   stop) rm -f "\$state/active" ;;
   start)
     sed -n 's/^relay-version=//p' "\$bin" >"\$state/version"
+    case "\$(cat "\$state/version")" in
+      *startfail*) exit 1 ;;
+    esac
     touch "\$state/active"
     ;;
   *) echo "fake systemctl: unsupported: \$*" >&2; exit 1 ;;
@@ -382,6 +385,16 @@ if LC_ALL=C grep -aq 'database-v1' "$host/var/lib/rctl-relay/rctl-relay.db"; the
   ok "database restored"
 else
   bad "database restored"
+fi
+
+make_candidate "0.4.6-startfail.${sha:0:12}"
+reset_host
+expect "systemctl start failure still rolls back" 1 "rolled back to 0.4.5-candidate.aaaaaaaaaaaa" -- \
+  fake --candidate "$tag" --yes
+if [[ "$(cat "$host/state/version")" == 0.4.5-candidate.aaaaaaaaaaaa ]]; then
+  ok "previous relay restored after systemctl start failure"
+else
+  bad "previous relay restored after systemctl start failure" "$(cat "$host/state/version")"
 fi
 
 failbin="$TMP/failbin"

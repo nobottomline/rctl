@@ -684,8 +684,8 @@ cmd_candidate() {
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || die "candidate: SHA must name a full commit"
   compare="$(gh api "repos/$REPO/compare/$sha...main" --jq .status)" ||
     die "cannot compare $sha with main"
-  [[ "$compare" == ahead || "$compare" == identical ]] ||
-    die "${sha:0:12} is not on main (status: $compare)"
+  [[ "$compare" == identical ]] ||
+    die "${sha:0:12} is not main HEAD (status: $compare); relay-candidate.yml builds current main HEAD only"
   wait_for_ci "$sha"
   run="$(dispatch_and_find_run relay-candidate.yml main -f source_sha="$sha")"
   say "relay-candidate.yml dispatched: $(run_url "$run")"
