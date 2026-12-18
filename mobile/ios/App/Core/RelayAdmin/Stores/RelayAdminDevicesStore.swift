@@ -41,33 +41,54 @@ final class RelayAdminDevicesStore: RelayAdminStore<[RelayAdminDevice]> {
 
     // MARK: Mutations
 
+    /// Device mutations, so screens can show progress on the matching control.
+    enum Mutation: String, CaseIterable, Sendable {
+        case approve, revoke, delete, update
+        case localAccess = "local-access"
+        case respring
+    }
+
+    /// The `pendingMutations` key of one mutation on one device.
+    static func key(_ mutation: Mutation, id: String) -> String {
+        "\(mutation.rawValue):\(id)"
+    }
+
+    func isPending(_ mutation: Mutation, id: String) -> Bool {
+        isPending(Self.key(mutation, id: id))
+    }
+
+    /// Any mutation on the device is running.
+    func hasPendingMutation(id: String) -> Bool {
+        Mutation.allCases.contains { isPending($0, id: id) }
+    }
+
     func approve(id: String) async throws {
-        try await mutate("approve:\(id)", refreshing: [.overview, .activity]) { try await $0.approveDevice(id: id) }
+        try await mutate(Self.key(.approve, id: id), refreshing: [.overview, .activity]) { try await $0.approveDevice(id: id) }
     }
 
     func revoke(id: String) async throws {
-        try await mutate("revoke:\(id)", refreshing: [.overview, .activity, .guests]) { try await $0.revokeDevice(id: id) }
+        try await mutate(Self.key(.revoke, id: id), refreshing: [.overview, .activity, .guests]) { try await $0.revokeDevice(id: id) }
     }
 
     func delete(id: String) async throws {
-        try await mutate("delete:\(id)", refreshing: [.overview, .activity, .guests]) { try await $0.deleteDevice(id: id) }
+        try await mutate(Self.key(.delete, id: id), refreshing: [.overview, .activity, .guests]) { try await $0.deleteDevice(id: id) }
     }
 
     func startUpdate(id: String) async throws -> RelayAdminDeviceUpdateJob {
-        try await mutate("update:\(id)", refreshing: [.activity]) { try await $0.updateDevice(id: id) }
+        try await mutate(Self.key(.update, id: id), refreshing: [.activity]) { try await $0.updateDevice(id: id) }
     }
 
     /// LAN + Relay (`true`) or Relay only (`false`). The device reconnects;
     /// the list reloads once it has had time to come back.
     func setLocalAccess(id: String, enabled: Bool) async throws -> RelayAdminLocalAccess {
-        try await mutate("local-access:\(id)", refreshing: [.activity], refreshDelay: Self.localAccessSettleDelay) {
+        try await mutate(Self.key(.localAccess, id: id), refreshing: [.activity], refreshDelay: Self.localAccessSettleDelay) {
             try await $0.setDeviceLocalAccess(id: id, enabled: enabled)
         }
     }
 
     /// Restarts SpringBoard on the device.
     func respring(id: String) async throws {
-        try await mutate("respring:\(id)", refreshing: [.activity]) { try await $0.respringDevice(id: id) }
+        try await mutate(Self.key(.respring, id: id), refreshing: [.activity]) { try await $0.respringDevice(id: id) }
     }
 }
 
