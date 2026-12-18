@@ -1,4 +1,4 @@
-import { lazy, Suspense, type ReactNode } from "react"
+import { lazy, Suspense, useState, type ReactNode } from "react"
 import { XIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import {
@@ -46,6 +46,18 @@ export function ResponsiveDialog({
   dismissible?: boolean
 }) {
   const mobile = useIsMobile()
+  /*
+   * Where focus goes back on close. Base UI records the element focused
+   * when the popup mounts, but a form's autoFocus field has taken focus by
+   * then, so it would return to a field that no longer exists. The opener
+   * is read as `open` turns on, before anything inside commits.
+   */
+  const [opener, setOpener] = useState<{ open: boolean; el: HTMLElement | null }>({ open, el: null })
+  if (opener.open !== open) {
+    const active = open && typeof document !== "undefined" ? document.activeElement : null
+    setOpener({ open, el: active instanceof HTMLElement && active !== document.body ? active : opener.el })
+  }
+  const finalFocus = () => (opener.el?.isConnected ? opener.el : true)
   if (mobile)
     return (
       <Suspense fallback={null}>
@@ -55,6 +67,7 @@ export function ResponsiveDialog({
           title={title}
           description={description}
           dismissible={dismissible}
+          finalFocus={finalFocus}
         >
           {children}
         </ResponsiveDrawer>
@@ -69,6 +82,7 @@ export function ResponsiveDialog({
       <DialogContent
         panel
         showCloseButton={false}
+        finalFocus={finalFocus}
         className={cn("sm:max-w-lg", className)}
       >
         <DialogBody className="relative pt-5">
