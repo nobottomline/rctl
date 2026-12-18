@@ -302,6 +302,9 @@ export function StageLayout({
     const height = Math.max(120, Math.min(container, slot - dragDy))
     surface = { left: gutter, right: gutter, bottom: railThickness, height }
   }
+  // At full there is no room above: a drag down moves the whole sheet with
+  // the finger until it settles on a lower detent.
+  if (mode === 'sheet' && detent === 'full' && dragDy > 0) surface = { ...surface, transform: `translateY(${dragDy}px)` }
 
   return (
     <div
