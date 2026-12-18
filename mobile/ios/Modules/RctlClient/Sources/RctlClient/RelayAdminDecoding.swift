@@ -31,6 +31,31 @@ extension KeyedDecodingContainer {
     /// Non-empty trimmed text, or nil.
     func lenientText(_ key: Key) -> String? {
         guard let value = (try? decodeIfPresent(String.self, forKey: key)) else { return nil }
+        return fastTrimmedNonEmpty(value)
+    }
+}
+
+/// Returns `value` trimmed of leading/trailing whitespace, or `nil` if empty.
+/// Fast-paths strings whose first and last UTF-8 bytes are printable ASCII
+/// non-whitespace to avoid Foundation bridging on every decoded JSON string.
+@inline(__always)
+func fastTrimmedNonEmpty(_ value: String) -> String? {
+    var copy = value
+    enum TrimState { case empty, clean, fallback }
+    let state: TrimState = copy.withUTF8 { utf8 in
+        let count = utf8.count
+        if count == 0 { return .empty }
+        let first = utf8[0]
+        let last = utf8[count &- 1]
+        if first > 0x20 && first < 0x7F && last > 0x20 && last < 0x7F {
+            return .clean
+        }
+        return .fallback
+    }
+    switch state {
+    case .empty: return nil
+    case .clean: return value
+    case .fallback:
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
     }

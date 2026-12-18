@@ -37,23 +37,63 @@ struct ControllerScopeList: Equatable, Sendable {
     init(raw: [String]) {
         self.raw = raw
         var known: [ControllerScope] = []
+        known.reserveCapacity(min(raw.count, ControllerScope.allCases.count))
+        var seenKnown: UInt16 = 0
         var unrecognized: [String] = []
+        var seenUnrecognized: Set<String>?
         for value in raw {
             if let scope = ControllerScope(rawValue: value) {
-                if !known.contains(scope) { known.append(scope) }
-            } else if !unrecognized.contains(value) {
-                unrecognized.append(value)
+                let bit = Self.scopeBit(scope)
+                if seenKnown & bit == 0 {
+                    seenKnown |= bit
+                    known.append(scope)
+                }
+            } else {
+                if seenUnrecognized == nil {
+                    seenUnrecognized = [value]
+                    unrecognized.append(value)
+                } else if seenUnrecognized!.insert(value).inserted {
+                    unrecognized.append(value)
+                }
             }
         }
         self.known = known
         self.unrecognized = unrecognized
     }
 
+    private static func scopeBit(_ scope: ControllerScope) -> UInt16 {
+        switch scope {
+        case .screenView: 1 << 0
+        case .deviceControl: 1 << 1
+        case .audioListen: 1 << 2
+        case .microphoneTalk: 1 << 3
+        case .camera: 1 << 4
+        case .filesRead: 1 << 5
+        case .filesWrite: 1 << 6
+        case .terminal: 1 << 7
+        case .systemDestructive: 1 << 8
+        case .deviceUpdate: 1 << 9
+        case .relayAdmin: 1 << 10
+        }
+    }
+
     /// Relay invariants: at least one scope, no duplicates, bounded strings.
     /// Unknown scopes are acceptable; malformed ones are not.
     var isValid: Bool {
-        !raw.isEmpty && raw.count <= Self.maximumCount && Set(raw).count == raw.count &&
-            raw.allSatisfy { !$0.isEmpty && $0.utf8.count <= 64 && $0.utf8.allSatisfy(\.isScopeByte) }
+        Self.isValidRaw(raw)
+    }
+
+    static func isValidRaw(_ raw: [String]) -> Bool {
+        guard !raw.isEmpty, raw.count <= Self.maximumCount else { return false }
+        var seen = Set<String>(minimumCapacity: raw.count)
+        for value in raw {
+            guard !value.isEmpty, value.utf8.count <= 64,
+                  value.utf8.allSatisfy(\.isScopeByte),
+                  seen.insert(value).inserted else {
+                return false
+            }
+        }
+        return true
     }
 
     static let maximumCount = 64
@@ -206,7 +246,7 @@ public struct PairedController: Codable, Equatable, Sendable {
               id.utf8.allSatisfy({ $0.isBase64URLByte }),
               !name.isEmpty, name.unicodeScalars.count <= 80,
               platform == "ios",
-              ControllerScopeList(raw: reportedScopes).isValid else {
+              ControllerScopeList.isValidRaw(reportedScopes) else {
             throw ControllerClientError.invalidResponse
         }
         return self

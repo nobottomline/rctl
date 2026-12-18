@@ -22,7 +22,7 @@ public struct ControllerAPIClient: Sendable {
         allowInsecureLoopback: Bool = false
     ) throws -> ControllerPairingPayload {
         guard data.count <= 4_096 else { throw ControllerClientError.invalidPairing }
-        return try JSONDecoder().decode(ControllerPairingPayload.self, from: data)
+        return try Self.decoder.decode(ControllerPairingPayload.self, from: data)
             .validated(now: now, allowInsecureLoopback: allowInsecureLoopback)
     }
 
@@ -197,6 +197,14 @@ public struct ControllerAPIClient: Sendable {
         }
     }
 
+    static let decoder = JSONDecoder()
+    static let plainEncoder = JSONEncoder()
+    private static let emptyBodyHash = "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU"
+    private static let newlineByte: [UInt8] = [0x0A]
+    private static let pairV2Prefix: [UInt8] = Array("rctl-pair-v2\n".utf8)
+    private static let requestV1Prefix: [UInt8] = Array("rctl-request-v1\n".utf8)
+    private static let iosPlatformLine: [UInt8] = Array("ios\n".utf8)
+
     private static let actionEncoder: JSONEncoder = {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
@@ -236,23 +244,25 @@ public struct ControllerAPIClient: Sendable {
         let validated = try pairing.validated(now: now, allowInsecureLoopback: allowInsecureLoopback)
         let name = normalizedControllerName(controllerName)
         guard !name.isEmpty else { throw ControllerClientError.invalidControllerName }
-        let proofMessage = [
-            "rctl-pair-v2",
-            validated.relayID,
-            validated.origin.hasSuffix("/") ? String(validated.origin.dropLast()) : validated.origin,
-            validated.pairingID,
-            validated.secret,
-            name,
-            "ios",
-            signingKey.publicKeyFingerprint,
-        ].joined(separator: "\n")
-        let body = try JSONEncoder().encode(ControllerClaimRequest(
+        let normalizedOrigin = validated.origin.hasSuffix("/")
+            ? String(validated.origin.dropLast())
+            : validated.origin
+        var hasher = SHA256()
+        hasher.update(data: Self.pairV2Prefix)
+        Self.updateHash(&hasher, validated.relayID); hasher.update(data: Self.newlineByte)
+        Self.updateHash(&hasher, normalizedOrigin); hasher.update(data: Self.newlineByte)
+        Self.updateHash(&hasher, validated.pairingID); hasher.update(data: Self.newlineByte)
+        Self.updateHash(&hasher, validated.secret); hasher.update(data: Self.newlineByte)
+        Self.updateHash(&hasher, name); hasher.update(data: Self.newlineByte)
+        hasher.update(data: Self.iosPlatformLine)
+        Self.updateHash(&hasher, signingKey.publicKeyFingerprint)
+        let body = try Self.plainEncoder.encode(ControllerClaimRequest(
             relayID: validated.relayID,
             secret: validated.secret,
             name: name,
             platform: "ios",
             publicKey: signingKey.publicKeySPKIDER.base64URLEncodedString,
-            proof: try signingKey.signature(for: Data(proofMessage.utf8)).base64URLEncodedString
+            proof: try signingKey.signature(for: hasher.finalize()).base64URLEncodedString
         ))
         let origin = try validated.validatedOrigin(allowInsecureLoopback: allowInsecureLoopback)
         guard let url = URL(string: "/api/controller/pairings/\(validated.pairingID)/claim", relativeTo: origin)?.absoluteURL else {
@@ -290,35 +300,56 @@ public struct ControllerAPIClient: Sendable {
         let url = try Self.relayURL(origin: origin, path: path, percentEncodedQuery: canonicalQuery,
                                     allowInsecureLoopback: allowInsecureLoopback)
 
-        let nonceData = try nonce ?? randomNonce()
-        guard (16...32).contains(nonceData.count) else { throw ControllerClientError.invalidResponse }
-        let encodedNonce = nonceData.base64URLEncodedString
-        let bodyHash = Data(SHA256.hash(data: body)).base64URLEncodedString
-        let proofMessage = [
-            "rctl-request-v1",
-            tokenID,
-            String(timestamp),
-            encodedNonce,
-            method.uppercased(),
-            path,
-            canonicalQuery,
-            bodyHash,
-        ].joined(separator: "\n")
+        let encodedNonce: String
+        if let nonce {
+            guard (16...32).contains(nonce.count) else { throw ControllerClientError.invalidResponse }
+            encodedNonce = nonce.base64URLEncodedString
+        } else {
+            encodedNonce = try Self.randomEncodedNonce()
+        }
+        let bodyHash = body.isEmpty ? Self.emptyBodyHash : Base64URL.encode(SHA256.hash(data: body))
+        let timestampString = String(timestamp)
+        let upperMethod = Self.uppercasedASCII(method)
+
+        var hasher = SHA256()
+        hasher.update(data: Self.requestV1Prefix)
+        Self.updateHash(&hasher, tokenID); hasher.update(data: Self.newlineByte)
+        Self.updateHash(&hasher, timestampString); hasher.update(data: Self.newlineByte)
+        Self.updateHash(&hasher, encodedNonce); hasher.update(data: Self.newlineByte)
+        Self.updateHash(&hasher, upperMethod); hasher.update(data: Self.newlineByte)
+        Self.updateHash(&hasher, path); hasher.update(data: Self.newlineByte)
+        if !canonicalQuery.isEmpty { Self.updateHash(&hasher, canonicalQuery) }
+        hasher.update(data: Self.newlineByte)
+        Self.updateHash(&hasher, bodyHash)
 
         var request = URLRequest(url: url)
-        request.httpMethod = method.uppercased()
+        request.httpMethod = upperMethod
         request.httpBody = body.isEmpty ? nil : body
         request.timeoutInterval = 20
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        request.setValue(String(timestamp), forHTTPHeaderField: "X-RCTL-Timestamp")
+        request.setValue(timestampString, forHTTPHeaderField: "X-RCTL-Timestamp")
         request.setValue(encodedNonce, forHTTPHeaderField: "X-RCTL-Nonce")
         request.setValue(
-            try signingKey.signature(for: Data(proofMessage.utf8)).base64URLEncodedString,
+            try signingKey.signature(for: hasher.finalize()).base64URLEncodedString,
             forHTTPHeaderField: "X-RCTL-Signature"
         )
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if !body.isEmpty { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         return request
+    }
+
+    @inline(__always)
+    private static func updateHash(_ hasher: inout SHA256, _ value: String) {
+        var copy = value
+        copy.withUTF8 { utf8 in
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(utf8))
+        }
+    }
+
+    @inline(__always)
+    private static func uppercasedASCII(_ method: String) -> String {
+        if method == "GET" || method == "POST" { return method }
+        return method.uppercased()
     }
 
     /// A URL on the relay origin. HTTPS only, except an explicit loopback
@@ -344,18 +375,38 @@ public struct ControllerAPIClient: Sendable {
     }
 
     static func canonicalQuery(_ items: [URLQueryItem]) throws -> String {
-        var pairs: [(String, String)] = []
-        pairs.reserveCapacity(items.count)
-        for item in items {
+        guard !items.isEmpty else { return "" }
+        if items.count == 1 {
+            let item = items[0]
             let value = item.value ?? ""
-            guard !item.name.contains("\r"), !item.name.contains("\n"),
-                  !value.contains("\r"), !value.contains("\n") else {
+            guard !containsCRLF(item.name), !containsCRLF(value) else {
                 throw ControllerClientError.invalidResponse
             }
-            pairs.append((rfc3986Encode(item.name), rfc3986Encode(value)))
+            return "\(rfc3986Encode(item.name))=\(rfc3986Encode(value))"
+        }
+        var pairs: [(String, String)] = []
+        pairs.reserveCapacity(items.count)
+        var totalLen = items.count &- 1
+        for item in items {
+            let value = item.value ?? ""
+            guard !containsCRLF(item.name), !containsCRLF(value) else {
+                throw ControllerClientError.invalidResponse
+            }
+            let ek = rfc3986Encode(item.name)
+            let ev = rfc3986Encode(value)
+            totalLen &+= ek.utf8.count &+ 1 &+ ev.utf8.count
+            pairs.append((ek, ev))
         }
         pairs.sort { lhs, rhs in lhs.0 == rhs.0 ? lhs.1 < rhs.1 : lhs.0 < rhs.0 }
-        return pairs.map { "\($0.0)=\($0.1)" }.joined(separator: "&")
+        var result = ""
+        result.reserveCapacity(totalLen)
+        for index in 0..<pairs.count {
+            if index > 0 { result.append("&") }
+            result.append(pairs[index].0)
+            result.append("=")
+            result.append(pairs[index].1)
+        }
+        return result
     }
 
     func send<Response: Decodable>(_ request: URLRequest, as type: Response.Type,
@@ -365,7 +416,7 @@ public struct ControllerAPIClient: Sendable {
             throw Self.httpError(status: http.statusCode, body: data)
         }
         do {
-            return try JSONDecoder().decode(type, from: data)
+            return try Self.decoder.decode(type, from: data)
         } catch {
             throw ControllerClientError.invalidResponse
         }
@@ -385,7 +436,7 @@ public struct ControllerAPIClient: Sendable {
     }
 
     static func httpError(status: Int, body: Data) -> ControllerClientError {
-        let code = (try? JSONDecoder().decode(ErrorEnvelope.self, from: body).error) ?? "http_error"
+        let code = (try? decoder.decode(ErrorEnvelope.self, from: body).error) ?? "http_error"
         return .http(status: status, code: code)
     }
 
@@ -402,12 +453,14 @@ public struct ControllerAPIClient: Sendable {
         return id
     }
 
-    private func randomNonce() throws -> Data {
-        var bytes = [UInt8](repeating: 0, count: 24)
-        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
-            throw ControllerClientError.keyUnavailable
+    private static func randomEncodedNonce() throws -> String {
+        var storage: (UInt64, UInt64, UInt64) = (0, 0, 0)
+        return try withUnsafeMutableBytes(of: &storage) { raw in
+            guard SecRandomCopyBytes(kSecRandomDefault, raw.count, raw.baseAddress!) == errSecSuccess else {
+                throw ControllerClientError.keyUnavailable
+            }
+            return Base64URL.encodeBuffer(UnsafeRawBufferPointer(raw))
         }
-        return Data(bytes)
     }
 }
 
@@ -433,9 +486,72 @@ private struct ErrorEnvelope: Decodable {
     let error: String
 }
 
+@inline(__always)
+private func containsCRLF(_ value: String) -> Bool {
+    var copy = value
+    return copy.withUTF8 { utf8 in
+        for idx in 0..<utf8.count {
+            let b = utf8[idx]
+            if b == 0x0A || b == 0x0D { return true }
+        }
+        return false
+    }
+}
+
+@inline(__always)
+private func isRFC3986Unreserved(_ byte: UInt8) -> Bool {
+    (byte >= 0x41 && byte <= 0x5A) || // A-Z
+        (byte >= 0x61 && byte <= 0x7A) || // a-z
+        (byte >= 0x30 && byte <= 0x39) || // 0-9
+        byte == 0x2D || byte == 0x2E || byte == 0x5F || byte == 0x7E // - . _ ~
+}
+
+private let uppercaseHexDigits: StaticString = "0123456789ABCDEF"
+
 private func rfc3986Encode(_ value: String) -> String {
-    let allowed = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~".utf8)
-    return value.utf8.map { byte in
-        allowed.contains(byte) ? String(UnicodeScalar(byte)) : String(format: "%%%02X", byte)
-    }.joined()
+    var copy = value
+    return copy.withUTF8 { utf8 in
+        var escapedCount = 0
+        for idx in 0..<utf8.count {
+            if !isRFC3986Unreserved(utf8[idx]) { escapedCount &+= 1 }
+        }
+        if escapedCount == 0 { return value }
+        let outLen = utf8.count &+ escapedCount &* 2
+        let hex = uppercaseHexDigits.utf8Start
+
+        @inline(__always)
+        func write(to dst: UnsafeMutablePointer<UInt8>) {
+            var di = 0
+            for idx in 0..<utf8.count {
+                let b = utf8[idx]
+                if isRFC3986Unreserved(b) {
+                    dst[di] = b
+                    di &+= 1
+                } else {
+                    dst[di]      = 0x25 // '%'
+                    dst[di &+ 1] = hex[Int(b >> 4)]
+                    dst[di &+ 2] = hex[Int(b & 0x0F)]
+                    di &+= 3
+                }
+            }
+        }
+
+        if outLen <= 128 {
+            var stack: (
+                UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64,
+                UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64
+            ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+            return withUnsafeMutableBytes(of: &stack) { buf in
+                let dst = buf.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                write(to: dst)
+                return String(decoding: UnsafeBufferPointer(start: dst, count: outLen), as: UTF8.self)
+            }
+        }
+
+        var output = [UInt8](repeating: 0, count: outLen)
+        output.withUnsafeMutableBufferPointer { buf in
+            write(to: buf.baseAddress!)
+        }
+        return String(decoding: output, as: UTF8.self)
+    }
 }

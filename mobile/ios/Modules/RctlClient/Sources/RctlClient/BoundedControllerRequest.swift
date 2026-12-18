@@ -47,7 +47,7 @@ final class BoundedControllerRequest: NSObject, URLSessionDataDelegate, @uncheck
     private var cancelled = false
     private var data = Data()
     private var response: HTTPURLResponse?
-    private var timeout: DispatchWorkItem?
+    private var timeout: DispatchSourceTimer?
     /// Open while a successful body streams to `destination`.
     private var output: OutputStream?
     /// This request opened `destination` for writing, so a failure must delete
@@ -87,12 +87,14 @@ final class BoundedControllerRequest: NSObject, URLSessionDataDelegate, @uncheck
             task = dedicated.dataTask(with: request)
         }
         self.task = task
-        let timeout = DispatchWorkItem { [weak self] in
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global())
+        timer.schedule(deadline: .now() + deadline)
+        timer.setEventHandler { [weak self] in
             self?.finish(.failure(URLError(.timedOut)))
         }
-        self.timeout = timeout
+        self.timeout = timer
         lock.unlock()
-        DispatchQueue.global().asyncAfter(deadline: .now() + deadline, execute: timeout)
+        timer.resume()
         task.resume()
     }
 
@@ -164,6 +166,9 @@ final class BoundedControllerRequest: NSObject, URLSessionDataDelegate, @uncheck
                 return
             }
             output = stream
+        } else if response.expectedContentLength > 0 {
+            let bound = destination.isFile ? Self.errorBodyLimit : limit
+            data.reserveCapacity(min(Int(response.expectedContentLength), bound))
         }
         self.response = http
         lock.unlock()
@@ -212,17 +217,34 @@ final class BoundedControllerRequest: NSObject, URLSessionDataDelegate, @uncheck
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         lock.lock()
+        let continuation = continuation
+        self.continuation = nil
+        let activeTask = self.task
+        self.task = nil
+        let dedicatedSession = self.dedicatedSession
+        self.dedicatedSession = nil
+        timeout?.cancel()
+        timeout = nil
+        let payload = data
+        data = Data()
+        let output = self.output
+        self.output = nil
         let result: Result<Response, Error>
         if let error { result = .failure(error) }
-        else if let response { result = .success((data, response)) }
+        else if let response { result = .success((payload, response)) }
         else { result = .failure(ControllerClientError.invalidResponse) }
-        // A completed stream is the caller's file now; only failures remove it.
-        if case .success = result {
-            output?.close()
-            output = nil
-        }
+        var removesFile = false
+        if case .failure = result { removesFile = wroteFile }
+        wroteFile = false
         lock.unlock()
-        finish(result)
+
+        output?.close()
+        if removesFile, case let .file(url) = destination {
+            try? FileManager.default.removeItem(at: url)
+        }
+        activeTask?.cancel()
+        dedicatedSession?.invalidateAndCancel()
+        continuation?.resume(with: result)
     }
 
     /// Signed admin reads already send `Cache-Control: no-store` and ignore

@@ -277,10 +277,12 @@ public struct RelayAdminClient: Sendable {
 
     // MARK: - Requests
 
+    private static let emptyJSONObject = Data("{}".utf8)
+
     /// Request for a suffix under `/api/controller/admin`. POST bodies are JSON;
     /// an empty body is sent as `{}`.
     func makeRequest(_ method: String, _ suffix: String, query: [URLQueryItem] = [], body: Data? = nil) throws -> URLRequest {
-        let payload = method == "POST" ? (body ?? Data("{}".utf8)) : Data()
+        let payload = method == "POST" ? (body ?? Self.emptyJSONObject) : Data()
         var request = try api.makeSignedRequest(
             origin: credentials.origin,
             path: "\(Self.pathPrefix)/\(suffix)",
@@ -332,7 +334,7 @@ public struct RelayAdminClient: Sendable {
             throw ControllerAPIClient.httpError(status: response.statusCode, body: data)
         }
         guard data.contains(where: { !Self.isJSONWhitespace($0) }) else { return }
-        guard (try? JSONDecoder().decode(RelayAdminAcknowledgement.self, from: data)) != nil else {
+        guard (try? ControllerAPIClient.decoder.decode(RelayAdminAcknowledgement.self, from: data)) != nil else {
             throw ControllerClientError.invalidResponse
         }
     }
@@ -348,11 +350,18 @@ public struct RelayAdminClient: Sendable {
     }()
 
     private static func nonEmpty(_ value: String) -> String? {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+        fastTrimmedNonEmpty(value)
     }
 
     // MARK: - Package filename
+
+    @inline(__always)
+    private static func isAllowedPackageFilenameByte(_ b: UInt8) -> Bool {
+        (b >= 0x41 && b <= 0x5A) || // A-Z
+            (b >= 0x61 && b <= 0x7A) || // a-z
+            (b >= 0x30 && b <= 0x39) || // 0-9
+            b == 0x2E || b == 0x5F || b == 0x2D || b == 0x2B || b == 0x7E // . _ - + ~
+    }
 
     /// A name that is safe to show, write and share: the last path component
     /// of the `Content-Disposition` filename, letters, digits, `.`, `_`, `-`,
@@ -361,36 +370,136 @@ public struct RelayAdminClient: Sendable {
     /// becomes `rctl-device.deb`.
     static func packageFilename(contentDisposition: String?) -> String {
         guard let header = contentDisposition, let raw = filenameParameter(in: header) else { return fallbackPackageName }
-        let lastComponent = raw.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? ""
-        let allowed = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-+~".utf8)
-        guard !lastComponent.isEmpty, lastComponent.utf8.count <= 128,
-              lastComponent.utf8.allSatisfy({ allowed.contains($0) }),
-              !lastComponent.hasPrefix("."), lastComponent.lowercased().hasSuffix(".deb"),
-              lastComponent.count > 4 else {
+        let lastComponent: Substring
+        if let sep = raw.lastIndex(where: { $0 == "/" || $0 == "\\" }) {
+            let after = raw.index(after: sep)
+            if after < raw.endIndex {
+                lastComponent = raw[after...]
+            } else {
+                lastComponent = raw.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last ?? ""
+            }
+        } else {
+            lastComponent = raw[...]
+        }
+        let len = lastComponent.utf8.count
+        guard len > 4, len <= 128 else { return fallbackPackageName }
+        let utf8 = lastComponent.utf8
+        let firstByte = utf8[utf8.startIndex]
+        guard firstByte != 0x2E else { return fallbackPackageName }
+        for b in utf8 where !isAllowedPackageFilenameByte(b) {
             return fallbackPackageName
         }
-        return lastComponent
+        // Check case-insensitive ".deb" suffix without allocating lowercased String.
+        let i3 = utf8.index(utf8.endIndex, offsetBy: -1)
+        let i2 = utf8.index(before: i3)
+        let i1 = utf8.index(before: i2)
+        let i0 = utf8.index(before: i1)
+        guard utf8[i0] == 0x2E,
+              (utf8[i1] | 0x20) == 0x64,
+              (utf8[i2] | 0x20) == 0x65,
+              (utf8[i3] | 0x20) == 0x62 else {
+            return fallbackPackageName
+        }
+        return String(lastComponent)
     }
 
     private static func filenameParameter(in header: String) -> String? {
-        var plain: String?
-        for part in header.split(separator: ";") {
-            let pair = part.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
-            guard pair.count == 2 else { continue }
-            switch pair[0].lowercased() {
-            case "filename*":
-                // RFC 5987: charset'language'percent-encoded. Preferred when present.
-                let pieces = pair[1].split(separator: "'", maxSplits: 2, omittingEmptySubsequences: false)
-                if pieces.count == 3, let decoded = String(pieces[2]).removingPercentEncoding { return decoded }
-            case "filename":
-                var value = pair[1]
-                if value.count >= 2, value.hasPrefix("\""), value.hasSuffix("\"") { value = String(value.dropFirst().dropLast()) }
-                plain = value
-            default:
-                continue
+        var copy = header
+        return copy.withUTF8 { utf8 in
+            let len = utf8.count
+            var plainStart = -1
+            var plainEnd = -1
+            var pos = 0
+
+            @inline(__always)
+            func isSpace(_ b: UInt8) -> Bool { b == 0x20 || b == 0x09 }
+
+            @inline(__always)
+            func hexNibble(_ b: UInt8) -> UInt8? {
+                if b >= 0x30 && b <= 0x39 { return b &- 0x30 }
+                if b >= 0x41 && b <= 0x46 { return b &- 0x37 }
+                if b >= 0x61 && b <= 0x66 { return b &- 0x57 }
+                return nil
             }
+
+            @inline(__always)
+            func matchesASCIIFold(_ start: Int, _ end: Int, _ literal: StaticString) -> Bool {
+                guard end &- start == literal.utf8CodeUnitCount else { return false }
+                let lit = literal.utf8Start
+                for k in 0..<(end &- start) {
+                    var b = utf8[start &+ k]
+                    if b >= 0x41 && b <= 0x5A { b &+= 0x20 }
+                    if b != lit[k] { return false }
+                }
+                return true
+            }
+
+            while pos < len {
+                var segEnd = pos
+                while segEnd < len && utf8[segEnd] != 0x3B { segEnd &+= 1 } // ';'
+                var eq = pos
+                while eq < segEnd && utf8[eq] != 0x3D { eq &+= 1 } // '='
+                if eq < segEnd {
+                    var kStart = pos
+                    var kEnd = eq
+                    while kStart < kEnd && isSpace(utf8[kStart]) { kStart &+= 1 }
+                    while kEnd > kStart && isSpace(utf8[kEnd &- 1]) { kEnd &-= 1 }
+
+                    var vStart = eq &+ 1
+                    var vEnd = segEnd
+                    while vStart < vEnd && isSpace(utf8[vStart]) { vStart &+= 1 }
+                    while vEnd > vStart && isSpace(utf8[vEnd &- 1]) { vEnd &-= 1 }
+
+                    if matchesASCIIFold(kStart, kEnd, "filename*") {
+                        // RFC 5987: charset'language'percent-encoded. Preferred when present.
+                        var q1 = vStart
+                        while q1 < vEnd && utf8[q1] != 0x27 { q1 &+= 1 }
+                        if q1 < vEnd {
+                            var q2 = q1 &+ 1
+                            while q2 < vEnd && utf8[q2] != 0x27 { q2 &+= 1 }
+                            if q2 < vEnd {
+                                let encStart = q2 &+ 1
+                                let encLen = vEnd &- encStart
+                                var decoded: [UInt8] = []
+                                decoded.reserveCapacity(encLen)
+                                var ok = true
+                                var i = encStart
+                                while i < vEnd {
+                                    let b = utf8[i]
+                                    if b == 0x25 { // '%'
+                                        guard i &+ 2 < vEnd,
+                                              let hi = hexNibble(utf8[i &+ 1]),
+                                              let lo = hexNibble(utf8[i &+ 2]) else {
+                                            ok = false
+                                            break
+                                        }
+                                        decoded.append((hi << 4) | lo)
+                                        i &+= 3
+                                    } else {
+                                        decoded.append(b)
+                                        i &+= 1
+                                    }
+                                }
+                                if ok, let str = String(bytes: decoded, encoding: .utf8) {
+                                    return str
+                                }
+                            }
+                        }
+                    } else if matchesASCIIFold(kStart, kEnd, "filename") {
+                        if vEnd &- vStart >= 2, utf8[vStart] == 0x22, utf8[vEnd &- 1] == 0x22 {
+                            vStart &+= 1
+                            vEnd &-= 1
+                        }
+                        plainStart = vStart
+                        plainEnd = vEnd
+                    }
+                }
+                pos = segEnd &+ 1
+            }
+
+            guard plainStart >= 0, let base = utf8.baseAddress else { return nil }
+            return String(decoding: UnsafeBufferPointer(start: base.advanced(by: plainStart), count: plainEnd &- plainStart), as: UTF8.self)
         }
-        return plain
     }
 }
 
