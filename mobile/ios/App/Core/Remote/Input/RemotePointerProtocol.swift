@@ -32,37 +32,115 @@ enum RemotePointerRequest: Equatable, Sendable {
     /// Compact UTF-8 JSON with a fixed key order and bounded number text, so
     /// requests are deterministic and always below the 1024-byte limit.
     func encoded(id: UInt32) -> Data {
-        var text = "{\"id\":\(id),\"action\":\"\(action)\""
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(128)
+        bytes.append(contentsOf: "{\"id\":".utf8)
+        Self.appendUInt32(id, to: &bytes)
         switch self {
-        case let .acquire(owner), let .release(owner):
-            text += ",\"owner\":\"\(owner)\""
+        case let .acquire(owner):
+            bytes.append(contentsOf: ",\"action\":\"acquire\",\"owner\":\"".utf8)
+            bytes.append(contentsOf: owner.utf8)
+            bytes.append(0x22)
+        case let .release(owner):
+            bytes.append(contentsOf: ",\"action\":\"release\",\"owner\":\"".utf8)
+            bytes.append(contentsOf: owner.utf8)
+            bytes.append(0x22)
         case let .state(owner, sequence, buttons, dx, dy, wheel):
-            text += ",\"owner\":\"\(owner)\",\"sequence\":\(sequence),\"buttons\":\(min(max(buttons, 0), 31))"
-            text += Self.deltas(dx: dx, dy: dy, wheel: wheel)
+            bytes.append(contentsOf: ",\"action\":\"state\",\"owner\":\"".utf8)
+            bytes.append(contentsOf: owner.utf8)
+            bytes.append(contentsOf: "\",\"sequence\":".utf8)
+            Self.appendUInt32(sequence, to: &bytes)
+            bytes.append(contentsOf: ",\"buttons\":".utf8)
+            Self.appendUnsignedInt(min(max(buttons, 0), 31), to: &bytes)
+            Self.appendDeltas(dx: dx, dy: dy, wheel: wheel, to: &bytes)
         case let .move(owner, sequence, dx, dy, wheel):
-            text += ",\"owner\":\"\(owner)\",\"sequence\":\(sequence)"
-            text += Self.deltas(dx: dx, dy: dy, wheel: wheel)
+            bytes.append(contentsOf: ",\"action\":\"move\",\"owner\":\"".utf8)
+            bytes.append(contentsOf: owner.utf8)
+            bytes.append(contentsOf: "\",\"sequence\":".utf8)
+            Self.appendUInt32(sequence, to: &bytes)
+            Self.appendDeltas(dx: dx, dy: dy, wheel: wheel, to: &bytes)
         }
-        return Data((text + "}").utf8)
+        bytes.append(0x7D) // '}'
+        return Data(bytes)
     }
 
-    private static func deltas(dx: Double, dy: Double, wheel: Double) -> String {
-        ",\"dx\":\(number(dx, limit: maximumDelta)),\"dy\":\(number(dy, limit: maximumDelta)),\"wheel\":\(number(wheel, limit: maximumWheel))"
+    private static func appendDeltas(dx: Double, dy: Double, wheel: Double, to bytes: inout [UInt8]) {
+        bytes.append(contentsOf: ",\"dx\":".utf8)
+        appendNumber(dx, limit: maximumDelta, to: &bytes)
+        bytes.append(contentsOf: ",\"dy\":".utf8)
+        appendNumber(dy, limit: maximumDelta, to: &bytes)
+        bytes.append(contentsOf: ",\"wheel\":".utf8)
+        appendNumber(wheel, limit: maximumWheel, to: &bytes)
+    }
+
+    private static func appendUInt32(_ value: UInt32, to bytes: inout [UInt8]) {
+        appendUnsignedInt(Int(value), to: &bytes)
+    }
+
+    private static func appendUnsignedInt(_ value: Int, to bytes: inout [UInt8]) {
+        if value < 10 {
+            bytes.append(0x30 &+ UInt8(value))
+            return
+        }
+        var digits: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        var count = 0
+        var n = value
+        withUnsafeMutableBytes(of: &digits) { raw in
+            let ptr = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            while n > 0 {
+                ptr[count] = 0x30 &+ UInt8(n % 10)
+                n /= 10
+                count &+= 1
+            }
+            var i = count &- 1
+            while i >= 0 {
+                bytes.append(ptr[i])
+                i &-= 1
+            }
+        }
+    }
+
+    private static func appendNumber(_ value: Double, limit: Double, to bytes: inout [UInt8]) {
+        guard value.isFinite else {
+            bytes.append(0x30)
+            return
+        }
+        let clamped = min(max(value, -limit), limit)
+        let scaled = Int((clamped * 1000).rounded())
+        if scaled == 0 {
+            bytes.append(0x30)
+            return
+        }
+        let mag: Int
+        if scaled < 0 {
+            bytes.append(0x2D) // '-'
+            mag = -scaled
+        } else {
+            mag = scaled
+        }
+        appendUnsignedInt(mag / 1000, to: &bytes)
+        let fraction = mag % 1000
+        guard fraction != 0 else { return }
+        bytes.append(0x2E) // '.'
+        let d0 = fraction / 100
+        let rem = fraction % 100
+        let d1 = rem / 10
+        let d2 = rem % 10
+        bytes.append(0x30 &+ UInt8(d0))
+        if d1 != 0 || d2 != 0 {
+            bytes.append(0x30 &+ UInt8(d1))
+            if d2 != 0 {
+                bytes.append(0x30 &+ UInt8(d2))
+            }
+        }
     }
 
     /// Clamped to the schema range, at most three decimals, no exponent.
     static func number(_ value: Double, limit: Double) -> String {
-        guard value.isFinite else { return "0" }
-        let clamped = min(max(value, -limit), limit)
-        let thousandths = (clamped * 1000).rounded()
-        if thousandths == 0 { return "0" }
-        let whole = Int(thousandths) / 1000
-        let fraction = abs(Int(thousandths)) % 1000
-        let sign = thousandths < 0 && whole == 0 ? "-" : ""
-        guard fraction != 0 else { return "\(sign)\(whole)" }
-        var digits = String(format: "%03d", fraction)
-        while digits.hasSuffix("0") { digits.removeLast() }
-        return "\(sign)\(whole).\(digits)"
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(12)
+        appendNumber(value, limit: limit, to: &bytes)
+        return String(decoding: bytes, as: UTF8.self)
     }
 }
 

@@ -120,8 +120,15 @@ struct RemoteFeatureContext: Equatable, Sendable {
         let rule = Self.rule(for: capability)
         if !isLocal {
             guard rule.relay else { return .unavailable(.localNetworkOnly) }
-            for scope in rule.scopes where !(scopes?.contains(scope) ?? false) {
-                return .unavailable(.missingScope(scope))
+            if let scope = rule.scope {
+                guard scopes?.contains(scope) == true else {
+                    return .unavailable(.missingScope(scope))
+                }
+            }
+            if let extraScope = rule.extraScope {
+                guard scopes?.contains(extraScope) == true else {
+                    return .unavailable(.missingScope(extraScope))
+                }
             }
         }
         if let feature = rule.deviceFeature {
@@ -130,7 +137,10 @@ struct RemoteFeatureContext: Equatable, Sendable {
                 return .unavailable(.deviceUnsupported(feature))
             }
         }
-        for channel in rule.channels where !open(channel) {
+        if let channel = rule.channel, !open(channel) {
+            return .unavailable(.notConnected)
+        }
+        if let extraChannel = rule.extraChannel, !open(extraChannel) {
             return .unavailable(.notConnected)
         }
         if rule.requiresPeer, !connected {
@@ -142,35 +152,67 @@ struct RemoteFeatureContext: Equatable, Sendable {
     struct Rule {
         /// The capability exists for relay-native sessions at all.
         var relay = false
-        /// Relay scopes required (ignored on LAN).
-        var scopes: [String] = []
+        var scope: String?
+        var extraScope: String?
         var deviceFeature: String?
-        /// DataChannels that must all be open on the current peer.
-        var channels: [String] = []
-
-        init(relay: Bool = false, scopes: [String] = [], deviceFeature: String? = nil,
-             channel: String? = nil, extraChannel: String? = nil, requiresPeer: Bool = false) {
-            self.relay = relay
-            self.scopes = scopes
-            self.deviceFeature = deviceFeature
-            self.channels = [channel, extraChannel].compactMap { $0 }
-            self.requiresPeer = requiresPeer
-        }
+        var channel: String?
+        var extraChannel: String?
         /// Needs the screen peer connected (not only the device HTTP API).
         var requiresPeer = false
+
+        /// Relay scopes required (ignored on LAN).
+        var scopes: [String] {
+            if let scope {
+                if let extraScope { return [scope, extraScope] }
+                return [scope]
+            }
+            return extraScope.map { [$0] } ?? []
+        }
+
+        /// DataChannels that must all be open on the current peer.
+        var channels: [String] {
+            if let channel {
+                if let extraChannel { return [channel, extraChannel] }
+                return [channel]
+            }
+            return extraChannel.map { [$0] } ?? []
+        }
+
+        init(relay: Bool = false, scope: String? = nil, extraScope: String? = nil,
+             deviceFeature: String? = nil, channel: String? = nil, extraChannel: String? = nil,
+             requiresPeer: Bool = false) {
+            self.relay = relay
+            self.scope = scope
+            self.extraScope = extraScope
+            self.deviceFeature = deviceFeature
+            self.channel = channel
+            self.extraChannel = extraChannel
+            self.requiresPeer = requiresPeer
+        }
+
+        init(relay: Bool = false, scopes: [String], deviceFeature: String? = nil,
+             channel: String? = nil, extraChannel: String? = nil, requiresPeer: Bool = false) {
+            self.relay = relay
+            self.scope = scopes.first
+            self.extraScope = scopes.count > 1 ? scopes[1] : nil
+            self.deviceFeature = deviceFeature
+            self.channel = channel
+            self.extraChannel = extraChannel
+            self.requiresPeer = requiresPeer
+        }
     }
 
     static func rule(for capability: RemoteCapability) -> Rule {
         switch capability {
         case .listen: Rule(deviceFeature: "audio.playback", channel: "audio")
         case .roomMicrophone: Rule(deviceFeature: "audio.room_mic", channel: "room-mic")
-        case .talk: Rule(relay: true, scopes: ["microphone.talk"], channel: "mic-in")
+        case .talk: Rule(relay: true, scope: "microphone.talk", channel: "mic-in")
         case .talkRoute: Rule(deviceFeature: "audio.virtual_mic")
         case .deviceSpeaker: Rule(deviceFeature: "audio.playback")
         case .microphoneRecording: Rule(deviceFeature: "audio.room_mic")
         // Opening the camera track is itself the capture lease, so relay
         // controllers can watch the last selected camera without HTTP.
-        case .cameraLive: Rule(relay: true, scopes: ["camera"], deviceFeature: "camera.live")
+        case .cameraLive: Rule(relay: true, scope: "camera", deviceFeature: "camera.live")
         case .cameraSwitch, .cameraRecording, .cameraStill: Rule(deviceFeature: "camera.live")
         case .files: Rule(deviceFeature: "files.streaming")
         case .filesWrite: Rule(deviceFeature: "files.streaming")
@@ -180,9 +222,9 @@ struct RemoteFeatureContext: Equatable, Sendable {
         case .console, .clipboard, .automation, .orientation, .brightness, .system, .quality, .screenshotFull:
             Rule()
         case .respring, .systemDestructive: Rule(deviceFeature: "destructive.confirmation")
-        case .screenshotFrame: Rule(relay: true, scopes: ["screen.view"], requiresPeer: true)
-        case .pointer: Rule(relay: true, scopes: ["device.control"], channel: "pointer", extraChannel: "pointer-motion")
-        case .macros, .hardwareButtons, .keyboard: Rule(relay: true, scopes: ["device.control"], channel: "control")
+        case .screenshotFrame: Rule(relay: true, scope: "screen.view", requiresPeer: true)
+        case .pointer: Rule(relay: true, scope: "device.control", channel: "pointer", extraChannel: "pointer-motion")
+        case .macros, .hardwareButtons, .keyboard: Rule(relay: true, scope: "device.control", channel: "control")
         }
     }
 }
@@ -237,20 +279,33 @@ enum RemoteTool: String, CaseIterable, Sendable {
         }
     }
 
+    private static let audioCapabilities: [RemoteCapability] = [.listen, .roomMicrophone, .talk, .talkRoute, .deviceSpeaker, .microphoneRecording]
+    private static let cameraCapabilities: [RemoteCapability] = [.cameraLive, .cameraSwitch, .cameraStill, .cameraRecording]
+    private static let filesCapabilities: [RemoteCapability] = [.files, .filesWrite]
+    private static let photosCapabilities: [RemoteCapability] = [.photos, .photosDelete]
+    private static let terminalCapabilities: [RemoteCapability] = [.terminal]
+    private static let consoleCapabilities: [RemoteCapability] = [.console, .automation, .orientation, .brightness, .respring]
+    private static let systemCapabilities: [RemoteCapability] = [.system, .systemDestructive]
+    private static let clipboardCapabilities: [RemoteCapability] = [.clipboard]
+    private static let screenshotCapabilities: [RemoteCapability] = [.screenshotFull, .screenshotFrame]
+    private static let qualityCapabilities: [RemoteCapability] = [.quality]
+    private static let pointerCapabilities: [RemoteCapability] = [.pointer]
+    private static let macrosCapabilities: [RemoteCapability] = [.macros]
+
     var capabilities: [RemoteCapability] {
         switch self {
-        case .audio: [.listen, .roomMicrophone, .talk, .talkRoute, .deviceSpeaker, .microphoneRecording]
-        case .camera: [.cameraLive, .cameraSwitch, .cameraStill, .cameraRecording]
-        case .files: [.files, .filesWrite]
-        case .photos: [.photos, .photosDelete]
-        case .terminal: [.terminal]
-        case .console: [.console, .automation, .orientation, .brightness, .respring]
-        case .system: [.system, .systemDestructive]
-        case .clipboard: [.clipboard]
-        case .screenshot: [.screenshotFull, .screenshotFrame]
-        case .quality: [.quality]
-        case .pointer: [.pointer]
-        case .macros: [.macros]
+        case .audio: Self.audioCapabilities
+        case .camera: Self.cameraCapabilities
+        case .files: Self.filesCapabilities
+        case .photos: Self.photosCapabilities
+        case .terminal: Self.terminalCapabilities
+        case .console: Self.consoleCapabilities
+        case .system: Self.systemCapabilities
+        case .clipboard: Self.clipboardCapabilities
+        case .screenshot: Self.screenshotCapabilities
+        case .quality: Self.qualityCapabilities
+        case .pointer: Self.pointerCapabilities
+        case .macros: Self.macrosCapabilities
         }
     }
 }
@@ -261,8 +316,16 @@ extension RemoteFeatureContext {
     /// connected, unsupported) explains more than "Local network only" from a
     /// sibling that never works here.
     func availability(of tool: RemoteTool) -> RemoteFeatureAvailability {
-        let states = tool.capabilities.map(availability(of:))
-        if states.contains(.available) { return .available }
-        return states.first { $0.block != .localNetworkOnly } ?? states.first ?? .unavailable(.notConnected)
+        var firstState: RemoteFeatureAvailability?
+        var actionableState: RemoteFeatureAvailability?
+        for capability in tool.capabilities {
+            let state = availability(of: capability)
+            if state == .available { return .available }
+            if firstState == nil { firstState = state }
+            if actionableState == nil, state.block != .localNetworkOnly {
+                actionableState = state
+            }
+        }
+        return actionableState ?? firstState ?? .unavailable(.notConnected)
     }
 }

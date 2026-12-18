@@ -132,6 +132,8 @@ final class RemoteSessionViewController: RCViewController, AppRoutable, RemoteIn
 
     private var presentation: RemoteSessionPresentation?
     private var toolsDiagnostics: RctlRealtimeDiagnostics?
+    private var toolsFeatureContext: RemoteFeatureContext?
+    private var cachedToolEntries: [RemoteToolEntryPresentation] = []
     /// The user wants the keyboard panel (it may still be waiting for the keyboard).
     private var keyboardVisible = false
     private var keyboardOverlap: CGFloat = 0
@@ -456,13 +458,24 @@ final class RemoteSessionViewController: RCViewController, AppRoutable, RemoteIn
         renderTools()
     }
 
+    private func resolvedToolEntries() -> [RemoteToolEntryPresentation] {
+        let context = currentFeatureContext
+        if context == toolsFeatureContext && !cachedToolEntries.isEmpty {
+            return cachedToolEntries
+        }
+        toolsFeatureContext = context
+        let entries = RemoteToolEntryPresentation.all(in: context)
+        cachedToolEntries = entries
+        return entries
+    }
+
     private func renderTools() {
         guard let toolsController, let presentation else { return }
         let diagnostics = currentDiagnostics
         let tools = RemoteToolsPresentation(
             diagnostics: diagnostics == toolsDiagnostics ? toolsController.currentDiagnostics : RemoteDiagnosticsPresentation(diagnostics),
             actionsEnabled: presentation.controlsEnabled,
-            tools: RemoteToolEntryPresentation.all(in: currentFeatureContext),
+            tools: resolvedToolEntries(),
             link: linkHealth
         )
         toolsDiagnostics = diagnostics
@@ -532,7 +545,7 @@ final class RemoteSessionViewController: RCViewController, AppRoutable, RemoteIn
             deviceName: deviceName,
             path: path,
             tools: RemoteToolsPresentation(diagnostics: RemoteDiagnosticsPresentation(diagnostics), actionsEnabled: presentation.controlsEnabled,
-                                           tools: RemoteToolEntryPresentation.all(in: currentFeatureContext), link: linkHealth)
+                                           tools: resolvedToolEntries(), link: linkHealth)
         )
         toolsDiagnostics = diagnostics
         controller.onHardware = { [weak self] action in self?.sendHardware(action) }

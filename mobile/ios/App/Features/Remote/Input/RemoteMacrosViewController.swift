@@ -43,6 +43,7 @@ final class RemoteMacrosViewController: RemoteInputSheetController {
     }
 
     private func reload() {
+        rowMenus.removeAll(keepingCapacity: true)
         let control = input.controlAllowed
         controlNote.isHidden = control
         recordButton.isEnabled = control

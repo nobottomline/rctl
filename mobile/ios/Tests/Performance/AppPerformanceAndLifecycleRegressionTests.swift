@@ -1008,6 +1008,174 @@ final class AppPerformanceAndLifecycleRegressionTests: XCTestCase {
         XCTAssertEqual(viewer.pagerReloadCountForTesting, reloadsBeforeTransfer, "Transfer progress ticks must not reload the photo viewer pager")
         model.cancelActiveTransfer()
     }
+
+    func testRemotePointerProtocolFastParserAndEncoderEdgeCases() {
+        let owner = String(repeating: "ab", count: 16)
+        // Verify number formatting edge cases match wire contract exactly.
+        XCTAssertEqual(RemotePointerRequest.number(-0.0004, limit: 2048), "0")
+        XCTAssertEqual(RemotePointerRequest.number(1.005, limit: 2048), "1.005")
+        XCTAssertEqual(RemotePointerRequest.number(-1.5, limit: 2048), "-1.5")
+        XCTAssertEqual(RemotePointerRequest.number(0, limit: 2048), "0")
+        let move = RemotePointerRequest.move(owner: owner, sequence: 7, dx: -0.05, dy: 12.3456, wheel: 0.5)
+        XCTAssertEqual(
+            String(decoding: move.encoded(id: 11), as: UTF8.self),
+            "{\"id\":11,\"action\":\"move\",\"owner\":\"\(owner)\",\"sequence\":7,\"dx\":-0.05,\"dy\":12.346,\"wheel\":0.5}"
+        )
+
+        // Verify fast parser and JSONSerialization fallback agree on edge cases.
+        let edgeCases: [(String, RemotePointerReply?)] = [
+            ("{\"id\":1,\"ok\":true,\"pointer_version\":1,\"active\":false,\"lease_ms\":1500,\"sequence\":0}", .success(id: 1, active: false, sequence: 0)),
+            (" { \"id\" : 9 , \"error\" : \"pointer_busy\" } ", .failure(id: 9, code: "pointer_busy")),
+            ("{\"id\":2,\"error\":\"bad\\u0020code\"}", .failure(id: 2, code: "bad code")),
+            ("{\"id\":3,\"error\":\"\(String(repeating: "x", count: 80))\"}", .failure(id: 3, code: String(repeating: "x", count: 64))),
+            ("{\"id\":4,\"ok\":true,\"pointer_version\":1,\"active\":true,\"lease_ms\":1500,\"sequence\":5,\"extra\":\"ok\"}", .success(id: 4, active: true, sequence: 5)),
+            ("{\"id\":4,\"ok\":true,\"pointer_version\":1,\"active\":true,\"lease_ms\":1500,\"sequence\":5} trailing", nil),
+            ("{\"id\":01,\"error\":\"x\"}", nil),
+            ("{\"id\":4,\"ok\":true,\"pointer_version\":1,\"active\":true,\"lease_ms\":1500,\"sequence\":-1}", .failure(id: 4, code: "invalid_pointer_response")),
+            ("{\"id\":4,\"ok\":true,\"pointer_version\":1,\"active\":true,\"lease_ms\":1500,\"sequence\":1.5}", .failure(id: 4, code: "invalid_pointer_response")),
+            ("{\"id\":4,\"ok\":null,\"pointer_version\":1,\"active\":true,\"lease_ms\":1500,\"sequence\":0}", .failure(id: 4, code: "invalid_pointer_response")),
+        ]
+        for (raw, expected) in edgeCases {
+            XCTAssertEqual(RemotePointerReply.parse(Data(raw.utf8)), expected, "Failed for: \(raw)")
+        }
+    }
+
+    func testRemotePointerClientNextTickDelayUsesKeepaliveWhenIdle() {
+        let transport = RegPointerTransport()
+        let client = RemotePointerClient(transport: transport, makeOwner: { String(repeating: "aa", count: 16) })
+        XCTAssertNil(client.nextTickDelay(now: 0))
+
+        client.start(now: 0)
+        // Connecting: pending acquire request has 1.4s timeout.
+        let connectingDelay = client.nextTickDelay(now: 0)
+        XCTAssertNotNil(connectingDelay)
+
+        client.receive(Data("{\"id\":1,\"ok\":true,\"pointer_version\":1,\"active\":true,\"lease_ms\":1500,\"sequence\":0}".utf8), now: 0)
+        // Active and idle: sleeps until keepalive (~0.3s) instead of waking at 16 ms.
+        let idleDelay = client.nextTickDelay(now: 0) ?? 0
+        XCTAssertEqual(idleDelay, RemotePointerClient.keepaliveInterval, accuracy: 0.005)
+
+        // Pending motion switches immediately back to 16 ms coalescing tick.
+        client.move(dx: 2, dy: -1, now: 0.01)
+        XCTAssertEqual(client.nextTickDelay(now: 0.01), RemotePointerClient.tickInterval)
+
+        // After flushing motion, drops back to remaining keepalive window.
+        client.tick(now: 0.026)
+        let afterFlush = client.nextTickDelay(now: 0.026) ?? 0
+        XCTAssertGreaterThan(afterFlush, 0.25)
+
+        client.stop(now: 0.05)
+        XCTAssertNil(client.nextTickDelay(now: 0.05))
+    }
+
+    func testRemoteInputControllerIdleTrackpadAndMacroPlaybackBoundedUpdates() async throws {
+        let context = RemoteFeatureContext(
+            isLocal: true, scopes: nil, deviceFeatures: ["screen.webrtc"],
+            channels: ["control": .open, "pointer": .open, "pointer-motion": .open],
+            connected: true
+        )
+        weak var weakController: RemoteInputController?
+        do {
+            let services = RemoteDeviceServices(
+                http: nil, realtime: RctlRealtimeSession { _ in },
+                deviceName: "Input iPad", featureContext: context, isDemo: true
+            )
+            defer { services.invalidate() }
+            let suite = "rctl.tests.input.reg.\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suite)!
+            defer { defaults.removePersistentDomain(forName: suite) }
+
+            let controller = RemoteInputController(services: services, model: nil, demoControl: { true }, store: RemoteMacroStore(defaults: defaults))
+            weakController = controller
+
+            controller.setTrackpad(true)
+            try await awaitCondition("demo trackpad activates") {
+                if case let .trackpad(status) = controller.activity { return status.mode == .active }
+                return false
+            }
+            // Active & idle trackpad must NOT run at 62.5 Hz fast cadence.
+            XCTAssertTrue(controller.isTickTimerRunningForTesting)
+            XCTAssertFalse(controller.isTickTimerFastForTesting, "Idle trackpad should sleep at keepalive cadence instead of 16 ms")
+
+            // Moving raises timer to fast 16 ms cadence, then drops back to idle after flush.
+            controller.indirectMove(dx: 4, dy: 2)
+            XCTAssertTrue(controller.isTickTimerFastForTesting)
+            try await awaitCondition("trackpad returns to idle cadence after motion flushes") {
+                !controller.isTickTimerFastForTesting
+            }
+            controller.setTrackpad(false)
+            XCTAssertFalse(controller.isTickTimerRunningForTesting)
+
+            // Macro with 40 rapid events over 0.2s must NOT fire onChange 40 times.
+            var events: [RemoteMacroEvent] = []
+            for i in 0..<40 {
+                events.append(RemoteMacroEvent(time: Double(i) * 0.005, input: .touch(phase: i == 0 ? 0 : (i == 39 ? 2 : 1), finger: 0, x: 0.5, y: 0.5)))
+            }
+            let macro = RemoteMacro(name: "Rapid", events: events)
+            var changeCount = 0
+            controller.onChange = { changeCount += 1 }
+            controller.play(macro)
+            try await awaitCondition("macro finishes") { !controller.isPlaying }
+            XCTAssertLessThan(changeCount, 12, "Macro playback should throttle UI activity updates to clockTimer + state transitions, got \(changeCount)")
+        }
+        try await awaitCondition("input controller deallocates cleanly") { weakController == nil }
+    }
+
+    func testRemoteToolsGrid1HzDiagnosticsTicksDoNotTriggerLayoutPasses() throws {
+        let lanContext = RemoteFeatureContext(
+            isLocal: true, scopes: nil,
+            deviceFeatures: ["screen.webrtc", "camera.live", "audio.playback", "files.streaming", "media.library", "terminal.pty"],
+            channels: ["control": .open, "pointer": .open, "pointer-motion": .open, "audio": .open],
+            connected: true
+        )
+        let addr = try LocalDeviceAddress("192.168.1.42:8080")
+        let path = RemoteAccessPathPresentation(.lan(addr))
+        let entries = RemoteToolEntryPresentation.all(in: lanContext)
+        var initialDiag = RctlRealtimeDiagnostics()
+        initialDiag.framesPerSecond = 60
+        initialDiag.bitsPerSecond = 4_000_000
+        initialDiag.roundTripMilliseconds = 12
+        initialDiag.route = .direct
+
+        let initial = RemoteToolsPresentation(
+            diagnostics: RemoteDiagnosticsPresentation(initialDiag, locale: us),
+            actionsEnabled: true,
+            tools: entries,
+            link: RemoteLinkHealth(level: .good, route: .lan, latency: "12 ms", summary: "Connected · Local network", reason: nil)
+        )
+
+        let host = ListsTraitHost(category: .large)
+        defer { host.tearDown() }
+        let vc = RemoteToolsViewController(deviceName: "Studio iPad", path: path, tools: initial)
+        vc.view.frame = CGRect(x: 0, y: 0, width: 393, height: 700)
+        host.host(vc.view)
+        vc.view.setNeedsLayout()
+        vc.view.layoutIfNeeded()
+
+        let baselineLayouts = vc.contentLayoutPassCountForTesting
+        for i in 1...60 {
+            var d = initialDiag
+            d.framesPerSecond = 58.0 + Double(i % 10) * 0.2
+            d.bitsPerSecond = 4_000_000 + Double(i * 10_000)
+            d.roundTripMilliseconds = 10.0 + Double(i % 9)
+            vc.update(RemoteToolsPresentation(
+                diagnostics: RemoteDiagnosticsPresentation(d, locale: us),
+                actionsEnabled: true,
+                tools: entries,
+                link: RemoteLinkHealth(level: .good, route: .lan, latency: "\(10 + (i % 9)) ms", summary: "Connected · Local network", reason: nil)
+            ))
+            vc.view.layoutIfNeeded()
+        }
+        XCTAssertEqual(vc.contentLayoutPassCountForTesting, baselineLayouts, "1 Hz diagnostics/latency ticks must not trigger full Tools sheet layout passes at standard text sizes")
+    }
+}
+
+@MainActor
+private final class RegPointerTransport: RemotePointerTransport {
+    var reliableOpen = true
+    var motionOpen = true
+    func sendReliable(_ data: Data) -> Bool { true }
+    func sendMotion(_ data: Data) -> Bool { true }
 }
 
 private final class SlowProgressPhotosService: RemotePhotosService, @unchecked Sendable {

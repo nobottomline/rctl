@@ -22,6 +22,7 @@ final class RemoteToolsViewController: UIViewController, RCSheetScrollable {
 
     /// Last formatted metrics, reused when the raw diagnostics did not change.
     var currentDiagnostics: RemoteDiagnosticsPresentation { tools.diagnostics }
+    var contentLayoutPassCountForTesting: Int { isViewLoaded ? content.layoutPassCountForTesting : 0 }
 
     init(deviceName: String, path: RemoteAccessPathPresentation, tools: RemoteToolsPresentation) {
         self.deviceName = deviceName
@@ -183,6 +184,7 @@ private final class RemoteToolsContentView: RCView {
     private let reconnectButton = RCButton(title: "Reconnect Session", icon: .refreshCw, variant: .secondary, size: .large)
 
     private var tools: RemoteToolsPresentation
+    private(set) var layoutPassCountForTesting: Int = 0
     private static let gutter: CGFloat = 20
 
     init(deviceName: String, path: RemoteAccessPathPresentation, tools: RemoteToolsPresentation) {
@@ -226,31 +228,67 @@ private final class RemoteToolsContentView: RCView {
     }
 
     func update(_ next: RemoteToolsPresentation) {
-        let enablementChanged = next.actionsEnabled != tools.actionsEnabled || next.tools != tools.tools ||
-            next.link?.statusText != tools.link?.statusText
+        let previous = tools
+        let diagnosticsChanged = next.diagnostics != previous.diagnostics
+        let actionsChanged = next.actionsEnabled != previous.actionsEnabled
+        let toolsChanged = next.tools != previous.tools
+        let statusChanged = next.link?.statusText != previous.link?.statusText || next.link?.tone != previous.link?.tone
         tools = next
-        apply(next)
-        if enablementChanged {
+        apply(
+            next,
+            updateMetrics: diagnosticsChanged,
+            updateActions: actionsChanged,
+            updateTools: toolsChanged,
+            updateStatus: statusChanged
+        )
+        if actionsChanged || toolsChanged || (statusChanged && statusRow.mayReflowOnValueChange) {
             setNeedsLayout()
             onContentHeightChange?()
         }
     }
 
-    private func apply(_ tools: RemoteToolsPresentation) {
-        for (tile, metric) in zip(metricTiles, tools.diagnostics.metrics) {
-            tile.configure(metric)
+    private func apply(
+        _ tools: RemoteToolsPresentation,
+        updateMetrics: Bool = true,
+        updateActions: Bool = true,
+        updateTools: Bool = true,
+        updateStatus: Bool = true
+    ) {
+        if updateMetrics {
+            for (tile, metric) in zip(metricTiles, tools.diagnostics.metrics) {
+                tile.configure(metric)
+            }
         }
-        for tile in actionTiles { tile.isEnabled = tools.actionsEnabled }
-        for tile in toolTiles {
-            let availability = tools.tools.first { $0.tool == tile.tool }?.availability ?? .unavailable(.notConnected)
-            tile.configure(availability)
+        if updateActions {
+            for tile in actionTiles { tile.isEnabled = tools.actionsEnabled }
+            lockButton.isEnabled = tools.actionsEnabled
+            actionsNote.isHidden = tools.actionsEnabled
         }
-        lockButton.isEnabled = tools.actionsEnabled
-        actionsNote.isHidden = tools.actionsEnabled
-        if let link = tools.link {
-            statusRow.update(value: link.statusText, color: link.tone.textColor)
-        } else {
-            statusRow.update(value: "Unavailable", color: RCColor.textTertiary)
+        if updateTools {
+            if tools.tools.count == toolTiles.count {
+                for index in toolTiles.indices {
+                    let tile = toolTiles[index]
+                    let entry = tools.tools[index]
+                    if entry.tool == tile.tool {
+                        tile.configure(entry.availability)
+                    } else {
+                        let availability = tools.tools.first { $0.tool == tile.tool }?.availability ?? .unavailable(.notConnected)
+                        tile.configure(availability)
+                    }
+                }
+            } else {
+                for tile in toolTiles {
+                    let availability = tools.tools.first { $0.tool == tile.tool }?.availability ?? .unavailable(.notConnected)
+                    tile.configure(availability)
+                }
+            }
+        }
+        if updateStatus {
+            if let link = tools.link {
+                statusRow.update(value: link.statusText, color: link.tone.textColor)
+            } else {
+                statusRow.update(value: "Unavailable", color: RCColor.textTertiary)
+            }
         }
     }
 
@@ -282,6 +320,7 @@ private final class RemoteToolsContentView: RCView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        layoutPassCountForTesting &+= 1
         _ = layout(width: bounds.width, apply: true)
     }
 
@@ -432,12 +471,15 @@ private final class RemoteToolsInfoRow: RCView {
     }
 
     private var isStacked: Bool { traitCollection.preferredContentSizeCategory.isAccessibilityCategory }
+    var mayReflowOnValueChange: Bool { isStacked }
 
     func update(value: String, color: UIColor) {
         if valueLabel.text != value {
             valueLabel.text = value
             accessibilityValue = value
-            setNeedsLayout()
+            if isStacked {
+                setNeedsLayout()
+            }
         }
         valueLabel.color = color
     }
@@ -498,6 +540,7 @@ private final class RemoteToolsInfoRow: RCView {
 private final class RemoteMetricTile: RCView {
     private let titleLabel = RCLabel(style: .caption, color: RCColor.textTertiary)
     private let valueLabel = RCLabel(style: .mono, color: RCColor.text)
+    private var currentMetric: RemoteDiagnosticsPresentation.Metric?
 
     static func height(traits: UITraitCollection) -> CGFloat {
         ceil(RCTypography.lineHeight(.caption, compatibleWith: traits) + RCTypography.lineHeight(.mono, compatibleWith: traits) + 4 + 24)
@@ -512,11 +555,19 @@ private final class RemoteMetricTile: RCView {
     }
 
     func configure(_ metric: RemoteDiagnosticsPresentation.Metric) {
-        titleLabel.text = metric.title
-        valueLabel.text = metric.value
-        valueLabel.color = metric.value == RemoteDiagnosticsPresentation.unavailable ? RCColor.textTertiary : RCColor.text
-        accessibilityLabel = metric.title
-        accessibilityValue = metric.value
+        guard metric != currentMetric else { return }
+        let titleChanged = currentMetric?.title != metric.title
+        let valueChanged = currentMetric?.value != metric.value
+        currentMetric = metric
+        if titleChanged {
+            titleLabel.text = metric.title
+            accessibilityLabel = metric.title
+        }
+        if valueChanged {
+            valueLabel.text = metric.value
+            valueLabel.color = metric.value == RemoteDiagnosticsPresentation.unavailable ? RCColor.textTertiary : RCColor.text
+            accessibilityValue = metric.value
+        }
     }
 
     override func layoutSubviews() {
@@ -612,6 +663,7 @@ private final class RemoteToolEntryTile: RCControl {
     private let iconView: RCIconView
     private let titleLabel: RCLabel
     private let detailLabel = RCLabel(style: .caption, color: RCColor.textTertiary, lines: 1)
+    private var currentAvailability: RemoteFeatureAvailability?
     private var available = false
 
     init(tool: RemoteTool) {
@@ -622,6 +674,7 @@ private final class RemoteToolEntryTile: RCControl {
         addSubview(iconView)
         addSubview(titleLabel)
         addSubview(detailLabel)
+        accessibilityLabel = tool.title
         updateAppearance()
     }
 
@@ -632,12 +685,13 @@ private final class RemoteToolEntryTile: RCControl {
     }
 
     func configure(_ availability: RemoteFeatureAvailability) {
+        guard availability != currentAvailability else { return }
+        currentAvailability = availability
         available = availability.isAvailable
         detailLabel.text = availability.block?.shortLabel
         detailLabel.isHidden = available
         iconView.alpha = available ? 1 : 0.45
         titleLabel.alpha = available ? 1 : 0.55
-        accessibilityLabel = tool.title
         accessibilityValue = availability.block?.shortLabel
         accessibilityHint = availability.block?.message
         setNeedsLayout()
@@ -679,12 +733,14 @@ private final class RemoteToolEntryTile: RCControl {
         iconView.frame = CGRect(x: 14, y: (bounds.height - 18) / 2, width: 18, height: 18)
         let textX: CGFloat = 14 + 18 + 12
         let textWidth = max(0, bounds.width - textX - 12)
-        let titleHeight = titleLabel.sizeThatFits(CGSize(width: textWidth, height: .greatestFiniteMagnitude)).height
-        var top = (bounds.height - textHeight(width: textWidth)) / 2
+        let fitSize = CGSize(width: textWidth, height: .greatestFiniteMagnitude)
+        let titleHeight = titleLabel.sizeThatFits(fitSize).height
+        let detailHeight = detailLabel.isHidden ? 0 : detailLabel.sizeThatFits(fitSize).height
+        let totalHeight = titleHeight + (detailLabel.isHidden ? 0 : detailHeight + 1)
+        var top = (bounds.height - totalHeight) / 2
         titleLabel.frame = CGRect(x: textX, y: top, width: textWidth, height: titleHeight)
-        top += titleHeight + 1
         if !detailLabel.isHidden {
-            let detailHeight = detailLabel.sizeThatFits(CGSize(width: textWidth, height: .greatestFiniteMagnitude)).height
+            top += titleHeight + 1
             detailLabel.frame = CGRect(x: textX, y: top, width: textWidth, height: detailHeight)
         }
     }

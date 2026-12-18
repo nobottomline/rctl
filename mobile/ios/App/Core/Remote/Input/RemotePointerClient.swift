@@ -53,6 +53,8 @@ final class RemotePointerClient {
     var isActive: Bool { status.mode == .active }
     /// The caller runs `tick(now:)` at `tickInterval` while this is true.
     var needsTicks: Bool { status.mode == .active || status.mode == .connecting }
+    /// True when motion deltas or reliable state transitions are waiting to flush.
+    var hasPendingMotionOrQueue: Bool { dx != 0 || dy != 0 || wheel != 0 || !queue.isEmpty }
     /// Buttons currently held on the device side of this session.
     private(set) var buttons = 0
 
@@ -100,11 +102,20 @@ final class RemotePointerClient {
 
     /// 32 lowercase hex characters from the system CSPRNG.
     nonisolated static func randomOwner() -> String {
+        let hex: [UInt8] = [0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66]
         var generator = SystemRandomNumberGenerator()
-        return (0..<16).map { _ in
-            let byte = UInt8.random(in: 0...255, using: &generator)
-            return String(format: "%02x", byte)
-        }.joined()
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(32)
+        for _ in 0..<2 {
+            var word = generator.next()
+            for _ in 0..<8 {
+                let b = Int(word & 0xFF)
+                bytes.append(hex[b >> 4])
+                bytes.append(hex[b & 0x0F])
+                word >>= 8
+            }
+        }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     // MARK: Lifecycle
@@ -199,11 +210,31 @@ final class RemotePointerClient {
 
     // MARK: Clock and replies
 
+    /// Next delay until `tick(now:)` has work, or `nil` when idle/stopped.
+    /// Returns `tickInterval` when motion or state transitions are queued, and
+    /// otherwise sleeps until the next keepalive or request timeout deadline so
+    /// an open idle trackpad does not wake the CPU at 62.5 Hz.
+    func nextTickDelay(now: TimeInterval) -> TimeInterval? {
+        guard needsTicks else { return nil }
+        if hasPendingMotionOrQueue { return Self.tickInterval }
+        var earliest = TimeInterval.greatestFiniteMagnitude
+        if isActive {
+            earliest = min(earliest, lastSent + Self.keepaliveInterval)
+        }
+        for pending in requests.values {
+            earliest = min(earliest, pending.deadline)
+        }
+        guard earliest < .greatestFiniteMagnitude else { return Self.keepaliveInterval }
+        return max(0.001, earliest - now)
+    }
+
     func tick(now: TimeInterval) {
-        for (id, pending) in requests where now >= pending.deadline {
-            requests.removeValue(forKey: id)
-            complete(pending, failure: "timeout", now: now)
-            guard needsTicks else { return }
+        if !requests.isEmpty {
+            for (id, pending) in requests where now >= pending.deadline {
+                requests.removeValue(forKey: id)
+                complete(pending, failure: "timeout", now: now)
+                guard needsTicks else { return }
+            }
         }
         guard isActive else { return }
         flushMotion(now: now)

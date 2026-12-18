@@ -50,12 +50,19 @@ final class RemoteInputController {
     private var playingName = ""
     private let store: RemoteMacroStore
 
-    private var tickTimer: DispatchSourceTimer?
-    private var macroTimer: DispatchSourceTimer?
-    private var clockTimer: DispatchSourceTimer?
-    private var pasteTask: Task<Void, Never>?
+    private enum TickMode: Equatable {
+        case stopped
+        case fast
+        case idle
+    }
+
+    private let timers = InputTimersHolder()
+    private var tickMode: TickMode = .stopped
     private var cancellables: Set<AnyCancellable> = []
     private var invalidated = false
+
+    var isTickTimerRunningForTesting: Bool { tickMode != .stopped }
+    var isTickTimerFastForTesting: Bool { tickMode == .fast }
 
     private static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
@@ -77,11 +84,19 @@ final class RemoteInputController {
         pointer = RemotePointerClient(transport: pointerTransport)
         pointer.onStatusChange = { [weak self] status in self?.pointerStatusChanged(status) }
         if let demo = pointerTransport as? DemoPointerTransport {
-            demo.onReply = { [weak self] data in self?.pointer.receive(data, now: Self.now) }
+            demo.onReply = { [weak self] data in
+                guard let self else { return }
+                self.pointer.receive(data, now: Self.now)
+                self.updateTicking(rescheduleIdle: true)
+            }
         } else {
             let relay = RemotePointerReplyRelay { [weak self] data in
                 DispatchQueue.main.async { [weak self] in
-                    MainActor.assumeIsolated { self?.pointer.receive(data, now: Self.now) }
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.pointer.receive(data, now: Self.now)
+                        self.updateTicking(rescheduleIdle: true)
+                    }
                 }
             }
             replyRelay = relay
@@ -118,6 +133,10 @@ final class RemoteInputController {
         return true
     }
 
+    deinit {
+        timers.cancelAll()
+    }
+
     func invalidate() {
         guard !invalidated else { return }
         stopAll()
@@ -135,8 +154,7 @@ final class RemoteInputController {
         releaseKeyboard()
         if recorder.isRecording { stopRecording() }
         stopPlayback()
-        pasteTask?.cancel()
-        pasteTask = nil
+        timers.cancelPasteTask()
     }
 
     private func controlEnded() {
@@ -147,8 +165,7 @@ final class RemoteInputController {
         }
         if recorder.isRecording { stopRecording() }
         if timeline != nil { finishPlayback(sendReleases: false) }
-        pasteTask?.cancel()
-        pasteTask = nil
+        timers.cancelPasteTask()
     }
 
     // MARK: Trackpad
@@ -209,37 +226,44 @@ final class RemoteInputController {
     func trackpadTouchMoved(_ id: Int, to point: CGPoint, time: TimeInterval) {
         guard trackpadEnabled else { return }
         for action in trackpad.moved(id, to: point, time: time) { apply(action, now: Self.now) }
+        if tickMode != .fast { updateTicking() }
     }
 
     func trackpadTouchEnded(_ id: Int, at point: CGPoint, time: TimeInterval) {
         guard trackpadEnabled else { return }
         for action in trackpad.ended(id, at: point, time: time) { apply(action, now: Self.now) }
+        updateTicking()
     }
 
     func trackpadTouchesCancelled() {
         let now = Self.now
         for action in trackpad.cancelAll() { apply(action, now: now) }
+        updateTicking()
     }
 
     /// A mouse or trackpad attached to this iPad, hovering: relative motion.
     func indirectMove(dx: Double, dy: Double) {
         guard trackpadEnabled else { return }
         pointer.move(dx: dx, dy: dy, now: Self.now)
+        if tickMode != .fast { updateTicking() }
     }
 
     func indirectButton(_ button: RemotePointerButton, down: Bool) {
         guard trackpadEnabled else { return }
         pointer.button(button, down: down, now: Self.now)
+        updateTicking()
     }
 
     /// Scroll from an attached pointing device, in points (natural direction).
     func indirectScroll(dy: Double) {
         guard trackpadEnabled, dy != 0 else { return }
         pointer.move(dx: 0, dy: 0, wheel: -dy / trackpad.tuning.scrollPointsPerUnit, now: Self.now)
+        if tickMode != .fast { updateTicking() }
     }
 
     func indirectReleaseButtons() {
         pointer.releaseButtons(now: Self.now)
+        updateTicking()
     }
 
     private func apply(_ action: RemoteTrackpadGestures.Action, now: TimeInterval) {
@@ -250,18 +274,27 @@ final class RemoteInputController {
         }
     }
 
-    private func updateTicking() {
+    private func updateTicking(rescheduleIdle: Bool = false) {
         let needed = pointer.needsTicks || (trackpadEnabled && !invalidated)
-        if needed, tickTimer == nil {
-            let timer = DispatchSource.makeTimerSource(queue: .main)
-            timer.schedule(deadline: .now() + RemotePointerClient.tickInterval, repeating: RemotePointerClient.tickInterval,
+        guard needed else {
+            timers.cancelTickTimer()
+            tickMode = .stopped
+            return
+        }
+        let needsFast = pointer.hasPendingMotionOrQueue || trackpad.needsHoldTick || pointer.status.mode == .connecting
+        if needsFast {
+            guard tickMode != .fast else { return }
+            let timer = timers.ensureTickTimer { [weak self] in MainActor.assumeIsolated { self?.tick() } }
+            timer.schedule(deadline: .now() + RemotePointerClient.tickInterval,
+                           repeating: RemotePointerClient.tickInterval,
                            leeway: .milliseconds(2))
-            timer.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.tick() } }
-            tickTimer = timer
-            timer.resume()
-        } else if !needed, let timer = tickTimer {
-            timer.cancel()
-            tickTimer = nil
+            tickMode = .fast
+        } else {
+            guard tickMode != .idle || rescheduleIdle else { return }
+            let delay = pointer.nextTickDelay(now: Self.now) ?? RemotePointerClient.keepaliveInterval
+            let timer = timers.ensureTickTimer { [weak self] in MainActor.assumeIsolated { self?.tick() } }
+            timer.schedule(deadline: .now() + delay, repeating: .never, leeway: .milliseconds(15))
+            tickMode = .idle
         }
     }
 
@@ -271,7 +304,7 @@ final class RemoteInputController {
             for action in trackpad.tick(now: now) { apply(action, now: now) }
         }
         pointer.tick(now: now)
-        if !pointer.needsTicks, !trackpadEnabled { updateTicking() }
+        updateTicking(rescheduleIdle: true)
     }
 
     // MARK: Keyboard
@@ -332,16 +365,16 @@ final class RemoteInputController {
         case .tooLong: return .rejected(message: "Text is limited to \(RemotePasteText.maximumCharacters) characters per send.")
         case nil: break
         }
-        guard pasteTask == nil else { return .rejected(message: "Wait for the previous text to finish.") }
+        guard !timers.hasPasteTask else { return .rejected(message: "Wait for the previous text to finish.") }
         let count = text.count
-        pasteTask = Task { [weak self] in
+        timers.setPasteTask(Task { [weak self] in
             let result: RemoteTextInputResult
             do {
                 try await deviceAPI.setClipboard(text)
                 try Task.checkCancellation()
                 guard let self, self.controlAllowed else {
                     result = .rejected(message: "Control ended before the text was pasted.")
-                    self?.pasteTask = nil
+                    self?.timers.clearPasteTask()
                     completion(result)
                     return
                 }
@@ -352,9 +385,9 @@ final class RemoteInputController {
             } catch {
                 result = .rejected(message: "The device clipboard did not accept the text.")
             }
-            self?.pasteTask = nil
+            self?.timers.clearPasteTask()
             completion(result)
-        }
+        })
         return .pending
     }
 
@@ -429,14 +462,14 @@ final class RemoteInputController {
         playingName = macro.name
         timeline = RemoteMacroTimeline(events: macro.events, loops: loopPlayback, now: Self.now)
         startClock()
-        runPlayback()
+        runPlayback(forceActivityRefresh: true)
     }
 
     func togglePlaybackPause() {
         guard var current = timeline else { return }
         if current.state == .playing { current.pause(now: Self.now) } else { current.resume(now: Self.now) }
         timeline = current
-        runPlayback()
+        runPlayback(forceActivityRefresh: true)
     }
 
     func stopPlayback() {
@@ -448,15 +481,15 @@ final class RemoteInputController {
         guard var current = timeline else { return }
         let releases = current.stop()
         timeline = nil
-        macroTimer?.cancel()
-        macroTimer = nil
+        timers.cancelMacroTimer()
         if sendReleases { for input in releases { _ = deliver(input) } }
         stopClock()
         refreshActivity()
     }
 
-    private func runPlayback() {
+    private func runPlayback(forceActivityRefresh: Bool = false) {
         guard var current = timeline else { return }
+        let previousState = current.state
         let now = Self.now
         for input in current.advance(now: now) {
             guard deliver(input) else {
@@ -469,32 +502,27 @@ final class RemoteInputController {
         timeline = current
         if current.state == .finished {
             timeline = nil
-            macroTimer?.cancel()
-            macroTimer = nil
+            timers.cancelMacroTimer()
             stopClock()
             refreshActivity()
             return
         }
         scheduleMacroTimer(at: current.nextDeadline(now: now))
-        refreshActivity()
+        // Let the 4 Hz clockTimer drive progress updates during steady playback
+        // so 60–120 Hz recorded drag events do not re-layout the stage pill per event.
+        if forceActivityRefresh || current.state != previousState {
+            refreshActivity()
+        }
     }
 
     private func scheduleMacroTimer(at deadline: TimeInterval?) {
         guard let deadline else {
-            macroTimer?.cancel()
-            macroTimer = nil
+            timers.cancelMacroTimer()
             return
         }
         let delay = max(0, deadline - Self.now)
-        if let timer = macroTimer {
-            timer.schedule(deadline: .now() + delay, leeway: .milliseconds(1))
-            return
-        }
-        let timer = DispatchSource.makeTimerSource(queue: .main)
+        let timer = timers.ensureMacroTimer { [weak self] in MainActor.assumeIsolated { self?.runPlayback() } }
         timer.schedule(deadline: .now() + delay, leeway: .milliseconds(1))
-        timer.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.runPlayback() } }
-        macroTimer = timer
-        timer.resume()
     }
 
     /// Sends one macro input through the same model paths as live input.
@@ -543,18 +571,12 @@ final class RemoteInputController {
     // MARK: Activity
 
     private func startClock() {
-        guard clockTimer == nil else { return }
-        let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + 0.25, repeating: 0.25, leeway: .milliseconds(20))
-        timer.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.refreshActivity() } }
-        clockTimer = timer
-        timer.resume()
+        timers.startClockTimer { [weak self] in MainActor.assumeIsolated { self?.refreshActivity() } }
     }
 
     private func stopClock() {
         guard !recorder.isRecording, timeline == nil else { return }
-        clockTimer?.cancel()
-        clockTimer = nil
+        timers.cancelClockTimer()
     }
 
     private func refreshActivity() {
@@ -580,5 +602,84 @@ final class RemoteInputController {
 
     var orientationAvailability: RemoteFeatureAvailability {
         services.isDemo ? .available : services.availability(of: .orientation)
+    }
+}
+
+/// Owns `RemoteInputController`'s timers and paste task so `deinit` always
+/// cancels them cleanly even if `invalidate()` was skipped.
+private final class InputTimersHolder: @unchecked Sendable {
+    // Only mutated on @MainActor; cancelled on deinit when no other references exist.
+    private var tickTimer: DispatchSourceTimer?
+    private var macroTimer: DispatchSourceTimer?
+    private var clockTimer: DispatchSourceTimer?
+    private var pasteTask: Task<Void, Never>?
+
+    var hasPasteTask: Bool { pasteTask != nil }
+
+    func setPasteTask(_ task: Task<Void, Never>) {
+        pasteTask?.cancel()
+        pasteTask = task
+    }
+
+    func clearPasteTask() {
+        pasteTask = nil
+    }
+
+    func cancelPasteTask() {
+        pasteTask?.cancel()
+        pasteTask = nil
+    }
+
+    func ensureTickTimer(handler: @escaping @Sendable () -> Void) -> DispatchSourceTimer {
+        if let tickTimer { return tickTimer }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.setEventHandler(handler: handler)
+        tickTimer = timer
+        timer.resume()
+        return timer
+    }
+
+    func cancelTickTimer() {
+        tickTimer?.cancel()
+        tickTimer = nil
+    }
+
+    func ensureMacroTimer(handler: @escaping @Sendable () -> Void) -> DispatchSourceTimer {
+        if let macroTimer { return macroTimer }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.setEventHandler(handler: handler)
+        macroTimer = timer
+        timer.resume()
+        return timer
+    }
+
+    func cancelMacroTimer() {
+        macroTimer?.cancel()
+        macroTimer = nil
+    }
+
+    func startClockTimer(handler: @escaping @Sendable () -> Void) {
+        guard clockTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 0.25, repeating: 0.25, leeway: .milliseconds(20))
+        timer.setEventHandler(handler: handler)
+        clockTimer = timer
+        timer.resume()
+    }
+
+    func cancelClockTimer() {
+        clockTimer?.cancel()
+        clockTimer = nil
+    }
+
+    func cancelAll() {
+        cancelTickTimer()
+        cancelMacroTimer()
+        cancelClockTimer()
+        cancelPasteTask()
+    }
+
+    deinit {
+        cancelAll()
     }
 }
