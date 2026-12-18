@@ -421,6 +421,10 @@ export function themeCssVars(tokens: ThemeTokens): Record<string, string> {
     "--text-2": tokens.secondaryText,
     "--brand": tokens.accent,
     "--brand-foreground": tokens.onAccent,
+    // Attention: the accent, or the warning color where the accent is the
+    // ink itself (monochrome themes), so it never reads as plain text.
+    "--ember":
+      tokens.accent.toLowerCase() === tokens.text.toLowerCase() ? tokens.warning : tokens.accent,
     "--positive": tokens.positive,
     "--negative": tokens.negative,
     "--warning": tokens.warning,
@@ -429,14 +433,6 @@ export function themeCssVars(tokens: ThemeTokens): Record<string, string> {
     "--chart-3": tokens.chart3,
     "--chart-4": tokens.chart4,
     "--chart-5": tokens.chart5,
-    "--sidebar": tokens.background,
-    "--sidebar-foreground": tokens.secondaryText,
-    "--sidebar-primary": tokens.primary,
-    "--sidebar-primary-foreground": tokens.onPrimary,
-    "--sidebar-accent": tokens.raised,
-    "--sidebar-accent-foreground": tokens.text,
-    "--sidebar-border": tokens.border,
-    "--sidebar-ring": tokens.focus,
   }
   // Each color's channels, for translucent colors in browsers without
   // color-mix().

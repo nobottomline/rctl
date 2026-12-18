@@ -1,4 +1,4 @@
-import type { ReactNode } from "react"
+import { lazy, Suspense, type ReactNode } from "react"
 import { XIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import {
@@ -10,15 +10,11 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
-import {
-  Drawer,
-  DrawerContent,
-  DrawerDescription,
-  DrawerHeader,
-  DrawerTitle,
-} from "@/components/ui/drawer"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { cn } from "@/lib/utils"
+
+// Phones only: the drawer's code is not loaded on a desktop.
+const ResponsiveDrawer = lazy(() => import("./responsive-drawer").then((m) => ({ default: m.ResponsiveDrawer })))
 
 /**
  * A centred dialog on desktop, a bottom sheet on phones. Either way it
@@ -50,30 +46,20 @@ export function ResponsiveDialog({
   dismissible?: boolean
 }) {
   const mobile = useIsMobile()
-  if (mobile) {
+  if (mobile)
     return (
-      <Drawer
-        open={open}
-        onOpenChange={onOpenChange}
-        disablePointerDismissal={!dismissible}
-        showSwipeHandle
-      >
-        <DrawerContent className="max-h-[92svh]">
-          <DialogBody className="pt-5">
-            <DrawerHeader className="p-0 pb-3 text-left">
-              <DrawerTitle className="font-display text-xl">
-                {title}
-              </DrawerTitle>
-              {description && (
-                <DrawerDescription>{description}</DrawerDescription>
-              )}
-            </DrawerHeader>
-            {children}
-          </DialogBody>
-        </DrawerContent>
-      </Drawer>
+      <Suspense fallback={null}>
+        <ResponsiveDrawer
+          open={open}
+          onOpenChange={onOpenChange}
+          title={title}
+          description={description}
+          dismissible={dismissible}
+        >
+          {children}
+        </ResponsiveDrawer>
+      </Suspense>
     )
-  }
   return (
     <Dialog
       open={open}

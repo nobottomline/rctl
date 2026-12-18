@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react'
-import { AnimatePresence, motion } from 'framer-motion'
 import {
   Ban,
   Check,
@@ -13,7 +12,7 @@ import {
   Ticket,
   Trash2,
 } from 'lucide-react'
-import { toast } from 'sonner'
+import { toast } from '@/lib/toast'
 import { Button } from './legacy/Button'
 import { Field } from './legacy/Field'
 import { AnimatedHeight, ListEmpty, ListFootnote, SegmentedFilter, ViewSwitch, WindowedList } from './legacy/ListTools'
@@ -303,15 +302,9 @@ export function EnrollPanel({ enrollments, packageAvailable, packageVersion, pac
         }
         className="max-w-lg"
       >
-        <AnimatePresence mode="wait">
+        <>
           {!created ? (
-            <motion.div
-              key="form"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              className="space-y-5"
-            >
+            <div key="form" className="space-y-5 animate-rise">
               <Field
                 label="Device name"
                 placeholder="Device name"
@@ -388,14 +381,9 @@ export function EnrollPanel({ enrollments, packageAvailable, packageVersion, pac
                   {packageAvailable ? 'Download package' : 'Create token'}
                 </Button>
               </div>
-            </motion.div>
+            </div>
           ) : (
-            <motion.div
-              key="reveal"
-              initial={{ opacity: 0, y: 6 }}
-              animate={{ opacity: 1, y: 0 }}
-              className="space-y-4"
-            >
+            <div key="reveal" className="space-y-4 animate-rise">
               <div className="overflow-hidden rounded-xl bg-bg/70 ring-1 ring-signal/30">
                 <div className="flex items-center justify-between border-b border-line/80 px-3 py-2">
                   <span className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-faint">
@@ -435,9 +423,9 @@ export function EnrollPanel({ enrollments, packageAvailable, packageVersion, pac
                   Done
                 </Button>
               </div>
-            </motion.div>
+            </div>
           )}
-        </AnimatePresence>
+        </>
       </Modal>
     </Panel>
   )

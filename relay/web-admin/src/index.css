@@ -196,14 +196,6 @@
   --font-heading: var(--app-sans);
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
 
-  --color-sidebar-ring: var(--sidebar-ring);
-  --color-sidebar-border: var(--sidebar-border);
-  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
-  --color-sidebar-accent: var(--sidebar-accent);
-  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
-  --color-sidebar-primary: var(--sidebar-primary);
-  --color-sidebar-foreground: var(--sidebar-foreground);
-  --color-sidebar: var(--sidebar);
   --color-chart-5: var(--chart-5);
   --color-chart-4: var(--chart-4);
   --color-chart-3: var(--chart-3);
@@ -232,6 +224,7 @@
   --color-text-2: var(--text-2);
   --color-brand: var(--brand);
   --color-brand-foreground: var(--brand-foreground);
+  --color-ember: var(--ember);
   --color-positive: var(--positive);
   --color-negative: var(--negative);
   --color-warning: var(--warning);
@@ -261,14 +254,6 @@
 
 :root {
   --app-sans: "Golos Text Variable", ui-sans-serif, system-ui, sans-serif;
-  --sidebar-width: 15rem;
-  --sidebar-width-icon: 3.5rem;
-  /* Beside the desktop sidebar the page is an inset surface; this is the
-   * margin of the sidebar's tone around it. */
-  --sidebar-gutter: 0.5rem;
-  /* Folding the sidebar and everything that follows its edge. */
-  --sidebar-duration: 300ms;
-  --sidebar-ease: cubic-bezier(0.32, 0.72, 0, 1);
   /* A figure beside a label (Stat), on screen and in print. */
   --figure-size: 20px;
   color-scheme: light;
@@ -296,6 +281,7 @@
   --text-2: #3d3d44;
   --brand: #b4532a;
   --brand-foreground: #ffffff;
+  --ember: #b4532a;
   --positive: #1d7a4c;
   --negative: #c42b2b;
   --warning: #985a00;
@@ -304,14 +290,6 @@
   --chart-3: #2f8a57;
   --chart-4: #8a4fb0;
   --chart-5: #8a8a93;
-  --sidebar: #f3f3f5;
-  --sidebar-foreground: #3d3d44;
-  --sidebar-primary: #17171a;
-  --sidebar-primary-foreground: #ffffff;
-  --sidebar-accent: #ebebee;
-  --sidebar-accent-foreground: #17171a;
-  --sidebar-border: #e3e3e8;
-  --sidebar-ring: #b4532a;
 
   /* Glass material, derived from the theme's popover color. */
   --glass-alpha: 82%;
@@ -356,6 +334,7 @@
   --text-2: #d2d2d8;
   --brand: #f0a07a;
   --brand-foreground: #1e0f06;
+  --ember: #f0a07a;
   --positive: #6fd39b;
   --negative: #ff8a80;
   --warning: #f2c55c;
@@ -364,14 +343,6 @@
   --chart-3: #6fd39b;
   --chart-4: #cfa2ec;
   --chart-5: #9e9ea7;
-  --sidebar: #0f0f11;
-  --sidebar-foreground: #d2d2d8;
-  --sidebar-primary: #f3f3f5;
-  --sidebar-primary-foreground: #0f0f11;
-  --sidebar-accent: #232327;
-  --sidebar-accent-foreground: #f3f3f5;
-  --sidebar-border: #2a2a2f;
-  --sidebar-ring: #f0a07a;
 
   --glass-alpha: 78%;
   --glass-panel-alpha: 86%;
@@ -676,158 +647,6 @@
   }
 }
 
-/* The page beside the desktop sidebar, from --page-left to --page-right
- * of the window: what centres on the page rather than the window (toasts)
- * uses them. They are set on #root because the toaster also serves the
- * sign-in screen, and only while the desktop sidebar exists. An inset page
- * (components/ui/sidebar.tsx) keeps a gutter on both sides; folded
- * off-canvas only the gutter is left. */
-@media (min-width: 48rem) and (min-height: 30rem) {
-  #root:has(
-    > [data-slot="sidebar-wrapper"] > [data-slot="sidebar"][data-side="left"]
-  ) {
-    --page-gutter: 0px;
-    --page-left: var(--sidebar-width);
-    --page-right: var(--page-gutter);
-  }
-
-  #root:has(
-    > [data-slot="sidebar-wrapper"]
-      > [data-slot="sidebar"][data-side="left"][data-variant="inset"]
-  ) {
-    --page-gutter: var(--sidebar-gutter);
-  }
-
-  #root:has(
-    > [data-slot="sidebar-wrapper"]
-      > [data-slot="sidebar"][data-side="left"][data-collapsible="icon"]
-  ) {
-    --page-left: var(--sidebar-width-icon);
-  }
-
-  #root:has(
-    > [data-slot="sidebar-wrapper"]
-      > [data-slot="sidebar"][data-side="left"][data-collapsible="offcanvas"]
-  ) {
-    --page-left: var(--page-gutter);
-  }
-
-  #root:has(
-      > [data-slot="sidebar-wrapper"] > [data-slot="sidebar"][data-side="left"]
-    )
-    [data-sonner-toaster][data-x-position="center"] {
-    left: calc(50% + (var(--page-left) - var(--page-right)) / 2);
-    right: auto;
-    width: min(
-      var(--width),
-      calc(100% - var(--page-left) - var(--page-right) - 2rem)
-    );
-    transform: translateX(-50%);
-  }
-
-  @media (prefers-reduced-motion: no-preference) {
-    #root:has(
-        > [data-slot="sidebar-wrapper"]
-          > [data-slot="sidebar"][data-side="left"]
-      )
-      [data-sonner-toaster][data-x-position="center"] {
-      transition:
-        left var(--sidebar-duration) var(--sidebar-ease),
-        width var(--sidebar-duration) var(--sidebar-ease);
-    }
-  }
-
-  #root:has(
-      > [data-slot="sidebar-wrapper"] > [data-slot="sidebar"][data-side="left"]
-    )
-    [data-sonner-toaster][data-x-position="center"]
-    [data-sonner-toast] {
-    width: 100%;
-  }
-}
-
-/* While the sidebar folds, the page's layout holds still. The page grows
- * or shrinks on every frame, and a container query on it (a list's
- * columns, settings rows) would otherwise switch layouts half-way
- * through the move. Instead each such container reads the width the page
- * has beside the open sidebar, the narrower end of the move, for as long
- * as the move lasts: folding, the page keeps that layout and takes the
- * wide one once it is still; unfolding, it takes the narrow one at once.
- *
- * --fold-hold is how much wider the page is right now than beside the
- * open sidebar. --fold-progress follows the sidebar's edge on its own
- * transition (0 open, 1 folded), so the page's width on every frame, its
- * max width included, is known from it exactly; --fold-settled turns the
- * hold off, jumping to 1 at the end of a fold and to 0 at the start of an
- * unfold. At rest the hold is zero either way. A `fold-hold` container
- * pads its end by that much (its queries see the narrower width) and its
- * `fold-hold-content` child reaches back over the padding (it lays out at
- * the real width). Only for containers as wide as the page minus a fixed
- * amount, whose width changes by as much as the page's. 100vw counts a
- * classic scrollbar, which shifts the hold by its width only while the
- * page meets its max width. Browsers that cannot animate a registered
- * property (Safari before 16.4) and reduced motion switch on the spot. */
-@property --fold-progress {
-  syntax: "<number>";
-  inherits: true;
-  initial-value: 0;
-}
-
-@property --fold-settled {
-  syntax: "<number>";
-  inherits: true;
-  initial-value: 0;
-}
-
-@media (min-width: 48rem) and (min-height: 30rem) {
-  [data-slot="sidebar"][data-variant="inset"] ~ [data-slot="sidebar-inset"] {
-    --fold-hold: calc(
-      (1 - var(--fold-settled)) *
-        (
-          min(
-              var(--container-6xl),
-              100vw - var(--sidebar-width) - var(--sidebar-gutter) +
-                (var(--sidebar-width) - var(--sidebar-gutter)) *
-                var(--fold-progress)
-            ) -
-            min(
-              var(--container-6xl),
-              100vw - var(--sidebar-width) - var(--sidebar-gutter)
-            )
-        )
-    );
-  }
-
-  [data-slot="sidebar"][data-collapsible="offcanvas"]
-    ~ [data-slot="sidebar-inset"] {
-    --fold-progress: 1;
-    --fold-settled: 1;
-  }
-
-  @media (prefers-reduced-motion: no-preference) {
-    [data-slot="sidebar"] ~ [data-slot="sidebar-inset"] {
-      transition:
-        --fold-progress var(--sidebar-duration) var(--sidebar-ease),
-        --fold-settled 0s;
-    }
-
-    [data-slot="sidebar"][data-collapsible="offcanvas"]
-      ~ [data-slot="sidebar-inset"] {
-      transition:
-        --fold-progress var(--sidebar-duration) var(--sidebar-ease),
-        --fold-settled 0s var(--sidebar-duration);
-    }
-  }
-}
-
-@utility fold-hold {
-  padding-inline-end: var(--fold-hold, 0px);
-}
-
-@utility fold-hold-content {
-  margin-inline-end: calc(var(--fold-hold, 0px) * -1);
-}
-
 /* A toast's close button: a small glass disc on its leading corner, where
  * Sonner puts it. With a pointer it shows while the toast is hovered or
  * holds the focus; on touch it is always there, with a finger-sized target
@@ -937,17 +756,226 @@
     transform: scale(0.82);
   }
 }
-@keyframes menu-pop-in {
-  from {
-    opacity: 0;
-    transform: scale(0.95) translateY(-4px);
-  }
-  to {
-    opacity: 1;
-    transform: scale(1) translateY(0);
+
+/*
+ * The shell (components/app/app-shell.tsx). One spring for everything that
+ * slides: the tab pill, the inspector and the page narrowing beside it.
+ * It is a CSS transition, so a second change mid-motion retargets from
+ * where things are instead of restarting.
+ */
+:root {
+  --spring: cubic-bezier(0.32, 0.72, 0, 1);
+  --spring-ms: 420ms;
+  /* Below the floating pill bar: what the inspector and banners clear. */
+  --shell-top: 5.25rem;
+  --inspector-w: clamp(32.5rem, 38vw, 37.5rem);
+}
+
+.shell-main {
+  padding: calc(max(0.5rem, env(safe-area-inset-top)) + 4rem)
+    max(1rem, env(safe-area-inset-right))
+    calc(max(0.5rem, env(safe-area-inset-bottom)) + 6.5rem)
+    max(1rem, env(safe-area-inset-left));
+  transition:
+    opacity 300ms ease,
+    filter 300ms ease;
+}
+@media (min-width: 48rem) and (min-height: 30rem) {
+  .shell-main {
+    padding: 6.5rem 2rem 5rem;
   }
 }
-.menu-pop[data-state="open"] {
-  transform-origin: var(--radix-popper-transform-origin);
-  animation: menu-pop-in 0.15s var(--ease-out);
+/* The relay stopped answering: what was loaded stays, greyed. */
+.shell-main[data-stale] {
+  opacity: 0.55;
+  filter: grayscale(0.6);
+}
+
+/* With an inspector docked, the page narrows beside it, once, on the
+ * inspector's own spring. Rows truncate; nothing re-wraps. */
+.shell-stage {
+  transition: padding-right var(--spring-ms) var(--spring);
+}
+.shell-stage[data-docked] {
+  padding-right: calc(var(--inspector-w) + 1rem);
+}
+
+/* A new page fades in; there is no exit, so a quick second switch never
+ * waits on the first. */
+@keyframes page-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+}
+.page-in {
+  animation: page-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.tab-indicator {
+  background: var(--card);
+  box-shadow: var(--lift-shadow);
+}
+.dark .tab-indicator {
+  background: var(--wash-strong);
+  box-shadow: none;
+}
+.tab-indicator-phone {
+  background: color-mix(in oklab, var(--foreground) 7%, transparent);
+  box-shadow: none;
+}
+.tab-indicator.is-settled {
+  transition:
+    transform 380ms var(--spring),
+    width 380ms var(--spring);
+}
+
+.stale-banner {
+  top: calc(env(safe-area-inset-top) + 3.75rem);
+}
+@media (min-width: 48rem) and (min-height: 30rem) {
+  .stale-banner {
+    top: var(--shell-top);
+  }
+}
+.stale-banner > * {
+  animation: page-in 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Rows scrolled into view by the keyboard clear the floating bars. */
+[data-row-id] {
+  scroll-margin-top: 6.5rem;
+  scroll-margin-bottom: 7rem;
+}
+
+/*
+ * The inspector (components/app/inspector.tsx) as a dock or a right sheet.
+ * Docked it sits beside the page; as a sheet it floats over it with a
+ * deeper shadow. It slides on the shell's spring.
+ */
+.inspector-panel {
+  position: fixed;
+  z-index: 35;
+  top: var(--shell-top);
+  right: 1rem;
+  bottom: 1rem;
+  display: flex;
+  width: min(30rem, calc(100vw - 2rem));
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 24px;
+  opacity: 0;
+  transform: translate3d(calc(100% + 1.5rem), 0, 0);
+  transition:
+    transform var(--spring-ms) var(--spring),
+    opacity 240ms ease;
+}
+.inspector-panel[data-mode="dock"] {
+  width: var(--inspector-w);
+}
+/* Over the page rather than beside it: lifted further off it. */
+.inspector-panel[data-mode="sheet"] {
+  box-shadow:
+    var(--glass-shadow),
+    0 24px 60px -12px rgb(0 0 0 / 0.28);
+}
+.inspector-panel[data-open] {
+  opacity: 1;
+  transform: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .inspector-panel,
+  .shell-stage,
+  .tab-indicator.is-settled {
+    transition-duration: 1ms;
+  }
+  .page-in {
+    animation: none;
+  }
+}
+
+/*
+ * Devices at true scale (components/app/device-silhouette.tsx). --mm is how
+ * many CSS pixels a millimetre of the real device takes. Every row uses the
+ * same scale, so an iPad Pro is drawn bigger than an iPhone mini, as it is.
+ */
+.device-scale-row {
+  --mm: 0.142px;
+}
+.device-scale-inspector {
+  --mm: 0.3px;
+}
+:root {
+  --device-frame: #c9c9cf;
+  --screen-dark: linear-gradient(160deg, #26262b, #0b0b0d);
+  --screen-live: linear-gradient(165deg, #fdfdff 0%, #e6ebf3 55%, #cfd7e6 100%);
+  --screen-attention: linear-gradient(165deg, #fff5ec 0%, #f6dcc6 55%, #ebbf9f 100%);
+}
+.dark {
+  --device-frame: #4a4a52;
+  --screen-dark: linear-gradient(160deg, #1d1d21, #08080a);
+  --screen-live: linear-gradient(165deg, #59647f 0%, #343c52 55%, #1e2231 100%);
+  --screen-attention: linear-gradient(165deg, #8a5641 0%, #4b3127 55%, #2a1a14 100%);
+}
+.device-body {
+  position: relative;
+  display: block;
+  flex: none;
+  background: linear-gradient(155deg, #2e2e33, #121214 62%);
+  box-shadow:
+    inset 0 0 0 0.5px rgb(255 255 255 / 0.08),
+    0 0 0 1px var(--device-frame);
+}
+.device-screen {
+  position: absolute;
+  overflow: hidden;
+  background: var(--screen-dark);
+  transition: background 600ms ease;
+}
+.device-body[data-state="live"] .device-screen {
+  background: var(--screen-live);
+}
+.device-body[data-state="attention"] .device-screen {
+  background: var(--screen-attention);
+}
+.device-home {
+  position: absolute;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.16);
+}
+.device-scale-inspector .device-body {
+  box-shadow:
+    inset 0 0 0 1px rgb(255 255 255 / 0.08),
+    0 0 0 1.5px var(--device-frame),
+    0 6px 18px -6px rgb(0 0 0 / 0.35);
+}
+
+/* Names in the relay field: solid, no blur (several sit over a canvas that
+ * redraws, and backdrop blur over it costs iPad Safari dearly). */
+.field-label {
+  background: color-mix(in oklab, var(--popover) 88%, transparent);
+  box-shadow:
+    0 0 0 0.5px var(--glass-edge),
+    0 1px 3px rgb(0 0 0 / 0.08);
+  animation: appear 180ms ease-out both;
+}
+.field-label[data-picked] {
+  box-shadow:
+    0 0 0 1px color-mix(in oklab, var(--foreground) 22%, transparent),
+    0 2px 6px rgb(0 0 0 / 0.12);
+}
+
+/* A narrow list folds a row's status column away (ItemRow statusCollapses). */
+@container list (width < 34rem) {
+  [data-status-collapses] {
+    --row-status: 0px;
+  }
+}
+
+/* The silk, still (components/app/silk.tsx): soft folds of ink to the right. */
+.silk-still {
+  background:
+    radial-gradient(60% 50% at 78% 38%, color-mix(in oklab, var(--foreground) 7%, transparent), transparent 70%),
+    radial-gradient(40% 60% at 95% 80%, color-mix(in oklab, var(--foreground) 5%, transparent), transparent 70%),
+    var(--background);
 }

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Ban, Check, Copy, Link, Pencil, Plus, Trash2, Clock3, ShieldCheck, Tablet } from 'lucide-react'
-import { toast } from 'sonner'
+import { toast } from '@/lib/toast'
 import { guestAPI, type GuestGrant, type GuestInvitation, type GuestDisconnectResult } from '../lib/guestAccess'
 import type { GuestPermission } from '../lib/guestPermissions.generated'
 import { ApiError } from '../lib/api'

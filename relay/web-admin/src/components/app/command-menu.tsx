@@ -41,7 +41,7 @@ import { Kbd } from "@/components/ui/kbd"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { useAdminData } from "@/lib/admin-data"
 import { fmtRel } from "@/lib/format"
-import { navigate, type Route } from "@/lib/router"
+import { navigate, type Destination as Route } from "@/lib/router"
 import { cn } from "@/lib/utils"
 import type { Controller, Device } from "@/types"
 
@@ -80,7 +80,7 @@ const PAGES: { label: string; route: Route; icon: LucideIcon; about: string; key
   { label: "Devices", route: { page: "devices" }, icon: MonitorSmartphoneIcon, about: "Every enrolled iPhone and iPad: approve, update, open, revoke.", keywords: ["ipad", "iphone"] },
   { label: "Add device", route: { page: "enroll" }, icon: PlusIcon, about: "Create an enrollment token or a personalized package for a new device.", keywords: ["enroll", "token", "package"] },
   { label: "Controllers", route: { page: "controllers" }, icon: SmartphoneIcon, about: "Paired controller apps and what each may do.", keywords: ["pair", "app"] },
-  { label: "Guest access", route: { page: "guests" }, icon: Link2Icon, about: "Temporary browser links that let someone use one device.", keywords: ["share", "link", "temporary"] },
+  { label: "Guests", route: { page: "guests" }, icon: Link2Icon, about: "Temporary browser links that let someone use one device.", keywords: ["share", "link", "temporary"] },
   { label: "Activity", route: { page: "activity" }, icon: ActivityIcon, about: "Who did what on the relay, and when.", keywords: ["audit", "log", "history"] },
   { label: "Settings", route: { page: "settings" }, icon: Settings2Icon, about: "Appearance, relay status, server updates and admin sessions." },
   { label: "Appearance", route: { page: "settings", section: "appearance" }, icon: PaletteIcon, about: "Light and dark themes, your own themes, effects.", keywords: ["theme", "dark", "light"] },
@@ -332,8 +332,8 @@ function deviceEntry(d: Device): Entry {
     keywords: [d.id, d.package_version || d.daemon_version || ""],
     icon: MonitorSmartphoneIcon,
     trailing: <Presence online={d.online} />,
-    verb: "Open devices",
-    run: () => navigate({ page: "devices" }),
+    verb: "Open",
+    run: () => navigate({ page: "devices", id: d.id }),
     preview: {
       title: d.name,
       about: d.online ? "Connected to the relay now." : `Last seen ${fmtRel(d.last_seen_at)}.`,
@@ -356,8 +356,8 @@ function controllerEntry(c: Controller): Entry {
     keywords: [c.id, model],
     icon: SmartphoneIcon,
     trailing: c.status === "active" ? <Presence online={c.presence === "online"} /> : undefined,
-    verb: "Open controllers",
-    run: () => navigate({ page: "controllers" }),
+    verb: "Open",
+    run: () => navigate({ page: "controllers", id: c.id }),
     preview: {
       title: c.name,
       about: c.status === "revoked" ? "Access revoked." : `${model}. ${c.scopes.length} permission${c.scopes.length === 1 ? "" : "s"}.`,

@@ -1,4 +1,5 @@
-import { toast as sonner, type ExternalToast } from "sonner"
+import { useSyncExternalStore, type ReactNode } from "react"
+import type { ExternalToast } from "sonner"
 
 /**
  * Sonner's `toast`, with the app's rules applied in one place:
@@ -12,8 +13,12 @@ import { toast as sonner, type ExternalToast } from "sonner"
  *   An explicit `duration` wins.
  *
  * Every toast can be closed by the person (see `components/ui/sonner`).
+ *
+ * Sonner and its toaster load with the first toast, not with the page: a
+ * calm session never shows one. Calls made while it loads are shown once
+ * the toaster is up, in order.
  */
-type Message = Parameters<typeof sonner>[0]
+type Message = ReactNode
 type Kind = "default" | "success" | "info" | "warning" | "error"
 
 const DURATION: Record<Kind, number> = {
@@ -24,34 +29,63 @@ const DURATION: Record<Kind, number> = {
   error: 8_000,
 }
 
-function withRules(
-  kind: Kind,
-  message: Message,
-  data: ExternalToast = {}
-): ExternalToast {
+function withRules(kind: Kind, message: Message, data: ExternalToast = {}): ExternalToast {
   return {
     ...data,
-    id:
-      data.id ??
-      (typeof message === "string" ? `${kind}:${message}` : undefined),
-    duration:
-      data.duration ??
-      (kind === "error" && data.action ? Infinity : DURATION[kind]),
+    id: data.id ?? (typeof message === "string" ? `${kind}:${message}` : undefined),
+    duration: data.duration ?? (kind === "error" && data.action ? Infinity : DURATION[kind]),
   }
 }
 
-export const toast = Object.assign(
-  (message: Message, data?: ExternalToast) =>
-    sonner(message, withRules("default", message, data)),
-  {
-    success: (message: Message, data?: ExternalToast) =>
-      sonner.success(message, withRules("success", message, data)),
-    info: (message: Message, data?: ExternalToast) =>
-      sonner.info(message, withRules("info", message, data)),
-    warning: (message: Message, data?: ExternalToast) =>
-      sonner.warning(message, withRules("warning", message, data)),
-    error: (message: Message, data?: ExternalToast) =>
-      sonner.error(message, withRules("error", message, data)),
-    dismiss: sonner.dismiss,
+type Sonner = typeof import("sonner")
+
+// The toaster mounts on demand (see LazyToaster in main.tsx) and reports
+// back once it listens; only then are queued toasts sent.
+let wanted = false
+let ready: () => void = () => {}
+const mounted = new Promise<void>((resolve) => (ready = resolve))
+const listeners = new Set<() => void>()
+let loading: Promise<Sonner> | null = null
+
+function sonner(): Promise<Sonner> {
+  if (!loading) {
+    wanted = true
+    for (const l of listeners) l()
+    loading = Promise.all([import("sonner"), mounted]).then(([m]) => m)
   }
-)
+  return loading
+}
+
+/** Whether the toaster should be on the page; read by main.tsx. */
+export function useToasterWanted(): boolean {
+  return useSyncExternalStore(
+    (l) => {
+      listeners.add(l)
+      return () => listeners.delete(l)
+    },
+    () => wanted
+  )
+}
+
+/** Called by the toaster once it is mounted and listening. */
+export function toasterMounted() {
+  ready()
+}
+
+const show = (kind: Kind) => (message: Message, data?: ExternalToast) => {
+  void sonner().then(({ toast: t }) => {
+    const options = withRules(kind, message, data)
+    if (kind === "default") t(message, options)
+    else t[kind](message, options)
+  })
+}
+
+export const toast = Object.assign(show("default"), {
+  success: show("success"),
+  info: show("info"),
+  warning: show("warning"),
+  error: show("error"),
+  dismiss: (id?: string | number) => {
+    if (loading) void loading.then(({ toast: t }) => t.dismiss(id))
+  },
+})

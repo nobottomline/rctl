@@ -11,6 +11,7 @@ import { toast } from "@/lib/toast"
 import { api, ApiError } from "@/lib/api"
 import { errorText } from "@/lib/errors"
 import { guestAPI, type GuestGrant } from "@/lib/guestAccess"
+import { deviceCounts, type DeviceCounts } from "@/lib/online"
 import type {
   AuditEntry,
   Controller,
@@ -29,7 +30,10 @@ import type {
  *
  * A failed request is not a sign-out: only a 401 is. While the relay
  * restarts (an update, a reboot) the boot screen keeps retrying with the
- * session cookie in place.
+ * session cookie in place. Once signed in, a poll that cannot reach the
+ * relay keeps the last data on screen and marks the connection
+ * `unreachable`; the shell greys the page and offers a retry, and the next
+ * poll that gets through clears it.
  */
 
 const LIVE_POLL_MS = 10_000
@@ -41,6 +45,9 @@ const AUDIT_LIMIT = 10_000
 
 export type AuthState = "checking" | "reconnecting" | "signed-in" | "signed-out"
 
+/** Whether the last poll reached the relay. */
+export type Connection = "live" | "unreachable"
+
 export type AdminData = {
   auth: AuthState
   devices: Device[]
@@ -50,6 +57,11 @@ export type AdminData = {
   grants: GuestGrant[]
   audit: AuditEntry[]
   status: RelayStatus | null
+  /** Device totals by the one definition of online (lib/online). */
+  counts: DeviceCounts
+  connection: Connection
+  /** When live state last loaded (ms), for "showing data from …". */
+  loadedAt: number | null
   /** True until the first full load after signing in. */
   loading: boolean
   /** True while a refresh the person asked for is running. */
@@ -113,6 +125,8 @@ export function AdminDataProvider({ children }: { children: ReactNode }) {
   const [audit, setAudit] = useState<AuditEntry[]>([])
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
+  const [connection, setConnection] = useState<Connection>("live")
+  const [loadedAt, setLoadedAt] = useState<number | null>(null)
 
   const loadGrants = useCallback(() => {
     guestAPI
@@ -127,10 +141,15 @@ export function AdminDataProvider({ children }: { children: ReactNode }) {
       try {
         setLive(await fetchLive())
         setAuth("signed-in")
+        setConnection("live")
+        setLoadedAt(Date.now())
         loadGrants()
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) setAuth("signed-out")
-        else if (!silent) toast.error(errorText(err, "Could not load the relay."))
+        else {
+          setConnection("unreachable")
+          if (!silent) toast.error(errorText(err, "Could not load the relay."))
+        }
       } finally {
         setLoading(false)
         setRefreshing(false)
@@ -157,6 +176,8 @@ export function AdminDataProvider({ children }: { children: ReactNode }) {
         if (cancelled) return
         setLive(next)
         setAuth("signed-in")
+        setConnection("live")
+        setLoadedAt(Date.now())
         loadGrants()
       } catch (err) {
         if (cancelled) return
@@ -194,6 +215,8 @@ export function AdminDataProvider({ children }: { children: ReactNode }) {
     setLive(EMPTY)
     setGrants([])
     setAudit([])
+    setConnection("live")
+    setLoadedAt(null)
   }, [])
 
   const signedOut = useCallback(() => {
@@ -256,10 +279,15 @@ export function AdminDataProvider({ children }: { children: ReactNode }) {
     reloadAudit()
   }, [reload, reloadAudit])
 
+  const counts = useMemo(() => deviceCounts(live.devices), [live.devices])
+
   const value = useMemo<AdminData>(
     () => ({
       auth,
       ...live,
+      counts,
+      connection,
+      loadedAt,
       grants,
       audit,
       loading,
@@ -277,6 +305,9 @@ export function AdminDataProvider({ children }: { children: ReactNode }) {
     [
       auth,
       live,
+      counts,
+      connection,
+      loadedAt,
       grants,
       audit,
       loading,

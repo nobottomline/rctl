@@ -1,10 +1,10 @@
-import { lazy, Suspense, useEffect } from "react"
+import { lazy, Suspense } from "react"
 import { AppShell } from "@/components/app/app-shell"
 import { Logo } from "@/components/app/logo"
 import { Spinner } from "@/components/ui/spinner"
-import { DeviceActionsProvider } from "@/features/devices/device-actions"
+import { DeviceActionsProvider } from "@/lib/device-actions"
 import { AdminDataProvider, useAdminData } from "@/lib/admin-data"
-import { isKnownPath, navigate, useRoute } from "@/lib/router"
+import { useRoute } from "@/lib/router"
 import { PagePending } from "@/components/app/page"
 import { LoginPage } from "@/pages/login"
 import { OverviewPage } from "@/pages/overview"
@@ -14,8 +14,6 @@ const DevicesPage = lazy(() => import("@/pages/devices").then((m) => ({ default:
 const ControllersPage = lazy(() => import("@/pages/controllers").then((m) => ({ default: m.ControllersPage })))
 const GuestsPage = lazy(() => import("@/pages/guests").then((m) => ({ default: m.GuestsPage })))
 const ActivityPage = lazy(() => import("@/pages/activity").then((m) => ({ default: m.ActivityPage })))
-const EnrollPage = lazy(() => import("@/pages/enroll").then((m) => ({ default: m.EnrollPage })))
-const SettingsPage = lazy(() => import("@/pages/settings").then((m) => ({ default: m.SettingsPage })))
 
 export default function App() {
   return (
@@ -43,10 +41,6 @@ function Gate() {
 
 function Pages() {
   const route = useRoute()
-  // An address this console does not have lands on the overview.
-  useEffect(() => {
-    if (!isKnownPath()) navigate({ page: "overview" }, { replace: true })
-  }, [route])
   switch (route.page) {
     case "devices":
       return <DevicesPage />
@@ -56,10 +50,6 @@ function Pages() {
       return <GuestsPage />
     case "activity":
       return <ActivityPage />
-    case "enroll":
-      return <EnrollPage />
-    case "settings":
-      return <SettingsPage />
     default:
       return <OverviewPage />
   }

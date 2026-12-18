@@ -6,7 +6,8 @@ import { cn } from "@/lib/utils"
  * Signature background: slow silk folds tinted with the theme accent. No
  * third-party shader code. It renders at reduced resolution, caps at
  * ~30 fps, pauses when offscreen or hidden, draws a single still frame for
- * reduced motion, and is skipped when effects are off.
+ * reduced motion, and gives way to a still gradient when effects are off
+ * or WebGL is missing.
  */
 
 const VERTEX = `
@@ -314,15 +315,18 @@ export function Silk({
     ctx.current?.redraw()
   }, [tones.bg, tones.a, tones.b, tones.dark, tones.strength])
 
-  if (!effects) return null
+  // A still gradient underneath: what shows with effects off, without
+  // WebGL, and for the moment before the first frame.
   return (
-    <canvas
-      ref={canvas}
-      aria-hidden
-      className={cn(
-        "pointer-events-none absolute inset-0 size-full",
-        className
+    <>
+      <div aria-hidden className={cn("silk-still pointer-events-none absolute inset-0", className)} />
+      {effects && (
+        <canvas
+          ref={canvas}
+          aria-hidden
+          className={cn("pointer-events-none absolute inset-0 size-full", className)}
+        />
       )}
-    />
+    </>
   )
 }

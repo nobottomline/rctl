@@ -15,7 +15,7 @@ import {
   Trash2,
 } from 'lucide-react'
 import { QRCodeSVG } from 'qrcode.react'
-import { toast } from 'sonner'
+import { toast } from '@/lib/toast'
 import { api, ApiError } from '../lib/api'
 import { cn } from '../lib/cn'
 import { fmtDurationLong, fmtRel, fmtUntil, shortId } from '../lib/format'

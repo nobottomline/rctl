@@ -27,8 +27,10 @@ import type { Device } from "@/types"
 
 /*
  * What can be done to a device from anywhere in the console (a row's menu,
- * its inspector, search): approve, revoke, delete, update, and the local
- * network policy. Destructive steps ask first; nothing is undone by a toast.
+ * its inspector, the overview, search, settings): approve, revoke, delete,
+ * update, and the local network policy. Destructive steps ask first;
+ * nothing is undone by a toast. Switching a device to Relay only is asked
+ * twice: the choice, then a confirmation of that choice alone.
  */
 
 export type DeviceAction = "approve" | "revoke" | "delete" | "update" | "local-access"
@@ -54,6 +56,8 @@ export function DeviceActionsProvider({ children }: { children: ReactNode }) {
   const [acting, setActing] = useState(false)
   const [local, setLocal] = useState<LocalAccess | null>(null)
   const [savingLocal, setSavingLocal] = useState(false)
+  // Turning LAN access off is asked once more, on its own, before it applies.
+  const [confirmRelayOnly, setConfirmRelayOnly] = useState(false)
 
   const run = useCallback(
     async (action: DeviceAction, device: Device) => {
@@ -104,10 +108,14 @@ export function DeviceActionsProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  async function saveLocal() {
+  async function saveLocal({ confirmed = false } = {}) {
     if (!local) return
     if (local.current === local.selected) {
       setLocal(null)
+      return
+    }
+    if (!local.selected && !confirmed) {
+      setConfirmRelayOnly(true)
       return
     }
     setSavingLocal(true)
@@ -119,6 +127,7 @@ export function DeviceActionsProvider({ children }: { children: ReactNode }) {
           : "Relay only. The device is reconnecting."
       )
       setLocal(null)
+      setConfirmRelayOnly(false)
       window.setTimeout(() => void reload({ silent: true }), RECONNECT_RELOAD_MS)
     } catch (err) {
       handleError(err)
@@ -222,6 +231,22 @@ export function DeviceActionsProvider({ children }: { children: ReactNode }) {
           </div>
         )}
       </ResponsiveDialog>
+
+      <ConfirmDialog
+        open={confirmRelayOnly}
+        onOpenChange={(open) => !open && setConfirmRelayOnly(false)}
+        pending={savingLocal}
+        destructive
+        icon={<WifiOffIcon />}
+        title="Switch to Relay only?"
+        description={
+          local
+            ? `“${local.device.name}” will stop accepting direct Wi-Fi and USB connections and restart its listener. It stays reachable through the relay. The policy persists until you change it here.`
+            : undefined
+        }
+        confirmLabel="Switch to Relay only"
+        onConfirm={() => saveLocal({ confirmed: true })}
+      />
     </Context.Provider>
   )
 }

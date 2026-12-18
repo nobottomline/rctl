@@ -23,7 +23,7 @@ import {
   Wifi,
   WifiOff,
 } from 'lucide-react'
-import { toast } from 'sonner'
+import { toast } from '@/lib/toast'
 import { Modal } from './legacy/Modal'
 import { Button } from './legacy/Button'
 import { DetailSection, DetailField } from './legacy/Detail'

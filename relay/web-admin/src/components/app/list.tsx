@@ -6,6 +6,10 @@ import {
   type MenuAction,
 } from "@/components/app/action-menu"
 import { ROW_ACTION } from "@/components/app/page"
+import { Segmented } from "@/components/app/segmented"
+import { Figure } from "@/components/app/time"
+// Every list page gets row menus at once (see item-row.tsx).
+import "@/components/app/row-menus"
 import { Button } from "@/components/ui/button"
 import {
   ContextMenu,
@@ -44,10 +48,16 @@ import { useWindowList } from "@/hooks/use-window-list"
 import { cn } from "@/lib/utils"
 
 /*
- * The list pages are built from these: a toolbar (search, a filter or two,
- * views), then a ruled, window-virtualized list of rows. Rows open their
- * record on click and carry their actions twice from one `MenuAction[]`:
- * a context menu (right click, long press) and a "…" button.
+ * The list pages are built from these: a toolbar (search and filter
+ * chips), then a ruled list of `ItemRow`s (window-virtualized with
+ * `WindowList` when it can grow long). A row opens its record in the
+ * inspector; it carries at most one inline action and its other actions
+ * twice from one `MenuAction[]`: a context menu (right click, long press)
+ * and a "…" button.
+ *
+ * Nothing in a row may change width on a poll: the status and action
+ * columns have fixed widths (set once per list with `rowColumns`), times
+ * use `Ago`, counts use `Figure`.
  */
 
 /** The row above a list. It wraps by the page's width, not the window's. */
@@ -229,7 +239,7 @@ export function WindowList<T>({
     <div
       ref={ref}
       role="list"
-      className={cn("relative border-b", className)}
+      className={cn("@container/list relative border-b", className)}
       style={{ height: virtual.getTotalSize() }}
     >
       {virtual.getVirtualItems().map((row) => (
@@ -348,35 +358,6 @@ export function ListRow({
   )
 }
 
-/** A square tile for a row's glyph. */
-export function RowTile({
-  children,
-  className,
-}: {
-  children: ReactNode
-  className?: string
-}) {
-  return (
-    <span
-      aria-hidden
-      data-slot="row-icon"
-      className={cn(
-        "relative flex size-9 shrink-0 items-center justify-center rounded-lg bg-wash text-muted-foreground [&>svg]:size-[18px]",
-        className
-      )}
-    >
-      {children}
-    </span>
-  )
-}
-
-/** Separates facts on a meta line. */
-export const MetaDot = () => (
-  <span aria-hidden className="text-muted-foreground/60">
-    ·
-  </span>
-)
-
 /** Nothing to list: why, and what to do about it. */
 export function ListEmpty({
   icon,
@@ -422,3 +403,46 @@ export function ListFootnote({ children }: { children: ReactNode }) {
     </p>
   )
 }
+
+/**
+ * Filter chips above a list: one choice, each with its count. The counts
+ * keep a fixed width, so a poll that changes one never moves the chips.
+ */
+export function FilterChips<T extends string>({
+  value,
+  onChange,
+  options,
+  label,
+  className,
+}: {
+  value: T
+  onChange: (value: T) => void
+  options: { value: T; label: string; count?: number }[]
+  /** What the chips filter, for assistive technology ("Filter devices"). */
+  label: string
+  className?: string
+}) {
+  return (
+    <Segmented
+      variant="chips"
+      label={label}
+      value={value}
+      onChange={onChange}
+      className={cn("@xl/main:ml-auto", className)}
+      options={options.map((o) => ({
+        value: o.value,
+        label:
+          o.count === undefined ? (
+            o.label
+          ) : (
+            <span className="inline-flex items-center gap-1">
+              {o.label}
+              <Figure value={o.count} digits={1} className="opacity-60" />
+            </span>
+          ),
+      }))}
+    />
+  )
+}
+
+export { ItemList, ItemListEntry, ItemRow, MetaDot, RowTile, rowColumns } from "@/components/app/item-row"

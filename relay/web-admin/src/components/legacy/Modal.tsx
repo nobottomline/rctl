@@ -4,7 +4,7 @@ import { DialogFooter } from '@/components/ui/dialog'
 
 // The older panels' dialog, drawn with ResponsiveDialog (a centred glass
 // panel on desktop, a bottom drawer on a phone). Use ResponsiveDialog,
-// ConfirmDialog or DetailSheet in new code.
+// ConfirmDialog or the inspector in new code.
 
 export type ModalProps = {
   open: boolean

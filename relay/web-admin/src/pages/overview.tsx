@@ -1,258 +1,437 @@
-import { useMemo } from "react"
-import {
-  ArrowRightIcon,
-  DownloadIcon,
-  MonitorSmartphoneIcon,
-  ShieldQuestionIcon,
-  TriangleAlertIcon,
-} from "lucide-react"
-import { ListRow, MetaDot, RowTile } from "@/components/app/list"
-import { PageSkeleton, RuledList, Section, Stat, StatRow } from "@/components/app/page"
-import { Silk } from "@/components/app/silk"
-import { DeviceStatusPill, Presence, StatusPill } from "@/components/app/status"
+import { useMemo, useState, useSyncExternalStore, type ReactNode } from "react"
+import { ArrowRightIcon, DownloadIcon, PlusIcon, ShieldQuestionIcon, TriangleAlertIcon } from "lucide-react"
+import { DEVICE_ROW_COLUMNS, DeviceRow } from "@/components/app/device-row"
+import { ItemList, ItemListEntry, ItemRow, rowColumns } from "@/components/app/item-row"
+import { PageSkeleton } from "@/components/app/page"
+import { Ago } from "@/components/app/time"
 import { Button } from "@/components/ui/button"
-import { useHostUpdates } from "@/features/relay/host-updates"
+import { RelayField, type FieldNode } from "@/features/relay/relay-field"
 import { actorContext, describeActor } from "@/lib/actors"
 import { useAdminData } from "@/lib/admin-data"
-import { auditMeta, type Tone } from "@/lib/audit"
-import { fmtRel, fmtUptime } from "@/lib/format"
-import { Link, navigate } from "@/lib/router"
+import { auditMeta, TONE_TEXT } from "@/lib/audit"
+import { useDeviceActions } from "@/lib/device-actions"
+import { lookOf } from "@/lib/device-look"
+import { fmtUptime } from "@/lib/format"
+import { attentionReason, isEnrolled, isOnline } from "@/lib/online"
+import { useRelayUpdate } from "@/lib/relay-update"
+import { Link, navigate, openAddDevice, openSettings, useRoute } from "@/lib/router"
+import { byDevice, compareNames } from "@/lib/sort"
 import { cn } from "@/lib/utils"
 import type { Device } from "@/types"
 
+/*
+ * The landing place: one sentence for how the relay stands, what needs the
+ * admin (each with the action that settles it), the relay field, then the
+ * devices and the latest activity. A device opens in the inspector over
+ * the overview (/admin/?device=<id>), so the field stays in view beside it.
+ */
+
 const RECENT_DEVICES = 6
-const RECENT_EVENTS = 8
+const RECENT_EVENTS = 6
 
-const TONE_TILE: Record<Tone, string> = {
-  online: "text-positive",
-  danger: "text-destructive",
-  signal: "text-brand",
-  muted: "text-muted-foreground",
+/** Wide and tall enough for the words beside the field; otherwise stacked. */
+const SIDE_BY_SIDE = "(min-width: 64rem) and (min-height: 30rem)"
+
+function useSideBySide() {
+  return useSyncExternalStore(
+    (onChange) => {
+      const mql = window.matchMedia(SIDE_BY_SIDE)
+      mql.addEventListener("change", onChange)
+      return () => mql.removeEventListener("change", onChange)
+    },
+    () => window.matchMedia(SIDE_BY_SIDE).matches,
+    () => true
+  )
 }
 
-/** Online first, then the most recently seen. */
-function byPresence(a: Device, b: Device) {
-  if (a.online !== b.online) return a.online ? -1 : 1
-  return (b.last_seen_at ?? 0) - (a.last_seen_at ?? 0)
+/** Attention first, then online, then offline; names alphabetical inside. */
+const FIELD_ORDER = { attention: 0, online: 1, offline: 2 } as const
+
+function fieldState(d: Device): FieldNode["state"] {
+  if (attentionReason(d)) return "attention"
+  return isOnline(d) ? "online" : "offline"
 }
+
+const openDevice = (id: string) => navigate({ page: "overview", id })
+
+/** The words' column beside the field: w-[min(27rem,44%)] below. */
+const wordsWidth = (w: number) => Math.min(27 * 16, w * 0.44)
 
 export function OverviewPage() {
-  const { devices, controllers, grants, sessions, audit, status, loading } = useAdminData()
-  const host = useHostUpdates()
+  const { devices, controllers, grants, sessions, audit, status, counts, loading } = useAdminData()
+  const { id: openId } = useRoute()
+  const side = useSideBySide()
+  const [hovered, setHovered] = useState<string | null>(null)
+  const highlight = hovered ?? openId ?? null
+  const relayUpdate = useRelayUpdate()
 
-  const counts = useMemo(() => {
-    const approved = devices.filter((d) => d.status !== "revoked")
-    return {
-      enrolled: approved.length,
-      online: devices.filter((d) => d.online).length,
-      pending: devices.filter((d) => d.status === "pending").length,
-      incompatible: devices.filter((d) => !d.compatible).length,
-      updates: devices.filter((d) => d.update_available).length,
-      controllers: controllers.filter((c) => c.status === "active").length,
-      controllersOnline: controllers.filter((c) => c.status === "active" && c.presence === "online").length,
-      guests: grants.filter((g) => g.status === "active" || g.status === "invited").length,
-      guestsConnected: grants.reduce((n, g) => n + (g.status === "active" ? g.connections : 0), 0),
-    }
-  }, [devices, controllers, grants])
-
-  const recentDevices = useMemo(
-    () => devices.filter((d) => d.status !== "revoked").sort(byPresence).slice(0, RECENT_DEVICES),
-    [devices]
+  const enrolled = useMemo(() => devices.filter(isEnrolled).sort(byDevice), [devices])
+  const liveIds = useMemo(
+    () => new Set(grants.filter((g) => g.status === "active" && g.connections > 0).map((g) => g.device_id)),
+    [grants]
+  )
+  const nodes = useMemo<FieldNode[]>(
+    () =>
+      enrolled
+        .map((d) => ({
+          id: d.id,
+          name: d.name,
+          state: fieldState(d),
+          linked: isOnline(d),
+          live: isOnline(d) && liveIds.has(d.id),
+        }))
+        .sort((a, b) => FIELD_ORDER[a.state] - FIELD_ORDER[b.state] || compareNames(a.name, b.name)),
+    [enrolled, liveIds]
   )
   const actors = useMemo(() => actorContext(sessions, controllers), [sessions, controllers])
 
   if (loading && !status) return <PageSkeleton />
 
-  const relayUpdate = host.status?.available && host.status.latest ? host.status.latest : null
+  const firstRun = counts.total === 0
+  const controllersActive = controllers.filter((c) => c.status === "active")
+  const controllersOnline = controllersActive.filter((c) => c.presence === "online").length
+  const guestsOpen = grants.filter((g) => g.status === "active" || g.status === "invited").length
+  const liveNames = nodes.filter((n) => n.live).map((n) => n.name)
+
+  const headline = firstRun ? (
+    "No devices yet"
+  ) : (
+    <>
+      <span className="tabular-nums">{counts.online}</span> of{" "}
+      <span className="tabular-nums">{counts.total}</span> device{counts.total === 1 ? "" : "s"} online
+    </>
+  )
+  const meta = firstRun ? (
+    <>Enroll an iPhone or iPad to reach it through this relay from anywhere.</>
+  ) : (
+    <>
+      <span className="tabular-nums">{controllersOnline}</span> of{" "}
+      <span className="tabular-nums">{controllersActive.length}</span> controller
+      {controllersActive.length === 1 ? "" : "s"} online
+      <span aria-hidden className="mx-1.5 text-muted-foreground/60">·</span>
+      <span className="tabular-nums">{guestsOpen}</span> guest link{guestsOpen === 1 ? "" : "s"} open
+      {counts.updates > 0 && (
+        <>
+          <span aria-hidden className="mx-1.5 text-muted-foreground/60">·</span>
+          <span className="tabular-nums">{counts.updates}</span> update{counts.updates === 1 ? "" : "s"} ready
+        </>
+      )}
+    </>
+  )
+  const relayLine = status && (
+    <span className="flex min-w-0 items-center gap-2 text-[12.5px] text-muted-foreground">
+      <span className="size-1.5 shrink-0 rounded-full bg-positive" aria-hidden />
+      <span className="truncate">
+        Relay {status.version}, up{" "}
+        <span className="tabular-nums">{fmtUptime(status.uptime_seconds)}</span>
+      </span>
+    </span>
+  )
+  const fieldLabel = firstRun
+    ? "The relay, with no devices yet"
+    : `${counts.online} of ${counts.total} devices connected to the relay${
+        liveNames.length ? `; in a session: ${liveNames.join(", ")}` : ""
+      }`
+
+  const field = (
+    <RelayField
+      nodes={nodes}
+      highlight={highlight}
+      onHighlight={setHovered}
+      onOpen={openDevice}
+      stacked={!side}
+      reserve={wordsWidth}
+      label={fieldLabel}
+      className={cn(side ? "absolute inset-0" : "h-56 sm:h-72")}
+    />
+  )
+  const cta = firstRun && (
+    <Button size="lg" className="pointer-events-auto mt-6 w-fit" onClick={openAddDevice}>
+      <PlusIcon />
+      Add device
+    </Button>
+  )
+  const tray = !firstRun && (
+    <AttentionTray devices={enrolled} relayUpdate={relayUpdate} onHover={(id) => setHovered(id)} />
+  )
 
   return (
-    <div className="flex flex-col gap-8 md:gap-10">
-      {/* The summary: the one place with the signature visual. */}
-      <section className="relative -mr-[max(1rem,env(safe-area-inset-right))] -ml-[max(1rem,env(safe-area-inset-left))] overflow-hidden border-b md:mx-0 md:rounded-2xl md:border">
-        <Silk />
-        <div className="relative pt-6 pr-[max(1.25rem,env(safe-area-inset-right))] pb-5 pl-[max(1.25rem,env(safe-area-inset-left))] md:px-8 md:pt-8 md:pb-7">
-          <h1 className="text-[13px] font-medium text-text-2">Devices online</h1>
-          <div className="mt-1.5 flex items-baseline gap-2.5 font-display leading-none">
-            <span className="text-[44px] md:text-[56px]">{counts.online}</span>
-            <span className="text-[20px] text-muted-foreground md:text-[24px]">of {counts.enrolled}</span>
+    <div className="flex flex-col gap-6 md:gap-8">
+      {side ? (
+        <section className="relative h-[22rem] overflow-hidden rounded-[28px] card-surface">
+          {field}
+          <div className="pointer-events-none relative flex h-full w-[min(27rem,44%)] flex-col justify-between p-8">
+            {relayLine}
+            <div>
+              <h1 className="font-display text-[38px] leading-[1.08] tracking-[-0.035em]">{headline}</h1>
+              <p className="mt-3 text-[13.5px] text-text-2">{meta}</p>
+              {cta}
+            </div>
+            {!firstRun && <Legend />}
           </div>
-          <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[13px] text-muted-foreground">
-            {counts.pending > 0 && <StatusPill tone="warning">{counts.pending} waiting for approval</StatusPill>}
-            {counts.incompatible > 0 && (
-              <StatusPill tone="negative">{counts.incompatible} incompatible</StatusPill>
+        </section>
+      ) : (
+        <>
+          <section className="flex flex-col gap-2">
+            {relayLine}
+            <h1 className="font-display text-[30px] leading-[1.1] tracking-[-0.03em] sm:text-[34px]">{headline}</h1>
+            <p className="text-[13.5px] text-text-2">{meta}</p>
+            {cta}
+          </section>
+          {tray}
+          <section className="relative overflow-hidden rounded-[24px] card-surface">
+            {field}
+            {!firstRun && (
+              <div className="pointer-events-none absolute bottom-3 left-4">
+                <Legend />
+              </div>
             )}
-            {counts.updates > 0 && (
-              <StatusPill tone="brand">
-                {counts.updates} update{counts.updates === 1 ? "" : "s"} available
-              </StatusPill>
-            )}
-            <span>
-              {counts.controllersOnline} of {counts.controllers} controller{counts.controllers === 1 ? "" : "s"} online
-            </span>
-          </div>
-          <StatRow className="mt-6 max-w-2xl gap-x-6 border-t pt-5">
-            <Stat label="Controllers">{counts.controllers}</Stat>
-            <Stat label="Guest links open" hint={`${counts.guestsConnected} connected now`}>
-              {counts.guests}
-            </Stat>
-            <Stat label="Admin sessions">{sessions.length}</Stat>
-            <Stat label="Relay running for" hint={status ? `Version ${status.version}` : undefined}>
-              {status ? fmtUptime(status.uptime_seconds) : "—"}
-            </Stat>
-          </StatRow>
-        </div>
-      </section>
-
-      {(counts.pending > 0 || relayUpdate) && (
-        <div className="-mt-4 flex flex-col gap-2 md:-mt-6">
-          {counts.pending > 0 && (
-            <Notice
-              tone="warning"
-              icon={<ShieldQuestionIcon />}
-              action={<Link to={{ page: "devices" }}>Review</Link>}
-            >
-              {counts.pending === 1
-                ? "A device is waiting for approval. It cannot be used until you approve it."
-                : `${counts.pending} devices are waiting for approval.`}
-            </Notice>
-          )}
-          {relayUpdate && (
-            <Notice
-              tone="brand"
-              icon={<DownloadIcon />}
-              action={<Link to={{ page: "settings", section: "updates" }}>Update</Link>}
-            >
-              Relay {relayUpdate} is available. This relay runs {host.status?.installed}.
-            </Notice>
-          )}
-        </div>
+          </section>
+        </>
       )}
 
-      {/* minmax(0, …): long names truncate instead of widening the column. */}
-      <div className="grid grid-cols-1 gap-8 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] lg:gap-10">
-        <Section
-          title="Devices"
-          action={<SectionLink to={{ page: "devices" }}>All devices</SectionLink>}
-        >
-          {recentDevices.length === 0 ? (
-            <div className="flex flex-col items-center gap-3 border-y py-10 text-center">
-              <p className="text-[13px] text-muted-foreground">No devices yet.</p>
-              <Button variant="outline" render={<Link to={{ page: "enroll" }} />} nativeButton={false}>
-                Add device
-              </Button>
-            </div>
-          ) : (
-            <RuledList>
-              {recentDevices.map((d) => (
-                <li key={d.id}>
-                  <ListRow
-                    leading={
-                      <RowTile>
-                        <MonitorSmartphoneIcon />
-                      </RowTile>
-                    }
-                    title={d.name}
-                    badges={
-                      <>
-                        <DeviceStatusPill status={d.status} />
-                        {!d.compatible && (
-                          <TriangleAlertIcon aria-label="Incompatible protocol" className="size-3.5 shrink-0 text-destructive" />
-                        )}
-                      </>
-                    }
-                    meta={
-                      <>
-                        <span className="font-figure">{d.package_version || d.daemon_version || "unknown version"}</span>
-                        <MetaDot />
-                        <span>{d.online ? "connected" : `seen ${fmtRel(d.last_seen_at)}`}</span>
-                      </>
-                    }
-                    trailing={<Presence online={d.online} />}
-                    onOpen={() => navigate({ page: "devices" })}
-                    openLabel={`${d.name}, open devices`}
-                  />
-                </li>
-              ))}
-            </RuledList>
-          )}
-        </Section>
+      {side && tray}
 
-        <Section
-          title="Recent activity"
-          action={<SectionLink to={{ page: "activity" }}>All activity</SectionLink>}
-        >
+      <div
+        className={cn(
+          "grid grid-cols-1 gap-6 md:gap-8",
+          !firstRun && "xl:grid-cols-[minmax(0,1.15fr)_minmax(0,0.85fr)]"
+        )}
+      >
+        {!firstRun && (
+          <Block title="Devices" more={{ to: { page: "devices" }, label: "All devices" }}>
+            <ItemList label="Devices" style={rowColumns(DEVICE_ROW_COLUMNS)} className="border-0">
+              {enrolled.slice(0, RECENT_DEVICES).map((d) => (
+                <ItemListEntry key={d.id}>
+                  <DeviceRow
+                    device={d}
+                    live={liveIds.has(d.id) && isOnline(d)}
+                    selected={openId === d.id}
+                    onOpen={() => openDevice(d.id)}
+                    onHover={(on) => setHovered(on ? d.id : null)}
+                  />
+                </ItemListEntry>
+              ))}
+            </ItemList>
+          </Block>
+        )}
+
+        <Block title="Recent activity" more={{ to: { page: "activity" }, label: "All activity" }}>
           {audit.length === 0 ? (
-            <p className="border-y py-10 text-center text-[13px] text-muted-foreground">No activity yet.</p>
+            <p className="py-10 text-center text-[13px] text-muted-foreground">Nothing has happened yet.</p>
           ) : (
-            <RuledList>
+            <ItemList label="Recent activity" style={rowColumns({ status: "3.25rem" })} className="border-0">
               {audit.slice(0, RECENT_EVENTS).map((e) => {
-                const meta = auditMeta(e.event)
+                const m = auditMeta(e.event)
                 const actor = describeActor(e, actors)
                 return (
-                  <li key={e.id}>
-                    <ListRow
-                      leading={
-                        <RowTile className={TONE_TILE[meta.tone]}>
-                          <meta.icon />
-                        </RowTile>
+                  <ItemListEntry key={e.id}>
+                    <ItemRow
+                      id={`event-${e.id}`}
+                      glyph={
+                        <span data-slot="row-icon" className="grid size-9 place-items-center rounded-xl bg-wash">
+                          <m.icon className={cn("size-4", TONE_TEXT[m.tone])} />
+                        </span>
                       }
-                      title={meta.label}
-                      meta={
-                        <>
-                          {actor && <span className="truncate">{actor.label}</span>}
-                          {actor && <MetaDot />}
-                          <span className="whitespace-nowrap">{fmtRel(e.ts)}</span>
-                        </>
-                      }
+                      title={m.label}
+                      meta={actor ? <span>{actor.kind === "controller" ? `by ${actor.label}` : actor.label}</span> : undefined}
+                      status={<Ago ts={e.ts} />}
+                      onOpen={() => navigate({ page: "activity", id: String(e.id) })}
+                      openLabel={`${m.label}, details`}
                     />
-                  </li>
+                  </ItemListEntry>
                 )
               })}
-            </RuledList>
+            </ItemList>
           )}
-        </Section>
+        </Block>
       </div>
     </div>
   )
 }
 
-function SectionLink({ to, children }: { to: Parameters<typeof Link>[0]["to"]; children: string }) {
+function Legend() {
+  const item = "flex items-center gap-1.5 whitespace-nowrap"
   return (
-    <Link
-      to={to}
-      className="inline-flex items-center gap-1 rounded-full text-[13px] text-muted-foreground transition-colors outline-none hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/40"
-    >
-      {children}
-      <ArrowRightIcon className="size-3.5" />
-    </Link>
+    <div aria-hidden className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11.5px] text-muted-foreground">
+      <span className={item}>
+        <span className="size-2 rounded-full bg-positive" /> Online
+      </span>
+      <span className={item}>
+        <span className="size-2 rounded-full bg-ember" /> Needs attention
+      </span>
+      <span className={item}>
+        <span className="size-2 rounded-full border border-foreground/40" /> Offline
+      </span>
+    </div>
   )
 }
 
-function Notice({
-  tone,
-  icon,
-  action,
+function Block({
+  title,
+  more,
   children,
 }: {
-  tone: "warning" | "brand"
-  icon: React.ReactNode
-  action?: React.ReactNode
-  children: React.ReactNode
+  title: string
+  more: { to: Parameters<typeof Link>[0]["to"]; label: string }
+  children: ReactNode
+}) {
+  return (
+    <section className="min-w-0 rounded-[24px] card-surface px-4 pt-2 pb-2 md:px-5">
+      <div className="flex h-11 items-center justify-between gap-3">
+        <h2 className="text-[14px] font-semibold tracking-[-0.01em]">{title}</h2>
+        <Link
+          to={more.to}
+          className="inline-flex items-center gap-1 rounded-full text-[12.5px] text-muted-foreground transition-colors outline-none hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/40"
+        >
+          {more.label}
+          <ArrowRightIcon className="size-3.5" />
+        </Link>
+      </div>
+      {children}
+    </section>
+  )
+}
+
+/**
+ * What needs the admin, in one card: each row says what and offers the
+ * action that settles it. Nothing here means nothing needs doing.
+ */
+function AttentionTray({
+  devices,
+  relayUpdate,
+  onHover,
+}: {
+  devices: Device[]
+  relayUpdate: { latest: string; installed: string } | null
+  onHover: (id: string | null) => void
+}) {
+  const { status } = useAdminData()
+  const { run, busyId } = useDeviceActions()
+  const pending = devices.filter((d) => attentionReason(d) === "pending")
+  const incompatible = devices.filter((d) => attentionReason(d) === "incompatible")
+  const updates = devices.filter((d) => attentionReason(d) === "update")
+  if (!pending.length && !incompatible.length && !updates.length && !relayUpdate) return null
+
+  return (
+    <section
+      aria-label="Needs attention"
+      className="flex flex-col rounded-[24px] card-surface p-1.5 [&>*+*]:before:absolute [&>*+*]:before:inset-x-3.5 [&>*+*]:before:top-0 [&>*+*]:before:h-px [&>*+*]:before:bg-foreground/6"
+    >
+      {pending.map((d) => (
+        <Callout
+          key={d.id}
+          tone="ember"
+          icon={<ShieldQuestionIcon />}
+          title={`${d.name} is waiting for approval`}
+          detail="It can’t be used until you approve it."
+          onHover={(on) => onHover(on ? d.id : null)}
+        >
+          <Button size="sm" variant="ghost" onClick={() => openDevice(d.id)}>
+            Details
+          </Button>
+          <Button size="sm" disabled={busyId === d.id} onClick={() => run("approve", d)}>
+            Approve
+          </Button>
+        </Callout>
+      ))}
+      {incompatible.map((d) => (
+        <Callout
+          key={d.id}
+          tone="negative"
+          icon={<TriangleAlertIcon />}
+          title={`${d.name} can’t be controlled`}
+          detail={lookOf(d, status).note ?? ""}
+          onHover={(on) => onHover(on ? d.id : null)}
+        >
+          <Button size="sm" variant="secondary" onClick={() => openDevice(d.id)}>
+            Details
+          </Button>
+        </Callout>
+      ))}
+      {updates.length === 1 && (
+        <Callout
+          tone="ember"
+          icon={<DownloadIcon />}
+          title={`${updates[0].name} has an update`}
+          detail={lookOf(updates[0], status).note ?? ""}
+          onHover={(on) => onHover(on ? updates[0].id : null)}
+        >
+          <Button size="sm" variant="ghost" onClick={() => openDevice(updates[0].id)}>
+            Details
+          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={busyId === updates[0].id || !updates[0].online}
+            onClick={() => run("update", updates[0])}
+          >
+            Update
+          </Button>
+        </Callout>
+      )}
+      {updates.length > 1 && (
+        <Callout
+          tone="ember"
+          icon={<DownloadIcon />}
+          title={`${updates.length} devices have updates`}
+          detail={updates.map((d) => d.name).join(", ")}
+        >
+          <Button size="sm" variant="secondary" onClick={() => navigate({ page: "devices" })}>
+            Show
+          </Button>
+        </Callout>
+      )}
+      {relayUpdate && (
+        <Callout
+          tone="ember"
+          icon={<DownloadIcon />}
+          title={`Relay ${relayUpdate.latest} is available`}
+          detail={`This relay runs ${relayUpdate.installed}.`}
+        >
+          <Button size="sm" variant="secondary" onClick={() => openSettings("updates")}>
+            Review
+          </Button>
+        </Callout>
+      )}
+    </section>
+  )
+}
+
+function Callout({
+  tone,
+  icon,
+  title,
+  detail,
+  children,
+  onHover,
+}: {
+  tone: "ember" | "negative"
+  icon: ReactNode
+  title: string
+  detail: string
+  children: ReactNode
+  onHover?: (on: boolean) => void
 }) {
   return (
     <div
-      className={cn(
-        "flex items-start gap-2.5 rounded-2xl border px-4 py-3 text-[13px] [&>svg]:mt-0.5 [&>svg]:size-4 [&>svg]:shrink-0",
-        tone === "warning" ? "border-warning/30 bg-warning/8 [&>svg]:text-warning" : "border-brand/25 bg-brand/6 [&>svg]:text-brand"
-      )}
+      onPointerEnter={onHover && ((e) => e.pointerType === "mouse" && onHover(true))}
+      onPointerLeave={onHover && (() => onHover(false))}
+      className="relative grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 gap-y-2 rounded-[18px] py-2.5 pr-2 pl-2.5 sm:grid-cols-[auto_minmax(0,1fr)_auto]"
     >
-      {icon}
-      <span className="min-w-0 flex-1">{children}</span>
-      {action && (
-        <span className="shrink-0 font-medium underline-offset-4 [&_a]:outline-none [&_a]:hover:underline [&_a]:focus-visible:underline">
-          {action}
-        </span>
-      )}
+      <span
+        className={cn(
+          "grid size-9 shrink-0 place-items-center rounded-xl [&>svg]:size-[18px]",
+          tone === "ember" ? "bg-ember/12 text-ember" : "bg-destructive/10 text-destructive"
+        )}
+      >
+        {icon}
+      </span>
+      <span className="min-w-0">
+        <span className="block truncate text-[14px] font-medium">{title}</span>
+        <span className="block truncate text-[12.5px] text-muted-foreground">{detail}</span>
+      </span>
+      <span className="col-start-2 flex items-center gap-1.5 sm:col-start-3 sm:justify-end">{children}</span>
     </div>
   )
 }

@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { ShieldCheck } from 'lucide-react'
-import { toast } from 'sonner'
+import { toast } from '@/lib/toast'
 import { api, ApiError } from '../lib/api'
 import { SCOPE_OPTIONS } from '../lib/scopes'
 import type { Controller } from '../types'

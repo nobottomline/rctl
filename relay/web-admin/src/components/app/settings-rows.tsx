@@ -3,8 +3,8 @@ import { cn } from "@/lib/utils"
 
 /**
  * A settings row: label and help on the left, the control on the right. It
- * stacks by its own width, not the window's, so it holds up beside the
- * sidebar and the settings index too.
+ * stacks by its own width, not the window's, so it holds up in a narrow
+ * dialog and beside a docked inspector alike.
  */
 export function Row({
   label,
@@ -18,10 +18,10 @@ export function Row({
   stack?: boolean
 }) {
   return (
-    <div className="@container fold-hold">
+    <div className="@container">
       <div
         className={cn(
-          "fold-hold-content flex flex-col gap-3 py-4 @lg:flex-row @lg:items-center @lg:justify-between @lg:gap-8",
+          "flex flex-col gap-3 py-4 @lg:flex-row @lg:items-center @lg:justify-between @lg:gap-8",
           stack && "@lg:flex-col @lg:items-stretch"
         )}
       >

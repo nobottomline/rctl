@@ -265,7 +265,10 @@ export function ThemeSection() {
   )
 }
 
-/** A miniature of the app painted with the theme's own colors. */
+/**
+ * A miniature of the console painted with the theme's own colors: the
+ * floating tab pill, the headline, the relay field and a row of devices.
+ */
 const ThemePreview = memo(function ThemePreview({
   tokens,
   className,
@@ -273,82 +276,63 @@ const ThemePreview = memo(function ThemePreview({
   tokens: ResolvedTheme["tokens"]
   className?: string
 }) {
+  const ember =
+    tokens.accent.toLowerCase() === tokens.text.toLowerCase() ? tokens.warning : tokens.accent
   return (
     <div
-      className={cn("overflow-hidden rounded-md border", className)}
+      className={cn("relative overflow-hidden rounded-md border", className)}
       style={{ background: tokens.background, borderColor: tokens.border }}
     >
-      <div className="relative flex h-full">
-        <div
-          className="w-[22%] border-r p-1.5"
-          style={{ borderColor: tokens.border }}
-        >
-          <div
-            className="mb-1.5 h-1.5 w-3/4 rounded-full"
-            style={{ background: tokens.accent }}
-          />
+      {/* The tab pill, floating. */}
+      <div
+        className="absolute top-[7%] left-1/2 flex h-[13%] w-[78%] -translate-x-1/2 items-center gap-[4%] rounded-full px-[3%]"
+        style={{
+          background: alpha(tokens.popover, "E6"),
+          boxShadow: `0 0 0 0.5px ${tokens.border}, 0 2px 6px -2px rgb(0 0 0 / 0.18)`,
+        }}
+      >
+        <div className="aspect-square h-[58%] rounded-[2px]" style={{ background: tokens.text }} />
+        <div className="flex h-[62%] flex-1 items-center gap-[6%] rounded-full px-[3%]" style={{ background: alpha(tokens.text, "0D") }}>
+          <div className="h-[78%] w-[26%] rounded-full" style={{ background: tokens.surface }} />
           {[0, 1, 2].map((i) => (
-            <div
-              key={i}
-              className="mb-1 h-1 w-full rounded-full"
-              style={{ background: i === 0 ? tokens.raised : tokens.border }}
-            />
+            <div key={i} className="h-[2px] w-[14%] rounded-full" style={{ background: tokens.mutedText }} />
           ))}
         </div>
-        <div className="flex-1 p-2">
+        <div className="h-[56%] w-[16%] rounded-full" style={{ background: tokens.primary }} />
+      </div>
+      {/* The hero card: headline left, the relay field right. */}
+      <div
+        className="absolute top-[27%] right-[7%] left-[7%] h-[42%] rounded-[4px]"
+        style={{ background: tokens.surface, boxShadow: `0 0 0 0.5px ${tokens.border}` }}
+      >
+        <div className="absolute top-[22%] left-[7%] h-[13%] w-[28%] rounded-[2px]" style={{ background: tokens.text }} />
+        <div className="absolute top-[44%] left-[7%] h-[6%] w-[22%] rounded-full" style={{ background: tokens.mutedText }} />
+        <svg viewBox="0 0 100 50" className="absolute top-0 right-0 h-full w-[60%]" aria-hidden>
+          {[14, 26, 38].map((r) => (
+            <ellipse key={r} cx="52" cy="25" rx={r} ry={r * 0.42} fill="none" stroke={tokens.text} strokeOpacity="0.14" strokeWidth="0.7" />
+          ))}
+          <line x1="52" y1="25" x2="62" y2="20" stroke={tokens.positive} strokeOpacity="0.6" strokeWidth="0.7" />
+          <line x1="52" y1="25" x2="76" y2="31" stroke={ember} strokeOpacity="0.6" strokeWidth="0.7" strokeDasharray="1.5 1.5" />
+          <circle cx="62" cy="20" r="2.2" fill={tokens.positive} />
+          <circle cx="42" cy="30" r="2.2" fill={tokens.positive} />
+          <circle cx="76" cy="31" r="2.2" fill={ember} />
+          <circle cx="20" cy="22" r="2" fill="none" stroke={tokens.text} strokeOpacity="0.4" strokeWidth="0.7" />
+          <circle cx="52" cy="25" r="2.8" fill={tokens.text} />
+        </svg>
+      </div>
+      {/* A ruled list of devices. */}
+      <div className="absolute top-[75%] right-[7%] left-[7%] flex flex-col">
+        {[0, 1].map((i) => (
           <div
-            className="mb-1 h-1 w-1/3 rounded-full"
-            style={{ background: tokens.mutedText }}
-          />
-          <div
-            className="mb-2 h-2.5 w-1/2 rounded-sm"
-            style={{ background: tokens.text }}
-          />
-          <div
-            className="flex h-[38%] items-end gap-1 rounded-sm p-1"
-            style={{ background: tokens.surface }}
+            key={i}
+            className="flex h-[0.55rem] items-center gap-[4%] border-t"
+            style={{ borderColor: tokens.border }}
           >
-            {[
-              tokens.chart1,
-              tokens.chart2,
-              tokens.chart3,
-              tokens.chart4,
-              tokens.chart5,
-            ].map((c, i) => (
-              <div
-                key={i}
-                className="flex-1 rounded-[1px]"
-                style={{ background: c, height: `${[70, 45, 85, 30, 55][i]}%` }}
-              />
-            ))}
+            <div className="h-[60%] w-[4%] rounded-[1px]" style={{ background: tokens.text }} />
+            <div className="h-[2px] w-[30%] rounded-full" style={{ background: tokens.secondaryText }} />
+            <div className="ml-auto size-[4px] rounded-full" style={{ background: i ? tokens.positive : ember }} />
           </div>
-        </div>
-        {/* A menu floating over the chart: translucent popover surface without
-            live backdrop-filter layers across the theme grid. */}
-        <div
-          aria-hidden
-          className="absolute top-[30%] right-[6%] flex w-[30%] flex-col gap-[3px] rounded-[5px] p-[3px]"
-          style={{
-            background: alpha(tokens.popover, "D8"),
-            boxShadow: `0 0 0 0.5px ${tokens.border}, 0 3px 8px -2px rgb(0 0 0 / 0.22)`,
-          }}
-        >
-          {[0, 1, 2].map((i) => (
-            <div
-              key={i}
-              className="flex h-[7px] items-center rounded-[3px] px-[3px]"
-              style={{ background: i === 0 ? alpha(tokens.text, "14") : "" }}
-            >
-              <div
-                className="h-[2px] rounded-full"
-                style={{
-                  width: `${[70, 52, 62][i]}%`,
-                  background: i === 0 ? tokens.text : tokens.mutedText,
-                }}
-              />
-            </div>
-          ))}
-        </div>
+        ))}
       </div>
     </div>
   )
