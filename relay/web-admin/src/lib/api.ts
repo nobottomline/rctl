@@ -27,10 +27,13 @@ interface EnrollmentsResponse {
 
 export class ApiError extends Error {
   status: number
+  /** The relay's error code (`device_offline`), also kept as `message`. */
+  code: string
   constructor(message: string, status: number) {
     super(message)
     this.name = 'ApiError'
     this.status = status
+    this.code = message
   }
 }
 
@@ -124,6 +127,9 @@ async function setLocalAccess(id: string, enabled: boolean): Promise<LocalAccess
   })
 }
 
+const controllerPairingRevokeUrl = (id: string) =>
+  `/api/admin/controller-pairings/${encodeURIComponent(id)}/revoke`
+
 export const api = {
   hostUpdates: () => request<HostUpdateStatus>('/api/admin/updates'),
   hostUpdateAction: (action: 'check' | 'install' | 'policy', body?: unknown) =>
@@ -152,6 +158,9 @@ export const api = {
 
   status: () => request<RelayStatus>('/api/admin/status'),
   audit: (limit = 100) => request<AuditResponse>(`/api/admin/audit?limit=${limit}`),
+  /** Rows older than `beforeId`; a relay without paging ignores it and answers the newest. */
+  auditBefore: (beforeId: number, limit: number) =>
+    request<AuditResponse>(`/api/admin/audit?before_id=${beforeId}&limit=${limit}`),
 
   enrollments: () => request<EnrollmentsResponse>('/api/admin/enrollments'),
   createEnrollment: (opts: CreateEnrollmentOptions = {}) =>
@@ -198,9 +207,11 @@ export const api = {
       body: JSON.stringify(options),
     }),
   revokeControllerPairing: (id: string) =>
-    request<Ok>(`/api/admin/controller-pairings/${encodeURIComponent(id)}/revoke`, {
+    request<Ok>(controllerPairingRevokeUrl(id), {
       method: 'POST',
     }),
+  /** For a keepalive revoke as the page goes away, which cannot use request(). */
+  controllerPairingRevokeUrl,
   renameController: (id: string, name: string) =>
     request<Ok & { name: string }>(`/api/admin/controllers/${encodeURIComponent(id)}/rename`, {
       method: 'POST',

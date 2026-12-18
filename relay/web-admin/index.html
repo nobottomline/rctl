@@ -1,11 +1,19 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="color-scheme" content="dark" />
-    <meta name="theme-color" content="#0a0b0d" />
-    <title>rctl · relay console</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <!-- The browser's bar takes the tone at the window's top edge: the page on
+         a phone, the background around the inset page in the desktop layout
+         (src/hooks/use-mobile.ts). theme-init.js and the theme provider keep
+         both in step with the theme. -->
+    <meta name="theme-color" data-tone="page" media="not all and (min-width: 48rem) and (min-height: 30rem)" content="#FFFFFF" />
+    <meta name="theme-color" data-tone="chrome" media="(min-width: 48rem) and (min-height: 30rem)" content="#F3F3F5" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="robots" content="noindex, nofollow" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>rctl relay</title>
+    <script src="/theme-init.js"></script>
   </head>
   <body>
     <div id="root"></div>

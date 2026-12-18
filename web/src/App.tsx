@@ -1,9 +1,36 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { Pause, Play, Settings2, Square } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import {
+  Boxes,
+  CircleDot,
+  FolderOpen,
+  House,
+  Images,
+  Keyboard,
+  Lock,
+  Mic,
+  MonitorSmartphone,
+  Palette,
+  PanelTopOpen,
+  Pause,
+  Play,
+  SlidersHorizontal,
+  Square,
+  SquareTerminal,
+  Volume2,
+  Wand2,
+} from 'lucide-react'
 import { useControl } from './hooks/useControl'
-import { cn } from './lib/cn'
-import { applyTheme, getStoredTheme, type Theme } from './lib/theme'
-import ControlCenter from './components/ControlCenter'
+import { useLink } from './hooks/useLink'
+import { RELAY_MODE } from './lib/rctl'
+import { Toaster } from './components/ui/sonner'
+import { TooltipProvider } from './components/ui/tooltip'
+import { MenuItem, MenuSeparator } from './components/ui/menu'
+import { Segmented } from './components/ui/segmented'
+import { StageLayout, useLayout } from './components/StageLayout'
+import { LinkDetails, LinkDot, Rail, type RailAction } from './components/rail/Rail'
+import { LinkNotice } from './components/rail/LinkNotice'
+import { DisplayControls, Key, KeyboardControls, MicControls, QUALITY, SoundControls, type QualityId } from './components/DeviceControls'
+import { ThemePicker } from './components/ThemePicker'
 import TerminalPanel from './components/TerminalPanel'
 import FilesPanel from './components/FilesPanel'
 import ConsolePanel from './components/ConsolePanel'
@@ -11,167 +38,167 @@ import SystemPanel from './components/SystemPanel'
 import MediaPanel from './components/MediaPanel'
 import CompatibilityBanner from './components/CompatibilityBanner'
 
-type View = null | 'cc' | 'terminal' | 'files' | 'media' | 'console' | 'system'
+type Tool = 'files' | 'terminal' | 'console' | 'media' | 'system'
+
+const TOOLS: { id: Tool; label: string; icon: RailAction['icon']; priority: number }[] = [
+  { id: 'files', label: 'Files', icon: FolderOpen, priority: 60 },
+  { id: 'media', label: 'Media', icon: Images, priority: 50 },
+  { id: 'system', label: 'System', icon: Boxes, priority: 40 },
+  { id: 'console', label: 'Console', icon: Wand2, priority: 55 },
+  { id: 'terminal', label: 'Terminal', icon: SquareTerminal, priority: 58 },
+]
 
 export default function App() {
   const stageRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
+  const moreRef = useRef<HTMLButtonElement>(null)
   const ctl = useControl(stageRef, canvasRef)
-  const [view, setView] = useState<View>(null)
-  const [theme, setTheme] = useState<Theme>(() => getStoredTheme())
-  useEffect(() => { if (ctl.pointer.mode === 'active') setView(null) }, [ctl.pointer.mode])
-  const toggleTheme = () => {
-    const next: Theme = theme === 'dark' ? 'warm' : 'dark'
-    applyTheme(next)
-    setTheme(next)
+  const layout = useLayout()
+  const { side } = layout
+  const [tool, setTool] = useState<Tool | null>(null)
+  const [collapsed, setCollapsed] = useState(false)
+  const [quality, setQuality] = useState<QualityId>('smooth')
+  const [themeOpen, setThemeOpen] = useState(false)
+  const [detailsOpen, setDetailsOpen] = useState(false)
+  const { stats, health } = useLink(ctl.sampleStats, ctl.status, RELAY_MODE, detailsOpen)
+  // A captured mouse owns the whole screen: close the panel.
+  useEffect(() => { if (ctl.pointer.mode === 'active') setTool(null) }, [ctl.pointer.mode])
+
+  const record = ctl.record
+  const actions: RailAction[] = []
+  if (record.mode !== 'idle') {
+    actions.push({
+      id: 'macro',
+      label: record.mode === 'playing' ? 'Playing macro' : record.mode === 'paused' ? 'Recording paused' : 'Recording macro',
+      icon: record.mode === 'playing' ? Play : CircleDot,
+      group: 'live',
+      priority: 200,
+      live: record.mode === 'recording' ? 'rec' : 'on',
+      flyout: {
+        title: record.mode === 'playing' ? 'Playing macro' : 'Macro recording',
+        content: (
+          <div className="grid grid-cols-2 gap-1.5">
+            {record.mode === 'playing' ? (
+              <Key icon={Square} label="Stop" onClick={record.stopPlay} />
+            ) : (
+              <>
+                {record.mode === 'recording'
+                  ? <Key icon={Pause} label="Pause" onClick={record.pause} />
+                  : <Key icon={Play} label="Resume" onClick={record.resume} />}
+                <Key icon={Square} label="Stop" onClick={record.stop} />
+              </>
+            )}
+          </div>
+        ),
+      },
+    })
   }
-
-  return (
-    <div className="fixed inset-0 select-none overflow-hidden bg-black text-white">
-      <div
-        ref={stageRef}
-        tabIndex={-1}
-        aria-label="Device screen"
-        className="fixed inset-0 grid place-items-center outline-none"
-        style={{ touchAction: 'none' }}
-        onPointerDown={() => view === 'cc' && setView(null)}
-      >
-        <canvas ref={canvasRef} className="origin-center" />
-      </div>
-
-      {/* HUD / diagnostics — sits over the (always-dark) video, so it stays light */}
-      <button
-        onClick={ctl.toggleStats}
-        className={cn(
-          'fixed left-2 top-1.5 z-20 rounded-md px-1.5 py-0.5 font-mono text-[11px] transition-colors',
-          ctl.statsOn ? 'bg-white/10 text-white/80' : 'text-white/45',
-        )}
-      >
-        {ctl.statsOn && ctl.stats ? `${ctl.stats.fps}fps · ${ctl.stats.res}` : ctl.status}
-      </button>
-      {ctl.statsOn && ctl.stats && <StatsOverlay s={ctl.stats} />}
-      <CompatibilityBanner />
-
-      <RecordHud record={ctl.record} />
-
-      {(view === null || view === 'cc') && ctl.pointer.mode !== 'active' && (
-        <button
-          onClick={() => setView(view === 'cc' ? null : 'cc')}
-          aria-label="controls"
-          className={cn(
-            'fixed bottom-3 right-3 z-40 grid size-11 place-items-center rounded-full shadow-lg shadow-black/40 backdrop-blur-xl transition-colors',
-            view === 'cc' ? 'bg-signal text-on-signal' : 'bg-white/10 text-white active:bg-white/20',
-          )}
-        >
-          <Settings2 className="size-5" />
-        </button>
-      )}
-
-      {view === 'cc' && (
-        <ControlCenter
-          ctl={ctl}
-          theme={theme}
-          onTheme={toggleTheme}
-          onTerminal={() => setView('terminal')}
-          onFiles={() => setView('files')}
-          onMedia={() => setView('media')}
-          onConsole={() => setView('console')}
-          onSystem={() => setView('system')}
-        />
-      )}
-      {view === 'terminal' && <TerminalPanel onClose={() => setView(null)} />}
-      {view === 'files' && <FilesPanel transfer={ctl.filesTransfer} onClose={() => setView(null)} />}
-      {view === 'media' && <MediaPanel transfer={ctl.filesTransfer} onClose={() => setView(null)} />}
-      {view === 'console' && (
-        <ConsolePanel
-          onClose={() => setView(null)}
-          onScreenshot={ctl.screenshot}
-          record={ctl.record}
-          transfer={ctl.filesTransfer}
-        />
-      )}
-      {view === 'system' && <SystemPanel onClose={() => setView(null)} />}
-    </div>
+  const keyboardBusy = ctl.keyboard.mode === 'game' || ctl.pointer.mode === 'active'
+  const listening = ctl.audio.listening
+  const micLive = ctl.micRecord.recording ? 'rec' : ctl.talk.talking || ctl.listenMic.active ? 'on' : undefined
+  actions.push(
+    { id: 'home', label: 'Home', icon: House, group: 'device', priority: 100, onSelect: () => ctl.sysPress('home') },
+    { id: 'lock', label: 'Lock', icon: Lock, group: 'device', priority: 99, onSelect: () => ctl.sysPress('lock') },
+    { id: 'keyboard', label: 'Keyboard and mouse', icon: Keyboard, group: 'device', priority: 90, live: keyboardBusy ? 'on' : undefined, flyout: { title: 'Keyboard and mouse', content: <KeyboardControls ctl={ctl} /> } },
+    { id: 'sound', label: 'Sound', icon: Volume2, group: 'device', priority: 89, live: listening ? 'on' : undefined, flyout: { title: 'Sound', content: <SoundControls ctl={ctl} /> } },
+    { id: 'mic', label: 'Microphone', icon: Mic, group: 'device', priority: 80, live: micLive, flyout: { title: 'Microphone', content: <MicControls ctl={ctl} /> } },
+    { id: 'display', label: 'Display', icon: MonitorSmartphone, group: 'device', priority: 79, live: ctl.orient.manual ? 'on' : undefined, flyout: { title: 'Display', content: <DisplayControls ctl={ctl} /> } },
+    ...TOOLS.map((item): RailAction => ({
+      ...item,
+      group: 'tools',
+      pressed: tool === item.id,
+      onSelect: () => setTool((current) => (current === item.id ? null : item.id)),
+    })),
   )
-}
 
-function StatsOverlay({ s }: { s: ReturnType<typeof useControl>['stats'] }) {
-  if (!s) return null
-  const rows: [string, string | number][] = [
-    ['decode', `${s.decodeMs} ms/f`],
-    ['jitter buf', `${s.jitterMs} ms`],
-    ['rtt', `${s.rttMs} ms`],
-    ['dropped', s.dropped],
-    ['freezes', `${s.freezes} (${s.freezeS}s)`],
-    ['pli', s.pli],
-    ['ice', s.path],
-  ]
-  return (
-    <div className="pointer-events-none fixed left-2 top-9 z-20 rounded-lg bg-black/55 p-2 font-mono text-[10px] leading-tight text-white/75 ring-1 ring-white/10 backdrop-blur-md">
-      {rows.map(([k, v]) => (
-        <div key={k} className="flex justify-between gap-3">
-          <span className="text-white/45">{k}</span>
-          <span>{v}</span>
+  const close = () => setTool(null)
+  const pane =
+    tool === 'terminal' ? <TerminalPanel onClose={close} /> :
+    tool === 'files' ? <FilesPanel transfer={ctl.filesTransfer} onClose={close} /> :
+    tool === 'media' ? <MediaPanel transfer={ctl.filesTransfer} onClose={close} /> :
+    tool === 'console' ? <ConsolePanel onClose={close} onScreenshot={ctl.screenshot} record={record} transfer={ctl.filesTransfer} /> :
+    tool === 'system' ? <SystemPanel onClose={close} /> :
+    null
+
+  // The HTTP stream fallback reports frames only; WebRTC reports the rest.
+  const video = stats?.video ? stats : null
+  const rtc = stats && stats.path !== 'stream' ? stats : null
+  const details = (
+    <LinkDetails
+      health={health}
+      rows={[
+        ['Route', health.routeDetail],
+        ['Round trip', health.latency ?? '—'],
+        ['Frame rate', video ? `${video.fps} fps` : '—'],
+        ['Resolution', video?.res ?? '—'],
+        ['Decode', rtc?.video ? `${rtc.decodeMs} ms/frame` : '—'],
+        ['Jitter buffer', rtc?.video ? `${rtc.jitterMs} ms` : '—'],
+        ['Dropped', rtc?.video ? rtc.dropped : '—'],
+        ['Freezes', rtc?.video ? `${rtc.freezes} (${rtc.freezeS} s)` : '—'],
+        ['ICE', rtc?.path ?? '—'],
+      ]}
+      footer={
+        <div className="flex flex-col gap-1.5 border-t border-border pt-2.5">
+          <div className="px-0.5 text-[11px] font-medium text-muted-foreground">Stream quality</div>
+          <Segmented
+            label="Stream quality"
+            className="flex w-full [&>button]:flex-1"
+            value={quality}
+            onChange={(value: QualityId) => {
+              const preset = QUALITY.find((item) => item.id === value)!
+              setQuality(preset.id)
+              ctl.setQuality(preset.scale, preset.fps, preset.bitrate)
+            }}
+            options={QUALITY.map((item) => ({ value: item.id, label: item.label }))}
+          />
         </div>
-      ))}
-    </div>
+      }
+    />
   )
-}
 
-// Live record/play indicator over the video, with controls reachable from the
-// main screen (the Console modal mirrors the same state). Always light — it sits
-// on the dark stage.
-function RecordHud({ record }: { record: ReturnType<typeof useControl>['record'] }) {
-  const { mode } = record
-  if (mode === 'idle') return null
-  if (mode === 'playing') {
-    return (
-      <Pill>
-        <Play className="size-3.5 text-signal" />
-        <span>Playing</span>
-        <HudBtn onClick={record.stopPlay} title="Stop">
-          <Square className="size-3.5" />
-        </HudBtn>
-      </Pill>
-    )
-  }
-  return (
-    <Pill>
-      <span className={cn('size-2.5 rounded-full bg-red-500', mode === 'recording' && 'animate-pulse')} />
-      <span>{mode === 'paused' ? 'Paused' : 'Recording'}</span>
-      {mode === 'recording' ? (
-        <HudBtn onClick={record.pause} title="Pause">
-          <Pause className="size-3.5" />
-        </HudBtn>
-      ) : (
-        <HudBtn onClick={record.resume} title="Resume">
-          <Play className="size-3.5" />
-        </HudBtn>
-      )}
-      <HudBtn onClick={record.stop} title="Stop">
-        <Square className="size-3.5" />
-      </HudBtn>
-    </Pill>
+  const menu = (
+    <>
+      <div className="px-2.5 pt-1 pb-1 text-[11px] font-medium text-muted-foreground">Device</div>
+      <MenuItem onClick={() => ctl.springboard(1)}><SlidersHorizontal />Control Center</MenuItem>
+      <MenuItem onClick={() => ctl.springboard(2)}><PanelTopOpen />Notifications</MenuItem>
+      <MenuSeparator />
+      <MenuItem onClick={() => setThemeOpen(true)}><Palette />Appearance</MenuItem>
+    </>
   )
-}
 
-function Pill({ children }: { children: ReactNode }) {
   return (
-    <div className="fixed left-1/2 top-2 z-30 flex -translate-x-1/2 items-center gap-2 rounded-full bg-black/65 px-3 py-1.5 text-[12px] font-medium text-white ring-1 ring-white/10 backdrop-blur-md">
-      {children}
-    </div>
-  )
-}
-
-function HudBtn({ onClick, title, children }: { onClick: () => void; title: string; children: ReactNode }) {
-  return (
-    <button
-      onClick={onClick}
-      title={title}
-      aria-label={title}
-      className="grid size-6 place-items-center rounded-full bg-white/15 text-white transition-colors active:bg-white/30"
-    >
-      {children}
-    </button>
+    <TooltipProvider>
+      <div className="fixed inset-0 select-none overflow-hidden bg-black text-white">
+        <StageLayout
+          layout={layout}
+          stageRef={stageRef}
+          stageProps={{ style: { touchAction: 'none' } }}
+          stage={<canvas ref={canvasRef} className="origin-center" />}
+          overStage={<LinkNotice health={health} />}
+          pane={pane}
+          paneOpen={!!pane}
+          paneLabel="Panel"
+          onPaneClose={close}
+          collapsed={collapsed}
+          onExpand={() => setCollapsed(false)}
+          collapsedTab={<LinkDot health={health} />}
+          rail={
+            <Rail
+              side={side}
+              coarse={layout.coarse}
+              label="Device controls"
+              actions={actions}
+              menu={menu}
+              moreRef={moreRef}
+              link={{ health, details, onOpenChange: setDetailsOpen }}
+              onCollapse={() => setCollapsed(true)}
+            />
+          }
+        />
+        <ThemePicker open={themeOpen} onOpenChange={setThemeOpen} anchor={moreRef} side={side === 'right' ? 'left' : 'top'} align="end" />
+        <CompatibilityBanner />
+        <Toaster />
+      </div>
+    </TooltipProvider>
   )
 }

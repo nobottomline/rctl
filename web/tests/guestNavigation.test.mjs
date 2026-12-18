@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { stripTypeScriptTypes } from 'node:module'
 const source = stripTypeScriptTypes(await readFile(new URL('../src/lib/guestNavigation.ts', import.meta.url), 'utf8'))
-const { guestTools, guestTime, guestEndState } = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`)
+const { guestTools, guestTime, guestEndState, guestRemaining, guestShortTime } = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`)
 
 test('guest navigation shows only the tools supported by the exact granted rights', () => {
   assert.deepEqual(guestTools(['screen.view', 'input.keyboard', 'input.button.home']), [])
@@ -25,4 +25,16 @@ test('closed guests distinguish revoked, revised and temporarily disconnected se
   assert.equal(guestEndState(previous, { ...previous, session_id: 'another-session' }), 'Access ended')
   assert.equal(guestEndState(previous, { ...previous, authorization_revision: 2 }), 'Permissions changed')
   assert.equal(guestEndState(previous, previous), 'Session disconnected')
+})
+
+test('time left reads in words for the identity card and short on the rail', () => {
+  assert.equal(guestRemaining(0), 'Expired')
+  assert.equal(guestRemaining(35), '35 s left')
+  assert.equal(guestRemaining(42 * 60), '42 min left')
+  assert.equal(guestRemaining(41 * 60 + 1), '42 min left')
+  assert.equal(guestRemaining(120 * 60), '2 h left')
+  assert.equal(guestRemaining(95 * 60), '1 h 35 min left')
+  assert.equal(guestShortTime(35), '35s')
+  assert.equal(guestShortTime(42 * 60), '42m')
+  assert.equal(guestShortTime(5 * 3600), '5h')
 })

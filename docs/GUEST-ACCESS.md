@@ -68,29 +68,35 @@ P-256 proofs. XSS or a stolen active cookie remains a relevant threat.
 
 ## Guest Control Interface
 
-The relay admin editor uses the shared dialog, fields, Radix Select and checkbox
-components. Access details and permissions sit side by side on wide screens and
-stack on small screens. The dialog body is the sole scrolling region; its header,
-save/cancel actions and save errors stay visible. Permission categories show
-selected/total counts, search covers every category, and Review selected lists
-the exact pending grant. View only replaces the selection with `screen.view`.
-Unsupported operations remain disabled, existing selected rights remain removable,
-and polling cannot clear a form error or overwrite the pending selection. These
-controls do not alter the generated permission contract or server authority.
+In the relay admin, Guests lists links (Active and Ended) and opens one in the
+inspector. A link is created in a dialog (device, duration, TURN-only or
+direct, permissions) whose result, the invitation URL and its QR code, is
+shown once and is not dismissed by a press outside. While a link works, its
+permissions are edited in the inspector. The editor groups the generated
+registry with selected/total counts, searches every group, lists the exact
+selection, and offers View only (`screen.view`) and View and control (the
+basic set). On a device without `guest.operations_v1` the other rights stay
+disabled, already granted ones stay removable, and `screen.view` cannot be
+removed. A save sends the revision the draft started from; a change made
+elsewhere meanwhile is shown with a choice between that version and the draft,
+and polling never clears a save error or overwrites the draft. These controls
+do not alter the generated permission contract or server authority.
 
-The guest client shares the owner's theme tokens and sheet component. Screen
-access opens directly onto the device with a compact connection/deadline HUD
-and a bottom-right control button. Its control center includes only granted
-buttons and tool launchers. Screenless grants open their first permitted tool.
-Console, sound, camera, media, files, system and terminal have separate sheets;
-the horizontal tool navigation keeps the current item visible on small screens.
-The access sheet lists the exact granted rights and provides an end-session
-action. Dark and warm themes follow the existing control client preference.
+The guest client shares the owner's theme tokens, control rail and panels.
+Nothing sits on the device's picture: the grant label, time left, what the
+guest may do, Permissions and End access live at the head of the rail; the
+connection status sits at its foot. The rail holds only granted buttons and
+tools. A view-only grant gets a short rail (identity, Rotate, connection).
+Screenless grants get a card whose tabs are the permitted tools, beside the
+same short rail. Console, sound, camera, media, files, system and terminal
+open as separate panels from the rail or its overflow menu. The access view
+lists the exact granted rights and provides an end-session action. Themes
+follow the owner client's preference.
 
-Switching or closing a sheet retains owned media, transfers and PTY state;
-active operations remain visible in the HUD. Relative pointer capture stops
-when its panel hides, and opening a sheet releases keyboard capture. Dialog
-focus is contained and restored; Escape closes the sheet without injecting a
+Switching or closing a panel retains owned media, transfers and PTY state;
+active operations show as dots on their tools and on the identity, which
+lists them. Relative pointer capture stops when its panel hides, and opening a
+panel releases keyboard capture. Escape closes the panel without injecting a
 device key. Grant changes, expiry, revoke and transport teardown still retire
 authority and clear the device screen. UI grouping never changes device policy.
 

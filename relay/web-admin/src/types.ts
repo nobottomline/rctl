@@ -13,6 +13,10 @@ export type ControllerScope =
   | 'terminal'
   | 'system.destructive'
   | 'device.update'
+  // Relay administration from a paired phone, on relays that advertise
+  // controller.relay_admin_v1 (others reject it). Only the browser admin
+  // grants or removes it; never part of a preset.
+  | 'relay.admin'
 
 export interface ControllerPairing {
   v: 1
@@ -224,7 +228,7 @@ export interface DiagnosticsResponse {
   categories: DiagCategory[]
 }
 
-export type AuditActorKind = 'admin' | 'controller' | 'device' | 'system'
+export type AuditActorKind = 'admin' | 'controller' | 'guest' | 'device' | 'system'
 
 export interface AuditEntry {
   id: number

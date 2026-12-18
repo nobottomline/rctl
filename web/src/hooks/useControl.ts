@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type RefObject } from 'react'
-import { ControlEngine, codeToUsage, type DiagStats, type MacroEvent } from '../lib/engine'
+import { ControlEngine, codeToUsage, type MacroEvent } from '../lib/engine'
 import { KeyboardState } from '../lib/keyboardState'
 import { GameKeyboard, validateKeyboardResponse, type GameKeyboardStatus } from '../lib/gameKeyboard'
 import { GamePointer, pointerCaptureUnavailable, pointerWheelDelta, type PointerStatus } from '../lib/gamePointer'
@@ -8,6 +8,7 @@ import { FileTransfer } from '../lib/files'
 import { MicTalk, micSupported } from '../lib/mic'
 import { api, apiJSON } from '../lib/rctl'
 import { macroScript } from '../lib/macroPlayback'
+import { closeOverlays } from '../lib/overlays'
 
 const REC_PATH = '/var/mobile/rctl/mic-recording.m4a'
 
@@ -34,8 +35,6 @@ export function useControl(
 ) {
   const [status, setStatus] = useState('connecting…')
   const [orient, setOrient] = useState<{ o: number; manual: boolean }>({ o: 1, manual: false })
-  const [stats, setStats] = useState<DiagStats | null>(null)
-  const [statsOn, setStatsOn] = useState(false)
   const engineRef = useRef<ControlEngine | null>(null)
   const gameKeyboardRef = useRef<GameKeyboard | null>(null)
   const textKeyboardRef = useRef<KeyboardState | null>(null)
@@ -173,6 +172,7 @@ export function useControl(
           try { stage.releasePointerCapture(id) } catch { /* pointer already ended */ }
         }
         ptrs.clear()
+        closeOverlays()
         stage.focus({ preventScroll: true })
         void pointer.start()
       } else {
@@ -208,7 +208,7 @@ export function useControl(
     gameKeyboardRef.current = gameKeyboard
     const inField = (t: EventTarget | null) => {
       return t instanceof HTMLElement && (
-        t.isContentEditable || !!t.closest('input, textarea, select, button, a, [role="dialog"], [role="menu"]')
+        t.isContentEditable || !!t.closest('input, textarea, select, button, a, [role="dialog"], [role="menu"], [data-local-ui]')
       )
     }
     const onKeyDown = (e: KeyboardEvent) => {
@@ -238,8 +238,13 @@ export function useControl(
     addEventListener('focusin', onFocus)
     document.addEventListener('visibilitychange', onVisibility)
 
+    // The stage is not the window: the rail, the split panel and the soft
+    // keyboard all resize it, so the picture refits (and input remaps) on the
+    // stage's own size changes.
     const onResize = () => engine.applyOrient()
     addEventListener('resize', onResize)
+    const stageSize = new ResizeObserver(onResize)
+    stageSize.observe(stage)
 
     return () => {
       micRef.current.stop()
@@ -265,6 +270,7 @@ export function useControl(
       removeEventListener('focusin', onFocus)
       document.removeEventListener('visibilitychange', onVisibility)
       removeEventListener('resize', onResize)
+      stageSize.disconnect()
       try {
         video.remove()
       } catch {
@@ -276,26 +282,6 @@ export function useControl(
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
-
-  // Diagnostics poll: only while the overlay is open, so there's zero cost in
-  // normal use. getStats is cheap; 1s cadence keeps the numbers readable.
-  useEffect(() => {
-    if (!statsOn) {
-      setStats(null)
-      return
-    }
-    let alive = true
-    const tick = async () => {
-      const s = await engineRef.current?.sampleStats()
-      if (alive && s) setStats(s)
-    }
-    tick()
-    const id = window.setInterval(tick, 1000)
-    return () => {
-      alive = false
-      clearInterval(id)
-    }
-  }, [statsOn])
 
   // Brightness: read the device's current backlight once, then set it (coalescing
   // while a request is in flight so dragging the slider can't flood rctld).
@@ -484,8 +470,8 @@ export function useControl(
   return {
     status,
     orient,
-    stats,
-    statsOn,
+    /** One WebRTC stats sample for the connection indicator (hooks/useLink). */
+    sampleStats: () => engineRef.current?.sampleStats() ?? Promise.resolve(null),
     keyboard: {
       ...keyboardStatus,
       canStartGame: recMode === 'idle',
@@ -507,6 +493,9 @@ export function useControl(
           // Must run directly in the user's click, before any asynchronous work.
           Promise.resolve(stage.requestPointerLock()).catch(() => gamePointerRef.current?.stop('Mouse capture was denied by the browser'))
         } catch { gamePointerRef.current?.stop('Mouse capture is unavailable in this browser') }
+        // The captured mouse owns the screen: the flyout that offered capture
+        // (and any other) closes, so no guard is left over the stage.
+        closeOverlays()
       },
     },
     audio: { listening, busy: audioBusy, deviceSpeaker, toggleListen, toggleSpeaker },
@@ -553,7 +542,6 @@ export function useControl(
       },
       discard: () => mutateMicRecording('discard=1'),
     },
-    toggleStats: () => setStatsOn((v) => !v),
     setQuality: (scale: number, fps: number, bitrate: number) =>
       engineRef.current?.setQuality(scale, fps, bitrate),
     screenshot: captureScreenshot,

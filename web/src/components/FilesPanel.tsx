@@ -2,8 +2,10 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { ChevronRight, Download, File as FileIcon, Folder, RefreshCw, Trash2, Upload } from 'lucide-react'
 import { api, apiJSON, destructivePost, downloadFile } from '../lib/rctl'
 import { fmtSize, type FileTransfer, type TransferStatus } from '../lib/files'
-import { Sheet, DialogOverlay } from './Sheet'
+import { Sheet, ConfirmDialog } from './Sheet'
 import { cn } from '../lib/cn'
+import { Button } from './ui/button'
+import { IconButton } from './ui/icon-button'
 
 // Filesystem browser backed by rctld (root): /v1/ls to list, /v1/rm to delete,
 // bounded HTTP streaming for downloads, and the P2P "files" DataChannel for
@@ -119,12 +121,12 @@ export default function FilesPanel({ transfer, onClose }: { transfer: FileTransf
   const toolbar = (
     <div className="flex items-center gap-1.5">
       <Breadcrumb path={path} onNav={load} />
-      <ToolBtn onClick={() => load(path)} title="Refresh" spin={busy}>
-        <RefreshCw className="size-4" />
-      </ToolBtn>
-      <ToolBtn onClick={() => fileInput.current?.click()} title="Upload">
-        <Upload className="size-4" />
-      </ToolBtn>
+      <IconButton variant="secondary" label="Refresh" onClick={() => load(path)}>
+        <RefreshCw className={cn(busy && 'animate-spin')} />
+      </IconButton>
+      <IconButton variant="secondary" label="Upload" onClick={() => fileInput.current?.click()}>
+        <Upload />
+      </IconButton>
       <input ref={fileInput} type="file" hidden onChange={onPick} />
     </div>
   )
@@ -133,9 +135,10 @@ export default function FilesPanel({ transfer, onClose }: { transfer: FileTransf
     <Sheet title="Files" onClose={onClose} toolbar={toolbar}>
       {status.text && (
         <div
+          role="status"
           className={cn(
-            'border-b border-line px-3.5 py-1.5 font-mono text-[12px]',
-            status.kind === 'err' ? 'text-danger' : 'text-signal',
+            'glass-pin sticky top-0 z-10 border-b border-border px-4 py-2 font-figure text-[12px]',
+            status.kind === 'err' ? 'text-destructive' : 'text-brand',
           )}
         >
           {status.text}
@@ -143,44 +146,46 @@ export default function FilesPanel({ transfer, onClose }: { transfer: FileTransf
       )}
       {loadError ? (
         <Note>
-          Couldn't load the folder. <button className="underline" onClick={() => load(failedPath)}>Retry</button>
+          <span>Couldn't load the folder.</span>
+          <Button variant="secondary" size="sm" onClick={() => load(failedPath)}>Retry</Button>
         </Note>
       ) : sorted === null ? (
-        <Note>…</Note>
+        <Note>Loading…</Note>
       ) : sorted.length === 0 ? (
-        <Note>empty</Note>
+        <Note>This folder is empty</Note>
       ) : (
-        <div className="divide-y divide-line/60">
+        <div className="p-1.5">
           {sorted.map((e) => (
-            <div key={e.name} className="flex items-center gap-2.5 px-3 py-2.5 transition-colors hover:bg-fg/[0.05] active:bg-fg/[0.07]">
+            <div key={e.name} className="flex min-h-11 items-center gap-1 rounded-lg pr-1 transition-colors hover:bg-wash">
               <button
                 onClick={() => e.dir && load(join(path, e.name))}
                 disabled={!e.dir}
-                className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                className="flex min-h-11 min-w-0 flex-1 items-center gap-3 rounded-lg pl-2.5 text-left outline-none focus-visible:ring-3 focus-visible:ring-ring/40"
               >
                 {e.dir ? (
-                  <Folder className="size-[18px] shrink-0 text-signal" />
+                  <Folder className="size-[18px] shrink-0 fill-brand/15 text-brand" />
                 ) : (
-                  <FileIcon className="size-[18px] shrink-0 text-faint" />
+                  <FileIcon className="size-[18px] shrink-0 text-muted-foreground" />
                 )}
-                <span className={cn('truncate text-[13px] text-fg', e.dir && 'font-medium')}>{e.name}</span>
+                <span className={cn('truncate text-[13.5px] text-foreground', e.dir && 'font-medium')}>{e.name}</span>
               </button>
-              {!e.dir && <span className="shrink-0 font-mono text-[11px] text-muted">{fmtSize(e.size)}</span>}
+              {!e.dir && <span className="shrink-0 pr-1 font-figure text-[11.5px] text-muted-foreground">{fmtSize(e.size)}</span>}
               {!e.dir && (
-                <RowBtn onClick={() => download(e)} title="Download">
-                  <Download className="size-4" />
-                </RowBtn>
+                <IconButton label="Download" size="icon-sm" className="text-muted-foreground hover:text-foreground" onClick={() => download(e)}>
+                  <Download />
+                </IconButton>
               )}
-              <RowBtn
+              <IconButton
+                label="Delete"
+                size="icon-sm"
+                className="text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
                 onClick={() => {
                   setDeleteError('')
                   setDeleteTarget(join(path, e.name))
                 }}
-                title="Delete"
-                danger
               >
-                <Trash2 className="size-4" />
-              </RowBtn>
+                <Trash2 />
+              </IconButton>
             </div>
           ))}
         </div>
@@ -212,36 +217,22 @@ function DeleteDialog({
   onConfirm: () => void
 }) {
   return (
-    <DialogOverlay onClose={onCancel} guardClose={() => !busy} className="fixed inset-0 z-[70] flex items-center justify-center p-5" aria-label="Delete confirmation">
-      <button tabIndex={-1} className="absolute inset-0 cursor-default bg-black/60 backdrop-blur-sm" aria-label="Cancel" onClick={onCancel} />
-      <div className="relative z-10 w-full max-w-md rounded-lg bg-elevated p-4 text-fg shadow-2xl ring-1 ring-line-2">
-        <div className="mb-2 flex items-center gap-2">
-          <Trash2 className="size-4 shrink-0 text-danger" />
-          <h2 className="text-[14px] font-semibold">Delete this item?</h2>
-        </div>
-        <p className="text-[12px] leading-relaxed text-muted">This permanently removes the selected item from the device.</p>
-        <code className="my-3 block max-h-28 overflow-auto break-all rounded bg-black/20 p-2 font-mono text-[11px] leading-relaxed text-fg-dim">
-          {path}
-        </code>
-        {error && <p className="mb-3 font-mono text-[11px] text-danger">{error}</p>}
-        <div className="flex justify-end gap-2">
-          <button
-            onClick={onCancel}
-            disabled={busy}
-            className="rounded-lg bg-fg/8 px-3 py-1.5 text-[12px] font-medium text-fg-dim transition-colors hover:bg-fg/12 disabled:opacity-50"
-          >
-            Cancel
-          </button>
-          <button
-            onClick={onConfirm}
-            disabled={busy}
-            className="rounded-lg bg-danger px-3 py-1.5 text-[12px] font-semibold text-white transition-colors hover:bg-danger/85 disabled:opacity-60"
-          >
-            {busy ? 'Deleting…' : 'Delete'}
-          </button>
-        </div>
-      </div>
-    </DialogOverlay>
+    <ConfirmDialog
+      aria-label="Delete confirmation"
+      title="Delete this item?"
+      icon={<Trash2 />}
+      busy={busy}
+      error={error}
+      confirmLabel="Delete"
+      busyLabel="Deleting…"
+      onCancel={onCancel}
+      onConfirm={onConfirm}
+    >
+      <p>This permanently removes the selected item from the device.</p>
+      <code className="mt-3 block max-h-28 overflow-auto rounded-lg bg-wash px-2.5 py-2 font-figure text-[11.5px] leading-relaxed break-all text-text-2">
+        {path}
+      </code>
+    </ConfirmDialog>
   )
 }
 
@@ -249,74 +240,26 @@ function Breadcrumb({ path, onNav }: { path: string; onNav: (p: string) => void 
   const parts = path.split('/').filter(Boolean)
   const crumbs = [{ name: '/', full: '/' }, ...parts.map((name, i) => ({ name, full: '/' + parts.slice(0, i + 1).join('/') }))]
   return (
-    <div className="flex min-w-0 flex-1 items-center overflow-x-auto">
+    <nav aria-label="Folder path" className="no-scrollbar flex min-w-0 flex-1 items-center overflow-x-auto">
       {crumbs.map((c, i) => (
         <div key={c.full} className="flex shrink-0 items-center">
-          {i > 0 && <ChevronRight className="size-3 shrink-0 text-faint" />}
+          {i > 0 && <ChevronRight className="size-3 shrink-0 text-muted-foreground/70" />}
           <button
             onClick={() => onNav(c.full)}
+            aria-current={i === crumbs.length - 1 ? 'location' : undefined}
             className={cn(
-              'rounded px-1.5 py-0.5 text-[12px] transition-colors',
-              i === crumbs.length - 1 ? 'font-semibold text-fg hover:bg-fg/5' : 'text-muted hover:bg-fg/8 hover:text-fg active:bg-fg/10',
+              'h-7 rounded-full px-2 text-[12.5px] outline-none transition-colors focus-visible:ring-3 focus-visible:ring-ring/40',
+              i === crumbs.length - 1 ? 'font-semibold text-foreground hover:bg-wash' : 'text-muted-foreground hover:bg-wash hover:text-foreground',
             )}
           >
             {c.name}
           </button>
         </div>
       ))}
-    </div>
+    </nav>
   )
 }
 
 function Note({ children }: { children: ReactNode }) {
-  return <div className="px-3.5 py-8 text-center font-mono text-[12px] text-muted">{children}</div>
-}
-
-function ToolBtn({
-  onClick,
-  title,
-  spin,
-  children,
-}: {
-  onClick: () => void
-  title: string
-  spin?: boolean
-  children: ReactNode
-}) {
-  return (
-    <button
-      onClick={onClick}
-      title={title}
-      aria-label={title}
-      className="grid size-8 shrink-0 place-items-center rounded-lg bg-fg/8 text-fg-dim transition-colors hover:bg-fg/12 hover:text-fg active:bg-fg/15"
-    >
-      <span className={cn(spin && 'animate-spin')}>{children}</span>
-    </button>
-  )
-}
-
-function RowBtn({
-  onClick,
-  title,
-  danger,
-  children,
-}: {
-  onClick: () => void
-  title: string
-  danger?: boolean
-  children: ReactNode
-}) {
-  return (
-    <button
-      onClick={onClick}
-      title={title}
-      aria-label={title}
-      className={cn(
-        'grid size-8 shrink-0 place-items-center rounded-lg transition-colors',
-        danger ? 'text-danger hover:bg-danger/10 active:bg-danger/15' : 'text-muted hover:bg-fg/10 hover:text-fg active:bg-fg/15',
-      )}
-    >
-      {children}
-    </button>
-  )
+  return <div className="flex min-h-40 flex-col items-center justify-center gap-3 px-4 py-8 text-center text-[13px] text-muted-foreground">{children}</div>
 }

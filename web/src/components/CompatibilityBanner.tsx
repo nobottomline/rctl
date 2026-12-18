@@ -17,8 +17,10 @@ export default function CompatibilityBanner() {
 
   if (!warning) return null
   return (
-    <div className="fixed inset-x-3 top-9 z-50 mx-auto flex max-w-xl items-center gap-2 rounded-lg bg-amber-500 px-3 py-2 text-[12px] font-medium text-black shadow-xl">
-      <TriangleAlert className="size-4 shrink-0" />
+    // On the video: stage material in every theme, with the warning hue as
+    // the only color.
+    <div role="status" className="stage-pin fixed inset-x-3 top-[calc(max(0.5rem,env(safe-area-inset-top))+2rem)] z-50 mx-auto flex max-w-xl items-center gap-2.5 rounded-2xl px-3.5 py-2.5 text-[12.5px] font-medium">
+      <TriangleAlert className="size-4 shrink-0 text-[#f2c55c]" />
       <span>{warning}</span>
     </div>
   )

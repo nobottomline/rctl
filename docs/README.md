@@ -44,6 +44,8 @@ flow, then read the feature document for the code being changed.
 - [MEDIA.md](MEDIA.md), [CAM.md](CAM.md), [AUDIO.md](AUDIO.md), and
   [VIRTUAL_MIC.md](VIRTUAL_MIC.md): media ownership and lifecycle.
 - [TERMINAL.md](TERMINAL.md): terminal protocol and relay tunneling.
+- [WEB-DESIGN.md](WEB-DESIGN.md): the shared design language, layout decisions
+  and constraints of the relay admin and the device control client.
 - [KEYBOARD.md](KEYBOARD.md) and [POINTER.md](POINTER.md): Game keyboard,
   captured mouse, input leases, and physical-device evidence.
 - [QUALIFICATION.md](QUALIFICATION.md): immutable release qualification.
