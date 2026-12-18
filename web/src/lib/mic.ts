@@ -18,6 +18,8 @@ export function micSupported(): boolean {
   )
 }
 
+const NOOP = () => {}
+
 export class MicTalk {
   private ch: RTCDataChannel | null = null
   private stream: MediaStream | null = null // per-talk mic capture
@@ -29,17 +31,22 @@ export class MicTalk {
   private active = false
   private pending = false
   private generation = 0
+  private pcmScratch = new Float32Array(2048)
+  private trackCleanup: (() => void) | null = null
   onState: (talking: boolean) => void = () => {}
   onPending: (pending: boolean) => void = () => {}
   onError: (message: string) => void = () => {}
 
   attach(ch: RTCDataChannel) {
     if (this.ch === ch) return
+    const prev = this.ch
+    if (prev) prev.onclose = NOOP
     if (this.active || this.pending) this.fail('Talk stopped because the device connection changed. Try again.')
     this.ch = ch
     ch.binaryType = 'arraybuffer'
     ch.onclose = () => {
       if (this.ch !== ch) return
+      ch.onclose = NOOP
       this.ch = null
       if (this.active || this.pending) this.fail('Talk stopped because the device connection closed. Reconnect and try again.')
     }
@@ -82,18 +89,20 @@ export class MicTalk {
     mute.gain.value = 0 // process without routing the mic to the local speakers
     node.onaudioprocess = (e) => {
       if (!this.active || !this.enc || this.enc.state !== 'configured') return
-      const f = new Float32Array(e.inputBuffer.getChannelData(0)) // copy: the buffer is reused
+      const input = e.inputBuffer.getChannelData(0)
+      if (this.pcmScratch.length !== input.length) this.pcmScratch = new Float32Array(input.length)
+      this.pcmScratch.set(input)
       let ad: AudioData | null = null
       try {
         ad = new AudioData({
           format: 'f32-planar',
           sampleRate: 48000,
-          numberOfFrames: f.length,
+          numberOfFrames: input.length,
           numberOfChannels: 1,
           timestamp: this.ts,
-          data: f,
+          data: this.pcmScratch,
         })
-        this.ts += Math.round((f.length / 48000) * 1e6)
+        this.ts += Math.round((input.length / 48000) * 1e6)
         this.enc.encode(ad)
       } catch {
         this.fail('Microphone audio encoding failed. Stop other microphone sessions and try again.')
@@ -149,9 +158,11 @@ export class MicTalk {
     if (!track || track.readyState === 'ended') {
       return fail('The browser microphone is no longer available.')
     }
-    track.addEventListener('ended', () => {
+    const onTrackEnded = () => {
       if (current()) fail('The browser microphone was disconnected or its permission was revoked.')
-    }, { once: true })
+    }
+    track.addEventListener('ended', onTrackEnded, { once: true })
+    this.trackCleanup = () => track.removeEventListener('ended', onTrackEnded)
     try {
       if (!this.ensureGraph()) return fail('This browser could not start microphone audio at 48 kHz. Check the audio input device and try again.')
       await this.ctx!.resume()
@@ -174,6 +185,7 @@ export class MicTalk {
       this.enc = new AudioEncoder({
         output: (chunk) => {
           if (!current() || !this.active || channel.readyState !== 'open') return
+          if (channel.bufferedAmount > 65536) return
           const buf = new ArrayBuffer(chunk.byteLength)
           chunk.copyTo(buf)
           try {
@@ -200,9 +212,18 @@ export class MicTalk {
   }
 
   dispose() {
-    this.stop(); this.ch = null
-    this.node?.disconnect(); this.node = null
-    void this.ctx?.close().catch(() => {}); this.ctx = null
+    this.stop()
+    if (this.ch) {
+      this.ch.onclose = NOOP
+      this.ch = null
+    }
+    if (this.node) {
+      this.node.onaudioprocess = null
+      this.node.disconnect()
+      this.node = null
+    }
+    void this.ctx?.close().catch(() => {})
+    this.ctx = null
   }
 
   stop() {
@@ -211,6 +232,8 @@ export class MicTalk {
     this.pending = false
     this.onPending(false)
     this.onError('')
+    this.trackCleanup?.()
+    this.trackCleanup = null
     try {
       this.src?.disconnect()
     } catch {

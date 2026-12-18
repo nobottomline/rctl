@@ -33,30 +33,75 @@ export function saveBlobToFile(blob: Blob, name: string) {
 
 const CHUNK = 64 * 1024
 const BACKPRESSURE = 512 << 10 // keep <=512KB in flight (SCTP bufferbloat guard)
+const BACKPRESSURE_LOW = 128 << 10
+const STATUS_THROTTLE_MS = 60
+const NOOP = () => {}
 
 export class FileTransfer {
   private ch: RTCDataChannel | null = null
-  private dl: { name: string; size: number; got: number; parts: ArrayBuffer[] } | null = null
+  private dl: { name: string; size: number; got: number; parts: ArrayBuffer[]; lastPct: number; lastEmit: number } | null = null
   private ul: { name: string; size: number } | null = null
   private dlResolve: ((b: Blob) => void) | null = null // set when fetch()ing to memory instead of downloading
   private dlReject: ((e: Error) => void) | null = null
+  private drainWake: (() => void) | null = null
   onStatus: (s: TransferStatus) => void = () => {}
   onDone: () => void = () => {} // refresh the listing after an upload completes
 
   attach(ch: RTCDataChannel) {
+    if (this.ch === ch) return
+    const prev = this.ch
+    if (prev) {
+      prev.onmessage = NOOP
+      prev.onclose = NOOP
+      prev.onbufferedamountlow = NOOP
+    }
+    this.failPending('files channel replaced')
     this.ch = ch
     ch.binaryType = 'arraybuffer'
-    ch.onmessage = (ev) => this.onMessage(ev)
+    try {
+      ch.bufferedAmountLowThreshold = BACKPRESSURE_LOW
+    } catch {
+      /* optional in older implementations / test doubles */
+    }
+    ch.onmessage = (ev) => {
+      if (this.ch === ch) this.onMessage(ev)
+    }
     ch.onclose = () => {
-      if (this.ch === ch) this.ch = null
-      this.dl = null
-      this.ul = null
+      if (this.ch !== ch) return
+      ch.onmessage = NOOP
+      ch.onclose = NOOP
+      ch.onbufferedamountlow = NOOP
+      this.ch = null
+      this.failPending('files channel closed')
       this.status('', 'idle')
     }
   }
 
+  private failPending(reason: string) {
+    this.dl = null
+    this.ul = null
+    const reject = this.dlReject
+    this.dlResolve = null
+    this.dlReject = null
+    if (reject) reject(new Error(reason))
+    const wake = this.drainWake
+    this.drainWake = null
+    if (wake) wake()
+  }
+
   ready() {
     return !!this.ch && this.ch.readyState === 'open'
+  }
+
+  dispose() {
+    const ch = this.ch
+    this.ch = null
+    if (ch) {
+      ch.onmessage = NOOP
+      ch.onclose = NOOP
+      ch.onbufferedamountlow = NOOP
+    }
+    this.failPending('files channel closed')
   }
 
   private status(text: string, kind: TransferStatus['kind']) {
@@ -76,25 +121,34 @@ export class FileTransfer {
       const buf = ev.data as ArrayBuffer
       this.dl.parts.push(buf)
       this.dl.got += buf.byteLength
-      const pct = this.dl.size ? Math.floor((this.dl.got / this.dl.size) * 100) + '%' : fmtSize(this.dl.got)
-      this.status(`↓ ${this.dl.name} ${pct}`, 'down')
+      const now = performance.now()
+      if (this.dl.size) {
+        const pct = Math.floor((this.dl.got / this.dl.size) * 100)
+        if (pct !== this.dl.lastPct && (pct === 100 || now - this.dl.lastEmit >= STATUS_THROTTLE_MS)) {
+          this.dl.lastPct = pct
+          this.dl.lastEmit = now
+          this.status(`↓ ${this.dl.name} ${pct}%`, 'down')
+        }
+      } else if (now - this.dl.lastEmit >= STATUS_THROTTLE_MS) {
+        this.dl.lastEmit = now
+        this.status(`↓ ${this.dl.name} ${fmtSize(this.dl.got)}`, 'down')
+      }
     }
   }
 
   private ctrl(m: { op?: string; name?: string; size?: number; msg?: string }) {
     if (m.op === 'get_meta') {
-      this.dl = { name: m.name || 'file', size: m.size || 0, got: 0, parts: [] }
+      this.dl = { name: m.name || 'file', size: m.size || 0, got: 0, parts: [], lastPct: 0, lastEmit: performance.now() }
       this.status(`↓ ${this.dl.name} 0%`, 'down')
     } else if (m.op === 'get_eof') {
       if (this.dl) {
         const { parts } = this.dl
+        const resolve = this.dlResolve
         this.dl = null
+        this.dlResolve = null
+        this.dlReject = null
         this.status('', 'idle')
-        if (this.dlResolve) {
-          this.dlResolve(new Blob(parts))
-          this.dlResolve = null
-          this.dlReject = null
-        }
+        if (resolve) resolve(new Blob(parts))
       }
     } else if (m.op === 'put_ok') {
       this.ul = null
@@ -103,11 +157,13 @@ export class FileTransfer {
     } else if (m.op === 'err') {
       this.dl = null
       this.ul = null
-      if (this.dlReject) {
-        this.dlReject(new Error(m.msg || 'error'))
-        this.dlResolve = null
-        this.dlReject = null
-      }
+      const reject = this.dlReject
+      this.dlResolve = null
+      this.dlReject = null
+      if (reject) reject(new Error(m.msg || 'error'))
+      const wake = this.drainWake
+      this.drainWake = null
+      if (wake) wake()
       this.status(`⚠ ${m.msg || 'error'}`, 'err')
     }
   }
@@ -117,30 +173,87 @@ export class FileTransfer {
   // is busy/closed or the device errors; resolves with the Blob on completion.
   fetch(path: string): Promise<Blob> {
     return new Promise((resolve, reject) => {
-      if (!this.ready() || this.dl) {
+      const ch = this.ch
+      if (!ch || ch.readyState !== 'open' || this.dl) {
         reject(new Error('files channel busy'))
         return
       }
-      this.dl = { name: '', size: 0, got: 0, parts: [] }
+      this.dl = { name: '', size: 0, got: 0, parts: [], lastPct: -1, lastEmit: 0 }
       this.dlResolve = resolve
       this.dlReject = reject
-      this.ch!.send(JSON.stringify({ op: 'get', path }))
+      try {
+        ch.send(JSON.stringify({ op: 'get', path }))
+      } catch (error) {
+        this.dl = null
+        this.dlResolve = null
+        this.dlReject = null
+        reject(error instanceof Error ? error : new Error('files channel send failed'))
+      }
+    })
+  }
+
+  private waitForDrain(ch: RTCDataChannel): Promise<void> {
+    return new Promise((resolve) => {
+      let settled = false
+      const done = () => {
+        if (settled) return
+        settled = true
+        clearTimeout(fallback)
+        if (this.drainWake === done) this.drainWake = null
+        if (ch.onbufferedamountlow === done) ch.onbufferedamountlow = null
+        resolve()
+      }
+      this.drainWake = done
+      ch.onbufferedamountlow = done
+      // Safety fallback in case a browser/test double doesn't fire bufferedamountlow.
+      const fallback = setTimeout(done, 16)
     })
   }
 
   async upload(file: File, destPath: string): Promise<boolean> {
-    if (!this.ready() || this.ul) return false
-    this.ul = { name: file.name, size: file.size }
-    this.ch!.send(JSON.stringify({ op: 'put', path: destPath, size: file.size }))
-    let off = 0
-    while (off < file.size) {
-      while (this.ch!.bufferedAmount > BACKPRESSURE) await new Promise((r) => setTimeout(r, 2))
-      const buf = await file.slice(off, off + CHUNK).arrayBuffer()
-      this.ch!.send(buf)
-      off += buf.byteLength
-      this.status(`↑ ${file.name} ${Math.floor((off / file.size) * 100)}%`, 'up')
+    const ch = this.ch
+    if (!ch || ch.readyState !== 'open' || this.ul) return false
+    const ul = { name: file.name, size: file.size }
+    this.ul = ul
+    const abortIfStale = () => {
+      if (this.ch === ch && this.ul === ul && ch.readyState === 'open') return false
+      if (this.ul === ul) {
+        this.ul = null
+        this.status('⚠ upload interrupted', 'err')
+      }
+      return true
     }
-    this.ch!.send(JSON.stringify({ op: 'put_eof' }))
-    return true
+    try {
+      ch.send(JSON.stringify({ op: 'put', path: destPath, size: file.size }))
+      let off = 0
+      let lastPct = -1
+      let lastEmit = 0
+      while (off < file.size) {
+        while (this.ch === ch && this.ul === ul && ch.readyState === 'open' && ch.bufferedAmount > BACKPRESSURE) {
+          await this.waitForDrain(ch)
+        }
+        if (abortIfStale()) return false
+        const buf = await file.slice(off, off + CHUNK).arrayBuffer()
+        if (abortIfStale()) return false
+        ch.send(buf)
+        off += buf.byteLength
+        const pct = file.size ? Math.floor((off / file.size) * 100) : 100
+        const now = performance.now()
+        if (pct !== lastPct && (pct === 100 || now - lastEmit >= STATUS_THROTTLE_MS)) {
+          lastPct = pct
+          lastEmit = now
+          this.status(`↑ ${file.name} ${pct}%`, 'up')
+        }
+      }
+      if (abortIfStale()) return false
+      ch.send(JSON.stringify({ op: 'put_eof' }))
+      return true
+    } catch {
+      if (this.ul === ul) {
+        this.ul = null
+        this.status('⚠ upload failed', 'err')
+      }
+      return false
+    }
   }
 }

@@ -27,11 +27,19 @@ export function actorContext(
   devices: Device[] = [],
   grants: GuestGrant[] = [],
 ): ActorContext {
+  const sessionMap = new Map<string, Session>()
+  for (let i = 0; i < sessions.length; i++) sessionMap.set(sessions[i].id, sessions[i])
+  const controllerMap = new Map<string, Controller>()
+  for (let i = 0; i < controllers.length; i++) controllerMap.set(controllers[i].id, controllers[i])
+  const deviceMap = new Map<string, Device>()
+  for (let i = 0; i < devices.length; i++) deviceMap.set(devices[i].id, devices[i])
+  const grantMap = new Map<string, GuestGrant>()
+  for (let i = 0; i < grants.length; i++) grantMap.set(grants[i].id, grants[i])
   return {
-    sessions: new Map(sessions.map((s) => [s.id, s])),
-    controllers: new Map(controllers.map((c) => [c.id, c])),
-    devices: new Map(devices.map((d) => [d.id, d])),
-    grants: new Map(grants.map((g) => [g.id, g])),
+    sessions: sessionMap,
+    controllers: controllerMap,
+    devices: deviceMap,
+    grants: grantMap,
   }
 }
 
@@ -40,28 +48,34 @@ export function actorKind(e: AuditEntry): AuditActorKind | '' {
   return e.actor_kind ?? (e.session_id ? 'admin' : '')
 }
 
-// describeClient parses a User-Agent; a long history repeats a few of them.
-const clients = new Map<string, string>()
-function clientLabel(ua: string, hints?: string, touch?: number): string {
-  const key = `${ua}\n${hints ?? ''}\n${touch ?? ''}`
-  let label = clients.get(key)
-  if (label === undefined) {
-    label = describeClient(ua, hints, touch)
-    if (clients.size > 500) clients.clear()
-    clients.set(key, label)
+const detailObjectCache = new WeakMap<AuditEntry, { detail: string; parsed: Record<string, unknown> | null }>()
+
+function parseDetailObject(e: AuditEntry): Record<string, unknown> | null {
+  const raw = e.detail
+  if (!raw) return null
+  const cached = detailObjectCache.get(e)
+  if (cached && cached.detail === raw) return cached.parsed
+  let parsed: Record<string, unknown> | null = null
+  try {
+    const val = JSON.parse(raw) as unknown
+    if (val && typeof val === 'object' && !Array.isArray(val)) {
+      parsed = val as Record<string, unknown>
+    }
+  } catch {
+    parsed = null
   }
-  return label
+  detailObjectCache.set(e, { detail: raw, parsed })
+  return parsed
 }
 
 /** One string field of an entry's JSON detail, if it has it. */
 export function detailField(e: AuditEntry, key: string): string | undefined {
-  if (!e.detail || !e.detail.includes(`"${key}"`)) return undefined
-  try {
-    const value = (JSON.parse(e.detail) as Record<string, unknown>)[key]
-    return typeof value === 'string' && value ? value : undefined
-  } catch {
-    return undefined
-  }
+  const raw = e.detail
+  if (!raw || (!raw.includes(`"${key}"`) && !raw.includes('\\u'))) return undefined
+  const obj = parseDetailObject(e)
+  if (!obj) return undefined
+  const value = obj[key]
+  return typeof value === 'string' && value ? value : undefined
 }
 
 export function describeActor(e: AuditEntry, ctx: ActorContext): ActorInfo | null {
@@ -73,7 +87,7 @@ export function describeActor(e: AuditEntry, ctx: ActorContext): ActorInfo | nul
     const ua = e.actor_ua || session?.user_agent
     // Rows older than the actor snapshot may have no browser fingerprint at all;
     // name them for what they are rather than "Unknown client".
-    const label = ua ? clientLabel(ua, e.actor_hints || session?.client_hints, e.actor_touch ?? session?.touch_points) : 'Admin session'
+    const label = ua ? describeClient(ua, e.actor_hints || session?.client_hints, e.actor_touch ?? session?.touch_points) : 'Admin session'
     return { key: id, kind, label, sub: session?.ip || e.ip || '', live: !!session }
   }
   if (kind === 'controller') {
@@ -121,11 +135,8 @@ export function actorPhrase(actor: ActorInfo): string {
 // Events that concern a controller, whether it acted or was acted upon.
 export function concernsController(e: AuditEntry, controllerID: string): boolean {
   if (e.actor_kind === 'controller' && e.actor_id === controllerID) return true
-  if (!e.detail) return false
-  try {
-    const detail = JSON.parse(e.detail) as { controller_id?: unknown }
-    return detail.controller_id === controllerID
-  } catch {
-    return false
-  }
+  const raw = e.detail
+  if (!raw || (!raw.includes('controller_id') && !raw.includes('\\u'))) return false
+  const obj = parseDetailObject(e)
+  return obj?.controller_id === controllerID
 }

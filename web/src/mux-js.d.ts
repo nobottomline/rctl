@@ -1,4 +1,4 @@
-declare module 'mux.js' {
+declare module 'mux.js/lib/mp4/transmuxer.js' {
   interface TransmuxerOptions {
     keepOriginalTimestamps?: boolean
   }
@@ -15,11 +15,9 @@ declare module 'mux.js' {
     flush(): void
   }
 
-  const muxjs: {
-    mp4: {
-      Transmuxer: typeof Transmuxer
-    }
+  const mp4Transmuxer: {
+    Transmuxer: typeof Transmuxer
   }
 
-  export default muxjs
+  export default mp4Transmuxer
 }

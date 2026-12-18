@@ -14,23 +14,21 @@ const ROT = [1, 4, 2, 3] // DEG steps 0,90,180,270 (Rotate button order)
 const SYS: Record<string, number> = { home: 0x40, lock: 0x30, volup: 0xe9, voldn: 0xea }
 
 // Physical KeyboardEvent.code -> HID usage (Keyboard/Keypad page 0x07).
+const KEY_CODE_MAP: Record<string, number> = Object.assign(Object.create(null), {
+  Digit0: 0x27,
+  Enter: 0x28, NumpadEnter: 0x28, Escape: 0x29, Backspace: 0x2a, Tab: 0x2b, Space: 0x2c,
+  Minus: 0x2d, Equal: 0x2e, BracketLeft: 0x2f, BracketRight: 0x30, Backslash: 0x31,
+  Semicolon: 0x33, Quote: 0x34, Backquote: 0x35, Comma: 0x36, Period: 0x37, Slash: 0x38, CapsLock: 0x39,
+  ArrowRight: 0x4f, ArrowLeft: 0x50, ArrowDown: 0x51, ArrowUp: 0x52,
+  Delete: 0x4c, Home: 0x4a, End: 0x4d, PageUp: 0x4b, PageDown: 0x4e,
+  ControlLeft: 0xe0, ShiftLeft: 0xe1, AltLeft: 0xe2, MetaLeft: 0xe3,
+  ControlRight: 0xe4, ShiftRight: 0xe5, AltRight: 0xe6, MetaRight: 0xe7,
+})
+for (let i = 0; i < 26; i++) KEY_CODE_MAP['Key' + String.fromCharCode(65 + i)] = 0x04 + i
+for (let i = 1; i <= 9; i++) KEY_CODE_MAP['Digit' + i] = 0x1d + i
+
 export function codeToUsage(c: string): number {
-  if (/^Key[A-Z]$/.test(c)) return 0x04 + (c.charCodeAt(3) - 65)
-  if (/^Digit[1-9]$/.test(c)) return 0x1e + (c.charCodeAt(5) - 49)
-  if (c === 'Digit0') return 0x27
-  return (
-    (
-      {
-        Enter: 0x28, NumpadEnter: 0x28, Escape: 0x29, Backspace: 0x2a, Tab: 0x2b, Space: 0x2c,
-        Minus: 0x2d, Equal: 0x2e, BracketLeft: 0x2f, BracketRight: 0x30, Backslash: 0x31,
-        Semicolon: 0x33, Quote: 0x34, Backquote: 0x35, Comma: 0x36, Period: 0x37, Slash: 0x38, CapsLock: 0x39,
-        ArrowRight: 0x4f, ArrowLeft: 0x50, ArrowDown: 0x51, ArrowUp: 0x52,
-        Delete: 0x4c, Home: 0x4a, End: 0x4d, PageUp: 0x4b, PageDown: 0x4e,
-        ControlLeft: 0xe0, ShiftLeft: 0xe1, AltLeft: 0xe2, MetaLeft: 0xe3,
-        ControlRight: 0xe4, ShiftRight: 0xe5, AltRight: 0xe6, MetaRight: 0xe7,
-      } as Record<string, number>
-    )[c] || 0
-  )
+  return KEY_CODE_MAP[c] || 0
 }
 
 // Big-endian 64-bit µs PTS from the 8-byte /stream payload header.
@@ -40,14 +38,81 @@ function ptsFromPayload(d: Uint8Array): number {
   return hi * 4294967296 + lo
 }
 
+const HEX = '0123456789abcdef'
 // WebCodecs codec string from an Annex-B SPS NAL (type 7): avc1.PPCCLL.
 function codecFromAU(au: Uint8Array): string | null {
-  for (let i = 0; i + 8 < au.length; i++) {
+  for (let i = 0, end = au.length - 8; i <= end; i++) {
     if (au[i] === 0 && au[i + 1] === 0 && au[i + 2] === 0 && au[i + 3] === 1 && (au[i + 4] & 0x1f) === 7) {
-      return 'avc1.' + [au[i + 5], au[i + 6], au[i + 7]].map((x) => x.toString(16).padStart(2, '0')).join('')
+      const a = au[i + 5], b = au[i + 6], c = au[i + 7]
+      return 'avc1.' + HEX[a >>> 4] + HEX[a & 15] + HEX[b >>> 4] + HEX[b & 15] + HEX[c >>> 4] + HEX[c & 15]
     }
   }
   return null
+}
+
+const MAX_STREAM_FRAME_LEN = 32 * 1024 * 1024
+const STREAM_BUF_INITIAL = 64 * 1024
+const STREAM_BUF_SHRINK_THRESHOLD = 512 * 1024
+
+// Reusable amortized-O(1) framing buffer for /stream ([1B type][4B BE len][data]).
+// Eliminates per-chunk O(N^2) allocations and hands out zero-copy subarrays.
+export class StreamFrameBuffer {
+  private buf = new Uint8Array(STREAM_BUF_INITIAL)
+  private readOff = 0
+  private writeOff = 0
+
+  append(chunk: Uint8Array): void {
+    const n = chunk.length
+    if (n === 0) return
+    const unread = this.writeOff - this.readOff
+    if (this.writeOff + n > this.buf.length) {
+      if (unread + n <= this.buf.length) {
+        if (unread > 0) this.buf.copyWithin(0, this.readOff, this.writeOff)
+        this.readOff = 0
+        this.writeOff = unread
+      } else {
+        let cap = this.buf.length
+        const needed = unread + n
+        while (cap < needed) cap *= 2
+        const next = new Uint8Array(cap)
+        if (unread > 0) next.set(this.buf.subarray(this.readOff, this.writeOff), 0)
+        this.buf = next
+        this.readOff = 0
+        this.writeOff = unread
+      }
+    }
+    this.buf.set(chunk, this.writeOff)
+    this.writeOff += n
+  }
+
+  // Extract the next complete frame as a zero-copy subarray valid until the next
+  // append() or reset(). Throws if the header declares an impossible length.
+  nextFrame(maxLen = MAX_STREAM_FRAME_LEN): { type: number; data: Uint8Array } | null {
+    const avail = this.writeOff - this.readOff
+    if (avail < 5) return null
+    const off = this.readOff
+    const b = this.buf
+    const type = b[off]
+    const len = ((b[off + 1] << 24) >>> 0) + (b[off + 2] << 16) + (b[off + 3] << 8) + b[off + 4]
+    if (len > maxLen) throw new RangeError(`stream frame length ${len} exceeds limit ${maxLen}`)
+    if (avail < 5 + len) return null
+    const start = off + 5
+    const end = start + len
+    const data = b.subarray(start, end)
+    this.readOff = end
+    if (this.readOff === this.writeOff) {
+      this.readOff = 0
+      this.writeOff = 0
+      if (this.buf.length > STREAM_BUF_SHRINK_THRESHOLD) this.buf = new Uint8Array(STREAM_BUF_INITIAL)
+    }
+    return { type, data }
+  }
+
+  reset(): void {
+    this.readOff = 0
+    this.writeOff = 0
+    if (this.buf.length > STREAM_BUF_SHRINK_THRESHOLD) this.buf = new Uint8Array(STREAM_BUF_INITIAL)
+  }
 }
 
 // A recorded input event: a touch ('t': phase p, finger i, normalized x/y) or a
@@ -87,6 +152,8 @@ export type EngineCallbacks = {
   onRoomMicChannel?: (ch: RTCDataChannel) => void
 }
 
+const NOOP = () => {}
+
 export class ControlEngine {
   private stage: HTMLElement
   private canvas: HTMLCanvasElement
@@ -102,10 +169,16 @@ export class ControlEngine {
   // HTTP input fallback (used when no control DataChannel is open).
   private inputBusy = false
   private inputQueue: { p: number; f: number; x: string; y: string }[] = []
+  private inputAbort: AbortController | null = null
 
   private pc: RTCPeerConnection | null = null
   private ws: WebSocket | null = null
+  private videoFitCleanup: (() => void) | null = null
   private orientTimer: number | undefined
+  private orientInFlight = false
+  private orientAbort: AbortController | null = null
+  private sysPressTimers = new Set<ReturnType<typeof setTimeout>>()
+  private pendingSysReleases = new Set<() => void>()
   private stopped = false
   private guestInputBlocked = false
   private statsPrev: { decoded: number; t: number } | null = null
@@ -119,6 +192,8 @@ export class ControlEngine {
   // ---- local /stream (WebCodecs) decode state -----------------------------
   private dec: VideoDecoder | null = null
   private streamStarted = false
+  private needKey = true
+  private streamAbort: AbortController | null = null
   private codec = 'avc1.640033'
   private vq: VideoFrame[] = [] // decoded frames awaiting paced presentation
   private rafId = 0
@@ -172,6 +247,40 @@ export class ControlEngine {
     }
   }
 
+  private teardownPeer() {
+    this.videoFitCleanup?.()
+    this.videoFitCleanup = null
+    this.orientAbort?.abort()
+    this.orientAbort = null
+    this.orientInFlight = false
+    const pc = this.pc
+    this.pc = null
+    if (pc) {
+      pc.ontrack = NOOP
+      pc.ondatachannel = NOOP
+      pc.onconnectionstatechange = NOOP
+      pc.onicecandidate = NOOP
+      try {
+        pc.close()
+      } catch {
+        /* ignore */
+      }
+    }
+    const ws = this.ws
+    this.ws = null
+    if (ws) {
+      ws.onmessage = NOOP
+      ws.onerror = NOOP
+      ws.onclose = NOOP
+      try {
+        ws.close()
+      } catch {
+        /* ignore */
+      }
+    }
+    this.control = null
+  }
+
   // Local WebRTC couldn't connect: fall back to the WebCodecs /stream path
   // (itself guarded if WebCodecs is unavailable). Idempotent.
   private fallbackToStream() {
@@ -186,18 +295,14 @@ export class ControlEngine {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = 0
     }
-    try {
-      this.pc?.close()
-    } catch {
-      /* ignore */
+    if (this.orientTimer) {
+      clearInterval(this.orientTimer)
+      this.orientTimer = undefined
     }
+    this.teardownPeer()
     try {
-      this.ws?.close()
-    } catch {
-      /* ignore */
-    }
-    this.pc = null
-    try {
+      this.video.pause?.()
+      this.video.srcObject = null
       this.video.style.display = 'none'
     } catch {
       /* ignore */
@@ -222,18 +327,7 @@ export class ControlEngine {
       clearTimeout(this.disconnectGrace)
       this.disconnectGrace = 0
     }
-    try {
-      this.pc?.close()
-    } catch {
-      /* ignore */
-    }
-    try {
-      this.ws?.close()
-    } catch {
-      /* ignore */
-    }
-    this.pc = null
-    this.ws = null
+    this.teardownPeer()
     if (!this.localMode && this.rtcAttempts >= 5) {
       this.fallbackToStream()
       return
@@ -258,27 +352,34 @@ export class ControlEngine {
   stop() {
     this.stopPlay()
     this.stopped = true
-    if (this.rtcFallbackTimer) clearTimeout(this.rtcFallbackTimer)
-    if (this.orientTimer) clearInterval(this.orientTimer)
-    if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
-    if (this.disconnectGrace) clearTimeout(this.disconnectGrace)
-    try {
-      this.pc?.close()
-    } catch {
-      /* ignore */
+    if (this.rtcFallbackTimer) { clearTimeout(this.rtcFallbackTimer); this.rtcFallbackTimer = 0 }
+    if (this.orientTimer) { clearInterval(this.orientTimer); this.orientTimer = undefined }
+    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = 0 }
+    if (this.disconnectGrace) { clearTimeout(this.disconnectGrace); this.disconnectGrace = 0 }
+    for (const timer of this.sysPressTimers) clearTimeout(timer)
+    this.sysPressTimers.clear()
+    // Flush pending owner hardware button releases before tearing down the
+    // control channel so stateless /key inputs (e.g. Lock/Home) never stick held.
+    for (const release of Array.from(this.pendingSysReleases)) release()
+    this.pendingSysReleases.clear()
+    this.streamAbort?.abort()
+    this.streamAbort = null
+    this.inputAbort?.abort()
+    this.inputAbort = null
+    this.teardownPeer()
+    if (this.rafId) {
+      cancelAnimationFrame(this.rafId)
+      this.rafId = 0
     }
-    try {
-      this.ws?.close()
-    } catch {
-      /* ignore */
-    }
-    if (this.rafId) cancelAnimationFrame(this.rafId)
     this.resetStream()
-    this.control = null
     this.inputQueue = []
-    if (GUEST_ACCESS) {
-      this.video.pause()
+    try {
+      this.video.pause?.()
       this.video.srcObject = null
+    } catch {
+      /* ignore */
+    }
+    if (GUEST_ACCESS) {
       this.video.removeAttribute('src')
       this.video.load()
       this.canvas.getContext('2d')?.clearRect(0, 0, this.canvas.width, this.canvas.height)
@@ -387,18 +488,20 @@ export class ControlEngine {
   // replay path for recorded macros). Captures into the recording when active.
   private sendTouchNorm(p: number, nx: number, ny: number, finger: number) {
     if (this.stopped || this.guestInputBlocked || (GUEST_ACCESS && !guestHas('input.touch')) || !this.guestInputReady()) return
+    const rx = Number.isFinite(nx) ? Math.round(nx * 10000) / 10000 : 0
+    const ry = Number.isFinite(ny) ? Math.round(ny * 10000) / 10000 : 0
     if (this.rec && !this.recPaused)
-      this.rec.push({ t: performance.now() - this.recT0, k: 't', p, i: finger, x: +nx.toFixed(4), y: +ny.toFixed(4) })
+      this.rec.push({ t: performance.now() - this.recT0, k: 't', p, i: finger, x: rx, y: ry })
     if (this.control && this.control.readyState === 'open') {
       try {
-        this.control.send(JSON.stringify({ t: 't', p, i: finger, x: +nx.toFixed(4), y: +ny.toFixed(4) }))
+        this.control.send(`{"t":"t","p":${p},"i":${finger},"x":${rx},"y":${ry}}`)
       } catch {
         /* ignore */
       }
       return
     }
     if (GUEST_ACCESS) return
-    this.queueInput({ p, f: finger, x: nx.toFixed(4), y: ny.toFixed(4) })
+    this.queueInput({ p, f: finger, x: rx.toFixed(4), y: ry.toFixed(4) })
   }
 
   private queueInput(ev: { p: number; f: number; x: string; y: string }) {
@@ -409,19 +512,27 @@ export class ControlEngine {
         return
       }
     }
+    if (this.inputQueue.length >= 64) {
+      const dropIdx = this.inputQueue.findIndex((x) => x.p === 1)
+      if (dropIdx >= 0) this.inputQueue.splice(dropIdx, 1)
+      else this.inputQueue.shift()
+    }
     this.inputQueue.push(ev)
     this.pumpInput()
   }
 
   private pumpInput() {
-    if (this.inputBusy || !this.inputQueue.length) return
+    if (this.stopped || this.inputBusy || !this.inputQueue.length) return
     this.inputBusy = true
     const ev = this.inputQueue.shift()!
-    api(`/input?phase=${ev.p}&id=${ev.f}&x=${ev.x}&y=${ev.y}`)
+    const ac = new AbortController()
+    this.inputAbort = ac
+    api(`/input?phase=${ev.p}&id=${ev.f}&x=${ev.x}&y=${ev.y}`, { signal: ac.signal })
       .catch(() => {})
       .finally(() => {
+        if (this.inputAbort === ac) this.inputAbort = null
         this.inputBusy = false
-        this.pumpInput()
+        if (!this.stopped) this.pumpInput()
       })
   }
 
@@ -430,7 +541,7 @@ export class ControlEngine {
     if (this.rec && !this.recPaused) this.rec.push({ t: performance.now() - this.recT0, k: 'k', u: usage, d: down })
     if (this.control && this.control.readyState === 'open') {
       try {
-        this.control.send(JSON.stringify({ t: 'k', pg: 7, u: usage, d: down }))
+        this.control.send(`{"t":"k","pg":7,"u":${usage},"d":${down}}`)
       } catch {
         /* ignore */
       }
@@ -448,22 +559,73 @@ export class ControlEngine {
     if (this.control && this.control.readyState === 'open') {
       const channel = this.control
       try {
-        channel.send(JSON.stringify({ t: 'k', pg: 12, u, d: 1 }))
-        setTimeout(() => {
-          if (GUEST_ACCESS && (this.stopped || this.control !== channel || this.guestInputBlocked || !this.guestInputReady())) return
-          try {
-            channel.send(JSON.stringify({ t: 'k', pg: 12, u, d: 0 }))
-          } catch {
-            /* ignore */
+        channel.send(`{"t":"k","pg":12,"u":${u},"d":1}`)
+        if (GUEST_ACCESS) {
+          const timer = setTimeout(() => {
+            this.sysPressTimers.delete(timer)
+            if (this.stopped || this.control !== channel || channel.readyState !== 'open') return
+            if (this.guestInputBlocked || !this.guestInputReady()) return
+            try {
+              channel.send(`{"t":"k","pg":12,"u":${u},"d":0}`)
+            } catch {
+              /* ignore */
+            }
+          }, 70)
+          this.sysPressTimers.add(timer)
+        } else {
+          let released = false
+          let timer: ReturnType<typeof setTimeout> | null = null
+          const release = () => {
+            if (released) return
+            released = true
+            if (timer != null) { clearTimeout(timer); this.sysPressTimers.delete(timer); timer = null }
+            this.pendingSysReleases.delete(release)
+            if (this.control === channel && channel.readyState === 'open') {
+              try {
+                channel.send(`{"t":"k","pg":12,"u":${u},"d":0}`)
+                return
+              } catch {
+                /* fall back to HTTP release */
+              }
+            }
+            api(`/key?p=12&u=${u}&d=0`, { keepalive: true }).catch(() => {})
           }
-        }, 70)
+          this.pendingSysReleases.add(release)
+          timer = setTimeout(release, 70)
+          this.sysPressTimers.add(timer)
+        }
       } catch {
         /* ignore */
       }
       return
     }
     if (GUEST_ACCESS) return
-    api(`/key?p=12&u=${u}&d=1`).then(() => setTimeout(() => api(`/key?p=12&u=${u}&d=0`).catch(() => {}), 70))
+    let released = false
+    let pressSettled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const sendUp = () => api(`/key?p=12&u=${u}&d=0`, { keepalive: true }).catch(() => {})
+    const release = () => {
+      if (released) return
+      released = true
+      if (timer != null) { clearTimeout(timer); this.sysPressTimers.delete(timer); timer = null }
+      this.pendingSysReleases.delete(release)
+      sendUp()
+    }
+    this.pendingSysReleases.add(release)
+    api(`/key?p=12&u=${u}&d=1`).then(() => {
+      pressSettled = true
+      if (released) {
+        sendUp()
+        return
+      }
+      timer = setTimeout(release, 70)
+      this.sysPressTimers.add(timer)
+    }).catch(() => {
+      if (!pressSettled) {
+        released = true
+        this.pendingSysReleases.delete(release)
+      }
+    })
   }
 
   // SpringBoard actions (page 0xF0): 1=Control Center, 2=Cover Sheet.
@@ -690,83 +852,107 @@ export class ControlEngine {
     this.statsPrev = null
     this.dispEl = this.canvas
     this.canvas.style.display = ''
-    if (!this.rafId) this.rafId = requestAnimationFrame(this.present)
+    this.streamAbort?.abort()
+    const abort = new AbortController()
+    this.streamAbort = abort
     let resp: Response
     try {
-      resp = await api('/stream')
+      resp = await api('/stream', { signal: abort.signal })
     } catch {
-      this.status('stream failed')
+      if (!this.stopped) this.status('stream failed')
       return
     }
+    if (this.stopped || abort.signal.aborted) return
     if (!resp.body) {
       this.status('no stream')
       return
     }
+    if (!this.rafId) this.rafId = requestAnimationFrame(this.present)
     const reader = resp.body.getReader()
-    let buf = new Uint8Array(0)
+    const framer = new StreamFrameBuffer()
     this.status('')
-    for (;;) {
-      if (this.stopped) {
-        try {
-          await reader.cancel()
-        } catch {
-          /* ignore */
-        }
-        return
-      }
-      let chunk: ReadableStreamReadResult<Uint8Array>
-      try {
-        chunk = await reader.read()
-      } catch {
-        this.status('stream error')
-        break
-      }
-      if (chunk.done) {
-        this.status('stream ended')
-        break
-      }
-      const v = chunk.value!
-      const nb = new Uint8Array(buf.length + v.length)
-      nb.set(buf, 0)
-      nb.set(v, buf.length)
-      buf = nb
+    try {
       for (;;) {
-        if (buf.length < 5) break
-        const type = buf[0]
-        const len = ((buf[1] << 24) >>> 0) + (buf[2] << 16) + (buf[3] << 8) + buf[4]
-        if (buf.length < 5 + len) break
-        const data = buf.slice(5, 5 + len)
-        buf = buf.subarray(5 + len)
-        if (type === 2) {
-          if (data.length >= 1 && data[0] !== this.orient) {
-            this.orient = data[0]
-            this.applyOrient()
-            if (this.manualOrient == null) this.cb.onOrient?.(this.orient, false)
-          }
-          continue
-        }
-        if (type === 3) {
-          this.resetStream()
-          continue
-        }
-        if (type === 4) continue // local PCM audio — follow-up
-        if (type !== 0 && type !== 1) continue
-        if (data.length < 8) continue
-        const pts = ptsFromPayload(data)
-        const au = data.slice(8)
-        const key = type === 1
-        if (!this.streamStarted) {
-          if (!key) continue // wait for a keyframe to start decoding
-          const cs = codecFromAU(au)
-          if (cs) this.codec = cs
-          this.mkdec()
-          this.streamStarted = true
-        }
+        if (this.stopped) return
+        let chunk: ReadableStreamReadResult<Uint8Array>
         try {
-          this.dec!.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: pts, data: au }))
+          chunk = await reader.read()
         } catch {
-          /* decode error -> resync at the next keyframe */
+          if (!this.stopped) this.status('stream error')
+          break
         }
+        if (this.stopped) return
+        if (chunk.done) {
+          this.status('stream ended')
+          break
+        }
+        framer.append(chunk.value!)
+        // Check decoder backlog before draining the read chunk so a coalesced
+        // TCP burst of several frames (which increments decodeQueueSize
+        // synchronously) does not falsely drop deltas across a 2-10s GOP.
+        const severeBacklog = (this.dec?.decodeQueueSize ?? 0) >= 30
+        let frame: { type: number; data: Uint8Array } | null
+        try {
+          while ((frame = framer.nextFrame()) !== null) {
+            const { type, data } = frame
+            if (type === 2) {
+              if (data.length >= 1 && data[0] !== this.orient) {
+                this.orient = data[0]
+                this.applyOrient()
+                if (this.manualOrient == null) this.cb.onOrient?.(this.orient, false)
+              }
+              continue
+            }
+            if (type === 3) {
+              this.resetStream()
+              continue
+            }
+            if (type === 4) continue // local PCM audio — follow-up
+            if (type !== 0 && type !== 1) continue
+            if (data.length < 8) continue
+            const pts = ptsFromPayload(data)
+            const au = data.subarray(8)
+            const key = type === 1
+            if (!this.streamStarted) {
+              if (!key) continue // wait for a keyframe to start decoding
+              const cs = codecFromAU(au)
+              if (cs) this.codec = cs
+              this.mkdec()
+              this.streamStarted = true
+              this.needKey = false
+            } else if (key) {
+              this.needKey = false
+            } else if (this.needKey || severeBacklog) {
+              // Severe decoder overload: drop delta frames and resync on the
+              // next keyframe rather than growing unbounded decode latency.
+              this.needKey = true
+              continue
+            }
+            try {
+              this.dec!.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: pts, data: au }))
+            } catch {
+              this.needKey = true
+            }
+          }
+        } catch {
+          this.resetStream()
+          framer.reset()
+          this.status('stream error')
+          break
+        }
+      }
+    } finally {
+      if (this.streamAbort === abort) this.streamAbort = null
+      if (this.rafId) {
+        cancelAnimationFrame(this.rafId)
+        this.rafId = 0
+      }
+      this.resetStream()
+      framer.reset()
+      try {
+        await reader.cancel()
+      } catch {
+        /* ignore */
       }
     }
   }
@@ -779,16 +965,27 @@ export class ControlEngine {
         /* ignore */
       }
     }
-    this.dec = new VideoDecoder({
+    const dec = new VideoDecoder({
       output: (f) => {
+        if (this.stopped || this.dec !== dec) {
+          try { f.close() } catch { /* ignore */ }
+          return
+        }
+        // present() always draws the newest frame, so release any older
+        // unpresented VideoFrame immediately instead of pinning GPU surfaces.
+        while (this.vq.length) {
+          try { this.vq.shift()?.close() } catch { /* ignore */ }
+        }
         this.vq.push(f)
-        if (this.vq.length > 24) this.vq.shift()?.close() // hard cap (decoder has finite output buffers)
         this.frames++
         this.cb.onFrame?.()
       },
-      error: () => this.resetStream(),
+      error: () => {
+        if (this.dec === dec) this.resetStream()
+      },
     })
-    this.dec.configure({ codec: this.codec, optimizeForLatency: true } as VideoDecoderConfig)
+    this.dec = dec
+    dec.configure({ codec: this.codec, optimizeForLatency: true } as VideoDecoderConfig)
   }
 
   // Present the freshest decoded frame and drop any older queued ones, aligned to
@@ -796,7 +993,10 @@ export class ControlEngine {
   // while keeping latency at ~one frame (LAN jitter is low, so a playout buffer
   // would only add lag).
   private present = () => {
-    if (this.stopped) return
+    if (this.stopped) {
+      this.rafId = 0
+      return
+    }
     this.rafId = requestAnimationFrame(this.present)
     const q = this.vq
     if (!q.length) return
@@ -829,13 +1029,15 @@ export class ControlEngine {
 
   private resetStream() {
     this.streamStarted = false
+    this.needKey = true
     if (this.dec) {
+      const dec = this.dec
+      this.dec = null
       try {
-        this.dec.close()
+        dec.close()
       } catch {
         /* ignore */
       }
-      this.dec = null
     }
     for (const f of this.vq) {
       try {
@@ -852,8 +1054,9 @@ export class ControlEngine {
   // the device's own /ws/signal for device-local P2P.
   private startWebRTC(wsUrl: string) {
     this.wsUrl = wsUrl
-    // Re-entrant: a reconnect calls this again, so clear timers from the prior dial
-    // (the orient poll re-arms below) to avoid stacking intervals/timeouts.
+    // Re-entrant: a reconnect calls this again, so clear timers and any prior
+    // peer/socket from the prior dial to avoid stacking intervals, sockets, or peers.
+    this.teardownPeer()
     if (this.orientTimer) {
       clearInterval(this.orientTimer)
       this.orientTimer = undefined
@@ -917,8 +1120,13 @@ export class ControlEngine {
             this.cb.onFrame?.()
           }
         }
+        this.videoFitCleanup?.()
         vid.addEventListener('loadedmetadata', fit)
         vid.addEventListener('resize', fit)
+        this.videoFitCleanup = () => {
+          vid.removeEventListener('loadedmetadata', fit)
+          vid.removeEventListener('resize', fit)
+        }
         fit()
       }
 
@@ -1039,12 +1247,14 @@ export class ControlEngine {
           if (this.stopped || this.pc !== pc) return
           remoteReady = true
           for (const c of pend.splice(0)) {
+            if (this.stopped || this.pc !== pc) return
             try {
               await pc.addIceCandidate(c)
             } catch {
               /* ignore */
             }
           }
+          if (this.stopped || this.pc !== pc) return
           const a = await pc.createAnswer()
           await pc.setLocalDescription(a)
           if (this.stopped || this.pc !== pc || ws.readyState !== WebSocket.OPEN) return
@@ -1061,28 +1271,40 @@ export class ControlEngine {
           } catch {
             /* ignore */
           }
-        } else pend.push(ic)
+        } else if (pend.length < 128) pend.push(ic)
       }
     }
-    ws.onerror = () => { if (!this.stopped) this.status('signal err') }
+    ws.onerror = () => { if (!this.stopped && this.ws === ws) this.status('signal err') }
     if (GUEST_ACCESS) {
       ws.onclose = (event) => { if (this.ws === ws) this.endGuest(`The signaling connection closed (${event.code}).`) }
       return // Guests receive orientation through their authorized state channel.
     }
+    ws.onclose = () => {
+      if (this.stopped || this.ws !== ws) return
+      const st = this.pc?.connectionState
+      if (st !== 'connected') this.scheduleReconnect()
+    }
 
     // Orientation: poll /orient (through the proxy) and re-apply on change.
     this.orientTimer = window.setInterval(async () => {
-      if (this.stopped) return
+      if (this.stopped || this.orientInFlight || (typeof document !== 'undefined' && document.hidden)) return
+      this.orientInFlight = true
+      const ac = new AbortController()
+      this.orientAbort = ac
       try {
-        const r = await api('/orient')
+        const r = await api('/orient', { signal: ac.signal })
+        if (this.stopped || ac.signal.aborted) return
         const o = parseInt(await r.text(), 10)
-        if (o >= 1 && o <= 4 && o !== this.orient) {
+        if (!this.stopped && o >= 1 && o <= 4 && o !== this.orient) {
           this.orient = o
           this.applyOrient()
           if (this.manualOrient == null) this.cb.onOrient?.(o, false)
         }
       } catch {
         /* ignore */
+      } finally {
+        if (this.orientAbort === ac) this.orientAbort = null
+        this.orientInFlight = false
       }
     }, 1500)
   }

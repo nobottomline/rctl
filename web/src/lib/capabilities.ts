@@ -23,8 +23,8 @@ export interface DeviceCapabilities {
   features: string[]
 }
 
-export function loadDeviceCapabilities(): Promise<DeviceCapabilities | null> {
-  return apiJSON<DeviceCapabilities>('/v1/capabilities')
+export function loadDeviceCapabilities(signal?: AbortSignal): Promise<DeviceCapabilities | null> {
+  return apiJSON<DeviceCapabilities>('/v1/capabilities', signal ? { signal } : undefined)
 }
 
 export function compatibilityWarning(device: DeviceCapabilities): string {

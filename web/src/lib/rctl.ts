@@ -24,7 +24,8 @@ export const STREAM_BASE = String(w.RCTL_STREAM_BASE || '').replace(/\/$/, '')
 export const TERM_WS_BASE = String(w.RCTL_TERM_WS_BASE || '').replace(/\/$/, '')
 export const DEVICE_ID = String(w.RCTL_RELAY_DEVICE_ID || '')
 export const GUEST_ACCESS = (w.RCTL_GUEST_BOOTSTRAP as GuestAccess | undefined) ?? null
-export const guestHas = (permission: GuestPermission) => !!GUEST_ACCESS?.permissions.includes(permission)
+const GUEST_PERM_SET: ReadonlySet<GuestPermission> | null = GUEST_ACCESS ? new Set(GUEST_ACCESS.permissions) : null
+export const guestHas = (permission: GuestPermission) => !!GUEST_PERM_SET?.has(permission)
 export function guestButtonHas(name: string): boolean {
   if (name === 'home') return guestHas('input.button.home')
   if (name === 'lock') return guestHas('input.button.lock')
@@ -34,6 +35,8 @@ export function guestButtonHas(name: string): boolean {
 export const RELAY_MODE = !!(GUEST_ACCESS || PROXY_BASE || STREAM_BASE)
 export const WEBRTC_MODE = RELAY_MODE && !!w.RCTL_WEBRTC && 'RTCPeerConnection' in window
 
+const PROXY_PATH_RE = /^\/(v1\/|input|key|config|orient)/
+
 // Map an rctld path to the relay proxy when in relay mode (identity locally).
 export function rctlPath(path: string): string {
   if (GUEST_ACCESS) throw new Error('This operation is unavailable in guest access')
@@ -41,7 +44,7 @@ export function rctlPath(path: string): string {
   if (path === '/stream' || path.startsWith('/stream?')) {
     return STREAM_BASE ? STREAM_BASE + '/stream' + path.slice('/stream'.length) : path
   }
-  if (/^\/(v1\/|input|key|config|orient)/.test(path)) return PROXY_BASE + path
+  if (PROXY_PATH_RE.test(path)) return PROXY_BASE + path
   return path
 }
 
