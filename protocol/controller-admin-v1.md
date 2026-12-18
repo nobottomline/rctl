@@ -117,7 +117,9 @@ a short snake_case string (`[a-z][a-z0-9_]{0,63}`), never free-form text:
 | 504 | `504 device_timeout` |
 | other 5xx | `502` with the device code, else `device_failed` |
 | no reply in time | `504 device_timeout` |
-| transport failure | `502 device_unreachable` |
+| reply exceeds the relay's tunnel buffer, at any status | `502 device_response_too_large` |
+| tunnel body that cannot be decoded | `502 invalid_device_response` |
+| other transport failure | `502 device_unreachable` |
 | connection saturated | `503 device_busy` with `Retry-After` |
 
 A device 401 is not forwarded as 401 because on this API it would be

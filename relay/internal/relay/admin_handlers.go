@@ -4,6 +4,7 @@ import (
 	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -233,8 +234,12 @@ func (s *server) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
 	if !browser {
 		var createdAt int64
 		err := s.db.QueryRowContext(r.Context(), `SELECT created_at FROM sessions WHERE id=?`, id).Scan(&createdAt)
-		if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
 			writeErr(w, http.StatusNotFound, "session_not_found")
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "session_revoke_failed")
 			return
 		}
 		if createdAt >= recentBrowserSessionCutoff(time.Now()) {

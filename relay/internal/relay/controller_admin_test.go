@@ -310,6 +310,12 @@ func TestRelayAdminMembershipSurvivesUnknownStoredScope(t *testing.T) {
 	}
 	expect(t, owner.do(t, ts, http.MethodPost, adminPath("controllers/"+deputy.id+"/permissions"),
 		[]byte(`{"scopes":["screen.view"],"expected_revision":1}`)), http.StatusInternalServerError, "controller_scopes_unreadable")
+	// The browser can still repair the record by saving a new grant.
+	resp := controllerRequest(t, ts, admin.cookie, http.MethodPost, "/api/admin/controllers/"+deputy.id+"/permissions",
+		strings.NewReader(`{"scopes":["screen.view"],"expected_revision":1}`))
+	if status, code := result(t, resp); status != http.StatusOK {
+		t.Fatalf("browser repair got %d %s", status, code)
+	}
 }
 
 func TestControllerAdminAuditAttribution(t *testing.T) {
