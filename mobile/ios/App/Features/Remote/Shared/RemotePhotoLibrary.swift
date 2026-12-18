@@ -41,7 +41,8 @@ final class SystemRemotePhotoLibrarySaver: RemotePhotoLibrarySaving {
     func savePhotoData(_ data: Data) async throws {
         guard #available(iOS 14, *) else {
             // The UIKit path decodes the whole image first; refuse huge canvases.
-            try RemoteImageLimits.validate(data, maxSide: RemoteImageLimits.maxLibraryPixelsPerSide)
+            try RemoteImageLimits.validate(data, maxSide: RemoteImageLimits.maxLibraryPixelsPerSide,
+                                        maxPixels: RemoteImageLimits.maxLibraryPixels)
             guard let image = UIImage(data: data) else {
                 throw RemotePhotoLibraryError.saveFailed("Could not read this image.")
             }
@@ -60,7 +61,8 @@ final class SystemRemotePhotoLibrarySaver: RemotePhotoLibrarySaving {
                 try await LegacyPhotoAlbumWriter.saveVideo(at: url)
             } else {
                 let data = try Data(contentsOf: url, options: .mappedIfSafe)
-                try RemoteImageLimits.validate(data, maxSide: RemoteImageLimits.maxLibraryPixelsPerSide)
+                try RemoteImageLimits.validate(data, maxSide: RemoteImageLimits.maxLibraryPixelsPerSide,
+                                        maxPixels: RemoteImageLimits.maxLibraryPixels)
                 guard let image = UIImage(data: data) else {
                     throw RemotePhotoLibraryError.saveFailed("Could not read this image.")
                 }

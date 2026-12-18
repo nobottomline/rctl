@@ -12,6 +12,9 @@ enum RemoteImageLimits {
     /// Library originals (panoramas included) saved through the iOS 13 UIKit
     /// path, which decodes the full bitmap before writing it.
     static let maxLibraryPixelsPerSide = 16_384
+    /// Total pixels for that path: a 16k panorama (~62 MP) fits, a square
+    /// 16k canvas (~1 GiB of RGBA) does not.
+    static let maxLibraryPixels = 64_000_000
 
     enum Failure: LocalizedError, Equatable {
         case unreadable
@@ -39,9 +42,10 @@ enum RemoteImageLimits {
     }
 
     /// Throws unless `data` is an image no larger than `maxSide` per side.
-    static func validate(_ data: Data, maxSide: Int = maxPixelsPerSide) throws {
+    static func validate(_ data: Data, maxSide: Int = maxPixelsPerSide, maxPixels: Int? = nil) throws {
         guard let size = pixelSize(of: data) else { throw Failure.unreadable }
-        guard size.width <= maxSide, size.height <= maxSide else {
+        guard size.width <= maxSide, size.height <= maxSide,
+              maxPixels.map({ size.width * size.height <= $0 }) ?? true else {
             throw Failure.tooLarge(width: size.width, height: size.height)
         }
     }
