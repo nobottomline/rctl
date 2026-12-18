@@ -282,7 +282,7 @@ final class RCTextField: RCView, UITextFieldDelegate, UIGestureRecognizerDelegat
         return CATransform3DMakeScale(box.width / (box.width + inset), box.height / (box.height + inset), 1)
     }
 
-    private static func transition(_ layer: CALayer, _ keyPath: String, to value: Any, animated: Bool, duration: TimeInterval = RCMotion.quickDuration) {
+    static func transition(_ layer: CALayer, _ keyPath: String, to value: Any, animated: Bool, duration: TimeInterval = RCMotion.quickDuration) {
         let from = layer.presentation()?.value(forKeyPath: keyPath) ?? layer.value(forKeyPath: keyPath)
         withoutImplicitAnimations { layer.setValue(value, forKeyPath: keyPath) }
         guard animated else {
@@ -441,7 +441,7 @@ private extension CGRect {
 
 /// Small circular clear button (Lucide `x`) with a 44 pt hit area.
 @MainActor
-private final class ClearTextButton: RCControl {
+final class ClearTextButton: RCControl {
     private let circle = CALayer()
     private let glyph = RCIconView(.x, pointSize: 12, strokeWidth: 2.5)
     private static let diameter: CGFloat = 20
