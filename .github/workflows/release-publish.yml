@@ -280,15 +280,24 @@ jobs:
           }
           gh release verify "$TAG"
 
-          pub_state="$(gh release view "$TAG" --json isDraft,isPrerelease,isLatest)"
+          pub_state="$(gh release view "$TAG" --json isDraft,isPrerelease)"
+          latest_tag="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
           if [[ "$CHANNEL" == stable ]]; then
-            test "$(printf '%s' "$pub_state" | jq -r '.isDraft == false and .isPrerelease == false and .isLatest == true')" = true || {
+            test "$(printf '%s' "$pub_state" | jq -r '.isDraft == false and .isPrerelease == false')" = true || {
               echo "published stable release metadata mismatch: $pub_state" >&2
               exit 1
             }
+            test "$latest_tag" = "$TAG" || {
+              echo "published stable release is not latest (latest=$latest_tag, expected=$TAG)" >&2
+              exit 1
+            }
           else
-            test "$(printf '%s' "$pub_state" | jq -r '.isDraft == false and .isPrerelease == true and .isLatest == false')" = true || {
+            test "$(printf '%s' "$pub_state" | jq -r '.isDraft == false and .isPrerelease == true')" = true || {
               echo "published preview release metadata mismatch: $pub_state" >&2
+              exit 1
+            }
+            test "$latest_tag" != "$TAG" || {
+              echo "published preview release unexpectedly became latest: $TAG" >&2
               exit 1
             }
           fi
