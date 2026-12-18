@@ -294,10 +294,11 @@ synced destinations. Packages stream into an owner-only, app-private
 directory that is deleted after sharing, on any failure or cancellation,
 when administration closes, and at the next launch if the app died first;
 cancelling one share target keeps the file until the sheet closes. Every way
-out of a pairing code (Done, Back, the edge swipe, the VoiceOver escape,
-administration closing) closes it on the relay it was created on, unless the
-relay already answered that it is closed: a controller that looks like the
-claimant, or the phone's clock, is not proof.
+out of a pairing code (Done, Back, the edge swipe, the VoiceOver escape)
+closes it on the relay it was created on, unless the relay already answered
+that it is closed: a controller that looks like the claimant, or the phone's
+clock, is not proof. After a relay switch or loss of administration no
+request may reach that relay, so an open code expires on its own.
 
 **Relay behaviors the app works around.** Approving a pending device while it
 is offline makes the relay store a credential it can no longer deliver, and

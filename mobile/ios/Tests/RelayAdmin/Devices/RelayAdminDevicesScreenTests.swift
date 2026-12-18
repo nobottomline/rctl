@@ -401,6 +401,27 @@ final class RelayAdminDevicesScreenTests: XCTestCase {
         try await awaitCondition("the answer is stored") { detail.localAccess.value?.enabled == false }
         XCTAssertEqual(harness.service.count("deviceLocalAccess"), reads, "No read needed to show the new mode")
     }
+
+    /// A failed apply may have reached the device; if reading the mode again
+    /// fails too, the stored mode is not trusted and Apply always sends.
+    func testAFailedApplyAndRereadNeverSkipTheRequest() async throws {
+        await loadDevices()
+        let screen = RelayAdminDevicesViewController(environment: makeEnvironment(), presentation: .pushed)
+        _ = host(screen)
+        let (sheet, detail) = try makeSheet("dev-studio", host: screen)
+        try await awaitCondition("the current mode loads") { detail.localAccess.hasLoaded }
+        let stored = detail.localAccess.value?.enabled ?? true
+        harness.service.fail("setDeviceLocalAccess", with: URLError(.timedOut))
+        harness.service.fail("deviceLocalAccess", with: URLError(.timedOut))
+        try tap(stored ? "admin-local-access-relay-only" : "admin-local-access-lan", in: sheet)
+        try tap("admin-local-access-apply", in: sheet)
+        try await awaitCondition("apply failed") { self.harness.service.count("setDeviceLocalAccess") == 1 }
+        try await awaitCondition("reread finished") { detail.localAccess.state.failure != nil && !detail.localAccess.state.isLoading }
+        // Picking the mode the store still remembers must send, not close.
+        try tap(stored ? "admin-local-access-lan" : "admin-local-access-relay-only", in: sheet)
+        try tap("admin-local-access-apply", in: sheet)
+        try await awaitCondition("sent again") { self.harness.service.count("setDeviceLocalAccess") == 2 }
+    }
 }
 
 /// Hosts a screen in a window with a chosen width and horizontal size class.

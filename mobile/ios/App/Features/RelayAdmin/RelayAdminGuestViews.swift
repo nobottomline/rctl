@@ -511,7 +511,7 @@ final class RelayAdminGuestNoteView: RCView {
 // MARK: - Link block
 
 /// The invitation URL in full, monospaced and selectable, on an inset well.
-/// Selection lets the owner copy part of it or use the system Share menu.
+/// Selection only copies, and only through the local, expiring pasteboard.
 @MainActor
 final class RelayAdminGuestLinkBlock: RCSurfaceView {
     let textView = AdminSecretTextView()

@@ -53,10 +53,17 @@ enum RelayAdminDeviceDisplay {
         return isRelease(current, olderThan: target)
     }
 
-    /// The device runs something older than `target`. The relay's own answer
-    /// wins when it sent one; an unknown version counts as behind.
+    /// The device runs something older than `target`; an unknown version
+    /// counts as behind. The relay always sends `update_available`, but it
+    /// only computes it for a connected, compatible device with the
+    /// transactional updater and sends false for every other device, so only
+    /// then does its answer settle the question.
     static func isBehind(_ device: RelayAdminDevice, target: String) -> Bool {
-        if let answer = device.updateAvailable { return answer }
+        if device.updateAvailable == true { return true }
+        if device.updateAvailable == false, device.online, device.compatible,
+           device.supports(RelayAdminDevice.transactionalUpdateFeature) {
+            return false
+        }
         guard let current = version(of: device) else { return true }
         return isRelease(current, olderThan: target)
     }

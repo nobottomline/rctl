@@ -41,6 +41,9 @@ final class RelayAdminDeviceLocalAccessViewController: UIViewController, RCSheet
     /// A failed Apply may still have reached the device; the mode is read
     /// again before Apply is offered.
     private var isRereading = false
+    /// A failed apply may still have reached the device; until a later read
+    /// succeeds the stored mode is not trusted, so Apply always sends.
+    private var modeUncertain = false
     private var finished = false
     private var applyTask: Task<Void, Never>?
 
@@ -66,7 +69,8 @@ final class RelayAdminDeviceLocalAccessViewController: UIViewController, RCSheet
     var sheetScrollView: UIScrollView? { scrollView }
 
     private var current: RelayAdminLocalAccessChoice? {
-        detail.localAccess.value.map { RelayAdminLocalAccessChoice(enabled: $0.enabled) }
+        guard !modeUncertain else { return nil }
+        return detail.localAccess.value.map { RelayAdminLocalAccessChoice(enabled: $0.enabled) }
     }
 
     private var selected: RelayAdminLocalAccessChoice? { picked ?? current }
@@ -144,11 +148,11 @@ final class RelayAdminDeviceLocalAccessViewController: UIViewController, RCSheet
         relayCard.isEnabled = !isBusy
         setVisible(warning, selection == .relayOnly, below: notice.isHidden ? relayCard : notice)
         let loading = detail.localAccess.state.isLoading && !detail.localAccess.hasLoaded
-        if detail.localAccess.state.failure != nil, !detail.localAccess.hasLoaded {
-            notice.text = RelayAdminLocalAccessCopy.currentUnknown
-            notice.isHidden = false
-        } else if loading || isRereading {
+        if loading || isRereading {
             notice.text = "Reading the current mode…"
+            notice.isHidden = false
+        } else if modeUncertain || (detail.localAccess.state.failure != nil && !detail.localAccess.hasLoaded) {
+            notice.text = RelayAdminLocalAccessCopy.currentUnknown
             notice.isHidden = false
         } else {
             notice.isHidden = true
@@ -250,13 +254,19 @@ final class RelayAdminDeviceLocalAccessViewController: UIViewController, RCSheet
             // the mode it reports now before offering Apply again.
             picked = nil
             isRereading = true
+            modeUncertain = true
             render()
             UIAccessibility.post(notification: .announcement, argument: failureText)
             let detail = detail
             Task { @MainActor [weak self] in
                 await detail.localAccess.refresh()
-                self?.isRereading = false
-                self?.render()
+                guard let self else { return }
+                self.isRereading = false
+                // Only a successful read settles what the device runs now.
+                if detail.localAccess.state.failure == nil, detail.localAccess.hasLoaded {
+                    self.modeUncertain = false
+                }
+                self.render()
             }
         }
     }

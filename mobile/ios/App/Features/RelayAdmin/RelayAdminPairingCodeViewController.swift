@@ -4,9 +4,11 @@ import UIKit
 /// A one-time pairing code for another phone or tablet to scan. The code is
 /// a secret: it never enters a route, a log or the shared pasteboard, and the
 /// screen is covered while the app is inactive. Every way out (Done, Back,
-/// the edge swipe, the VoiceOver escape, administration closing) closes the
-/// code on the relay unless the relay already said it is closed: neither a
-/// controller that looks like the claimant nor the phone's clock is proof.
+/// the edge swipe, the VoiceOver escape) closes the code on the relay unless
+/// the relay already said it is closed: neither a controller that looks like
+/// the claimant nor the phone's clock is proof. After a relay switch or loss
+/// of administration no request may reach that relay, so the code expires on
+/// its own.
 /// The screen stays awake while the code is active, and switches to a calm
 /// confirmation when the new controller appears.
 @MainActor

@@ -148,6 +148,28 @@ final class RelayAdminDeviceDetailStateTests: XCTestCase {
         XCTAssertEqual(state(newer, status: status).compatibility.last?.value, "Up to date")
     }
 
+    /// The relay sends `update_available: false` for every device it cannot
+    /// evaluate (offline, incompatible, no transactional updater); that false
+    /// must not hide an older release.
+    func testRelayFalseOnlyCountsWhenTheRelayCouldEvaluateTheDevice() {
+        var status = RelayAdminStatus(version: "1.4.0")
+        status.updateConfigured = true
+        status.updateTargetVersion = "0.4.2"
+        func behind(_ change: (inout RelayAdminDevice) -> Void) -> String? {
+            var item = device()
+            item.packageVersion = "0.4.0"
+            item.updateAvailable = false
+            change(&item)
+            return state(item, status: status).compatibility.last?.value
+        }
+        XCTAssertEqual(behind { $0.online = false }, "0.4.2 available")
+        XCTAssertEqual(behind { $0.compatible = false }, "0.4.2 available")
+        XCTAssertEqual(behind { $0.features = [] }, "0.4.2 available")
+        // A connected, compatible device with the updater: the relay decides.
+        XCTAssertEqual(behind { _ in }, "Up to date")
+        XCTAssertEqual(behind { $0.updateAvailable = true; $0.packageVersion = "0.4.2" }, "0.4.2 available")
+    }
+
     // MARK: Last update
 
     func testLastUpdateShowsOnlyOutsideIdle() {
