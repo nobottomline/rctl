@@ -286,7 +286,7 @@ static void test_term_regression() {
 }
 
 // ============================================================================
-// 3. HttpStreamServer regression: concurrency, framing, sendfile, slow sub
+// 3. HttpStreamServer regression: concurrency, framing, file streaming, slow sub
 // ============================================================================
 struct CamSync {
     std::mutex mtx;
@@ -469,7 +469,7 @@ static void test_http_server_regression() {
         rctl_http_stop(bsrv);
     }
 
-    // 3c. Zero-copy sendfile download exact byte integrity (non-page-aligned 3 MiB + 137B & 0B)
+    // 3c. Bounded file streaming download exact byte integrity (non-page-aligned 3 MiB + 137B & 0B)
     {
         std::string fpath_str = make_tmp_path("dl.bin");
         const char *fpath = fpath_str.c_str();
@@ -723,7 +723,7 @@ static void test_http_server_regression() {
     }
 
     rctl_http_stop(srv);
-    puts("[PASS] http server regression (concurrency, framing, sendfile, slow sub, atomic /stream, clean stop)");
+    puts("[PASS] http server regression (concurrency, framing, file streaming, slow sub, atomic /stream, clean stop)");
 }
 
 // ============================================================================
