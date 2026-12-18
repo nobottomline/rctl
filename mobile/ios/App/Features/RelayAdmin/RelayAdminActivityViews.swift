@@ -187,6 +187,17 @@ final class RelayAdminActivityHeaderView: RCView {
 
     private static let chipSpacing: CGFloat = RCSpace.sm
 
+    /// Distance from the header's edges to the screen edges. The filter
+    /// strip scrolls across it, so a chip that does not fit slides out at
+    /// the screen edge instead of being cut at the column edge; at rest the
+    /// chips start at the column edge.
+    var chipStripBleed: (leading: CGFloat, trailing: CGFloat) = (0, 0) {
+        didSet {
+            guard chipStripBleed != oldValue else { return }
+            setNeedsLayout()
+        }
+    }
+
     override func setUp() {
         staleNotice.isHidden = true
         staleNotice.accessibilityIdentifier = "admin-stale-notice"
@@ -202,6 +213,9 @@ final class RelayAdminActivityHeaderView: RCView {
         chipScrollView.showsVerticalScrollIndicator = false
         chipScrollView.alwaysBounceHorizontal = false
         chipScrollView.clipsToBounds = true
+        // The strip reaches the screen edges itself; its insets already
+        // include the safe area.
+        chipScrollView.contentInsetAdjustmentBehavior = .never
         [eventChip, actorChip, timeChip, clearChip].forEach(chipScrollView.addSubview)
 
         statusLabel.accessibilityIdentifier = "admin-activity-status"
@@ -212,6 +226,12 @@ final class RelayAdminActivityHeaderView: RCView {
         loadMoreErrorCallout.accessibilityIdentifier = "admin-activity-load-more-error"
 
         [largeTitle, staleNotice, searchField, chipScrollView, statusLabel, loadOlderButton, loadMoreErrorCallout].forEach(addSubview)
+    }
+
+    /// The filter strip extends past the header's sides; touches there still
+    /// reach it.
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        super.point(inside: point, with: event) || (!chipScrollView.isHidden && chipScrollView.frame.contains(point))
     }
 
     func setFiltersEnabled(_ enabled: Bool) {
@@ -262,14 +282,15 @@ final class RelayAdminActivityHeaderView: RCView {
         let chipSizes = visibleChips.map { $0.sizeThatFits(chipLimit) }
         let maxChipHeight = chipSizes.map(\.height).max() ?? 36
         let stripHeight = max(RCLayout.minimumHitTarget, maxChipHeight)
-        let chipScrollFrame = CGRect(x: 0, y: y, width: width, height: stripHeight)
+        let bleed = chipStripBleed
+        let chipScrollFrame = CGRect(x: -bleed.leading, y: y, width: width + bleed.leading + bleed.trailing, height: stripHeight)
         var chipX: CGFloat = 0
         var chipFrames: [CGRect] = []
         for size in chipSizes {
             chipFrames.append(CGRect(x: chipX, y: ((stripHeight - size.height) / 2).rounded(), width: size.width, height: size.height))
             chipX += size.width + Self.chipSpacing
         }
-        let chipContentWidth = max(width, max(0, chipX - Self.chipSpacing))
+        let chipContentWidth = max(0, chipX - Self.chipSpacing)
         y = chipScrollFrame.maxY + RCSpace.xs + 2
 
         var statusFrame = CGRect.zero
@@ -337,6 +358,11 @@ final class RelayAdminActivityHeaderView: RCView {
         if !staleNotice.isHidden { staleNotice.frame = layout.staleFrame }
         searchField.frame = layout.searchFrame
         chipScrollView.frame = layout.chipScrollFrame
+        let insets = UIEdgeInsets(top: 0, left: chipStripBleed.leading, bottom: 0, right: chipStripBleed.trailing)
+        if chipScrollView.contentInset != insets {
+            chipScrollView.contentInset = insets
+            chipScrollView.contentOffset.x = -insets.left
+        }
         chipScrollView.contentSize = CGSize(width: layout.chipContentWidth, height: layout.chipScrollFrame.height)
         let visibleChips: [RelayAdminFilterChipControl] = clearChip.isHidden
             ? [eventChip, actorChip, timeChip]

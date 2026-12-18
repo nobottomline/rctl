@@ -63,10 +63,15 @@ struct RelayAdminSessionsViewState: Equatable, Sendable {
         now.timeIntervalSince1970 - Double(session.createdAt) < RelayAdminSessionsStore.recentSignInWindow
     }
 
+    // The relay stops new requests from a revoked session but does not close
+    // the terminal or live-control sockets it already opened, so the copy
+    // never promises a disconnect.
+    static let openConnectionsNote = "Pages and connections it already opened may keep working until they close."
+
     static func signOutConfirmation(for clientLabel: String) -> AdminConfirmation {
         AdminConfirmation(
             title: "Sign out session?",
-            message: "“\(clientLabel)” will be signed out of the browser admin immediately.",
+            message: "Signs “\(clientLabel)” out of the browser admin. \(openConnectionsNote)",
             actionTitle: "Sign out session",
             glyph: .logOut,
             isDestructive: true
@@ -74,12 +79,13 @@ struct RelayAdminSessionsViewState: Equatable, Sendable {
     }
 
     static func signOutAllConfirmation(recentCount: Int) -> AdminConfirmation {
-        let message: String
+        var message: String
         if recentCount > 0 {
             message = "Browser sessions signed in more than ten minutes ago will be signed out. \(RelayAdminFormat.plural(recentCount, "recent sign-in")) will be kept."
         } else {
             message = "All browser sessions will be signed out. Sessions signed in during the last ten minutes are kept."
         }
+        message += " Pages and connections they already opened may keep working until they close."
         return AdminConfirmation(
             title: "Sign out all browser sessions?",
             message: message,

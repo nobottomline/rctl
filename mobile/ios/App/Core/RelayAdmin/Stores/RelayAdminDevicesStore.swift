@@ -128,6 +128,16 @@ final class RelayAdminDeviceDetail {
 
 /// Which device actions apply, mirroring the browser admin's rules.
 enum RelayAdminDeviceRules {
+    /// The relay delivers a pending device's credential only at the moment of
+    /// approval, over the device's open connection. Approving an offline
+    /// device stores the credential's hash with no way to hand over the
+    /// secret, and the device is then refused for good ("enrollment already
+    /// used"). Until the relay keeps the credential for later delivery,
+    /// approval is offered only while the device is online.
+    static func canApprove(_ device: RelayAdminDevice) -> Bool {
+        device.status == .pending && device.online
+    }
+
     /// Live info, local access and respring need an online, approved device.
     static func isReachable(_ device: RelayAdminDevice) -> Bool {
         device.status == .approved && device.online

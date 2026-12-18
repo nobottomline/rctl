@@ -12,12 +12,21 @@ struct RelayAdminDeviceActions {
     private var devices: RelayAdminDevicesStore { host.admin.devices }
 
     /// Approving lets a device onto the relay, so it asks for the owner first.
+    /// Only a connected device can take its credential; the latest list is
+    /// checked again after the prompts, which can take a while.
     @discardableResult
     func approve(_ device: RelayAdminDevice) async -> Bool {
         let name = device.name
+        guard RelayAdminDeviceRules.canApprove(devices.device(id: device.id) ?? device) else {
+            host.showToast(AdminToast(title: "\(name) is offline", message: RelayAdminDeviceCopy.approvalNeedsConnection, tone: .info))
+            return false
+        }
         return await host.perform(confirmation: RelayAdminDeviceCopy.approveConfirmation(name: name),
                                   ownerReason: RelayAdminDeviceCopy.approveReason(name: name),
-                                  success: { _ in RelayAdminDeviceCopy.approvedToast(name: name) }) { [devices] in
+                                  success: { _ in RelayAdminDeviceCopy.approvedToast(name: name) }) { [devices] () async throws -> Void in
+            guard RelayAdminDeviceRules.canApprove(devices.device(id: device.id) ?? device) else {
+                throw RelayAdminFailure(message: RelayAdminDeviceCopy.approvalNeedsConnection)
+            }
             try await devices.approve(id: device.id)
         } != nil
     }
@@ -88,8 +97,9 @@ struct RelayAdminDeviceActions {
         let actions = RelayAdminDeviceAction.available(for: device, status: status)
         let busy = devices.hasPendingMutation(id: device.id)
         func item(_ action: RelayAdminDeviceAction) -> RCMenuItem {
-            RCMenuItem(action.title, icon: Self.glyph(for: action), role: action.isDestructive ? .destructive : .normal,
-                       isEnabled: !busy || action == .details || action == .copyID) {
+            let reason = action.unavailableReason(for: device)
+            return RCMenuItem(action.title, subtitle: reason, icon: Self.glyph(for: action), role: action.isDestructive ? .destructive : .normal,
+                              isEnabled: reason == nil && (!busy || action == .details || action == .copyID)) {
                 perform(action, on: device, onDetails: onDetails)
             }
         }
@@ -104,7 +114,7 @@ struct RelayAdminDeviceActions {
     func accessibilityActions(for device: RelayAdminDevice, status: RelayAdminStatus?, onDetails: @escaping @MainActor () -> Void) -> [UIAccessibilityCustomAction] {
         let busy = devices.hasPendingMutation(id: device.id)
         return RelayAdminDeviceAction.available(for: device, status: status)
-            .filter { $0 != .details && (!busy || $0 == .copyID) }
+            .filter { $0 != .details && $0.unavailableReason(for: device) == nil && (!busy || $0 == .copyID) }
             .map { action in
                 UIAccessibilityCustomAction(name: action.title.replacingOccurrences(of: "…", with: "")) { _ in
                     MainActor.assumeIsolated { perform(action, on: device, onDetails: onDetails) }

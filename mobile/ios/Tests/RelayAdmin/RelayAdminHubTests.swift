@@ -8,6 +8,20 @@ import XCTest
 final class RelayAdminHubTests: XCTestCase {
     // MARK: State
 
+    func testPendingAttentionSaysWhenDevicesMustConnectFirst() {
+        func pending(_ id: String, online: Bool) -> RelayAdminDevice {
+            var device = RelayAdminDevice(id: id, name: id, status: .pending)
+            device.online = online
+            return device
+        }
+        func detail(_ devices: [RelayAdminDevice]) -> String? {
+            RelayAdminHubState.attention(status: nil, devices: devices, updates: nil).first { $0.id == "pending" }?.detail
+        }
+        XCTAssertEqual(detail([pending("a", online: true)]), "Review them in Devices")
+        XCTAssertEqual(detail([pending("a", online: false)]), "Offline · turn it on to approve it")
+        XCTAssertEqual(detail([pending("a", online: false), pending("b", online: false)]), "Offline · turn them on to approve them")
+    }
+
     func testIdentityLineKeepsItsShapeWhileLoading() {
         var snapshot = RelayAdminHubSnapshot()
         snapshot.context = DemoRelayAdminService.context
@@ -36,6 +50,7 @@ final class RelayAdminHubTests: XCTestCase {
         XCTAssertTrue(state.attentionSettled, "A failed read counts as settled")
         XCTAssertEqual(state.attention.map(\.id), ["pending", "device-updates", "incompatible"])
         XCTAssertEqual(state.attention.first?.title, "2 devices awaiting approval")
+        XCTAssertEqual(state.attention.first?.detail, "1 ready to approve · 1 offline", "Offline devices cannot be approved yet")
         XCTAssertEqual(state.attention.first?.section, .devices)
 
         snapshot.updates = .loaded(try await service.hostUpdates(), at: Date())

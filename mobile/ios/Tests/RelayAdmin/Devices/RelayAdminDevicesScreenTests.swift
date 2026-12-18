@@ -109,6 +109,39 @@ final class RelayAdminDevicesScreenTests: XCTestCase {
         XCTAssertEqual(studio.accessibilityCustomActions?.map(\.name), ["Revoke access", "Local network access", "Copy device ID", "Delete device"])
     }
 
+    /// An offline pending device would lose its credential if approved
+    /// (the relay can deliver it only to a connected device), so Approve
+    /// stays visible but disabled, with the reason, in the menu and the detail.
+    func testOfflinePendingDeviceShowsApprovalDisabledWithTheReason() async throws {
+        await loadDevices()
+        let screen = RelayAdminDevicesViewController(environment: makeEnvironment(), presentation: .pushed)
+        settle(host(screen))
+
+        let menu = try XCTUnwrap(screen.contextMenus["dev-guestroom"]?.provider())
+        let approve = try XCTUnwrap(menu.flatMap(\.items).first { $0.title == "Approve device" })
+        XCTAssertFalse(approve.isEnabled)
+        XCTAssertEqual(approve.subtitle, RelayAdminDeviceCopy.approvalNeedsConnectionShort)
+        let onlineApprove = try XCTUnwrap(screen.contextMenus["dev-hall"]?.provider()?.flatMap(\.items).first { $0.title == "Approve device" })
+        XCTAssertTrue(onlineApprove.isEnabled, "An online pending device can be approved")
+        XCTAssertNil(onlineApprove.subtitle)
+        let row = try XCTUnwrap(visible("admin-device-dev-guestroom", in: screen.view))
+        XCTAssertEqual(row.accessibilityCustomActions?.map(\.name), ["Copy device ID", "Delete device"], "VoiceOver offers only what can run")
+
+        let detail = RelayAdminDeviceDetailViewController(environment: makeEnvironment(), deviceID: "dev-guestroom")
+        settle(host(detail))
+        let action = try XCTUnwrap(visible("admin-device-action-approve", in: detail.view) as? RCListRow)
+        XCTAssertFalse(action.isEnabled)
+        XCTAssertFalse(action.content.appearsEnabled)
+        XCTAssertEqual(action.content.detail, RelayAdminDeviceCopy.approvalNeedsConnection)
+
+        // A stale menu or a device that dropped off still never reaches the relay.
+        let device = try XCTUnwrap(harness.model.devices.device(id: "dev-guestroom"))
+        let approved = await RelayAdminDeviceActions(host: detail).approve(device)
+        XCTAssertFalse(approved)
+        XCTAssertEqual(harness.service.count("approveDevice"), 0)
+        XCTAssertTrue(auth.reasons.isEmpty, "No device-owner prompt for an approval that cannot run")
+    }
+
     func testARunningMutationShowsProgressOnItsRowAndBlocksOtherActions() async throws {
         await loadDevices()
         let screen = RelayAdminDevicesViewController(environment: makeEnvironment(), presentation: .pushed)

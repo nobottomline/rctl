@@ -305,6 +305,7 @@ final class RelayAdminActivityViewController: AdminSectionViewController {
         let columnWidth = max(0, bounds.width - column.left - column.right)
         let headerHeight = ceil(headerView.sizeThatFits(CGSize(width: columnWidth, height: .greatestFiniteMagnitude)).height)
         let headerFrame = CGRect(x: column.left, y: -headerHeight, width: columnWidth, height: headerHeight)
+        headerView.chipStripBleed = (column.left, column.right)
         if headerView.frame != headerFrame {
             headerView.frame = headerFrame
             headerView.layoutIfNeeded()

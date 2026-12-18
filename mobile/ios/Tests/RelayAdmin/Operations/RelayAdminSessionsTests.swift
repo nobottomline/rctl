@@ -94,6 +94,12 @@ final class RelayAdminSessionsTests: XCTestCase {
         XCTAssertTrue(single.message.contains("“Safari · macOS”"))
         XCTAssertTrue(single.isDestructive)
         XCTAssertFalse(single.message.contains("!"))
+        // Revocation stops new requests; sockets the session opened stay up until they close.
+        for message in [single.message, RelayAdminSessionsViewState.signOutAllConfirmation(recentCount: 0).message] {
+            XCTAssertFalse(message.localizedCaseInsensitiveContains("disconnect"), message)
+            XCTAssertFalse(message.localizedCaseInsensitiveContains("immediately"), message)
+            XCTAssertTrue(message.contains("may keep working until they close"), message)
+        }
 
         let allWithRecent = RelayAdminSessionsViewState.signOutAllConfirmation(recentCount: 1)
         XCTAssertEqual(allWithRecent.title, "Sign out all browser sessions?")

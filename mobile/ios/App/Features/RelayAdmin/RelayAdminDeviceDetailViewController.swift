@@ -190,18 +190,22 @@ final class RelayAdminDeviceDetailViewController: AdminColumnsSectionViewControl
         func item(_ action: RelayAdminDeviceDetailAction) -> RCListGroupView.Item {
             let running = mutation(for: action).map { admin.devices.isPending($0, id: device.id) } ?? false
             let opensScreen = action == .openRemote || action == .localAccess
-            let tone: RCIconTile.Tone = action.isDestructive ? .danger : (action == .openRemote || action == .approve ? .accent : .neutral)
+            // Offered but blocked (approving an offline device): dimmed, with the reason in full.
+            let reason = action.unavailableReason(for: device)
+            let tone: RCIconTile.Tone = action.isDestructive ? .danger
+                : (reason == nil && (action == .openRemote || action == .approve) ? .accent : .neutral)
             let content = RCListRow.Content(
                 title: action.title,
-                detail: actionDetail(action, device: device),
+                detail: reason ?? actionDetail(action, device: device),
                 glyph: RelayAdminDeviceActions.glyph(for: action),
                 tileTone: tone,
                 trailing: running ? .badge(text: action.progressTitle, tone: .neutral, busy: true) : (opensScreen ? .chevron : .none),
-                appearsEnabled: !busy || running
+                appearsEnabled: reason == nil && (!busy || running),
+                detailLines: reason == nil ? 1 : 4
             )
             let row = actionRows[action] ?? makeActionRow(action, content: content)
             if row.content != content { row.configure(content, animated: animated) }
-            row.isEnabled = !busy
+            row.isEnabled = !busy && reason == nil
             return RCListGroupView.Item(id: action.rawValue, view: row)
         }
         let regular = state.actions.filter { !$0.isDangerZone }

@@ -224,6 +224,22 @@ final class RelayAdminDeviceStateTests: XCTestCase {
         XCTAssertEqual(RelayAdminDeviceAction.allCases.filter(\.isDestructive), [.revoke, .delete])
     }
 
+    /// The relay delivers a device's credential only at approval, so an
+    /// offline pending device keeps Approve visible but unavailable.
+    func testOnlyConnectedPendingDevicesCanBeApproved() {
+        let offline = device(status: .pending, online: false)
+        XCTAssertFalse(RelayAdminDeviceRules.canApprove(offline))
+        XCTAssertTrue(RelayAdminDeviceRules.canApprove(device(status: .pending)))
+        XCTAssertFalse(RelayAdminDeviceRules.canApprove(device()), "Approved devices are not approved again")
+        XCTAssertEqual(RelayAdminDeviceAction.available(for: offline, status: relayStatus()), [.details, .approve, .copyID, .delete])
+        XCTAssertEqual(RelayAdminDeviceAction.approve.unavailableReason(for: offline), RelayAdminDeviceCopy.approvalNeedsConnectionShort)
+        XCTAssertNil(RelayAdminDeviceAction.approve.unavailableReason(for: device(status: .pending)))
+        XCTAssertNil(RelayAdminDeviceAction.delete.unavailableReason(for: offline))
+        XCTAssertEqual(RelayAdminDeviceDetailAction.available(for: offline, status: relayStatus(), canOpenRemote: true), [.approve, .delete])
+        XCTAssertEqual(RelayAdminDeviceDetailAction.approve.unavailableReason(for: offline), RelayAdminDeviceCopy.approvalNeedsConnection)
+        XCTAssertFalse(RelayAdminDeviceCopy.approvalNeedsConnection.contains("!"))
+    }
+
     func testDetailActionsAddRemoteControlAndRespring() {
         let status = relayStatus()
         XCTAssertEqual(RelayAdminDeviceDetailAction.available(for: device(version: "0.4.0"), status: status, canOpenRemote: true),
