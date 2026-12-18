@@ -17,6 +17,7 @@ export function useLink(
   sampleRef.current = sample
   // Freezes are news only after the baseline (lib/link markFreezes).
   const freezes = useRef<FreezeMark | null>(null)
+  const sampleNow = useRef<(() => Promise<void>) | null>(null)
 
   useEffect(() => {
     let alive = true
@@ -28,6 +29,7 @@ export function useLink(
       if (next) freezes.current = markFreezes(freezes.current, next, performance.now())
       setStats(next)
     }
+    sampleNow.current = tick
     const schedule = () => {
       clearInterval(id)
       if (document.hidden) return
@@ -38,10 +40,17 @@ export function useLink(
     document.addEventListener('visibilitychange', schedule)
     return () => {
       alive = false
+      sampleNow.current = null
       clearInterval(id)
       document.removeEventListener('visibilitychange', schedule)
     }
   }, [detailed])
+
+  // A transport change (the first frame, a reconnect) is measured at once,
+  // not at the next interval: the status never says "waiting" over video.
+  useEffect(() => {
+    void sampleNow.current?.()
+  }, [status])
 
   const at = freezes.current?.at ?? 0
   const recentFreeze = at > 0 && performance.now() - at < FREEZE_WINDOW_MS
