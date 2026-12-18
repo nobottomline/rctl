@@ -1,7 +1,6 @@
 import { useMemo, useState } from "react"
-import { BanIcon, Link2Icon, Trash2Icon } from "lucide-react"
-import type { MenuAction } from "@/components/app/action-menu"
-import { ConfirmDialog } from "@/components/app/confirm-dialog"
+import { BanIcon, Link2Icon, MoreHorizontalIcon, PlusIcon, Trash2Icon } from "lucide-react"
+import { DropdownActionItems, type MenuAction } from "@/components/app/action-menu"
 import {
   FilterChips,
   ItemList,
@@ -16,36 +15,45 @@ import {
 } from "@/components/app/list"
 import { PageHeader } from "@/components/app/page"
 import { StatusDot } from "@/components/app/status"
+import { useNow } from "@/components/app/time"
+import { Button } from "@/components/ui/button"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
+import { CreateLinkDialog } from "@/features/guests/create-link-dialog"
+import { useGuestActions } from "@/features/guests/guest-actions"
+import { grantTitle, guestPhase, isOpenGrant, isOpenPhase, phaseLook, phaseWhen } from "@/features/guests/guest-state"
 import { useListStepping } from "@/hooks/use-list-stepping"
 import { useAdminData } from "@/lib/admin-data"
-import { fmtUntil } from "@/lib/format"
-import { guestState, isOpenGrant } from "@/features/guests/guest-state"
-import { guestAPI, type GuestGrant } from "@/lib/guestAccess"
-import { navigate, useRoute } from "@/lib/router"
+import type { GuestGrant } from "@/lib/guestAccess"
+import { closeRecord, navigate, useRoute } from "@/lib/router"
 import { byGuest } from "@/lib/sort"
-import { toast } from "@/lib/toast"
 
 /*
- * Guest links. Interim version on the shared list and inspector frame; the
- * Guests owner adds link creation (+ Create link, secret shown once) and
- * the grant editor (see README, ownership).
+ * Guest links: who can use which device from a browser, and until when.
+ * Active links work now (opened or not yet); ended ones are kept for
+ * reference until deleted. A row opens the link in the inspector, which
+ * holds the permission editor.
  */
 
-type Filter = "open" | "ended"
+type Filter = "active" | "ended"
+
+const RELAY_FEATURE = "browser.guest_sessions_v1"
 
 export function GuestsPage() {
-  const { grants, reload, reloadAudit, handleError } = useAdminData()
+  const { grants, status } = useAdminData()
   const { id } = useRoute()
+  const now = useNow()
   const [query, setQuery] = useState("")
-  const [filter, setFilter] = useState<Filter>("open")
-  const [asking, setAsking] = useState<{ kind: "revoke" | "delete"; grant: GuestGrant } | null>(null)
-  const [pending, setPending] = useState(false)
+  const [filter, setFilter] = useState<Filter>("active")
+  const [creating, setCreating] = useState(false)
+  const actions = useGuestActions({ onDeleted: (gone) => gone === id && closeRecord() })
 
-  const open = grants.filter(isOpenGrant)
+  // Counts follow the relay's status, as the overview's do.
+  const active = grants.filter(isOpenGrant)
+  const connected = active.filter((g) => g.status === "active" && g.connections > 0).length
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase()
     return grants
-      .filter((g) => (filter === "open" ? isOpenGrant(g) : !isOpenGrant(g)))
+      .filter((g) => (filter === "active" ? isOpenGrant(g) : !isOpenGrant(g)))
       .filter((g) => !q || `${g.label} ${g.device_name}`.toLowerCase().includes(q))
       .sort(byGuest)
   }, [grants, filter, query])
@@ -56,107 +64,144 @@ export function GuestsPage() {
     onSelect: (next) => navigate({ page: "guests", id: next }, { replace: true }),
   })
 
-  const menu = (g: GuestGrant): MenuAction[] =>
-    isOpenGrant(g)
-      ? [{ label: "Revoke access…", icon: <BanIcon />, destructive: true, onSelect: () => setAsking({ kind: "revoke", grant: g }) }]
-      : [{ label: "Delete…", icon: <Trash2Icon />, destructive: true, onSelect: () => setAsking({ kind: "delete", grant: g }) }]
+  const relaySupports = !status || status.features.includes(RELAY_FEATURE)
 
-  async function confirm() {
-    if (!asking) return
-    setPending(true)
-    try {
-      if (asking.kind === "revoke") {
-        const result = await guestAPI.revoke(asking.grant.id)
-        // Honest about what the relay could confirm.
-        if (result.disconnect_confirmed) toast.success("Guest access revoked")
-        else toast.warning("Access blocked. The device has not confirmed the disconnect; its lease runs out within 20 seconds.")
-      } else {
-        await guestAPI.remove(asking.grant.id)
-        toast.success("Guest link deleted")
-      }
-      setAsking(null)
-      await reload({ silent: true })
-      reloadAudit()
-    } catch (err) {
-      handleError(err)
-    } finally {
-      setPending(false)
-    }
-  }
+  const menu = (g: GuestGrant): MenuAction[] =>
+    isOpenPhase(guestPhase(g, now))
+      ? [{ label: "Revoke access…", icon: <BanIcon />, destructive: true, onSelect: () => actions.revoke(g) }]
+      : [{ label: "Delete…", icon: <Trash2Icon />, destructive: true, onSelect: () => actions.remove(g) }]
+
+  const subtitle =
+    active.length === 0
+      ? "No active links"
+      : `${active.length} active link${active.length === 1 ? "" : "s"}${connected ? ` · ${connected} connected` : ""}`
 
   return (
     <div className="flex flex-col">
-      <PageHeader title="Guests" subtitle={`${open.length} link${open.length === 1 ? "" : "s"} open`} />
-      <ListToolbar className="mb-3">
-        <SearchField value={query} onChange={setQuery} placeholder="Search guest links" />
-        <FilterChips
-          label="Filter guest links"
-          value={filter}
-          onChange={setFilter}
-          options={[
-            { value: "open", label: "Open", count: open.length },
-            { value: "ended", label: "Ended", count: grants.length - open.length },
-          ]}
-        />
-      </ListToolbar>
-      {shown.length === 0 ? (
+      <PageHeader
+        title="Guests"
+        subtitle={<span className="tabular-nums">{subtitle}</span>}
+        actions={
+          relaySupports && (
+            <>
+              <Button variant="secondary" onClick={() => setCreating(true)}>
+                <PlusIcon />
+                Create link
+              </Button>
+              {active.length > 0 && (
+                <DropdownMenu>
+                  <DropdownMenuTrigger
+                    render={<Button variant="secondary" size="icon" aria-label="More guest link actions" />}
+                  >
+                    <MoreHorizontalIcon />
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" className="w-56">
+                    <DropdownActionItems
+                      actions={[
+                        {
+                          label: "Revoke all…",
+                          icon: <BanIcon />,
+                          destructive: true,
+                          onSelect: () => actions.revokeAll(active.length),
+                        },
+                      ]}
+                    />
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              )}
+            </>
+          )
+        }
+      />
+      {!relaySupports ? (
         <ListEmpty
           icon={<Link2Icon />}
-          title={filter === "open" ? "No open guest links" : "No ended guest links"}
-          description={filter === "open" ? "A guest link lets someone use one device in a browser, for a limited time." : undefined}
+          title="This relay has no guest links"
+          description="Update the relay to share a device for a while from a browser."
         />
       ) : (
-        <ItemList label="Guest links" style={rowColumns({ status: "6.5rem" })}>
-          {shown.map((g) => {
-            const state = guestState(g)
-            return (
-              <ItemListEntry key={g.id}>
-                <ItemRow
-                  id={g.id}
-                  glyph={
-                    <RowTile>
-                      <Link2Icon />
-                    </RowTile>
-                  }
-                  title={g.label || `Guest on ${g.device_name}`}
-                  meta={
-                    <>
-                      <span>{g.device_name}</span>
-                      <MetaDot />
-                      <span>{isOpenGrant(g) ? `ends ${fmtUntil(g.expires_at)}` : "finished"}</span>
-                    </>
-                  }
-                  status={
-                    <StatusDot tone={state.tone} pulse={state.label === "Connected"} className="text-[12.5px]">
-                      {state.label}
-                    </StatusDot>
-                  }
-                  menu={menu(g)}
-                  selected={id === g.id}
-                  onOpen={() => navigate({ page: "guests", id: g.id })}
-                  openLabel={`${g.label || g.device_name}, details`}
-                  muted={!isOpenGrant(g)}
-                />
-              </ItemListEntry>
+        <>
+          <ListToolbar className="mb-3">
+            <SearchField value={query} onChange={setQuery} placeholder="Search guest links" />
+            <FilterChips
+              label="Filter guest links"
+              value={filter}
+              onChange={setFilter}
+              options={[
+                { value: "active", label: "Active", count: active.length },
+                { value: "ended", label: "Ended", count: grants.length - active.length },
+              ]}
+            />
+          </ListToolbar>
+          {shown.length === 0 ? (
+            query.trim() ? (
+              <ListEmpty icon={<Link2Icon />} title="No links match" description={`Nothing ${filter} matches “${query.trim()}”.`} />
+            ) : filter === "active" ? (
+              <ListEmpty
+                icon={<Link2Icon />}
+                title="No active guest links"
+                description="A guest link lets someone use one device from a browser, for as long as you choose."
+                action={
+                  <Button onClick={() => setCreating(true)}>
+                    <PlusIcon />
+                    Create link
+                  </Button>
+                }
+              />
+            ) : (
+              <ListEmpty icon={<Link2Icon />} title="Nothing ended yet" description="Expired and revoked links show up here." />
             )
-          })}
-        </ItemList>
+          ) : (
+            <ItemList label="Guest links" style={rowColumns({ status: "7rem" })}>
+              {shown.map((g) => {
+                const phase = guestPhase(g, now)
+                const look = phaseLook(phase)
+                const open = isOpenPhase(phase)
+                return (
+                  <ItemListEntry key={g.id}>
+                    <ItemRow
+                      id={g.id}
+                      glyph={
+                        <RowTile>
+                          <Link2Icon />
+                        </RowTile>
+                      }
+                      title={grantTitle(g)}
+                      meta={
+                        <>
+                          <span className="@[34rem]/list:hidden">{look.label}</span>
+                          <span className="@[34rem]/list:hidden">
+                            <MetaDot />
+                          </span>
+                          <span className="tabular-nums">{phaseWhen(g, phase, now)}</span>
+                          {/* With the status folded into the meta line, the device gives way. */}
+                          <span className="hidden @[34rem]/list:inline">
+                            <MetaDot />
+                          </span>
+                          <span className="hidden @[34rem]/list:inline">{g.device_name}</span>
+                        </>
+                      }
+                      status={
+                        <StatusDot tone={look.tone} pulse={phase === "connected"} className="text-[12.5px]">
+                          {look.label}
+                        </StatusDot>
+                      }
+                      statusCollapses
+                      menu={menu(g)}
+                      selected={id === g.id}
+                      onOpen={() => navigate({ page: "guests", id: g.id })}
+                      openLabel={`${grantTitle(g)}, ${g.device_name}, ${look.label}`}
+                      muted={!open}
+                    />
+                  </ItemListEntry>
+                )
+              })}
+            </ItemList>
+          )}
+        </>
       )}
-      <ConfirmDialog
-        open={!!asking}
-        onOpenChange={(o) => !o && setAsking(null)}
-        pending={pending}
-        destructive
-        icon={asking?.kind === "revoke" ? <BanIcon /> : <Trash2Icon />}
-        title={asking?.kind === "revoke" ? "Revoke this guest link?" : "Delete this guest link?"}
-        description={
-          asking?.kind === "revoke"
-            ? "The link stops working and any open guest session closes."
-            : "It is removed from the list. Activity keeps its record."
-        }
-        confirmLabel={asking?.kind === "revoke" ? "Revoke access" : "Delete"}
-        onConfirm={confirm}
-      />
+      <CreateLinkDialog open={creating} onClose={() => setCreating(false)} />
+      {actions.dialog}
     </div>
   )
 }

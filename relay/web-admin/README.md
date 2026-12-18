@@ -35,6 +35,10 @@ For controllers: `/__fixture/claim` makes a phone scan the newest pairing
 code, `/__fixture/drift?on=1` makes the next permission save lose a race
 (409, as if a phone with relay administration saved first), and
 `/__fixture/fail-next?status=500` fails the next change of any kind.
+`/__fixture/fail?path=<api path>` is the same as `match=`; `/__fixture/unconfirmed?on=1` makes guest
+revokes and permission changes report a disconnect the device did not confirm.
+A new enrollment token or package is "installed" six seconds later: a device
+checks in and waits for approval.
 
 ## UI structure
 

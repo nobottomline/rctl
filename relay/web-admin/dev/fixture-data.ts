@@ -58,6 +58,8 @@ export interface FixtureState {
   audit: AuditEntry[]
   hostUpdates: HostUpdateStatus
   updateJobs: Map<string, { job_id: string; started: number; from: string; to: string; fail?: boolean }>
+  /** Guest disconnects report as unconfirmed (/__fixture/unconfirmed). */
+  unconfirmed?: boolean
 }
 
 const BASE_FEATURES = [
@@ -85,12 +87,15 @@ export const ROOTLESS_TARGET = '0.4.5'
 function device(
   now: number,
   partial: Partial<FixtureDevice> & Pick<FixtureDevice, 'name' | 'status' | 'online' | 'info'>,
-  opts: { rootless?: boolean; localPolicy?: boolean; age: number; seen?: number },
+  opts: { rootless?: boolean; localPolicy?: boolean; guestOps?: boolean; age: number; seen?: number },
 ): FixtureDevice {
   const features = [...BASE_FEATURES]
   if (partial.status !== 'revoked') features.push('update.transactional')
   if (opts.rootless) features.push('update.transactional.rootless')
   if (opts.localPolicy !== false) features.push('network.local_access_policy')
+  // Guest links: every current device; one older build takes only the basic set.
+  if (opts.localPolicy !== false) features.push('guest.scoped_sessions_v1')
+  if (opts.localPolicy !== false && opts.guestOps !== false) features.push('guest.operations_v1')
   const created = now - opts.age
   const seen = opts.seen === undefined ? now - 20 : now - opts.seen
   return {
@@ -110,6 +115,20 @@ function device(
     local_access: true,
     ...partial,
   }
+}
+
+/** A device that just installed a package or used a token: online, waiting for approval. */
+export function arrivingDevice(now: number, name: string, rootless: boolean): FixtureDevice {
+  return device(
+    now,
+    {
+      name,
+      status: 'pending',
+      online: true,
+      info: { model: 'iPad (9th generation)', model_id: 'iPad12,1', ios: '15.8', build: '19H370' },
+    },
+    { rootless, age: 0, seen: 0 },
+  )
 }
 
 function buildDevices(now: number): FixtureDevice[] {
@@ -146,7 +165,7 @@ function buildDevices(now: number): FixtureDevice[] {
         local_access: false,
         info: { model: 'iPad (6th generation)', model_id: 'iPad7,5', ios: '14.4', build: '18D52' },
       },
-      { age: 120 * DAY, seen: 30 },
+      { age: 120 * DAY, seen: 30, guestOps: false },
     ),
     device(
       now,
