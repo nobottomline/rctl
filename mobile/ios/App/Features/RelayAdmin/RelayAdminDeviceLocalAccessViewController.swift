@@ -1,0 +1,300 @@
+import RctlClient
+import UIKit
+
+/// Chooses whether a device accepts direct LAN connections ("LAN + Relay")
+/// or only relay connections ("Relay only").
+///
+/// The sheet reads the current mode, preselects it, and applies a change
+/// after device-owner authentication. While the change is saving it cannot
+/// be closed: the device restarts its listener and the result must be seen.
+/// An unchanged choice closes without a request.
+@MainActor
+final class RelayAdminDeviceLocalAccessViewController: UIViewController, RCSheetScrollable {
+    private let device: RelayAdminDevice
+    private let detail: RelayAdminDeviceDetail
+    private unowned let host: AdminSectionViewController
+    private let onApplied: (() -> Void)?
+    private lazy var renderer = RenderScheduler { [weak self] in self?.render() }
+
+    private let scrollView = UIScrollView()
+    private let titleLabel = RCLabel(style: .title2, lines: 0)
+    private let messageLabel = RCLabel(style: .subheadline, color: RCColor.textSecondary, lines: 0)
+    private let lanCard = RelayAdminDeviceOptionCard(title: RelayAdminLocalAccessChoice.lanAndRelay.title,
+                                                     detail: RelayAdminLocalAccessChoice.lanAndRelay.detail)
+    private let relayCard = RelayAdminDeviceOptionCard(title: RelayAdminLocalAccessChoice.relayOnly.title,
+                                                       detail: RelayAdminLocalAccessChoice.relayOnly.detail)
+    private let warning = RCCallout(text: RelayAdminLocalAccessCopy.relayOnlyWarning, icon: .triangleAlert, tone: .accent)
+    private let notice = RCCallout(text: "", icon: .info, tone: .neutral)
+    private let failure = RCCallout(text: "", icon: .circleAlert, tone: .danger)
+    private let cancelButton = RCButton(title: "Cancel", variant: .secondary, size: .large)
+    private let applyButton = RCButton(title: "Apply mode", variant: .primary, size: .large)
+
+    /// The user's pick; until then the current mode is shown selected.
+    private var picked: RelayAdminLocalAccessChoice?
+    private var failureText: String?
+    private var isSaving = false
+    private var finished = false
+
+    private static let padding: CGFloat = RCSpace.xxl
+    private static let topPadding: CGFloat = RCSpace.xxxl
+
+    init(device: RelayAdminDevice, detail: RelayAdminDeviceDetail, host: AdminSectionViewController, onApplied: (() -> Void)?) {
+        self.device = device
+        self.detail = detail
+        self.host = host
+        self.onApplied = onApplied
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is unavailable")
+    }
+
+    var sheetScrollView: UIScrollView? { scrollView }
+
+    private var current: RelayAdminLocalAccessChoice? {
+        detail.localAccess.value.map { RelayAdminLocalAccessChoice(enabled: $0.enabled) }
+    }
+
+    private var selected: RelayAdminLocalAccessChoice? { picked ?? current }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = RCColor.surface
+        view.accessibilityIdentifier = "admin-device-local-access-sheet"
+        scrollView.alwaysBounceVertical = false
+        scrollView.contentInsetAdjustmentBehavior = .never
+        view.addSubview(scrollView)
+
+        titleLabel.text = RelayAdminLocalAccessCopy.title
+        titleLabel.accessibilityTraits = .header
+        messageLabel.text = RelayAdminLocalAccessCopy.message(name: device.name)
+        lanCard.accessibilityIdentifier = "admin-local-access-lan"
+        relayCard.accessibilityIdentifier = "admin-local-access-relay-only"
+        lanCard.onSelect = { [weak self] in self?.pick(.lanAndRelay) }
+        relayCard.onSelect = { [weak self] in self?.pick(.relayOnly) }
+        warning.accessibilityIdentifier = "admin-local-access-warning"
+        failure.accessibilityIdentifier = "admin-local-access-error"
+        cancelButton.accessibilityIdentifier = "admin-local-access-cancel"
+        applyButton.accessibilityIdentifier = "admin-local-access-apply"
+        cancelButton.onTap = { [weak self] in self?.close() }
+        applyButton.onTap = { [weak self] in self?.apply() }
+        [titleLabel, messageLabel, lanCard, relayCard, warning, notice, failure, cancelButton, applyButton].forEach(scrollView.addSubview)
+        view.accessibilityElements = [titleLabel, messageLabel, lanCard, relayCard, warning, notice, failure, cancelButton, applyButton]
+
+        renderer.observe(detail.localAccess)
+        renderer.renderNow()
+        if !detail.localAccess.hasLoaded || detail.localAccess.state.failure != nil {
+            Task { [detail] in await detail.localAccess.refresh() }
+        }
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        renderer.resume()
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        renderer.suspend()
+    }
+
+    /// Measures the content before presentation so the sheet opens at its final height.
+    func prepareFittingSize(width: CGFloat) {
+        loadViewIfNeeded()
+        render()
+        preferredContentSize = CGSize(width: width, height: layoutContent(width: width))
+    }
+
+    // MARK: State
+
+    private func pick(_ choice: RelayAdminLocalAccessChoice) {
+        guard !isSaving, picked != choice || current == nil else { return }
+        picked = choice
+        failureText = nil
+        render()
+        UIAccessibility.post(notification: .layoutChanged, argument: choice == .relayOnly ? warning : nil)
+    }
+
+    private func render() {
+        let selection = selected
+        lanCard.isChosen = selection == .lanAndRelay
+        relayCard.isChosen = selection == .relayOnly
+        lanCard.isEnabled = !isSaving
+        relayCard.isEnabled = !isSaving
+        setVisible(warning, selection == .relayOnly, below: notice.isHidden ? relayCard : notice)
+        let loading = detail.localAccess.state.isLoading && !detail.localAccess.hasLoaded
+        if detail.localAccess.state.failure != nil, !detail.localAccess.hasLoaded {
+            notice.text = RelayAdminLocalAccessCopy.currentUnknown
+            notice.isHidden = false
+        } else if loading {
+            notice.text = "Reading the current mode…"
+            notice.isHidden = false
+        } else {
+            notice.isHidden = true
+        }
+        if let failureText { failure.text = failureText }
+        setVisible(failure, failureText != nil, below: warning.isHidden ? relayCard : warning)
+        cancelButton.isEnabled = !isSaving
+        applyButton.isEnabled = selection != nil
+        applyButton.setLoading(isSaving, animated: view.window != nil)
+        guard isViewLoaded, view.bounds.width > 0 else { return }
+        // A new height resizes the sheet, which lays this view out inside
+        // its own spring; otherwise the content moves in place.
+        let height = layoutContent(width: view.bounds.width, apply: false)
+        if abs(preferredContentSize.height - height) > 0.5 {
+            preferredContentSize = CGSize(width: view.bounds.width, height: height)
+        } else if view.window != nil {
+            view.setNeedsLayout()
+            RCMotion.animate(RCMotion.standard) { self.view.layoutIfNeeded() }
+        }
+    }
+
+    /// A callout that appears fades in where it will rest instead of
+    /// flying in from a stale frame while the sheet grows.
+    private func setVisible(_ callout: UIView, _ visible: Bool, below anchor: UIView) {
+        guard callout.isHidden == visible else { return }
+        callout.isHidden = !visible
+        guard visible, view.window != nil, anchor.bounds.width > 0 else { return }
+        UIView.performWithoutAnimation {
+            let height = ceil(callout.sizeThatFits(CGSize(width: anchor.bounds.width, height: .greatestFiniteMagnitude)).height)
+            callout.frame = CGRect(x: anchor.frame.minX, y: anchor.frame.maxY + RCSpace.md, width: anchor.bounds.width, height: height)
+            callout.alpha = 0
+        }
+        RCMotion.animate(duration: RCMotion.quickDuration, delay: 0.05) { callout.alpha = 1 }
+    }
+
+    // MARK: Actions
+
+    private func close() {
+        guard !isSaving else { return }
+        finished = true
+        RCSheet.dismiss(self)
+    }
+
+    private func apply() {
+        guard !isSaving, let choice = selected else { return }
+        guard RelayAdminLocalAccessCopy.applyChangesMode(current: current, selected: choice) else {
+            close()
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard await self.host.confirmDeviceOwner(reason: RelayAdminLocalAccessCopy.reasonForChange(name: self.device.name)) else { return }
+            self.isSaving = true
+            self.failureText = nil
+            self.render()
+            do {
+                _ = try await self.host.admin.devices.setLocalAccess(id: self.device.id, enabled: choice.enabled)
+                self.isSaving = false
+                self.finished = true
+                RCHaptics.play(.success)
+                // The device restarts its listener; read the mode again once it is back.
+                let detail = self.detail
+                Task { @MainActor in
+                    try? await Task.sleep(seconds: RelayAdminDevicesStore.localAccessSettleDelay)
+                    await detail.localAccess.refresh()
+                }
+                let host = self.host
+                let onApplied = self.onApplied
+                RCSheet.dismiss(self) {
+                    host.showToast(RelayAdminLocalAccessCopy.toast(for: choice))
+                    onApplied?()
+                }
+            } catch {
+                self.isSaving = false
+                let failure = RelayAdminFailure(error)
+                guard !failure.isSilent else {
+                    self.render()
+                    return
+                }
+                RCHaptics.play(.error)
+                self.failureText = RelayAdminDeviceCopy.failureMessage(failure, name: self.device.name)
+                self.failure.accessibilityHint = failure.accessibilityHint
+                self.render()
+                UIAccessibility.post(notification: .announcement, argument: self.failureText)
+            }
+        }
+    }
+
+    // MARK: Layout
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        scrollView.frame = view.bounds
+        let height = layoutContent(width: view.bounds.width)
+        scrollView.contentSize = CGSize(width: view.bounds.width, height: height + view.safeAreaInsets.bottom)
+        if abs(preferredContentSize.height - height) > 0.5 {
+            // Dynamic Type or width changes; resize on the next turn, outside this layout pass.
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, abs(self.preferredContentSize.height - height) > 0.5 else { return }
+                    self.preferredContentSize = CGSize(width: self.view.bounds.width, height: height)
+                }
+            }
+        }
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if traitCollection.preferredContentSizeCategory != previousTraitCollection?.preferredContentSizeCategory {
+            view.setNeedsLayout()
+        }
+    }
+
+    /// Lays out (or with `apply: false` only measures) the content for
+    /// `width` and returns its height.
+    @discardableResult
+    private func layoutContent(width: CGFloat, apply: Bool = true) -> CGFloat {
+        let safe = isViewLoaded ? view.safeAreaInsets : .zero
+        let left = Self.padding + safe.left
+        let right = Self.padding + safe.right
+        let column = max(0, width - left - right)
+        let fit = CGSize(width: column, height: .greatestFiniteMagnitude)
+        func place(_ view: UIView, at y: inout CGFloat, gap: CGFloat) {
+            guard !view.isHidden else { return }
+            let height = ceil(view.sizeThatFits(fit).height)
+            if apply { view.frame = CGRect(x: left, y: y, width: column, height: height) }
+            y += height + gap
+        }
+        var y = Self.topPadding
+        place(titleLabel, at: &y, gap: RCSpace.sm)
+        place(messageLabel, at: &y, gap: RCSpace.xl)
+        place(lanCard, at: &y, gap: RCSpace.md)
+        place(relayCard, at: &y, gap: RCSpace.lg)
+        place(notice, at: &y, gap: RCSpace.md)
+        place(warning, at: &y, gap: RCSpace.md)
+        place(failure, at: &y, gap: RCSpace.md)
+        y += RCSpace.sm
+
+        // Side by side when both titles fit; stacked at large text sizes.
+        let gap = RCSpace.md
+        let half = (column - gap) / 2
+        let halfFit = CGSize(width: half, height: .greatestFiniteMagnitude)
+        let stacked = traitCollection.preferredContentSizeCategory.isAccessibilityCategory
+            || applyButton.sizeThatFits(halfFit).height > RCButton.Size.large.height + 0.5
+            || cancelButton.sizeThatFits(halfFit).height > RCButton.Size.large.height + 0.5
+        if stacked {
+            let applyHeight = max(RCButton.Size.large.height, ceil(applyButton.sizeThatFits(fit).height))
+            if apply { applyButton.frame = CGRect(x: left, y: y, width: column, height: applyHeight) }
+            y += applyHeight + RCSpace.sm
+            let cancelHeight = max(RCButton.Size.large.height, ceil(cancelButton.sizeThatFits(fit).height))
+            if apply { cancelButton.frame = CGRect(x: left, y: y, width: column, height: cancelHeight) }
+            y += cancelHeight
+        } else {
+            let rtl = view.effectiveUserInterfaceLayoutDirection == .rightToLeft
+            let height = RCButton.Size.large.height
+            if apply {
+                cancelButton.frame = CGRect(x: rtl ? left + half + gap : left, y: y, width: half, height: height)
+                applyButton.frame = CGRect(x: rtl ? left : left + half + gap, y: y, width: half, height: height)
+            }
+            y += height
+        }
+        return ceil(y + RCSpace.xxl)
+    }
+}
+
+extension RelayAdminLocalAccessCopy {
+    static func reasonForChange(name: String) -> String { RelayAdminDeviceCopy.localAccessReason(name: name) }
+}
