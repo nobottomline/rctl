@@ -1,6 +1,7 @@
-import { useRef, type ReactElement, type RefObject } from 'react'
+import { useRef, type RefObject } from 'react'
 import { Check, Trash2, Upload } from 'lucide-react'
-import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from './ui/popover'
+import { Popover, PopoverContent, PopoverTitle } from './ui/popover'
+import { deviceScreen } from '../lib/modality'
 import { Segmented } from './ui/segmented'
 import { Button } from './ui/button'
 import { cn } from '../lib/cn'
@@ -10,25 +11,17 @@ import { selectTheme, setCustomThemes, setThemeMode, useTheme, type ThemeMode } 
 
 // Appearance and themes: the six built-in themes plus custom ones, which are
 // imported as the same theme files the relay admin exports. The choice is
-// kept in this browser (lib/theme/store.ts). It opens beside the control
-// rail (or the guest's) rather than over it where the window has room.
-export function ThemePicker({ trigger, anchor, side = 'left', align = 'start', open, onOpenChange, beside: besideProp }: {
-  /** Omit to open it from elsewhere (a menu item) with `open` and `anchor`. */
-  trigger?: ReactElement
-  /** The surface to open beside; the trigger by default. */
-  anchor?: RefObject<HTMLElement | null>
+// kept in this browser (lib/theme/store.ts). It opens from a menu item, beside
+// the control that holds that menu (the rail's More, or a guest's identity).
+export function ThemePicker({ anchor, side = 'left', align = 'end', open, onOpenChange }: {
+  anchor: RefObject<HTMLElement | null>
   side?: 'top' | 'bottom' | 'left' | 'right'
   align?: 'start' | 'center' | 'end'
-  open?: boolean
-  onOpenChange?: (open: boolean) => void
-  /** Force the side placement (the rail knows it has room beside it). */
-  beside?: boolean
+  open: boolean
+  onOpenChange: (open: boolean) => void
 }) {
   const theme = useTheme()
   const file = useRef<HTMLInputElement>(null)
-  // Beside its anchor only where the window has room for both; on a phone
-  // it drops below its button.
-  const beside = besideProp ?? (typeof window !== 'undefined' && window.innerWidth >= 640)
 
   const importTheme = async (picked: File | undefined) => {
     if (!picked) return
@@ -94,12 +87,13 @@ export function ThemePicker({ trigger, anchor, side = 'left', align = 'start', o
   )
 
   return (
-    <Popover open={open} onOpenChange={onOpenChange ? (next) => onOpenChange(next) : undefined}>
-      {trigger && <PopoverTrigger render={trigger} />}
+    <Popover open={open} onOpenChange={(next) => onOpenChange(next)}>
       <PopoverContent
-        side={beside ? side : 'bottom'}
-        align={beside ? align : 'end'}
-        anchor={beside || !trigger ? anchor : undefined}
+        side={side}
+        align={align}
+        sideOffset={12}
+        anchor={anchor}
+        finalFocus={(type) => (type === 'keyboard' ? true : deviceScreen())}
         className="w-[17.5rem]"
       >
         <div className="flex items-center justify-between gap-2">

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { fitRail, railLength, RAIL_GAP, RAIL_SEPARATOR, RAIL_SLOT } from '../src/lib/railFit.ts'
+import { fitRail, railLength, RAIL_GAP, RAIL_SEPARATOR, RAIL_SLOT, RAIL_SLOT_TOUCH } from '../src/lib/railFit.ts'
 
 const owner = [
   { id: 'home', group: 'device', priority: 100 },
@@ -45,4 +45,11 @@ test('nothing of lower priority squeezes in behind an item that did not fit', ()
 
 test('a rail shorter than one button holds none', () => {
   assert.equal(fitRail(owner, RAIL_SLOT - 1).size, 0)
+})
+
+test('touch slots are larger, so fewer of them fit in the same rail', () => {
+  const length = railLength(owner.slice(0, 6))
+  assert.equal(fitRail(owner, length).size, 6)
+  assert.ok(fitRail(owner, length, RAIL_SLOT_TOUCH).size < 6)
+  assert.equal(railLength(owner.slice(0, 6), RAIL_SLOT_TOUCH), 6 * RAIL_SLOT_TOUCH + 5 * RAIL_GAP)
 })

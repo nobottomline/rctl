@@ -30,3 +30,23 @@ export function guestTime(seconds: number) {
   const tail = String(remaining % 60).padStart(2, '0')
   return hours ? `${hours}:${String(minutes).padStart(2, '0')}:${tail}` : `${minutes}:${tail}`
 }
+
+/** Time left in words, for the guest's identity: "42 min left", "1 h 35 min left". */
+export function guestRemaining(seconds: number) {
+  const remaining = Math.max(0, Math.ceil(seconds))
+  if (remaining === 0) return 'Expired'
+  if (remaining < 60) return `${remaining} s left`
+  const minutes = Math.ceil(remaining / 60)
+  if (minutes < 90) return `${minutes} min left`
+  const hours = Math.floor(minutes / 60)
+  const rest = minutes % 60
+  return rest ? `${hours} h ${rest} min left` : `${hours} h left`
+}
+
+/** The same, as short as the rail's identity button allows: "42m", "2h". */
+export function guestShortTime(seconds: number) {
+  const remaining = Math.max(0, Math.ceil(seconds))
+  if (remaining < 60) return `${remaining}s`
+  const minutes = Math.ceil(remaining / 60)
+  return minutes < 100 ? `${minutes}m` : `${Math.floor(minutes / 60)}h`
+}

@@ -1,30 +1,47 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode, type Ref } from 'react'
+import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode, type Ref } from 'react'
 import { cn } from '../lib/cn'
-import { SheetDock } from './Sheet'
+import { clampSplit, detentSlot, panelMode, railSide, isPhone, settleDetent, SPLIT_DEFAULT, SPLITTER, type Detent, type PanelMode, type RailSide } from '../lib/panelLayout'
 
 // The Rail layout. The live screen never has chrome on it: the control rail
-// docks beside the stage (right edge in landscape, bottom edge in portrait)
-// and a panel opens as a split between them, so the stage shrinks instead of
-// being covered. ControlEngine measures the stage's own rect, so input maps
-// exactly whatever the split (lib/stageGeometry).
+// docks beside the stage and a panel opens beside it or over it, per window
+// shape (lib/panelLayout): a resizable split in landscape, a detented sheet
+// in portrait, a full-height sheet on a landscape phone. ControlEngine
+// measures the stage's own rect, so input maps exactly whatever the layout
+// (lib/stageGeometry).
 //
-// The stage size changes in one step, never animated: every intermediate size
-// would relayout the hardware video overlay. Only the rail and the panel fade.
+// The stage changes size in one step, never animated: every intermediate size
+// would relayout the hardware video overlay. The panel element keeps one DOM
+// parent in every mode, so rotating an iPad (split <-> sheet) never remounts
+// it: a terminal session or a Files folder survives.
 
-export type RailSide = 'right' | 'bottom'
+export type { RailSide } from '../lib/panelLayout'
 
-/** Landscape windows dock the rail on the right, portrait ones at the bottom. */
-export function useRailSide(): RailSide {
-  const query = '(orientation: landscape)'
-  const read = () => (typeof matchMedia === 'function' && matchMedia(query).matches ? 'right' : 'bottom')
-  const [side, setSide] = useState<RailSide>(read)
+export type Layout = { side: RailSide; mode: PanelMode; phone: boolean; coarse: boolean }
+
+function readLayout(): Layout {
+  const width = window.innerWidth
+  const height = window.innerHeight
+  const coarse = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches
+  return { side: railSide(width, height), mode: panelMode(width, height), phone: isPhone(width, height), coarse }
+}
+
+/** The window's layout class; changes on rotation and window resizes across a breakpoint. */
+export function useLayout(): Layout {
+  const [layout, setLayout] = useState<Layout>(readLayout)
   useEffect(() => {
-    const media = matchMedia(query)
-    const update = () => setSide(media.matches ? 'right' : 'bottom')
-    media.addEventListener('change', update)
-    return () => media.removeEventListener('change', update)
+    const update = () => setLayout((current) => {
+      const next = readLayout()
+      return next.side === current.side && next.mode === current.mode && next.phone === current.phone && next.coarse === current.coarse ? current : next
+    })
+    window.addEventListener('resize', update)
+    const pointer = matchMedia('(pointer: coarse)')
+    pointer.addEventListener('change', update)
+    return () => {
+      window.removeEventListener('resize', update)
+      pointer.removeEventListener('change', update)
+    }
   }, [])
-  return side
+  return layout
 }
 
 // The visible viewport. On a phone or iPad the soft keyboard shrinks it while
@@ -50,35 +67,40 @@ function useViewportBox(): { top: number; height: number | null } {
   return box
 }
 
-const MIN_PANE = { right: 300, bottom: 180 }
-const MIN_STAGE = { right: 240, bottom: 140 }
-const DEFAULT_SHARE = { right: 0.36, bottom: 0.5 }
-const SPLITTER = 12
-const KEY = 'rctl.split.'
+const KEY = 'rctl.split.width'
 
-function readShare(side: RailSide): number {
+function readSplit(): number {
   try {
-    const value = Number(localStorage.getItem(KEY + side))
-    return value > 0 && value < 1 ? value : DEFAULT_SHARE[side]
+    const value = Number(localStorage.getItem(KEY))
+    return value >= 200 && value <= 4000 ? value : SPLIT_DEFAULT
   } catch {
-    return DEFAULT_SHARE[side]
+    return SPLIT_DEFAULT
   }
 }
-function writeShare(side: RailSide, share: number) {
+function writeSplit(width: number) {
   try {
-    localStorage.setItem(KEY + side, share.toFixed(4))
+    localStorage.setItem(KEY, String(Math.round(width)))
   } catch {
     /* a per-browser convenience; the default applies next time */
   }
 }
 
-function clampPane(side: RailSide, size: number, container: number): number {
-  const max = Math.max(MIN_PANE[side], container - SPLITTER - MIN_STAGE[side])
-  return Math.round(Math.min(max, Math.max(MIN_PANE[side], size)))
+/**
+ * What a panel needs from the layout it sits in. `null` outside StageLayout.
+ * In `sheet` mode the panel draws a grabber that moves between detents.
+ */
+export type PanelPlacement = {
+  mode: PanelMode | 'card'
+  detent: Detent
+  setDetent: (detent: Detent) => void
+  /** Live drag of the grabber, in px (negative is up); `end` settles or closes. */
+  drag: { move: (dy: number) => void; end: (dy: number) => void }
 }
+export const PanelPlacementContext = createContext<PanelPlacement | null>(null)
+export const usePanelPlacement = () => useContext(PanelPlacementContext)
 
 export function StageLayout({
-  side,
+  layout,
   stageRef,
   stageProps,
   stage,
@@ -87,68 +109,99 @@ export function StageLayout({
   pane,
   paneOpen,
   paneLabel,
+  onPaneClose,
   rail,
+  railCompact = false,
   collapsed,
   onExpand,
+  collapsedTab,
+  guard = false,
   className,
 }: {
   className?: string
-  side: RailSide
+  layout: Layout
   stageRef: Ref<HTMLDivElement>
   stageProps?: { tabIndex?: number; style?: CSSProperties; className?: string; onPointerDown?: () => void }
   /** The canvas/video the engine draws into. */
   stage: ReactNode
-  /** Quiet status on the stage edge (guest chip), and empty states. */
+  /** Transient notices on the stage. Never anything persistent. */
   overStage?: ReactNode
-  /** False when no screen is shared (guest tools only): the panel takes the room. */
+  /** False when no screen is shared (guest tools only): the panel is a card in the room. */
   stageVisible?: boolean
   /** Kept mounted while closed when the caller needs its state (guest tools). */
   pane: ReactNode
   paneOpen: boolean
   paneLabel?: string
+  /** A sheet dragged down past its lowest detent closes. */
+  onPaneClose: () => void
   /** Null once there is nothing left to control (a guest session ended). */
   rail: ReactNode
+  /** A short rail sized to its content (view-only and tools-only guests). */
+  railCompact?: boolean
   collapsed: boolean
   onExpand: () => void
+  /** What the collapsed rail's tab shows (the connection dot). */
+  collapsedTab?: ReactNode
+  /** A rail flyout or menu is open: a press on the stage closes it and must not reach the device. */
+  guard?: boolean
 }) {
+  const { side, coarse } = layout
+  const mode: PanelMode | 'card' = stageVisible ? layout.mode : 'card'
   const viewport = useViewportBox()
+  const root = useRef<HTMLDivElement>(null)
   const split = useRef<HTMLDivElement>(null)
+  const railBox = useRef<HTMLDivElement>(null)
   const paneId = useId()
   const [container, setContainer] = useState(0)
-  const [share, setShare] = useState(() => readShare(side))
-  useEffect(() => setShare(readShare(side)), [side])
+  const [railThickness, setRailThickness] = useState(0)
+  const [width, setWidth] = useState(readSplit)
+  const [detent, setDetent] = useState<Detent>('peek')
+  const [dragDy, setDragDy] = useState(0)
+
+  // Each panel opens at peek.
+  useEffect(() => {
+    if (paneOpen) return
+    setDetent('peek')
+    setDragDy(0)
+  }, [paneOpen])
 
   useLayoutEffect(() => {
     const el = split.current
+    const bar = railBox.current
     if (!el) return
-    const measure = () => setContainer(side === 'right' ? el.clientWidth : el.clientHeight)
+    const measure = () => {
+      setContainer(side === 'right' ? el.clientWidth : el.clientHeight)
+      setRailThickness(bar ? (side === 'right' ? bar.offsetWidth : bar.offsetHeight) : 0)
+    }
     measure()
     const observer = new ResizeObserver(measure)
     observer.observe(el)
+    if (bar) observer.observe(bar)
     return () => observer.disconnect()
-  }, [side])
+  }, [side, collapsed, !!rail])
 
-  const paneSize = container ? clampPane(side, share * container, container) : 0
-  const fullPane = paneOpen && !stageVisible
+  const open = paneOpen
+  const splitWidth = container ? clampSplit(width, container) : 0
+  const slot = container ? detentSlot(detent, container) : 0
+  // A phone sheet at full and the landscape phone's sheet cover the rail too.
+  const coversRail = open && ((mode === 'sheet' && detent === 'full' && layout.phone) || mode === 'cover')
 
   // Toasts sit above whatever owns the bottom edge.
-  const hasRail = !!rail
   useEffect(() => {
-    const inset = !hasRail ? 0 : collapsed ? 14 : side === 'bottom' ? 68 : 0
+    const inset = side === 'bottom' && rail ? railThickness : 0
     document.documentElement.style.setProperty('--rail-inset-bottom', `${inset}px`)
-  }, [side, collapsed, hasRail])
+  }, [side, railThickness, rail])
 
   // Dragging the splitter: one size per animation frame, saved on release.
   const drag = useRef<{ frame: number; size: number } | null>(null)
   const sizeFrom = (event: PointerEvent) => {
     const rect = split.current!.getBoundingClientRect()
-    const raw = side === 'right' ? rect.right - event.clientX - SPLITTER / 2 : rect.bottom - event.clientY - SPLITTER / 2
-    return clampPane(side, raw, container)
+    return clampSplit(rect.right - event.clientX - SPLITTER / 2, container)
   }
   const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return
     event.currentTarget.setPointerCapture(event.pointerId)
-    drag.current = { frame: 0, size: paneSize }
+    drag.current = { frame: 0, size: splitWidth }
     event.preventDefault()
   }
   const onPointerMove = (event: PointerEvent<HTMLDivElement>) => {
@@ -158,7 +211,7 @@ export function StageLayout({
     if (state.frame) return
     state.frame = requestAnimationFrame(() => {
       state.frame = 0
-      if (container) setShare(state.size / container)
+      setWidth(state.size)
     })
   }
   const onPointerUp = () => {
@@ -166,36 +219,77 @@ export function StageLayout({
     if (!state) return
     cancelAnimationFrame(state.frame)
     drag.current = null
-    if (!container) return
-    setShare(state.size / container)
-    writeShare(side, state.size / container)
+    setWidth(state.size)
+    writeSplit(state.size)
   }
   const nudge = useCallback((size: number) => {
     if (!container) return
-    const next = clampPane(side, size, container)
-    setShare(next / container)
-    writeShare(side, next / container)
-  }, [container, side])
+    const next = clampSplit(size, container)
+    setWidth(next)
+    writeSplit(next)
+  }, [container])
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    const grow = side === 'right' ? 'ArrowLeft' : 'ArrowUp'
-    const shrink = side === 'right' ? 'ArrowRight' : 'ArrowDown'
     const step = event.shiftKey ? 96 : 24
-    if (event.key === grow) nudge(paneSize + step)
-    else if (event.key === shrink) nudge(paneSize - step)
+    if (event.key === 'ArrowLeft') nudge(splitWidth + step)
+    else if (event.key === 'ArrowRight') nudge(splitWidth - step)
     else if (event.key === 'Home') nudge(0)
     else if (event.key === 'End') nudge(container)
     else return
     event.preventDefault()
   }
 
+  // The sheet's grabber: the surface follows the finger over the stage; the
+  // stage itself changes once, when the drag settles on a detent.
+  const placement: PanelPlacement = {
+    mode,
+    detent,
+    setDetent: (next) => {
+      setDragDy(0)
+      setDetent(next)
+    },
+    drag: {
+      move: (dy) => setDragDy(dy),
+      end: (dy) => {
+        setDragDy(0)
+        const next = settleDetent(detent, dy)
+        if (next) setDetent(next)
+        else onPaneClose()
+      },
+    },
+  }
+
   const row = side === 'right'
+  const gutter = 8
+  let surface: CSSProperties
+  if (mode === 'split') {
+    surface = { top: gutter, bottom: gutter, right: railThickness || gutter, width: splitWidth }
+  } else if (mode === 'card') {
+    surface = row
+      ? { top: gutter, bottom: gutter, left: gutter, right: railThickness || gutter }
+      : { top: gutter, left: gutter, right: gutter, bottom: railThickness || gutter }
+  } else if (coversRail) {
+    surface = {
+      top: 'max(8px, env(safe-area-inset-top))',
+      bottom: 'max(8px, env(safe-area-inset-bottom))',
+      left: 'max(8px, env(safe-area-inset-left))',
+      right: 'max(8px, env(safe-area-inset-right))',
+    }
+  } else if (detent === 'full') {
+    surface = { top: 'max(8px, env(safe-area-inset-top))', left: gutter, right: gutter, bottom: railThickness }
+  } else {
+    // Peek and half: the slot's height plus the live drag, never past the room above.
+    const height = Math.max(120, Math.min(container, slot - dragDy))
+    surface = { left: gutter, right: gutter, bottom: railThickness, height }
+  }
+
   return (
     <div
+      ref={root}
       className={cn('fixed inset-x-0 flex overflow-hidden bg-black', className)}
       style={{ top: viewport.top, height: viewport.height ?? '100dvh', flexDirection: row ? 'row' : 'column' }}
     >
-      <div ref={split} className="flex min-h-0 min-w-0 flex-1" style={{ flexDirection: row ? 'row' : 'column' }}>
-        <div className={cn('relative min-h-0 min-w-0 flex-1 overflow-hidden', fullPane && 'hidden')}>
+      <div ref={split} className="relative flex min-h-0 min-w-0 flex-1" style={{ flexDirection: row ? 'row' : 'column' }}>
+        <div className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
           <div
             ref={stageRef}
             aria-label="Device screen"
@@ -207,68 +301,63 @@ export function StageLayout({
             {stage}
           </div>
           {overStage}
+          {/* Swallows the press that closes a flyout, so it never becomes a touch. */}
+          {guard && <div aria-hidden data-stage-guard className="absolute inset-0 z-10" onPointerDown={(event) => event.preventDefault()} />}
         </div>
-        {paneOpen && !fullPane && (
+        {open && mode === 'split' && (
           <div
             role="separator"
-            aria-orientation={row ? 'vertical' : 'horizontal'}
+            aria-orientation="vertical"
             aria-label="Resize panel"
             aria-controls={paneId}
             aria-valuemin={0}
             aria-valuemax={100}
-            aria-valuenow={container ? Math.round((paneSize / container) * 100) : 0}
+            aria-valuenow={container ? Math.round((splitWidth / container) * 100) : 0}
             tabIndex={0}
             data-local-ui
             onPointerDown={onPointerDown}
             onPointerMove={onPointerMove}
             onPointerUp={onPointerUp}
             onPointerCancel={onPointerUp}
-            onDoubleClick={() => nudge(DEFAULT_SHARE[side] * container)}
+            onDoubleClick={() => nudge(SPLIT_DEFAULT)}
             onKeyDown={onKeyDown}
+            className="group/split relative z-10 grid w-3 shrink-0 cursor-col-resize touch-none place-items-center outline-none"
+          >
+            <span className="h-10 w-1 rounded-full bg-white/22 transition-colors duration-150 group-hover/split:bg-white/50 group-focus-visible/split:bg-white/70 group-active/split:bg-white/70" />
+          </div>
+        )}
+        {/* The panel's slot: the room the stage gives up. */}
+        {open && mode === 'split' && <div aria-hidden className="shrink-0" style={{ width: splitWidth }} />}
+        {open && mode === 'sheet' && <div aria-hidden className="shrink-0" style={{ height: slot }} />}
+      </div>
+      {!rail ? null : collapsed ? (
+        <div ref={railBox} className={cn('flex shrink-0 items-center justify-center', row ? 'flex-col' : 'flex-row')} style={row ? { width: coarse ? 44 : 24 } : { height: coarse ? 44 : 24 }}>
+          <button
+            type="button"
+            onClick={onExpand}
+            aria-label="Show controls"
+            title="Show controls"
             className={cn(
-              'group/split relative z-10 grid shrink-0 touch-none place-items-center outline-none',
-              row ? 'w-3 cursor-col-resize' : 'h-3 cursor-row-resize',
+              'group/tab flex items-center justify-center gap-1.5 outline-none',
+              row ? 'h-[72px] w-full flex-col' : 'h-full w-[72px] flex-row',
             )}
           >
             <span
               className={cn(
-                'rounded-full bg-white/22 transition-[background-color,scale] duration-150 group-hover/split:bg-white/50 group-focus-visible/split:bg-white/70 group-active/split:bg-white/70',
-                row ? 'h-10 w-1' : 'h-1 w-10',
+                'glass flex items-center justify-center gap-1.5 rounded-full transition-[background-color,scale] duration-150 group-hover/tab:bg-popover group-active/tab:scale-95 group-focus-visible/tab:ring-3 group-focus-visible/tab:ring-ring/40',
+                row ? 'h-14 w-6 flex-col' : 'h-6 w-14 flex-row',
               )}
-            />
-          </div>
-        )}
-        <div
-          id={paneId}
-          aria-label={paneLabel}
-          hidden={!paneOpen}
-          className={cn('min-h-0 min-w-0', row ? 'py-2' : 'px-2', fullPane ? 'flex-1 p-2' : 'shrink-0', !row && !fullPane && 'pt-0')}
-          style={fullPane ? undefined : row ? { width: paneSize } : { height: paneSize }}
-        >
-          <SheetDock.Provider value={true}>{pane}</SheetDock.Provider>
+            >
+              {collapsedTab}
+            </span>
+          </button>
         </div>
-      </div>
-      {!rail ? null : collapsed ? (
-        <button
-          type="button"
-          onClick={onExpand}
-          aria-label="Show controls"
-          title="Show controls"
-          className={cn(
-            'group/hair grid shrink-0 place-items-center outline-none',
-            row ? 'w-3.5' : 'h-3.5',
-          )}
-        >
-          <span
-            className={cn(
-              'rounded-full bg-white/25 transition-colors duration-150 group-hover/hair:bg-white/60 group-focus-visible/hair:bg-white/80',
-              row ? 'h-12 w-1' : 'h-1 w-12',
-            )}
-          />
-        </button>
       ) : (
         <div
-          className="animate-appear flex shrink-0"
+          ref={railBox}
+          inert={coversRail || undefined}
+          aria-hidden={coversRail || undefined}
+          className={cn('animate-appear flex shrink-0', railCompact && (row ? 'items-start' : 'justify-center'))}
           style={
             row
               ? { padding: '8px max(8px, env(safe-area-inset-right)) 8px 8px' }
@@ -278,6 +367,19 @@ export function StageLayout({
           {rail}
         </div>
       )}
+      <div
+        id={paneId}
+        aria-label={paneLabel}
+        hidden={!open}
+        data-panel-mode={mode}
+        data-detent={mode === 'sheet' ? detent : undefined}
+        className={cn('absolute z-20 flex min-h-0 min-w-0', mode === 'card' && 'justify-center')}
+        style={surface}
+      >
+        <div className={cn('flex h-full min-h-0 w-full min-w-0', mode === 'card' && 'max-w-[46rem]')}>
+          <PanelPlacementContext.Provider value={placement}>{pane}</PanelPlacementContext.Provider>
+        </div>
+      </div>
     </div>
   )
 }

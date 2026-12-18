@@ -377,7 +377,7 @@ export default function SystemPanel({ onClose }: { onClose: () => void }) {
   )
 
   return (
-    <Sheet title="System" onClose={onClose} wide toolbar={toolbar}>
+    <Sheet title="System" onClose={onClose} toolbar={toolbar}>
       {needRespring && (
         <div role="status" className="glass-pin sticky top-0 z-10 flex items-center gap-2.5 border-b border-border px-4 py-2">
           <TriangleAlert className="size-4 shrink-0 text-warning" />

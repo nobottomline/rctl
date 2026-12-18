@@ -60,7 +60,7 @@ export default function ConsolePanel({
   transfer: FileTransfer
 }) {
   return (
-    <Sheet title="Console" onClose={onClose} wide>
+    <Sheet title="Console" onClose={onClose}>
       <div className="space-y-2.5 p-3">
         <DeviceCard />
         <OrientationCard />

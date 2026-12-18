@@ -93,13 +93,13 @@
  * `.dark` the dark one (Smoke); lib/theme/store.ts writes the chosen theme's
  * values over these on <html>.
  *
- * The device client differs in one rule: everything floats over live video.
+ * The device client differs in one rule: its chrome lives next to live video.
  * A backdrop blur above a playing <video> makes iPad Safari re-composite on
  * every frame (dropped frames, input latency), so no material here blurs.
  * The glass recipes keep their tint, hairline, sheen and shadow at a higher
- * opacity instead. Chrome that sits directly on the video (status, controls
- * button, recording pill) uses the `stage-*` materials, which stay dark in
- * every theme.
+ * opacity instead. The little that sits directly on the video (a degraded
+ * link notice, the compatibility banner) uses `stage-pin`, which stays dark
+ * in every theme.
  */
 @theme inline {
   --font-sans: var(--app-sans);
@@ -322,7 +322,8 @@
  * Materials. Each is a complete recipe (fill, hairline, sheen, shadow), so a
  * component adds only a radius. None blurs (see the note above @theme).
  *
- * - `glass`: what floats briefly: menus, popovers, the control center, toasts.
+ * - `glass`: what floats briefly or docks beside the stage: the control rail,
+ *   flyouts, menus, popovers, toasts.
  * - `glass-panel`: what holds a task: sheets and confirmations. Denser, with
  *   a soft light from the top-left edge.
  * - `glass-bar`: a strip that stays put while content scrolls (sheet toolbars).
@@ -378,10 +379,6 @@
     inset 0 0.5px 0 rgb(255 255 255 / 0.1),
     0 0 0 1px rgb(255 255 255 / 0.08),
     0 8px 24px -8px rgb(0 0 0 / 0.6);
-}
-
-@utility safe-bottom {
-  padding-bottom: max(env(safe-area-inset-bottom), 0.5rem);
 }
 
 .theme-switching *,

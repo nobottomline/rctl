@@ -1,6 +1,9 @@
-import { X } from 'lucide-react'
-import { createContext, useContext, useEffect, useId, useRef, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
+import { ChevronDown, ChevronUp, X } from 'lucide-react'
+import { useEffect, useId, useRef, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
+import { DETENTS } from '../lib/panelLayout'
+import { usePanelPlacement, type PanelPlacement } from './StageLayout'
 import { cn } from '../lib/cn'
+import { returnFocus } from '../lib/modality'
 import { Button } from './ui/button'
 
 // Shared dialog plumbing: topmost-dialog Escape rule, a Tab focus trap
@@ -54,9 +57,8 @@ function useDialogKeys(
   surface: React.RefObject<HTMLElement | null>,
   onClose: () => void,
   guardClose?: () => boolean,
-  active = true,
 ) {
-  // The listener is registered once while active; keep the callbacks current
+  // The listener is registered once; keep the callbacks current
   // across renders so guardClose sees the busy/deleting/removing state of the
   // render that actually matters, not the first one.
   const onCloseRef = useRef(onClose)
@@ -64,7 +66,6 @@ function useDialogKeys(
   const guardRef = useRef(guardClose)
   guardRef.current = guardClose
   useEffect(() => {
-    if (!active) return
     const opener = document.activeElement as HTMLElement | null
     if (surface.current) {
       const focusables = focusCycle(surface.current)
@@ -118,7 +119,7 @@ function useDialogKeys(
     }
     // The surface ref is stable for the lifetime of the overlay.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active])
+  }, [])
 }
 
 // A modal overlay stacked on top of a Sheet (confirm dialogs, media viewer,
@@ -154,39 +155,44 @@ export function DialogOverlay({
   )
 }
 
-// Inside the owner's split view a Sheet is not an overlay: it fills the panel
-// beside the live screen (components/StageLayout), so the device stays
-// visible and usable while the panel is open. Docked, it is a labelled region,
-// not a modal: no backdrop, no focus trap (the rail and the screen stay one
-// Tab or tap away), and Escape closes it only while focus is inside it.
-export const SheetDock = createContext(false)
-
-function DockedSheet({
+// A panel beside or over the live screen (components/StageLayout). It is a
+// labelled region, not a modal: no backdrop, no focus trap (the rail and the
+// screen stay one Tab or tap away), and Escape closes it only while focus is
+// inside it. Where the layout makes it a sheet (portrait), a grabber moves it
+// between peek, half and full; dragged down from peek, it closes.
+export function Sheet({
   title,
   onClose,
   toolbar,
+  actions,
   children,
-  active,
+  flush = false,
+  closable = true,
+  active = true,
 }: {
   title: ReactNode
   onClose: () => void
   toolbar?: ReactNode
+  /** Icon buttons before Close. */
+  actions?: ReactNode
   children: ReactNode
-  active: boolean
+  /** The body manages its own scrolling and edges (the terminal). */
+  flush?: boolean
+  /** False where the panel is the page (a guest's tools without a screen). */
+  closable?: boolean
+  active?: boolean // false while kept mounted inside a hidden container
 }) {
   const region = useRef<HTMLElement>(null)
   const titleId = useId()
+  const placement = usePanelPlacement()
   useEffect(() => {
     if (!active) return
     const opener = document.activeElement as HTMLElement | null
     region.current?.querySelector<HTMLElement>('[data-sheet-title]')?.focus({ preventScroll: true })
-    return () => {
-      if (opener && opener !== document.body && opener.isConnected && opener.getClientRects().length > 0) opener.focus({ preventScroll: true })
-      else document.querySelector<HTMLElement>('[aria-label="Device screen"]')?.focus({ preventScroll: true })
-    }
+    return () => returnFocus(opener)
   }, [active])
   const onKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
-    if (event.key !== 'Escape' || event.defaultPrevented) return
+    if (event.key !== 'Escape' || event.defaultPrevented || !closable) return
     // A confirmation or viewer stacked on this panel owns its own Escape.
     const target = event.target as HTMLElement
     const overlay = target.closest('[role="dialog"]')
@@ -194,6 +200,7 @@ function DockedSheet({
     event.preventDefault()
     onClose()
   }
+  const sheet = placement?.mode === 'sheet' ? placement : null
   return (
     <section
       ref={region}
@@ -201,106 +208,94 @@ function DockedSheet({
       data-local-ui
       tabIndex={-1}
       onKeyDown={onKeyDown}
-      className="glass-panel animate-appear flex h-full min-h-0 w-full flex-col overflow-hidden rounded-2xl text-popover-foreground outline-none"
+      className={cn(
+        'glass-panel animate-rise flex h-full min-h-0 w-full flex-col overflow-hidden text-popover-foreground outline-none',
+        sheet && sheet.detent !== 'full' ? 'rounded-t-[22px] rounded-b-2xl' : 'rounded-2xl',
+      )}
     >
-      <header className="flex h-12 shrink-0 items-center gap-2 pr-2 pl-4">
+      {sheet && <Grabber placement={sheet} />}
+      <header className={cn('flex shrink-0 items-center gap-1 pr-2 pl-4', sheet ? 'h-11' : 'h-12')}>
         <div id={titleId} data-sheet-title tabIndex={-1} className="mr-auto min-w-0 truncate text-[15px] font-semibold tracking-[-0.015em] outline-none">{title}</div>
-        <Button variant="ghost" size="icon" onClick={onClose} aria-label="Close panel" className="text-muted-foreground hover:text-foreground">
-          <X />
-        </Button>
+        {actions}
+        {sheet && (
+          <Button
+            variant="ghost"
+            size="icon"
+            onClick={() => sheet.setDetent(sheet.detent === 'full' ? 'half' : sheet.detent === 'half' ? 'full' : 'half')}
+            aria-label={sheet.detent === 'full' ? 'Make panel smaller' : 'Make panel larger'}
+            className="text-muted-foreground hover:text-foreground"
+          >
+            {sheet.detent === 'full' ? <ChevronDown /> : <ChevronUp />}
+          </Button>
+        )}
+        {closable && (
+          <Button variant="ghost" size="icon" onClick={onClose} aria-label="Close panel" className="text-muted-foreground hover:text-foreground">
+            <X />
+          </Button>
+        )}
       </header>
       {toolbar && <div className="shrink-0 border-b border-border px-3 pb-2.5">{toolbar}</div>}
-      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">{children}</div>
+      {flush ? children : <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">{children}</div>}
     </section>
   )
 }
 
-// Responsive overlay surface: a centered floating card on desktop, a full-height
-// bottom sheet on mobile. Themed glass (lib/theme) so it follows the chosen
-// theme; it never blurs the video beneath (index.css). Shared by every panel so
-// they are consistent rather than ad-hoc fullscreen screens. Modal semantics
-// follow the guest panels: role="dialog" + focus trap on Tab, Escape closes, and
-// focus returns to the element that opened the sheet.
-export function Sheet({
-  title,
-  onClose,
-  toolbar,
-  children,
-  dim = true,
-  wide = false,
-  active = true,
-}: {
-  title: ReactNode
-  onClose: () => void
-  toolbar?: ReactNode
-  children: ReactNode
-  dim?: boolean // focused tasks dim the video
-  wide?: boolean // content-dense panels (Console) get a wider desktop card
-  active?: boolean // false while kept mounted inside a hidden container
-}) {
-  const docked = useContext(SheetDock)
-  if (docked) return <DockedSheet title={title} onClose={onClose} toolbar={toolbar} active={active}>{children}</DockedSheet>
-  return <OverlaySheet title={title} onClose={onClose} toolbar={toolbar} dim={dim} wide={wide} active={active}>{children}</OverlaySheet>
-}
+const DETENT_LABEL = { peek: 'small', half: 'half height', full: 'full height' } as const
 
-function OverlaySheet({
-  title,
-  onClose,
-  toolbar,
-  children,
-  dim,
-  wide,
-  active,
-}: {
-  title: ReactNode
-  onClose: () => void
-  toolbar?: ReactNode
-  children: ReactNode
-  dim: boolean
-  wide: boolean
-  active: boolean
-}) {
-  const dialog = useRef<HTMLDivElement>(null)
-  // Sheets stack (a control-center sheet under a task sheet), so each needs
-  // its own title id for aria-labelledby.
-  const titleId = useId()
-  useDialogKeys(dialog, onClose, undefined, active)
-
+// The sheet's handle: drag between detents, tap to grow, arrow keys to step.
+function Grabber({ placement }: { placement: PanelPlacement }) {
+  const start = useRef<{ y: number; id: number; moved: boolean } | null>(null)
+  const frame = useRef(0)
+  const { detent, setDetent, drag } = placement
+  const step = (by: number) => {
+    const next = DETENTS[Math.max(0, Math.min(DETENTS.length - 1, DETENTS.indexOf(detent) + by))]
+    if (next !== detent) setDetent(next)
+  }
   return (
-    <div className="fixed inset-0 z-40 flex flex-col sm:items-center sm:justify-center sm:p-4">
-      <button
-        tabIndex={-1}
-        aria-label="Close"
-        onClick={onClose}
-        className={cn('absolute inset-0 cursor-default', dim ? 'animate-appear bg-black/50' : 'bg-transparent')}
-      />
-      <div
-        ref={dialog}
-        role={active ? 'dialog' : undefined}
-        aria-modal={active ? 'true' : undefined}
-        aria-labelledby={active ? titleId : undefined}
-        tabIndex={-1}
-        className={cn(
-          'glass-panel animate-rise relative z-10 mt-auto flex h-[88dvh] w-full flex-col overflow-hidden rounded-t-3xl text-popover-foreground outline-none',
-          'sm:mt-0 sm:h-auto sm:max-h-[min(85dvh,720px)] sm:rounded-3xl',
-          wide ? 'sm:w-[46rem]' : 'sm:w-[28rem]',
-        )}
-      >
-        <header className="flex h-13 shrink-0 items-center gap-2 pr-2.5 pl-4">
-          <div id={titleId} data-sheet-title tabIndex={-1} className="mr-auto min-w-0 truncate text-[15px] font-semibold tracking-[-0.015em] outline-none">{title}</div>
-          <Button variant="ghost" size="icon" onClick={onClose} aria-label="Close" className="text-muted-foreground hover:text-foreground">
-            <X />
-          </Button>
-        </header>
-        {toolbar && <div className="shrink-0 border-b border-border px-3 pb-2.5">{toolbar}</div>}
-        <div
-          className="min-h-0 flex-1 overflow-y-auto overscroll-contain"
-          style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}
-        >
-          {children}
-        </div>
-      </div>
-    </div>
+    <button
+      type="button"
+      aria-label={`Panel size: ${DETENT_LABEL[detent]}. Drag or use arrow keys to resize`}
+      className="group/grab flex h-5 w-full shrink-0 cursor-row-resize touch-none items-end justify-center outline-none"
+      onPointerDown={(event) => {
+        if (event.button !== 0) return
+        event.currentTarget.setPointerCapture(event.pointerId)
+        start.current = { y: event.clientY, id: event.pointerId, moved: false }
+      }}
+      onPointerMove={(event) => {
+        const state = start.current
+        if (!state || state.id !== event.pointerId) return
+        const dy = event.clientY - state.y
+        if (Math.abs(dy) > 4) state.moved = true
+        if (!state.moved || frame.current) return
+        frame.current = requestAnimationFrame(() => {
+          frame.current = 0
+          drag.move(dy)
+        })
+      }}
+      onPointerUp={(event) => {
+        const state = start.current
+        start.current = null
+        cancelAnimationFrame(frame.current)
+        frame.current = 0
+        if (!state) return
+        if (state.moved) drag.end(event.clientY - state.y)
+        else setDetent(detent === 'full' ? 'peek' : detent === 'half' ? 'full' : 'half')
+      }}
+      onPointerCancel={() => {
+        start.current = null
+        cancelAnimationFrame(frame.current)
+        frame.current = 0
+        drag.move(0)
+      }}
+      onKeyDown={(event) => {
+        if (event.key === 'ArrowUp') step(1)
+        else if (event.key === 'ArrowDown') step(-1)
+        else return
+        event.preventDefault()
+      }}
+    >
+      <span className="h-[5px] w-9 rounded-full bg-foreground/20 transition-colors duration-150 group-hover/grab:bg-foreground/35 group-focus-visible/grab:bg-ring" />
+    </button>
   )
 }
 

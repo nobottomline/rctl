@@ -11,6 +11,7 @@ import { CameraTransport } from '../lib/camera'
 import type { GuestTool } from '../lib/guestNavigation'
 import { getTheme, useTheme } from '../lib/theme/store'
 import { TERMINAL_FONT, terminalTheme } from '../lib/terminalTheme'
+import { TerminalKeys, useCtrlLatch } from './TerminalKeys'
 
 function GuestPointer({ operations, onError, visible }: { operations: GuestOperations; onError: (message: string) => void; visible: boolean }) {
   const [active,setActive]=useState(false)
@@ -40,8 +41,13 @@ function GuestPointer({ operations, onError, visible }: { operations: GuestOpera
 function GuestTerminal({ operations, onError }: { operations: GuestOperations; onError: (message: string) => void }) {
   const container = useRef<HTMLDivElement>(null)
   const xterm = useRef<Terminal | null>(null)
+  const send = useRef<(value: string) => void>(() => {})
   const { active } = useTheme()
   const palette = terminalTheme(active)
+  const [touch] = useState(() => typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches)
+  const ctrl = useCtrlLatch()
+  const ctrlRef = useRef(ctrl)
+  ctrlRef.current = ctrl
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => { if (xterm.current) xterm.current.options.theme = palette }, [active])
   useEffect(() => {
@@ -62,14 +68,16 @@ function GuestTerminal({ operations, onError }: { operations: GuestOperations; o
       } catch (error) { if (alive) onError(String(error)) }
     }
     void operations.call('terminal.open', size()).then(() => { if (alive) { terminal.focus(); void read() } }).catch((error) => { if (alive) onError(String(error)) })
-    const input = terminal.onData((value) => {
+    const write = (value: string) => {
       if (!alive) return
       const bytes = new TextEncoder().encode(value)
       if (bytes.length > 24576) { onError('Input is too large'); return }
       void operations.call<{ written: number }>('terminal.write', { data: guestEncode(bytes) }).then((result) => {
         if (result.written !== bytes.length && alive) onError('Terminal input was not fully accepted')
       }).catch((error) => { if (alive) onError(String(error)) })
-    })
+    }
+    send.current = (value) => { write(value); terminal.focus() }
+    const input = terminal.onData((value) => write(ctrlRef.current.filter(value)))
     const observer = new ResizeObserver(() => {
       if (!alive) return
       if (!container.current?.clientWidth) return
@@ -77,7 +85,10 @@ function GuestTerminal({ operations, onError }: { operations: GuestOperations; o
     }); observer.observe(container.current!)
     return () => { alive = false; xterm.current = null; clearTimeout(timer); observer.disconnect(); input.dispose(); terminal.clear(); terminal.dispose(); void operations.call('terminal.close').catch(() => {}) }
   }, [operations, onError])
-  return <div ref={container} className="guest-terminal" style={{ background: palette.background }} aria-label="Root terminal" />
+  return <div className="guest-terminal-frame">
+    <div ref={container} className="guest-terminal" style={{ background: palette.background }} aria-label="Root terminal" />
+    {touch && <TerminalKeys send={(value) => send.current(value)} ctrl={ctrl} />}
+  </div>
 }
 
 function GuestCamera({ operations, ready, onLive }: { operations: GuestOperations; ready: boolean; onLive: (active: boolean) => void }) {

@@ -24,9 +24,11 @@ import { useLink } from './hooks/useLink'
 import { RELAY_MODE } from './lib/rctl'
 import { Toaster } from './components/ui/sonner'
 import { TooltipProvider } from './components/ui/tooltip'
-import { MenuItem, MenuRadioGroup, MenuRadioItem, MenuSeparator } from './components/ui/menu'
-import { StageLayout, useRailSide } from './components/StageLayout'
-import { LinkDetails, Rail, type RailAction } from './components/rail/Rail'
+import { MenuItem, MenuSeparator } from './components/ui/menu'
+import { Segmented } from './components/ui/segmented'
+import { StageLayout, useLayout } from './components/StageLayout'
+import { LinkDetails, LinkDot, Rail, type RailAction } from './components/rail/Rail'
+import { LinkNotice } from './components/rail/LinkNotice'
 import { DisplayControls, Key, KeyboardControls, MicControls, QUALITY, SoundControls, type QualityId } from './components/DeviceControls'
 import { ThemePicker } from './components/ThemePicker'
 import TerminalPanel from './components/TerminalPanel'
@@ -51,7 +53,9 @@ export default function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const moreRef = useRef<HTMLButtonElement>(null)
   const ctl = useControl(stageRef, canvasRef)
-  const side = useRailSide()
+  const layout = useLayout()
+  const { side } = layout
+  const [guard, setGuard] = useState(false)
   const [tool, setTool] = useState<Tool | null>(null)
   const [collapsed, setCollapsed] = useState(false)
   const [quality, setQuality] = useState<QualityId>('smooth')
@@ -99,7 +103,7 @@ export default function App() {
     { id: 'keyboard', label: 'Keyboard and mouse', icon: Keyboard, group: 'device', priority: 90, live: keyboardBusy ? 'on' : undefined, flyout: { title: 'Keyboard and mouse', content: <KeyboardControls ctl={ctl} /> } },
     { id: 'sound', label: 'Sound', icon: Volume2, group: 'device', priority: 89, live: listening ? 'on' : undefined, flyout: { title: 'Sound', content: <SoundControls ctl={ctl} /> } },
     { id: 'mic', label: 'Microphone', icon: Mic, group: 'device', priority: 80, live: micLive, flyout: { title: 'Microphone', content: <MicControls ctl={ctl} /> } },
-    { id: 'display', label: 'Display', icon: MonitorSmartphone, group: 'device', priority: 79, flyout: { title: 'Display', content: <DisplayControls ctl={ctl} /> } },
+    { id: 'display', label: 'Display', icon: MonitorSmartphone, group: 'device', priority: 79, live: ctl.orient.manual ? 'on' : undefined, flyout: { title: 'Display', content: <DisplayControls ctl={ctl} /> } },
     ...TOOLS.map((item): RailAction => ({
       ...item,
       group: 'tools',
@@ -117,7 +121,6 @@ export default function App() {
     tool === 'system' ? <SystemPanel onClose={close} /> :
     null
 
-  const qualityLabel = QUALITY.find((item) => item.id === quality)!.label
   const details = (
     <LinkDetails
       health={health}
@@ -132,7 +135,22 @@ export default function App() {
         ['Freezes', stats ? `${stats.freezes} (${stats.freezeS} s)` : '—'],
         ['ICE', stats?.path ?? '—'],
       ]}
-      footer={<p className="px-0.5 pt-1 text-[12px] text-muted-foreground">Stream quality: {qualityLabel}. Change it under More.</p>}
+      footer={
+        <div className="flex flex-col gap-1.5 border-t border-border pt-2.5">
+          <div className="px-0.5 text-[11px] font-medium text-muted-foreground">Stream quality</div>
+          <Segmented
+            label="Stream quality"
+            className="flex w-full [&>button]:flex-1"
+            value={quality}
+            onChange={(value: QualityId) => {
+              const preset = QUALITY.find((item) => item.id === value)!
+              setQuality(preset.id)
+              ctl.setQuality(preset.scale, preset.fps, preset.bitrate)
+            }}
+            options={QUALITY.map((item) => ({ value: item.id, label: item.label }))}
+          />
+        </div>
+      }
     />
   )
 
@@ -142,18 +160,6 @@ export default function App() {
       <MenuItem onClick={() => ctl.springboard(1)}><SlidersHorizontal />Control Center</MenuItem>
       <MenuItem onClick={() => ctl.springboard(2)}><PanelTopOpen />Notifications</MenuItem>
       <MenuSeparator />
-      <div className="px-2.5 pt-1 pb-1 text-[11px] font-medium text-muted-foreground">Stream quality</div>
-      <MenuRadioGroup
-        value={quality}
-        onValueChange={(value: QualityId) => {
-          const preset = QUALITY.find((item) => item.id === value)!
-          setQuality(preset.id)
-          ctl.setQuality(preset.scale, preset.fps, preset.bitrate)
-        }}
-      >
-        {QUALITY.map((item) => <MenuRadioItem key={item.id} value={item.id}>{item.label}</MenuRadioItem>)}
-      </MenuRadioGroup>
-      <MenuSeparator />
       <MenuItem onClick={() => setThemeOpen(true)}><Palette />Appearance</MenuItem>
     </>
   )
@@ -162,28 +168,34 @@ export default function App() {
     <TooltipProvider>
       <div className="fixed inset-0 select-none overflow-hidden bg-black text-white">
         <StageLayout
-          side={side}
+          layout={layout}
           stageRef={stageRef}
           stageProps={{ style: { touchAction: 'none' } }}
           stage={<canvas ref={canvasRef} className="origin-center" />}
+          overStage={<LinkNotice health={health} />}
           pane={pane}
           paneOpen={!!pane}
           paneLabel="Panel"
+          onPaneClose={close}
           collapsed={collapsed}
           onExpand={() => setCollapsed(false)}
+          collapsedTab={<LinkDot health={health} />}
+          guard={guard || themeOpen}
           rail={
             <Rail
               side={side}
+              coarse={layout.coarse}
               label="Device controls"
               actions={actions}
               menu={menu}
               moreRef={moreRef}
               link={{ health, details, onOpenChange: setDetailsOpen }}
               onCollapse={() => setCollapsed(true)}
+              onOverlayChange={setGuard}
             />
           }
         />
-        <ThemePicker open={themeOpen} onOpenChange={setThemeOpen} anchor={moreRef} side={side === 'right' ? 'left' : 'top'} align="end" beside />
+        <ThemePicker open={themeOpen} onOpenChange={setThemeOpen} anchor={moreRef} side={side === 'right' ? 'left' : 'top'} align="end" />
         <CompatibilityBanner />
         <Toaster />
       </div>

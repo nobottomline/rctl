@@ -1,49 +1,30 @@
 /* Guest chrome, on the same Glass Ledger tokens and materials as the owner
-   client (index.css). The guest gets the owner's rail and split panel
-   (components/StageLayout, rail/Rail); only the access chip sits on the video,
-   in the stage material. Panels and cards follow the chosen theme.
+   client (index.css). The guest gets the owner's rail and panels
+   (components/StageLayout, rail/Rail) with only what the grant allows; the
+   access identity sits at the head of the rail, never on the video.
+   Without a screen the tools are a card of tabs on the theme's background.
    Nothing here blurs: a backdrop filter over live video costs frames on iPad. */
 .guest-control { position: fixed; inset: 0; overflow: hidden; color: var(--foreground); background: #000; font-family: var(--font-sans); font-size: 13px; }
 .guest-control [hidden] { display: none !important; }
 .guest-stage { position: absolute; inset: 0; overflow: hidden; outline: none; }
 .guest-stage canvas, .guest-stage video { position: absolute; pointer-events: none; }
 
-/* The one thing on the video: a quiet chip, top-left, in the stage material
-   (fixed colors, see .stage-pin). Everything else lives in the rail. */
-.guest-hud { position: absolute; z-index: 20; top: max(8px, env(safe-area-inset-top)); left: max(8px, env(safe-area-inset-left)); right: 8px; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; pointer-events: none; color: #f3f3f5; }
-.guest-session, .guest-hud > .guest-mode, .guest-activity {
-  background-color: rgb(22 22 25 / 0.8);
-  box-shadow: inset 0 0.5px 0 rgb(255 255 255 / 0.1), 0 0 0 1px rgb(255 255 255 / 0.07), 0 6px 18px -8px rgb(0 0 0 / 0.6);
-}
-.guest-session, .guest-hud > .guest-mode, .guest-activity { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 3px 10px; border-radius: 999px; }
-.guest-session { max-width: min(360px, 100%); color: rgb(243 243 245 / 0.86); cursor: pointer; pointer-events: auto; font-size: 12px; font-weight: 500; transition: background-color .15s, color .15s; outline: none; }
-.guest-session:hover { background-color: rgb(40 40 44 / 0.9); color: #f3f3f5; }
-.guest-session:focus-visible { box-shadow: 0 0 0 3px rgb(255 255 255 / 0.45); }
-.guest-session > svg { flex-shrink: 0; color: #f0a07a; }
-.guest-session-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* Quiet: shield and clock only, until hovered or focused. */
-.guest-session.is-quiet:not(:hover, :focus-visible) :is(.guest-session-name, .guest-mode) { display: none; }
-.guest-session.is-quiet:not(:hover, :focus-visible) .guest-clock { padding-left: 0; border-left: 0; }
-.guest-title-clock { display: inline-flex; align-items: center; gap: 4px; margin-left: 10px; color: var(--muted-foreground); font-family: var(--font-mono); font-size: 11.5px; font-weight: 400; letter-spacing: 0; font-variant-numeric: tabular-nums; }
-.guest-session .guest-clock { display: inline-flex; flex-shrink: 0; align-items: center; gap: 4px; padding-left: 7px; border-left: 1px solid rgb(255 255 255 / 0.14); color: rgb(243 243 245 / 0.62); font-family: var(--font-mono); font-size: 11px; font-variant-numeric: tabular-nums; }
-.guest-session .guest-mode { flex-shrink: 0; color: rgb(243 243 245 / 0.62); font-size: 11px; padding-left: 7px; border-left: 1px solid rgb(255 255 255 / 0.14); }
-.guest-hud > .guest-mode, .guest-activity { color: #f5c79f; font-size: 11.5px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-
-.guest-launchers { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
-.guest-empty button, .guest-access-panel > button {
+.guest-access-panel > button {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 36px; padding: 6px 10px; border-radius: 12px;
   background: var(--wash); color: var(--foreground); font-size: 12.5px; font-weight: 500; outline: none; transition: background-color .15s, color .15s, scale .15s;
 }
-.guest-empty button:hover, .guest-access-panel > button:hover { background: var(--wash-strong); }
-.guest-empty button:active { scale: .97; }
-.guest-empty button:focus-visible, .guest-access-panel > button:focus-visible, .guest-workspace button:focus-visible, .guest-ended-actions button:focus-visible { box-shadow: 0 0 0 3px color-mix(in oklab, var(--ring) 40%, transparent); }
-.guest-empty .guest-launchers button { flex-direction: column; gap: 6px; min-height: 64px; font-size: 11px; color: var(--muted-foreground); }
-.guest-launchers button svg { color: var(--foreground); }
+.guest-access-panel > button:hover { background: var(--wash-strong); }
+.guest-access-panel > button:focus-visible, .guest-tool-nav button:focus-visible, .guest-workspace button:focus-visible, .guest-ended-actions button:focus-visible { box-shadow: 0 0 0 3px color-mix(in oklab, var(--ring) 40%, transparent); }
 .guest-access-panel > .guest-end-button { color: var(--destructive); }
 .guest-access-panel > .guest-end-button:hover { background: color-mix(in oklab, var(--destructive) 12%, transparent); }
 
-/* Tool sheets. */
+/* Tool panels; without a screen, a card whose tabs are the permitted tools. */
 .guest-control h2[data-panel-title] { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -0.015em; outline: none; }
+.guest-tool-nav { display: flex; gap: 4px; overflow-x: auto; scrollbar-width: none; }
+.guest-tool-nav::-webkit-scrollbar { display: none; }
+.guest-tool-nav button { display: inline-flex; flex-shrink: 0; align-items: center; justify-content: center; gap: 6px; min-height: 32px; padding: 4px 12px; border-radius: 999px; color: var(--muted-foreground); font-size: 12.5px; font-weight: 500; outline: none; transition: background-color .15s, color .15s; }
+.guest-tool-nav button:hover { background: var(--wash); color: var(--foreground); }
+.guest-tool-nav button[aria-current] { background: var(--primary); color: var(--primary-foreground); }
 .guest-workspace { padding: 12px; }
 .guest-tools-status { display: flex; align-items: center; gap: 7px; margin: 0 0 12px 4px; color: var(--muted-foreground); font-size: 12px; }
 .guest-tools-status i { width: 6px; height: 6px; flex-shrink: 0; border-radius: 50%; background: var(--warning); }
@@ -86,7 +67,9 @@
 .guest-preview-panel, .guest-output { margin-top: 12px; }
 .guest-preview-panel a { display: inline-block; color: var(--brand); text-decoration: underline; text-underline-offset: 3px; padding: 10px; font-size: 12.5px; }
 .guest-camera-panel h3 { margin: 0 0 12px; font-size: 13px; }
-.guest-terminal { height: 360px; width: 100%; overflow: hidden; padding: 10px; border-radius: 12px; margin-top: 12px; box-shadow: inset 0 0 0 1px var(--border); }
+.guest-terminal-frame { margin-top: 12px; overflow: hidden; border-radius: 12px; box-shadow: inset 0 0 0 1px var(--border); }
+.guest-terminal { height: 360px; width: 100%; overflow: hidden; padding: 10px; }
+.guest-terminal-frame [role="toolbar"] button { min-height: 36px; margin: 0; padding: 0 10px; border-radius: 8px; font-family: var(--font-mono); font-size: 13px; font-weight: 400; }
 .guest-pointer-pad { min-height: 140px; display: grid; place-items: center; padding: 24px; border: 1px dashed color-mix(in oklab, var(--foreground) 20%, transparent); border-radius: 12px; background: var(--wash); color: var(--muted-foreground); touch-action: none; user-select: none; }
 .guest-result { max-height: 360px; overflow: auto; overflow-wrap: anywhere; white-space: pre-wrap; }
 .guest-result dl { margin: 6px 0; }
@@ -113,16 +96,16 @@
 /* No screen shared: the page is the theme's background, with cards on it. */
 .guest-tools-only { background: var(--background); }
 .guest-tools-only .guest-stage { visibility: hidden; }
-.guest-ended, .guest-empty {
+.guest-ended {
   position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: min(420px, calc(100% - 32px)); max-height: calc(100dvh - 150px); overflow-y: auto;
   border-radius: 24px; padding: 28px; color: var(--popover-foreground);
   background-color: var(--popover); background-color: color-mix(in oklab, var(--popover) var(--glass-panel-alpha), transparent);
   background-image: linear-gradient(150deg, var(--glass-tint), transparent 46%);
   box-shadow: inset 0 0.5px 0 var(--glass-sheen), 0 0 0 1px var(--glass-edge), var(--glass-shadow);
 }
-.guest-ended > svg, .guest-empty > svg { color: var(--brand); }
-.guest-ended h1, .guest-empty h1 { margin: 10px 0 10px; font-size: 24px; line-height: 1.2; letter-spacing: -0.03em; }
-.guest-ended p, .guest-empty p { color: var(--text-2); font-size: 13.5px; line-height: 1.65; }
+.guest-ended > svg { color: var(--brand); }
+.guest-ended h1 { margin: 10px 0 10px; font-size: 24px; line-height: 1.2; letter-spacing: -0.03em; }
+.guest-ended p { color: var(--text-2); font-size: 13.5px; line-height: 1.65; }
 .guest-ended .guest-eyebrow { color: var(--muted-foreground); font-size: 12px; margin: 16px 0 0; }
 .guest-ended .guest-error { color: var(--destructive); }
 .guest-ended-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 22px; }
@@ -130,7 +113,6 @@
 .guest-ended-actions button:hover { background: var(--wash-strong); }
 .guest-ended-actions .guest-primary { background: var(--primary); color: var(--primary-foreground); }
 .guest-ended-actions .guest-primary:hover { background: color-mix(in oklab, var(--primary) 88%, transparent); }
-.guest-empty .guest-launchers { margin: 20px 0; }
 .guest-workspace[data-tool="console"] details[data-tool]:not([data-tool="console"]),
 .guest-workspace[data-tool="sound"] details[data-tool]:not([data-tool="sound"]),
 .guest-workspace[data-tool="camera"] details[data-tool]:not([data-tool="camera"]),
@@ -138,19 +120,8 @@
 .guest-workspace[data-tool="files"] details[data-tool]:not([data-tool="files"]),
 .guest-workspace[data-tool="system"] details[data-tool]:not([data-tool="system"]),
 .guest-workspace[data-tool="terminal"] details[data-tool]:not([data-tool="terminal"]) { display: none; }
-@media (max-width: 480px) { .guest-hud { gap: 5px; } .guest-session { max-width: 100%; } .guest-workspace { padding: 10px; } .guest-ended, .guest-empty { padding: 22px; } }
+@media (max-width: 480px) { .guest-workspace { padding: 10px; } .guest-ended { padding: 22px; } }
 @media (prefers-reduced-motion: reduce) { .guest-control *, .guest-control *::before, .guest-control *::after { transition: none !important; animation: none !important; } }
 @media (prefers-reduced-transparency: reduce) {
-  .guest-ended, .guest-empty { background-color: var(--popover) !important; }
-  .guest-session, .guest-hud > .guest-mode, .guest-activity { background-color: rgb(22 22 25) !important; }
+  .guest-ended { background-color: var(--popover) !important; }
 }
-/* No video to sit on: the chip takes the theme's glass like everything else. */
-.guest-tools-only .guest-hud { color: var(--foreground); }
-.guest-tools-only :is(.guest-session, .guest-hud > .guest-mode, .guest-activity) {
-  color: var(--popover-foreground);
-  background-color: var(--popover);
-  box-shadow: inset 0 0.5px 0 var(--glass-sheen), 0 0 0 1px var(--glass-edge), var(--lift-shadow);
-}
-.guest-tools-only .guest-session:hover { background-color: var(--raised); }
-.guest-tools-only .guest-session > svg { color: var(--brand); }
-.guest-tools-only .guest-session :is(.guest-mode, .guest-clock) { color: var(--muted-foreground); border-left-color: var(--border); }

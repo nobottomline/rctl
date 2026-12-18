@@ -78,20 +78,21 @@ Unsupported operations remain disabled, existing selected rights remain removabl
 and polling cannot clear a form error or overwrite the pending selection. These
 controls do not alter the generated permission contract or server authority.
 
-The guest client shares the owner's theme tokens, control rail and split
-panel. Screen access opens directly onto the device with a quiet access chip
-(grant label and time left) at the stage's top-left; the rail holds only
-granted buttons and tools, with the connection indicator at its end.
-Screenless grants open their first permitted tool, with the clock in the panel
-title. Console, sound, camera, media, files, system and terminal open as
-separate panels from the rail or its overflow menu.
-The access sheet lists the exact granted rights and provides an end-session
-action. Dark and warm themes follow the existing control client preference.
+The guest client shares the owner's theme tokens, control rail and panels.
+Nothing sits on the device's picture: the grant label, time left, what the
+guest may do, Permissions and End access live at the head of the rail; the
+connection status sits at its foot. The rail holds only granted buttons and
+tools. A view-only grant gets a short rail (identity, Rotate, connection).
+Screenless grants get a card whose tabs are the permitted tools, beside the
+same short rail. Console, sound, camera, media, files, system and terminal
+open as separate panels from the rail or its overflow menu. The access view
+lists the exact granted rights and provides an end-session action. Themes
+follow the owner client's preference.
 
-Switching or closing a sheet retains owned media, transfers and PTY state;
-active operations remain visible beside the access chip. Relative pointer capture stops
-when its panel hides, and opening a sheet releases keyboard capture. Dialog
-focus is contained and restored; Escape closes the sheet without injecting a
+Switching or closing a panel retains owned media, transfers and PTY state;
+active operations show as dots on their tools and on the identity, which
+lists them. Relative pointer capture stops when its panel hides, and opening a
+panel releases keyboard capture. Escape closes the panel without injecting a
 device key. Grant changes, expiry, revoke and transport teardown still retire
 authority and clear the device screen. UI grouping never changes device policy.
 

@@ -274,7 +274,7 @@ export default function MediaPanel({ transfer, onClose }: { transfer: FileTransf
 
   return (
     <>
-      <Sheet title={<span>{title} <span className="ml-1 font-figure text-[12px] font-normal text-muted-foreground">{total}</span></span>} onClose={onClose} toolbar={toolbar} wide>
+      <Sheet title={<span>{title} <span className="ml-1 font-figure text-[12px] font-normal text-muted-foreground">{total}</span></span>} onClose={onClose} toolbar={toolbar}>
         {loadError && items.length > 0 && (
           <div role="alert" className="glass-pin sticky top-0 z-10 flex items-center justify-between gap-2 border-b border-border px-4 py-2 text-[12.5px] text-muted-foreground">
             <span>Couldn't load media.</span>

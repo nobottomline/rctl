@@ -42,32 +42,47 @@ is a copy of the admin's model and must stay identical (a test checks it);
 admin, so on a relay a theme picked in either one applies to both.
 
 The stage is the live video, which stays black in every theme, and nothing
-persistent sits on it. A slim control rail docks beside the stage (right edge
-in landscape windows, bottom edge in portrait ones) with the device actions,
-the tools, an overflow menu and the connection indicator; when the rail is too
-short, actions move into the menu by priority (`lib/railFit`). Panels open as
-a resizable split between the stage and the rail, so the device stays visible
-and usable beside Files, Console or the terminal. The stage shrinks for both,
-in one step, never animated; `ControlEngine` measures the stage's own rect
-(`lib/stageGeometry`), never the window, so input maps exactly. The rail can
-collapse to a hairline. Guests get the same rail with only what their grant
-allows, and a quiet access chip at the stage's top-left. Two rules follow from
-the video:
+persistent sits on it. A slim control rail docks beside the stage: a guest's
+identity at its head, then the device actions and the tools, an overflow menu,
+and the connection status at its foot (dot, LAN/Direct/Relay coloured by
+state, round trip; its card adds the numbers, the reason when the link is
+degraded, and the stream quality). When the rail is too short, actions move
+into the menu by priority (`lib/railFit`). Labels show on hover, or on a long
+press with touch; flyouts open from the rail, and a press on the stage that
+closes one never reaches the device. The rail can collapse to a tab that keeps
+the connection dot.
+
+Panels open per window shape (`lib/panelLayout`, `components/StageLayout`):
+
+- **Landscape** (desktop, iPad): rail on the right, panels as a split beside
+  the live screen, 420 px by default, resizable, the width remembered.
+- **Portrait** (iPad, phone): rail along the bottom, panels as a sheet in the
+  split slot above it, opening at peek; the grabber moves it to half or full.
+  Peek and half shrink the stage; full covers it (on a phone, the rail too).
+- **Phone landscape**: rail on the right, panels as a full-height sheet over
+  the stage and rail.
+
+The stage changes size in one step, never animated, and `ControlEngine`
+measures the stage's own rect (`lib/stageGeometry`), never the window, so
+input maps exactly in every layout; the panel keeps one DOM parent, so
+rotating an iPad never remounts it. Guests get the same rail with only what
+their grant allows: a short rail for view-only grants, and a card of tool tabs
+when no screen is shared. Two rules follow from the video:
 
 - **Nothing blurs.** A backdrop filter over a playing video makes iPad Safari
   re-composite every frame. The materials in `src/index.css` (`glass`,
   `glass-panel`, `glass-bar`, `glass-pin`, `card-surface`) keep the admin's
   tint, hairline and shadow at a higher opacity and never set
   `backdrop-filter`.
-- **Chrome on the video wears `stage-pin`.** The few things that sit on the
-  picture (the guest access chip, the compatibility banner) use the stage
+- **Chrome on the video wears `stage-pin`.** The little that sits on the
+  picture (the degraded-link notice, the compatibility banner) uses the stage
   material: a near-opaque dark fill that is the same in every theme. The rail
-  and the split panel sit beside the video and follow the chosen theme, as do
-  flyouts, menus, popovers, confirmations and toasts.
+  and the panels follow the chosen theme, as do flyouts, menus, popovers,
+  confirmations and toasts.
 
 | Need | Use |
 | --- | --- |
-| A task panel | `Sheet` (`components/Sheet`); docked in the split it is a labelled region, elsewhere a modal that owns focus, Escape and stacking |
+| A task panel | `Sheet` (`components/Sheet`): a labelled region that closes on Escape; in portrait it draws the detent grabber |
 | A device action or tool | a `RailAction` (`components/rail/Rail`): a button, or a flyout |
 | Anything destructive | `ConfirmDialog` (`components/Sheet`) |
 | Buttons, icon buttons | `Button`, `IconButton` (`components/ui`) |
@@ -78,6 +93,11 @@ the video:
 
 No global shortcuts: every keystroke belongs to the device or the terminal
 (`hooks/useControl` forwards keys unless focus is in local UI, marked by a
-dialog, menu or `data-local-ui` ancestor such as the docked panel; a tap on the
-screen gives keys back to the device; the toaster's focus hotkey is off). Motion animates only opacity and transform, enters with
-`animate-rise`/`animate-pop`, and stops under reduced motion.
+dialog, menu or `data-local-ui` ancestor such as an open panel; a tap on the
+screen gives keys back to the device; the toaster's focus hotkey is off). Rail
+buttons never take focus on a click, and closing a panel or flyout with the
+pointer returns focus to the device screen; keyboard users get the control
+they came from (`lib/modality`). On touch, the terminal has a row of the keys
+a soft keyboard lacks, with a sticky ctrl (`components/TerminalKeys`). Motion
+animates only opacity and transform, enters with `animate-rise`/`animate-pop`,
+and stops under reduced motion.
