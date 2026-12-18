@@ -163,13 +163,24 @@ not advertise `controller.scoped_sessions`; silently trusting an older daemon
 would expose every P2P DataChannel regardless of scope.
 
 The device creates `control` only for `device.control`, `audio` and `room-mic`
-only for `audio.listen`, and `mic-in` only for `microphone.talk`. Scoped native
-sessions do not yet receive the legacy `files` DataChannel: its device reply
-path has process-global transfer ownership and cannot safely isolate concurrent
-controllers. `files.read` and `files.write` are reserved for the session-owned
-native file protocol increment; until then they fail closed. Missing, malformed,
-unknown, or self-asserted scopes grant nothing. Admin-browser and local-LAN
-sessions omit the scopes field and preserve their existing full-access behavior.
+only for `audio.listen`, and `mic-in` only for `microphone.talk`. A lease-bound
+scoped screen session also gets `controller-operations` (device feature
+`controller.operations_v1`, contract
+[controller-operations-v1](../protocol/controller-operations-v1.md)). Each typed
+operation there is authorized by exactly one scope from the generated table, so
+every device scope is meaningful on the device, including `terminal` and
+`system.destructive`; destructive operations additionally need a single-use
+confirmation token. `device.update` and `relay.admin` grant nothing on these
+channels. Scoped native sessions never receive the legacy `files` DataChannel:
+its replies are routed to the requesting channel, but v1 keeps one
+process-global upload slot and has no transfer ids. Native files use the
+session-owned `controller-transfer` v2 contract instead. Until a device
+advertises `controller.transfer_v2`, files and `system.destructive` operations
+answer `operation_unavailable`; terminal operations wait for
+`controller.terminal_v1`. A scoped open without `authorization_revision` (a
+relay without leases) gets no operations channel. Missing, malformed, unknown,
+or self-asserted scopes grant nothing. Admin-browser and local-LAN sessions omit
+the scopes field and preserve their existing full-access behavior.
 
 Refresh uses the same proof format with the refresh token id. On success every
 previous access token is removed before a new access token is returned together
@@ -294,6 +305,14 @@ callbacks from a replaced transport are ignored by connection generation.
 If relay delivery of a signaling `close` fails, the server closes that exact
 device WebSocket so the daemon fails closed instead of leaving P2P running.
 
+The device answers `close` for a controller session with `closed` only after
+its operations have drained and the session's capture listeners, recordings,
+camera control and speaker mute are released; until then it answers `close` and
+retries. A terminal PeerConnection state retires the controller's lease at once
+instead of waiting for expiry. The relay does not yet wait for that `closed` for
+controllers the way it does for guests, so a permissions change reports no
+disconnect confirmation for a controller; the lease still bounds access.
+
 The admin controller detail has a Permissions editor backed by
 `POST /api/admin/controllers/{id}/permissions` with
 `{"scopes":["screen.view"],"expected_revision":1}`. Lists, pairing responses and
@@ -352,6 +371,8 @@ these results; upgrade the devices before rolling out the new relay.
 Include held touches and modifier keys in physical revocation qualification.
 The legacy touch/key injector is process-global, not session-owned; closing a
 PeerConnection is not proof that previously injected held input was released.
+`input.text` over controller operations presses and releases each key inside
+the request, so it leaves nothing held; the `control` channel does not.
 Do not add a global release on controller revocation: it could interrupt another
 controller or LAN input. Owner-aware input cleanup is a separate remaining
 hardening task. Already dispatched actions are not rolled back by grant changes.

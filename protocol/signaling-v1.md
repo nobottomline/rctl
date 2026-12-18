@@ -36,8 +36,10 @@ authenticated device-side `open` envelope. A daemon advertising
 `controller.scoped_sessions` fails closed and creates only the DataChannels
 authorized by that set. Browser-admin and direct-LAN opens omit scopes and retain
 their existing full-trust behavior. The controller never supplies its own scopes.
-The legacy process-global `files` transfer channel is deliberately omitted from
-scoped native sessions until file transfer ownership becomes per-session.
+The legacy `files` channel, with its process-global upload slot, is never offered
+to scoped native sessions. A revision-bearing screen open also gets
+`controller-operations` and, when the device advertises them, the transfer and
+terminal channels of [controller operations v1](controller-operations-v1.md).
 
 ## Controller Authorization Lease v1
 
@@ -89,8 +91,9 @@ View. General network failures may retry with fresh authorization, also in View.
 Guests connect to `/api/guest/signal` using their own host-only browser cookie
 and the configured HTTPS Origin. The relay resolves the device from that session;
 the guest supplies no device identifier, scopes or authorization envelope.
-Only devices advertising `guest.scoped_sessions_v1` are eligible. Guest mode
-currently permits the screen role only and requires `screen.view`.
+Only devices advertising `guest.scoped_sessions_v1` are eligible. The screen
+role requires `screen.view`, the camera role `camera.live`, and the data-only
+operations role requires `guest.operations_v1`.
 
 The protected relay-device `open` has `access_mode: "guest-v1"`, a positive
 `authorization_revision`, the explicit `permissions` from
@@ -114,8 +117,10 @@ The device creates a video track and state channel for view-only. A `control`
 channel exists only when an input permission is present; each message rechecks
 lease, ownership, rate and the specific permission. Keyboard page 7 does not grant
 consumer/system HID access. Home, lock, volume and system panels have independent
-generated permissions. Guests receive no pointer, files, audio, Talk or camera
-channels. Native v1 mappings and owner/LAN opens are unchanged.
+generated permissions. Guests never receive the `pointer` or legacy `files`
+channels; `audio`, `room-mic` and `mic-in` exist only with their explicit
+permissions, and `guest-operations` checks each operation's permission. Native
+v1 mappings and owner/LAN opens are unchanged.
 
 Revoke, end and real rights changes retire all old guest generations. The relay
 does not wait for a browser close handshake. It sends device `close` and awaits
@@ -125,5 +130,7 @@ input cleanup. Failed cleanup sends `close`, not `closed`; repeated close must
 retry the pending cleanup fence. The administrative result reports
 `disconnect_confirmed` separately from persisted authorization denial. Device
 transport failure uses the bounded lease fallback and cannot claim instant
-cross-partition revocation. Guest browser teardown clears video/canvas, cancels
+cross-partition revocation. Native controller sessions follow the same device
+fence: `closed` waits for controller operations to drain and release owned
+resources. Guest browser teardown clears video/canvas, cancels
 pending input and requires manual reconnect after an authorization change.

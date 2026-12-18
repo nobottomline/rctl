@@ -23,6 +23,7 @@ NSArray<NSString *> *rctl_device_feature_names(void) {
             @"guest.operations_v1",
             @"controller.scoped_sessions",
             @"controller.authorization_lease_v1",
+            @"controller.operations_v1",
             @"state.orientation",
         ];
     });

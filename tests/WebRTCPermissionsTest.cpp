@@ -121,6 +121,27 @@ int main() {
     require(!controls.filesRead && !controls.filesWrite,
             "unknown scopes must not grant file access");
 
+    // Every native device scope is parsed; operation dispatch authorizes
+    // against the sorted known set and never sees unknown or relay strings.
+    const auto owner = rctl::scopedWebRTCPermissions(
+        {"terminal", "system.destructive", "device.update", "screen.view", "relay.admin", "terminal", "", "future.scope"});
+    require(owner.terminal && owner.systemDestructive && owner.deviceUpdate && owner.screenView,
+            "terminal, destructive and update scopes are parsed");
+    require(!owner.deviceControl && !owner.filesRead && !owner.audioListen,
+            "parsing one scope does not imply another");
+    require(owner.controllerScopes == std::vector<std::string>({"device.update", "screen.view", "system.destructive", "terminal"}),
+            "controller scopes are known, unique and sorted");
+    const auto viewer = rctl::scopedWebRTCPermissions({"screen.view"});
+    require(!viewer.terminal && !viewer.systemDestructive && !viewer.deviceUpdate &&
+                viewer.controllerScopes == std::vector<std::string>({"screen.view"}),
+            "view-only scope grants no administrative scope");
+    require(rctl::legacyWebRTCPermissions().controllerScopes.empty(),
+            "LAN and admin sessions carry no controller scopes");
+    rctl::WebRTCPermissions guestTerminal;
+    require(rctl::guestWebRTCPermissions({"terminal.root"}, guestTerminal) && !guestTerminal.terminal &&
+                guestTerminal.controllerScopes.empty(),
+            "guest rights never become native controller scopes");
+
     std::cout << "WebRTC permission tests passed\n";
     return 0;
 }

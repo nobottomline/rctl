@@ -56,7 +56,7 @@ static char *guest_device_action(const char *owner,double deadline,const char *o
                 if(it->first=="playback")audio_capture_set(false,nullptr,0);
                 if(it->first=="microphone"){rctl_mic_set_listen(false);}
                 if(it->first=="mic-record"){guestRecordingDeadlines.erase("mic-record");update_guest_recording_timer_locked();rctl_mic_set_record(false,true);}
-                if(it->first=="camera"){rctl_camera_record_discard();rctl_camera_set_active(false);dispatch_sync(gAuto,^{gCameraLive=false;apply_active();});}
+                if(it->first=="camera"){rctl_camera_record_discard();rctl_camera_set_active(false);dispatch_sync(gAuto,^{gCameraLive=false;gGuestCameraDemand=false;apply_active();});}
                 if(it->first=="camera-record"){guestRecordingDeadlines.erase("camera-record");update_guest_recording_timer_locked();rctl_camera_record_discard();}
                 if(it->first=="camera"||it->first=="output") {++it;continue;} // Release only after app stop acknowledgement.
                 it=guestResources.erase(it);
@@ -339,7 +339,7 @@ static char *guest_device_action(const char *owner,double deadline,const char *o
                 auto position=args.value("position",std::string("back"));if(position!="back"&&position!="front")throw std::runtime_error("invalid_camera_position");
                 __block uint64_t generation=0;
                 __block bool denied=false;
-                dispatch_sync(gAuto,^{if(on && (guest_clock()>=deadline || !rctl_webrtc_guest_operations_current(owner))){denied=true;return;}gCameraLive=on;apply_active();generation=rctl_camera_set_enabled(on,position=="front"?2:1,10,1500000);});
+                dispatch_sync(gAuto,^{if(on && (guest_clock()>=deadline || !rctl_webrtc_guest_operations_current(owner))){denied=true;return;}gCameraLive=on;gGuestCameraDemand=on;apply_active();generation=rctl_camera_set_enabled(on,position=="front"?2:1,10,1500000);});
                 if(denied)throw std::runtime_error("access_ended");
                 if(on)guestCameraGenerations[owner].insert(generation);
             }

@@ -130,7 +130,15 @@ test-webrtc-permissions:
 	@/tmp/rctl-webrtc-permissions-test
 
 .PHONY: test
-test: test-guest-dispatcher test-retained-state test-release-scripts
+test: test-guest-dispatcher test-controller-dispatcher test-retained-state test-release-scripts
+.PHONY: test-controller-dispatcher
+test-controller-dispatcher:
+	@xcrun --sdk macosx clang++ -std=c++17 -Icore \
+		-Ithird_party/webrtc/.lib/libdatachannel/deps/json/single_include \
+		tests/ControllerDispatcherTest.cpp -o /tmp/rctl-controller-dispatcher-test
+	@/tmp/rctl-controller-dispatcher-test protocol/fixtures/controller-operations-v1.json
+	@xcrun --sdk macosx clang++ -std=c++17 -Icore tests/CaptureResourcesTest.cpp -o /tmp/rctl-capture-resources-test
+	@/tmp/rctl-capture-resources-test
 .PHONY: test-retained-state
 test-retained-state:
 	@xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -Icore \

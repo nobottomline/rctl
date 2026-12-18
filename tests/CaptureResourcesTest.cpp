@@ -1,0 +1,67 @@
+// Owner-class capture ownership: shared listening is reference counted across
+// the LAN owner and controller sessions; camera control and recordings are
+// exclusive per principal; retirement releases only what a principal owns.
+#undef NDEBUG   // assertions carry the checks
+#include "net/CaptureResources.h"
+#include <cassert>
+#include <iostream>
+
+using rctl::CaptureRegistry;
+using rctl::ExclusiveCapture;
+using rctl::SharedCapture;
+
+int main() {
+    CaptureRegistry registry;
+    const std::string lan = CaptureRegistry::lanPrincipal, a = "controller:a", b = "controller:b";
+
+    // First listener starts; later listeners join a running capture.
+    assert(registry.listen(SharedCapture::Playback, lan, false));
+    assert(!registry.listen(SharedCapture::Playback, a, true));
+    assert(registry.listenerCount(SharedCapture::Playback) == 2);
+    // The LAN owner leaving does not stop a controller's capture (the bug the
+    // registry fixes: /v1/audio_capture?on=0 used to stop every listener).
+    assert(!registry.unlisten(SharedCapture::Playback, lan, true));
+    assert(registry.listening(SharedCapture::Playback, a) && !registry.listening(SharedCapture::Playback, lan));
+    // A principal that never listened cannot stop someone else's capture.
+    assert(!registry.unlisten(SharedCapture::Playback, b, true));
+    assert(registry.unlisten(SharedCapture::Playback, a, true));          // last listener stops it
+    // With nobody registered, stopping a running capture keeps legacy LAN off.
+    assert(registry.unlisten(SharedCapture::Playback, lan, true));
+    assert(!registry.unlisten(SharedCapture::Playback, lan, false));      // nothing to stop
+    // Repeated listen is idempotent but restarts a capture an idle stop ended.
+    assert(registry.listen(SharedCapture::RoomMic, a, false));
+    assert(!registry.listen(SharedCapture::RoomMic, a, true));
+    assert(registry.listenerCount(SharedCapture::RoomMic) == 1);
+    registry.clear(SharedCapture::RoomMic);
+    assert(registry.listen(SharedCapture::RoomMic, a, false));
+    // Playback and room microphone are independent.
+    assert(!registry.listening(SharedCapture::Playback, a));
+
+    // Exclusive reservations.
+    assert(registry.reserve(ExclusiveCapture::CameraControl, a));
+    assert(registry.reserve(ExclusiveCapture::CameraControl, a));          // idempotent for the holder
+    assert(!registry.reserve(ExclusiveCapture::CameraControl, b));         // a second controller can only watch
+    assert(!registry.release(ExclusiveCapture::CameraControl, b));
+    assert(registry.holds(ExclusiveCapture::CameraControl, a) && !registry.holds(ExclusiveCapture::CameraControl, b));
+    assert(registry.reserve(ExclusiveCapture::MicRecord, b));
+    assert(!registry.reserve(ExclusiveCapture::MicRecord, lan));
+    assert(registry.reserve(ExclusiveCapture::CameraRecord, a));
+
+    // Retirement releases exactly the principal's holdings.
+    registry.listen(SharedCapture::Playback, b, false);
+    registry.listen(SharedCapture::Playback, a, true);
+    auto retiredA = registry.retire(a, true, true);
+    assert(!retiredA.stopPlayback);                                        // b still listens
+    assert(retiredA.stopRoomMic);                                          // a was the only room listener
+    assert(retiredA.cameraControl && retiredA.cameraRecord && !retiredA.micRecord);
+    assert(!registry.reserved(ExclusiveCapture::CameraControl) && registry.holds(ExclusiveCapture::MicRecord, b));
+    auto again = registry.retire(a, true, false);
+    assert(!again.stopPlayback && !again.stopRoomMic && !again.cameraControl && !again.cameraRecord && !again.micRecord);
+    auto retiredB = registry.retire(b, true, false);
+    assert(retiredB.stopPlayback && retiredB.micRecord && !retiredB.stopRoomMic);
+    assert(registry.listenerCount(SharedCapture::Playback) == 0 && !registry.reserved(ExclusiveCapture::MicRecord));
+    assert(registry.reserve(ExclusiveCapture::CameraControl, b));          // free again after retirement
+
+    std::cout << "capture registry reference counting, exclusivity and retirement passed\n";
+    return 0;
+}

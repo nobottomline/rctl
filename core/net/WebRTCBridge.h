@@ -27,6 +27,9 @@ void rctl_webrtc_push_mic(const int16_t *pcm, int frames, int channels, int rate
 // Publishes UIInterfaceOrientation (1...4) to connected viewers over the
 // reliable state DataChannel. The most recent value is sent when a viewer joins.
 void rctl_webrtc_set_orientation(uint8_t orientation);
+// Publishes the shared screen encoder profile as an additive `quality` field of
+// the same state message. Unchanged values are not re-sent.
+void rctl_webrtc_set_quality(int fps, double scale, int bitrate);
 
 // Fires when the WebRTC video-viewer count crosses zero, so the daemon keeps the
 // capture pipeline awake while a WebRTC viewer is watching (OR-ed with /stream).

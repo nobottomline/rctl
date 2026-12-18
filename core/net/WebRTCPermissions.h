@@ -24,6 +24,13 @@ struct WebRTCPermissions {
     bool filesRead = false;
     bool filesWrite = false;
     bool microphoneTalk = false;
+    bool terminal = false;
+    bool systemDestructive = false;
+    bool deviceUpdate = false;
+    // Known native device scopes held by a scoped controller session, in the
+    // relay's sorted order. Operation dispatch authorizes against this set;
+    // unknown strings never enter it.
+    std::vector<std::string> controllerScopes;
 };
 
 WebRTCPermissions legacyWebRTCPermissions();
