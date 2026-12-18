@@ -36,15 +36,18 @@ Device to controller:
 
 - binary: raw PTY output, at most 16,384 bytes per frame;
 - text: `{"v":1,"exit":<status or null>}` once, when the shell has exited and
-  been reaped. `terminal.status` reports the same.
+  been reaped, also after `terminal.close`; `null` means it ended by a signal.
+  `terminal.status` reports the same.
 
 `terminal.resize {cols, rows}` is equivalent to a resize frame.
 
 ## Ownership and teardown
 
-One PTY per session. The device-wide PTY cap is shared with LAN `/ws/term`;
-`terminal_limit` refuses an open beyond it, `terminal_already_open` a second
-open in the same session. `terminal.close`, session end, lease expiry,
+One PTY per session; once its shell has exited, a new `terminal.open` may
+start another. LAN `/ws/term` and guest terminals count toward a device-wide
+cap of root shells, but only controller opens are refused by it, with
+`terminal_limit`, so the LAN terminal keeps its behavior.
+`terminal_already_open` refuses a second open in the same session. `terminal.close`, session end, lease expiry,
 revocation and a terminal PeerConnection state send `SIGHUP` to the exact
 process group of that shell, then reap it. Processes are never signalled by
 name or by a reused PID. Output is bounded and nonblocking; when the controller

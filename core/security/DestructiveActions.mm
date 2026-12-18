@@ -83,6 +83,24 @@ constexpr PathEntry kProtectedFiles[] = {
     PATH_ENTRY("/private/var/mobile/Library/Preferences/com.greatlove.rctl.relay.plist"),
 };
 
+// Relay credential artifacts that remote file access must never read or
+// replace: the configuration (and its atomic-write temporaries, which share
+// the prefix) and the copy postinst/prerm preserve across an upgrade.
+constexpr PathEntry kCredentialPrefixes[] = {
+    PATH_ENTRY("/var/mobile/Library/Preferences/com.greatlove.rctl.relay.plist"),
+    PATH_ENTRY("/private/var/mobile/Library/Preferences/com.greatlove.rctl.relay.plist"),
+    PATH_ENTRY("/tmp/com.greatlove.rctl.relay.plist.rctl-preserve"),
+    PATH_ENTRY("/private/tmp/com.greatlove.rctl.relay.plist.rctl-preserve"),
+    PATH_ENTRY("/var/tmp/com.greatlove.rctl.relay.plist.rctl-preserve"),
+    PATH_ENTRY("/private/var/tmp/com.greatlove.rctl.relay.plist.rctl-preserve"),
+};
+
+// Packages no remote principal (guest or native controller) may remove: rctl
+// itself, the package manager, firmware, the tweak loaders and remote access.
+constexpr const char *kRemoteProtectedPackages[] = {
+    "com.greatlove.rctl", "dpkg", "apt", "firmware", "ellekit", "mobilesubstrate", "openssh",
+};
+
 inline bool is_at_or_below_c(const char *path, size_t path_len,
                              const char *root, size_t root_len) {
     return path_len >= root_len &&
@@ -287,18 +305,16 @@ bool rctl_destructive_path_allowed(const char *path, char *reason,
     return true;
 }
 
-bool rctl_destructive_package_allowed(const char *package_id,
-                                      const char *status_database,
-                                      char *reason, size_t reason_len) {
-    if (!safe_package_id(package_id)) {
-        set_reason(reason, reason_len, "invalid_package_id");
-        return false;
-    }
-    if (!strcmp(package_id, "com.greatlove.rctl")) {
-        set_reason(reason, reason_len, "rctl_package_protected");
-        return false;
-    }
+namespace {
 
+struct PackageStatus {
+    bool matched = false, installed = false, essential = false, required = false;
+};
+
+// Reads the stanza of `package_id` from the dpkg status database. False when
+// the database is missing or unreadable.
+bool read_package_status(const char *package_id, const char *status_database, PackageStatus &out,
+                         char *reason, size_t reason_len) {
     const char *database = status_database ? status_database : installed_status_database_c();
     if (!database) {
         // Package removal without authoritative package metadata is unsafe.
@@ -341,57 +357,137 @@ bool rctl_destructive_package_allowed(const char *package_id,
     const size_t wanted_len = strlen(package_id);
     const char *p = buf;
     const char *const end = buf + file_size;
-    bool matched = false;
-    bool essential = false;
-    bool installed = false;
+    PackageStatus current;
 
     while (p < end) {
         const char *nl = static_cast<const char *>(memchr(p, '\n', (size_t)(end - p)));
         const char *line_end = nl ? nl : end;
         const size_t line_len = (size_t)(line_end - p);
         if (line_len == 0) {
-            if (matched) {
-                free(buf);
-                if (!installed) {
-                    set_reason(reason, reason_len, "package_not_installed");
-                    return false;
-                }
-                if (essential) {
-                    set_reason(reason, reason_len, "essential_package_protected");
-                    return false;
-                }
-                return true;
-            }
-            essential = false;
-            installed = false;
+            if (current.matched) break;
+            current = PackageStatus();
         } else {
             if (line_len == 9 + wanted_len && memcmp(p, "Package: ", 9) == 0 &&
                 memcmp(p + 9, package_id, wanted_len) == 0) {
-                matched = true;
+                current.matched = true;
             } else if (line_len == 14 && ascii_ieq(p, "Essential: yes", 14)) {
-                essential = true;
+                current.essential = true;
+            } else if (line_len == 18 && ascii_ieq(p, "Priority: required", 18)) {
+                current.required = true;
             } else if (line_len > 8 && memcmp(p, "Status: ", 8) == 0) {
                 if (memmem(p + 8, line_len - 8, " installed", 10) != nullptr) {
-                    installed = true;
+                    current.installed = true;
                 }
             }
         }
         p = nl ? nl + 1 : end;
     }
     free(buf);
-    if (matched) {
-        if (!installed) {
-            set_reason(reason, reason_len, "package_not_installed");
-            return false;
-        }
-        if (essential) {
-            set_reason(reason, reason_len, "essential_package_protected");
-            return false;
-        }
-        return true;
+    out = current.matched ? current : PackageStatus();
+    return true;
+}
+
+}  // namespace
+
+bool rctl_destructive_package_allowed(const char *package_id,
+                                      const char *status_database,
+                                      char *reason, size_t reason_len) {
+    if (!safe_package_id(package_id)) {
+        set_reason(reason, reason_len, "invalid_package_id");
+        return false;
     }
-    set_reason(reason, reason_len, "package_not_installed");
+    if (!strcmp(package_id, "com.greatlove.rctl")) {
+        set_reason(reason, reason_len, "rctl_package_protected");
+        return false;
+    }
+    PackageStatus package;
+    if (!read_package_status(package_id, status_database, package, reason, reason_len)) return false;
+    if (!package.matched || !package.installed) {
+        set_reason(reason, reason_len, "package_not_installed");
+        return false;
+    }
+    if (package.essential) {
+        set_reason(reason, reason_len, "essential_package_protected");
+        return false;
+    }
+    return true;
+}
+
+bool rctl_package_name_protected(const char *package_id) {
+    if (!package_id) return true;
+    for (const char *name : kRemoteProtectedPackages) {
+        if (!strcmp(package_id, name)) return true;
+    }
     return false;
+}
+
+bool rctl_remote_package_removal_allowed(const char *package_id,
+                                         const char *status_database,
+                                         char *reason, size_t reason_len) {
+    if (!safe_package_id(package_id)) {
+        set_reason(reason, reason_len, "invalid_package_id");
+        return false;
+    }
+    if (rctl_package_name_protected(package_id)) {
+        set_reason(reason, reason_len, "protected_package");
+        return false;
+    }
+    PackageStatus package;
+    if (!read_package_status(package_id, status_database, package, reason, reason_len)) return false;
+    if (!package.matched || !package.installed) {
+        set_reason(reason, reason_len, "package_not_installed");
+        return false;
+    }
+    if (package.essential || package.required) {
+        set_reason(reason, reason_len, "protected_package");
+        return false;
+    }
+    return true;
+}
+
+bool rctl_relay_credential_path(const char *path) {
+    if (!path) return false;
+    const size_t path_len = strlen(path);
+    for (const PathEntry &entry : kCredentialPrefixes) {
+        if (path_len >= entry.len && memcmp(path, entry.path, entry.len) == 0) return true;
+    }
+    return false;
+}
+
+bool rctl_destructive_read_allowed(const char *path, char *reason, size_t reason_len) {
+    if (!path || path[0] != '/') {
+        set_reason(reason, reason_len, "invalid_path");
+        return false;
+    }
+    const size_t path_len = strlen(path);
+#if defined(RCTL_ROOTLESS)
+    const char *bootstrap = nullptr;
+    size_t bootstrap_len = 0;
+    resolved_rootless_bootstrap(&bootstrap, &bootstrap_len);
+    if ((bootstrap_len > 1 && is_at_or_below_c(path, path_len, bootstrap, bootstrap_len)) ||
+        is_at_or_below_c(path, path_len, "/var/jb", 7) ||
+        is_at_or_below_c(path, path_len, "/private/var/jb", 15)) {
+        set_reason(reason, reason_len, "protected_jailbreak_path");
+        return false;
+    }
+#endif
+    for (const PathEntry &root : kProtectedTrees) {
+        if (is_at_or_below_c(path, path_len, root.path, root.len)) {
+            set_reason(reason, reason_len, "protected_system_path");
+            return false;
+        }
+    }
+    for (const PathEntry &file : kProtectedFiles) {
+        if (path_len == file.len && memcmp(path, file.path, file.len) == 0) {
+            set_reason(reason, reason_len, "rctl_identity_protected");
+            return false;
+        }
+    }
+    if (rctl_relay_credential_path(path)) {
+        set_reason(reason, reason_len, "rctl_identity_protected");
+        return false;
+    }
+    return true;
 }
 
 char *rctl_destructive_issue(const char *action, const char *target, int *status) {

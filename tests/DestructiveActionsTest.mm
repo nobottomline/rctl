@@ -3,6 +3,7 @@
 #include "security/DestructiveActions.h"
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
 
 static void expect_path_denied(const char *path) {
     char reason[96] = {};
@@ -41,6 +42,31 @@ int main(void) {
                                                 reason, sizeof(reason)));
         assert(!rctl_destructive_package_allowed("not-installed", path.fileSystemRepresentation,
                                                  reason, sizeof(reason)));
+
+        // Remote principals: the shared protected names, essential and
+        // required packages; LAN keeps its narrower rule.
+        NSString *remoteStatus = @"Package: required.test\nPriority: required\nStatus: install ok installed\n\n"
+                                  "Package: ordinary.test\nStatus: install ok installed\n\n";
+        assert([remoteStatus writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+        assert(rctl_destructive_package_allowed("required.test", path.fileSystemRepresentation, reason, sizeof(reason)));
+        assert(!rctl_remote_package_removal_allowed("required.test", path.fileSystemRepresentation, reason, sizeof(reason)) &&
+               !strcmp(reason, "protected_package"));
+        assert(!rctl_remote_package_removal_allowed("openssh", path.fileSystemRepresentation, reason, sizeof(reason)) &&
+               !strcmp(reason, "protected_package"));
+        assert(!rctl_remote_package_removal_allowed("absent.test", path.fileSystemRepresentation, reason, sizeof(reason)) &&
+               !strcmp(reason, "package_not_installed"));
+        assert(rctl_remote_package_removal_allowed("ordinary.test", path.fileSystemRepresentation, reason, sizeof(reason)));
+
+        // Controller reads: protected trees, files and credential artifacts are
+        // refused, but the root and the ancestors of protected paths are not.
+        assert(rctl_destructive_read_allowed("/", reason, sizeof(reason)));
+        assert(rctl_destructive_read_allowed("/var/mobile/Library/Preferences", reason, sizeof(reason)));
+        assert(!rctl_destructive_read_allowed("/usr/bin/true", reason, sizeof(reason)));
+        assert(!rctl_destructive_read_allowed("/var/mobile/Library/Preferences/com.greatlove.rctl.relay.plist", reason, sizeof(reason)));
+        assert(!rctl_destructive_read_allowed("/private/var/mobile/Library/Preferences/com.greatlove.rctl.relay.plist.Q1w2E3",
+                                              reason, sizeof(reason)));
+        assert(rctl_relay_credential_path("/private/var/tmp/com.greatlove.rctl.relay.plist.rctl-preserve"));
+        assert(!rctl_relay_credential_path("/var/mobile/Library/Preferences/com.example.plist"));
 
         int statusCode = 200;
         char *issued = rctl_destructive_issue("respring", "SpringBoard", &statusCode);

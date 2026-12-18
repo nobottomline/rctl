@@ -1,12 +1,17 @@
 // Native controller operations dispatcher: envelope, admission, authorization
 // against the generated scope table, validation, confirmation tokens, drain on
-// revocation, and the golden cases in protocol/fixtures. The bridge and the
-// device adapter are replaced by in-process fakes; nothing touches a device.
+// revocation, transfer and terminal sessions end to end, and the golden cases
+// in protocol/fixtures. The bridge and the device adapter are in-process fakes;
+// golden cases marked "device" run the real controller file and package policy.
+// Nothing touches a device.
 #undef NDEBUG   // assertions carry the checks and their side effects
 #include "net/ControllerOperations.h"
+#include <cstdint>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
+#include <vector>
 
 static std::mutex currentMutex;
 static std::set<std::string> currentOwners;
@@ -21,8 +26,45 @@ extern "C" void rctl_webrtc_set_controller_operations(rctl_controller_request re
     installedEnd = end;
 }
 
+// Fake controller-transfer / controller-terminal channels, fenced by the same
+// current-owner set as the operations channel.
+static rctl_controller_channel_message installedMessage = nullptr;
+static rctl_controller_channel_writable installedWritable = nullptr;
+struct FakeChannel {
+    std::vector<std::pair<std::string, bool>> sent;
+    size_t queued = 0;
+    bool accumulate = false;
+};
+static std::mutex channelMutex;
+static std::map<std::pair<std::string, int>, FakeChannel> fakeChannels;
+extern "C" void rctl_webrtc_set_controller_channels(rctl_controller_channel_message message, rctl_controller_channel_writable writable, size_t) {
+    installedMessage = message;
+    installedWritable = writable;
+}
+extern "C" bool rctl_webrtc_controller_channel_send(const char *owner, int channel, const void *data, size_t length, bool binary) {
+    if (!rctl_webrtc_controller_operations_current(owner)) return false;
+    std::lock_guard<std::mutex> lock(channelMutex);
+    auto &fake = fakeChannels[{owner, channel}];
+    fake.sent.emplace_back(std::string(static_cast<const char *>(data), length), binary);
+    if (fake.accumulate) fake.queued += length;
+    return true;
+}
+extern "C" size_t rctl_webrtc_controller_channel_buffered(const char *owner, int channel) {
+    if (!rctl_webrtc_controller_operations_current(owner)) return SIZE_MAX;
+    std::lock_guard<std::mutex> lock(channelMutex);
+    return fakeChannels[{owner, channel}].queued;
+}
+
 #include "../core/net/ControllerDispatcher.cpp"
+#include "net/RootShell.h"
+#include "security/ControllerFiles.h"
+#include <CommonCrypto/CommonDigest.h>
 #include <cassert>
+#include <climits>
+#include <dirent.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/stat.h>
 #include <condition_variable>
 #include <fstream>
 #include <functional>
@@ -39,6 +81,11 @@ void setCurrent(const std::string &owner, bool current) {
 
 // --- Fake device adapter ------------------------------------------------------
 
+std::string sandbox;          // private temporary directory for this run
+std::string downloadPath;     // what transfer openers hand out
+bool realPolicy = false;      // golden "device" cases: real files/package policy
+std::vector<int> handedOut;   // descriptors the fake adapter returned
+
 struct FakeDevice {
     std::mutex mutex;
     std::condition_variable changed;
@@ -49,6 +96,34 @@ struct FakeDevice {
     std::string failSessionEndFor;
     std::map<std::string, std::string> errors;                  // operation -> error code
 } device;
+
+// The fixtures name device paths; the golden symlink case maps its documents
+// folder into the sandbox, where the link points at the real credential path.
+std::string devicePath(const std::string &path) {
+    const std::string documents = "/var/mobile/Documents/";
+    return path.rfind(documents, 0) == 0 ? sandbox + "/Documents/" + path.substr(documents.size()) : path;
+}
+json policyResult(const std::string &op, json args, int *status) {
+    try {
+        if (op.rfind("files.", 0) == 0) {
+            if (args.contains("path")) args["path"] = devicePath(args["path"]);
+            return rctl::files::perform(op, args);
+        }
+        if (op == "system.tweak_toggle") {
+            if (const char *refusal = rctl::files::tweakToggleRefusal(args["name"])) throw rctl::transfer::Failure(refusal);
+            return {{"ok", true}};
+        }
+        if (op == "system.package_remove") {
+            const auto database = sandbox + "/status";
+            if (const char *refusal = rctl::files::packageRemovalRefusal(args["id"], database.c_str())) throw rctl::transfer::Failure(refusal);
+            return {{"ok", true}, {"output", ""}};
+        }
+    } catch (const rctl::transfer::Failure &failure) {
+        *status = 400;
+        return {{"error", failure.what()}};
+    }
+    return {{"ok", true}};
+}
 
 char *fakeDeviceAction(const char *owner, const char *operation, const char *arguments, int *status) {
     std::unique_lock<std::mutex> lock(device.mutex);
@@ -66,6 +141,21 @@ char *fakeDeviceAction(const char *owner, const char *operation, const char *arg
     if (error != device.errors.end()) {
         *status = 400;
         return strdup(json{{"error", error->second}}.dump().c_str());
+    }
+    const std::string op(operation);
+    if (realPolicy) return strdup(policyResult(op, json::parse(arguments), status).dump().c_str());
+    if (op == "files.open" || op == "media.preview" || op == "media.original" || op == "screen.snapshot" ||
+        op == "camera.snapshot" || op == "capture.download") {
+        int fd = open(downloadPath.c_str(), O_RDONLY | O_CLOEXEC);
+        handedOut.push_back(fd);
+        return strdup(json{{"_fd", fd}, {"name", "download.bin"}}.dump().c_str());
+    }
+    if (op == "files.upload.begin") {
+        int fd = open((sandbox + "/uploads").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        handedOut.push_back(fd);
+        auto name = json::parse(arguments)["path"].get<std::string>();
+        name = name.substr(name.find_last_of('/') + 1);
+        return strdup(json{{"_dir_fd", fd}, {"name", name}, {"path", sandbox + "/uploads/" + name}}.dump().c_str());
     }
     return strdup("{\"ok\":true}");
 }
@@ -170,6 +260,20 @@ json sampleArguments(std::string_view op) {
         {"system.owner", {{"path", "/usr/bin/example"}}},
         {"talk.route.set", {{"mode", "both"}}},
         {"camera.live.position", {{"position", "front"}}},
+        {"files.list", {{"path", "/var/mobile/Media"}}},
+        {"files.stat", {{"path", "/var/mobile/Media"}}},
+        {"files.open", {{"path", "/var/mobile/Media/a.jpg"}}},
+        {"media.browse", {{"type", "photo"}}},
+        {"media.preview", {{"id", "asset-1"}}},
+        {"media.original", {{"id", "asset-1"}}},
+        {"camera.snapshot", {{"position", "front"}}},
+        {"files.upload.begin", {{"path", "/var/mobile/Documents/table.bin"}, {"size", 1}}},
+        {"files.delete", {{"path", "/var/mobile/Documents/a.txt"}}},
+        {"media.delete", {{"id", "asset-1"}}},
+        {"system.tweak_toggle", {{"name", "ExampleTweak"}, {"enabled", false}}},
+        {"system.package_remove", {{"id", "com.example.tool"}}},
+        {"terminal.open", {{"cols", 80}, {"rows", 24}}},
+        {"terminal.resize", {{"cols", 80}, {"rows", 24}}},
     };
     auto it = samples.find(op);
     return it == samples.end() ? json::object() : it->second;
@@ -204,6 +308,29 @@ void testScopeTable() {
         finish(owner);
     }
     assert(stage1 == 40 && later > 0);   // Stage 1 table size; update with the contract
+    // With every feature served, each later-stage operation is refused without
+    // its scope before the device is touched, and the simple ones succeed.
+    enableFeatures({spec::Feature::OperationsV1, spec::Feature::TransferV2, spec::Feature::TerminalV1});
+    unsigned laterChecked = 0;
+    for (const auto &operation : spec::operations) {
+        const std::string op(operation.name);
+        if (operation.rule != spec::ScopeRule::Fixed || operation.feature == spec::Feature::OperationsV1) continue;
+        const std::string denied = "later-denied-" + op;
+        setCurrent(denied, true);
+        auto refusal = call(denied, without(allScopes, std::string(operation.scope)), op, sampleArguments(op));
+        assert(refusal["error"] == "permission_denied" && deviceCalls(denied) == 0);
+        finish(denied);
+        if (operation.confirm == spec::Confirm::Never && op != "files.upload.commit" && op != "files.upload.cancel" && op != "terminal.resize") {
+            const std::string allowed = "later-allowed-" + op;
+            setCurrent(allowed, true);
+            auto reply = call(allowed, allScopes, op, sampleArguments(op));
+            if (!reply.contains("result")) { std::cerr << op << " -> " << reply.dump() << "\n"; assert(false); }
+            if (operation.transfer == spec::Transfer::Read) assert(reply["result"]["transfer_num"] == 1 && reply["result"].contains("etag"));
+            finish(allowed);
+        }
+        ++laterChecked;
+    }
+    assert(laterChecked == later);
     // Every generated scope maps to at least one operation; no orphan scope.
     for (auto scope : spec::scopes) {
         bool used = false;
@@ -427,9 +554,13 @@ void testGoldenCases(const char *path) {
     assert(file);
     json corpus = json::parse(file);
     clock = testClock;
-    unsigned executed = 0, deferred = 0;
+    unsigned executed = 0, onDevicePolicy = 0;
+    mkdir((sandbox + "/Documents").c_str(), 0700);
+    symlink("/var/mobile/Library/Preferences/com.greatlove.rctl.relay.plist", (sandbox + "/Documents/link").c_str());
+    { std::ofstream status(sandbox + "/status"); status << "Package: com.example.tool\nStatus: install ok installed\n\n"; }
     for (const auto &testCase : corpus["cases"]) {
-        if (testCase["executor"] != "dispatcher") { ++deferred; continue; }
+        realPolicy = testCase["executor"] == "device";
+        onDevicePolicy += realPolicy;
         featureMask = 0;
         for (const auto &feature : testCase["features"])
             for (size_t i = 0; i < std::size(spec::featureNames); ++i)
@@ -475,21 +606,279 @@ void testGoldenCases(const char *path) {
         ++executed;
     }
     clock = rctl::ops::continuousSeconds;
-    assert(executed >= 25);
-    std::cout << "golden controller-operations cases passed: " << executed << " (" << deferred << " need the device adapter)\n";
+    realPolicy = false;
+    assert(executed >= 38 && onDevicePolicy >= 7);
+    std::cout << "golden controller-operations cases passed: " << executed << " (" << onDevicePolicy << " through the device file and package policy)\n";
+}
+
+// --- Transfer and terminal sessions ----------------------------------------------
+
+using Frames = std::vector<std::pair<std::string, bool>>;
+Frames channelFrames(const std::string &owner, int channel) {
+    std::lock_guard<std::mutex> lock(channelMutex);
+    return fakeChannels[{owner, channel}].sent;
+}
+void configureChannel(const std::string &owner, int channel, bool accumulate) {
+    std::lock_guard<std::mutex> lock(channelMutex);
+    fakeChannels[{owner, channel}] = FakeChannel{};
+    fakeChannels[{owner, channel}].accumulate = accumulate;
+}
+void drainChannel(const std::string &owner, int channel) {
+    { std::lock_guard<std::mutex> lock(channelMutex); fakeChannels[{owner, channel}].queued = 0; }
+    installedWritable(owner.c_str(), channel);
+}
+bool waitUntil(const std::function<bool()> &condition, int milliseconds = 5000) {
+    auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
+    while (std::chrono::steady_clock::now() < until) {
+        if (condition()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return condition();
+}
+std::string digestOf(const std::string &data) {
+    uint8_t bytes[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.data(), (CC_LONG)data.size(), bytes);
+    char text[65];
+    for (int i = 0; i < 32; ++i) snprintf(text + 2 * i, 3, "%02x", bytes[i]);
+    return text;
+}
+void sendFrame(const std::string &owner, int channel, const std::string &frame) {
+    installedMessage(owner.c_str(), channel, reinterpret_cast<const uint8_t *>(frame.data()), frame.size(), true);
+}
+unsigned temporaryUploads() {
+    unsigned count = 0;
+    std::unique_ptr<DIR, decltype(&closedir)> dir(opendir((sandbox + "/uploads").c_str()), closedir);
+    while (auto *entry = readdir(dir.get())) count += strncmp(entry->d_name, ".rctl-upload-", 13) == 0;
+    return count;
+}
+std::shared_ptr<Session> sessionOf(const std::string &owner) {
+    std::lock_guard<std::mutex> lock(sessionsMutex);
+    auto it = sessions.find(owner);
+    return it == sessions.end() ? nullptr : it->second;
+}
+
+void testTransferSessions() {
+    enableFeatures({spec::Feature::OperationsV1, spec::Feature::TransferV2});
+    const json scopes = {"audio.listen", "camera", "files.read", "files.write", "screen.view"};
+    const std::string owner = "transfer-session";
+    setCurrent(owner, true);
+    configureChannel(owner, RCTL_CONTROLLER_TRANSFER, true);
+    std::string content(700 * 1024 + 11, '\0');
+    arc4random_buf(&content[0], content.size());
+    { std::ofstream out(downloadPath, std::ios::binary | std::ios::trunc); out << content; }
+
+    // files.open streams on the session's queue until the channel is full.
+    auto opened = call(owner, scopes, "files.open", {{"path", "/var/mobile/Media/x.bin"}, {"offset", 0}});
+    assert(opened.contains("result"));
+    const auto &info = opened["result"];
+    assert(info["size"] == content.size() && info["name"] == "download.bin" && info["transfer"].is_string());
+    const uint32_t number = info["transfer_num"];
+    { std::lock_guard<std::mutex> lock(device.mutex); assert(!json::parse(device.lastArguments["files.open"]).contains("offset")); }
+    rctl::transfer::Receiver controller;
+    controller.expect(number, rctl::transfer::Kind::Read, content.size());
+    std::string received;
+    size_t seen = 0;
+    bool eof = false;
+    for (int round = 0; round < 400 && !eof; ++round) {
+        assert(waitUntil([&] {
+            std::lock_guard<std::mutex> lock(channelMutex);
+            auto &fake = fakeChannels[std::make_pair(owner, (int)RCTL_CONTROLLER_TRANSFER)];
+            return fake.queued > rctl::transfer::queueLimit || (!fake.sent.empty() && (uint8_t(fake.sent.back().first[1]) & 1));
+        }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));   // the pump stopped, not just paused
+        auto frames = channelFrames(owner, RCTL_CONTROLLER_TRANSFER);
+        for (; seen < frames.size(); ++seen) {
+            rctl::transfer::Frame frame;
+            assert(frames[seen].second);
+            assert(!controller.accept(reinterpret_cast<const uint8_t *>(frames[seen].first.data()), frames[seen].first.size(),
+                                      rctl::transfer::Side::Device, &frame));
+            received.append(reinterpret_cast<const char *>(frame.payload), frame.length);
+            eof |= frame.flags & rctl::transfer::FlagEof;
+        }
+        {
+            std::lock_guard<std::mutex> lock(channelMutex);
+            const size_t queued = fakeChannels[std::make_pair(owner, (int)RCTL_CONTROLLER_TRANSFER)].queued;
+            assert(eof || queued == rctl::transfer::sendPayload + rctl::transfer::headerBytes);   // one frame, then it stops
+        }
+        if (!eof) drainChannel(owner, RCTL_CONTROLLER_TRANSFER);
+    }
+    assert(eof && received == content);
+    auto status = call(owner, scopes, "transfer.status", {{"transfer", info["transfer"]}});
+    assert(status["result"]["state"] == "complete");
+    auto finished = call(owner, scopes, "transfer.finish", {{"transfer", info["transfer"]}});
+    assert(finished["result"]["sha256"] == digestOf(content) && finished["result"]["size"] == content.size());
+    assert(call(owner, scopes, "transfer.finish", {{"transfer", info["transfer"]}})["error"] == "unknown_transfer");
+
+    // Handles stay with their session.
+    configureChannel(owner, RCTL_CONTROLLER_TRANSFER, true);
+    auto camera = call(owner, scopes, "capture.download", {{"kind", "camera"}});
+    assert(camera.contains("result"));
+    const std::string other = "transfer-other";
+    setCurrent(other, true);
+    assert(call(other, scopes, "transfer.status", {{"transfer", camera["result"]["transfer"]}})["error"] == "unknown_transfer");
+    assert(call(other, scopes, "transfer.cancel", {{"transfer", 7}})["error"] == "unknown_transfer");
+    finish(other);
+    assert(call(owner, scopes, "transfer.cancel", {{"transfer", camera["result"]["transfer"]}})["result"]["ok"] == true);
+
+    // An upload through the channel: acks, then an atomic commit.
+    configureChannel(owner, RCTL_CONTROLLER_TRANSFER, false);
+    const std::string upload = "upload-" + std::to_string(arc4random()) + ".bin";
+    const std::string body = content.substr(0, 150000);
+    auto begun = call(owner, scopes, "files.upload.begin", {{"path", "/var/mobile/Documents/" + upload}, {"size", body.size()}});
+    assert(begun["result"]["offset"] == 0);
+    const uint32_t uploadNumber = begun["result"]["transfer_num"];
+    assert(call(owner, scopes, "files.upload.begin", {{"path", "/var/mobile/Documents/second.bin"}, {"size", 1}})["error"] == "upload_in_progress");
+    for (size_t offset = 0; offset < body.size(); offset += 65536) {
+        auto chunk = body.substr(offset, 65536);
+        sendFrame(owner, RCTL_CONTROLLER_TRANSFER, rctl::transfer::encode(offset + chunk.size() == body.size() ? rctl::transfer::FlagEof : 0,
+                                                                          uploadNumber, offset, chunk.data(), chunk.size()));
+    }
+    auto acks = channelFrames(owner, RCTL_CONTROLLER_TRANSFER);
+    assert(acks.size() == 1 && uint8_t(acks[0].first[1]) == rctl::transfer::FlagAck);
+    assert(call(owner, scopes, "files.upload.commit", {{"transfer", begun["result"]["transfer"]}, {"sha256", std::string(64, 'g')}})["error"] == "invalid_argument");
+    auto committed = call(owner, scopes, "files.upload.commit", {{"transfer", begun["result"]["transfer"]}, {"sha256", digestOf(body)}});
+    assert(committed["result"]["ok"] == true && committed["result"]["path"] == sandbox + "/uploads/" + upload);
+    std::ifstream landed(sandbox + "/uploads/" + upload, std::ios::binary);
+    assert(std::string(std::istreambuf_iterator<char>(landed), {}) == body && temporaryUploads() == 0);
+    // A read handle is not an upload.
+    auto read = call(owner, scopes, "screen.snapshot", json::object());
+    assert(call(owner, scopes, "files.upload.cancel", {{"transfer", read["result"]["transfer"]}})["error"] == "unknown_transfer");
+    assert(call(owner, scopes, "files.upload.commit", {{"transfer", read["result"]["transfer"]}, {"sha256", digestOf(body)}})["error"] == "unknown_transfer");
+    finish(owner);
+
+    // Frames for a session that never made a request name an unknown transfer.
+    const std::string stranger = "transfer-stranger";
+    setCurrent(stranger, true);
+    sendFrame(stranger, RCTL_CONTROLLER_TRANSFER, rctl::transfer::encode(0, 3, 0, "xy", 2));
+    auto reply = channelFrames(stranger, RCTL_CONTROLLER_TRANSFER);
+    assert(reply.size() == 1 && uint8_t(reply[0].first[1]) == rctl::transfer::FlagError && reply[0].first.substr(16) == "unknown_transfer");
+    setCurrent(stranger, false);
+    std::cout << "transfer sessions: pumped download under backpressure, finish digest, handle ownership and committed upload passed\n";
+}
+
+void testRevocationMidTransfer() {
+    enableFeatures({spec::Feature::OperationsV1, spec::Feature::TransferV2});
+    const json scopes = {"files.read", "files.write", "screen.view"};
+    const std::string owner = "transfer-revoked";
+    setCurrent(owner, true);
+    configureChannel(owner, RCTL_CONTROLLER_TRANSFER, true);
+    handedOut.clear();
+    auto download = call(owner, scopes, "files.open", {{"path", "/var/mobile/Media/x.bin"}});
+    assert(download.contains("result"));
+    auto upload = call(owner, scopes, "files.upload.begin", {{"path", "/var/mobile/Documents/partial.bin"}, {"size", 100}});
+    sendFrame(owner, RCTL_CONTROLLER_TRANSFER, rctl::transfer::encode(0, upload["result"]["transfer_num"], 0, "half", 4));
+    assert(waitUntil([&] {
+        std::lock_guard<std::mutex> lock(channelMutex);
+        return fakeChannels[std::make_pair(owner, (int)RCTL_CONTROLLER_TRANSFER)].queued > rctl::transfer::queueLimit;
+    }));
+    assert(handedOut.size() == 2 && temporaryUploads() == 1);
+    // Revocation: retire the lease, then end; descriptors and the temporary file are gone.
+    setCurrent(owner, false);
+    assert(installedEnd(owner.c_str()));
+    for (int fd : handedOut) assert(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+    assert(temporaryUploads() == 0);
+    const size_t sent = channelFrames(owner, RCTL_CONTROLLER_TRANSFER).size();
+    drainChannel(owner, RCTL_CONTROLLER_TRANSFER);
+    sendFrame(owner, RCTL_CONTROLLER_TRANSFER, rctl::transfer::encode(0, upload["result"]["transfer_num"], 4, "rest", 4));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    assert(channelFrames(owner, RCTL_CONTROLLER_TRANSFER).size() == sent && temporaryUploads() == 0);
+    std::cout << "revocation mid-transfer closes descriptors, deletes the temporary upload and stops frames\n";
+}
+
+std::string terminalOutput(const std::string &owner) {
+    std::string output;
+    for (const auto &frame : channelFrames(owner, RCTL_CONTROLLER_TERMINAL)) if (frame.second) output += frame.first;
+    return output;
+}
+std::string issueToken(const std::string &owner, const json &scopes, const std::string &op, const json &args) {
+    auto issued = call(owner, scopes, "confirmation.issue", {{"operation", op}, {"args", args}});
+    assert(issued.contains("result"));
+    return issued["result"]["token"];
+}
+
+void testTerminalSessions() {
+    enableFeatures({spec::Feature::OperationsV1, spec::Feature::TerminalV1});
+    const json scopes = {"screen.view", "terminal"};
+    const std::string owner = "terminal-session";
+    setCurrent(owner, true);
+    configureChannel(owner, RCTL_CONTROLLER_TERMINAL, false);
+    const unsigned shells = rctl_root_shell_count();
+    const json size = {{"cols", 80}, {"rows", 24}};
+    // No PTY exists until terminal.open succeeds with its token.
+    assert(call(owner, scopes, "terminal.status", json::object())["result"] == json({{"open", false}, {"exit", nullptr}}));
+    sendFrame(owner, RCTL_CONTROLLER_TERMINAL, "\x01" "echo early\n");
+    assert(call(owner, scopes, "terminal.open", size)["error"] == "confirmation_required");
+    assert(call(owner, scopes, "terminal.resize", size)["error"] == "terminal_not_open");
+    auto token = issueToken(owner, scopes, "terminal.open", size);
+    assert(call(owner, scopes, "terminal.open", {{"cols", 81}, {"rows", 24}, {"token", token}})["error"] == "invalid_or_expired_confirmation");
+    assert(rctl_root_shell_count() == shells);
+    assert(call(owner, scopes, "terminal.open", {{"cols", 80}, {"rows", 24}, {"token", token}})["result"]["ok"] == true);
+    assert(call(owner, scopes, "terminal.open", {{"cols", 80}, {"rows", 24}, {"token", token}})["error"] == "invalid_or_expired_confirmation");
+    assert(rctl_root_shell_count() == shells + 1);
+    sendFrame(owner, RCTL_CONTROLLER_TERMINAL, "\x01" "echo hi-$((1+1))\n");
+    assert(waitUntil([&] { return terminalOutput(owner).find("hi-2") != std::string::npos; }));
+    assert(terminalOutput(owner).find("early") == std::string::npos);
+    assert(call(owner, scopes, "terminal.resize", {{"cols", 100}, {"rows", 30}})["result"]["ok"] == true);
+    sendFrame(owner, RCTL_CONTROLLER_TERMINAL, "\x01" "stty size\n");
+    assert(waitUntil([&] { return terminalOutput(owner).find("30 100") != std::string::npos; }));
+    for (const auto &frame : channelFrames(owner, RCTL_CONTROLLER_TERMINAL)) assert(frame.first.size() <= rctl::terminal::frameBytes);
+    token = issueToken(owner, scopes, "terminal.open", size);
+    assert(call(owner, scopes, "terminal.open", {{"cols", 80}, {"rows", 24}, {"token", token}})["error"] == "terminal_already_open");
+    assert(call(owner, scopes, "terminal.status", json::object())["result"]["open"] == true);
+    assert(call(owner, scopes, "terminal.close", json::object())["result"]["ok"] == true);
+    // Closing hangs the shell up: it ends by the signal (exit null) or exits
+    // on the hangup itself; either way it is reaped and reported once.
+    auto closedStatus = call(owner, scopes, "terminal.status", json::object())["result"];
+    assert(closedStatus["open"] == false && (closedStatus["exit"].is_null() || closedStatus["exit"].is_number_integer()));
+    auto frames = channelFrames(owner, RCTL_CONTROLLER_TERMINAL);
+    assert(!frames.back().second && json::parse(frames.back().first) == json({{"v", 1}, {"exit", closedStatus["exit"]}}));
+    assert(rctl_root_shell_count() == shells);
+
+    // Without the terminal scope there is no PTY object at all.
+    const std::string viewer = "terminal-viewer";
+    setCurrent(viewer, true);
+    assert(call(viewer, {"screen.view"}, "terminal.status", json::object())["error"] == "permission_denied");
+    assert(!sessionOf(viewer)->terminal);
+    finish(viewer);
+
+    // Revocation mid-PTY hangs up and reaps the exact shell.
+    token = issueToken(owner, scopes, "terminal.open", size);
+    assert(call(owner, scopes, "terminal.open", {{"cols", 80}, {"rows", 24}, {"token", token}})["result"]["ok"] == true);
+    const pid_t shell = sessionOf(owner)->terminal->shell();
+    assert(shell > 0 && kill(shell, 0) == 0);
+    sendFrame(owner, RCTL_CONTROLLER_TERMINAL, "\x01" "echo ready\n");
+    assert(waitUntil([&] { return terminalOutput(owner).find("ready") != std::string::npos; }));
+    setCurrent(owner, false);
+    assert(installedEnd(owner.c_str()));
+    assert(kill(shell, 0) == -1 && errno == ESRCH);
+    assert(rctl_root_shell_count() == shells && !sessionOf(owner));
+    std::cout << "terminal sessions: token-gated open, frames, resize, close, scope and revocation mid-PTY passed\n";
 }
 
 } // namespace
 
 int main(int argc, char **argv) {
+    char base[] = "/tmp/rctl-controller-dispatcher.XXXXXX";
+    assert(mkdtemp(base));
+    char resolved[PATH_MAX];
+    assert(realpath(base, resolved));
+    sandbox = resolved;
+    downloadPath = sandbox + "/download.bin";
+    { std::ofstream out(downloadPath); out << "download"; }
+    mkdir((sandbox + "/uploads").c_str(), 0700);
+    signal(SIGPIPE, SIG_IGN);
     rctl_controller_dispatcher_init(fakeDeviceAction);
-    assert(installedRequest && installedEnd);
+    assert(installedRequest && installedEnd && installedMessage && installedWritable);
     testConfirmationSlot();
     testScopeTable();
     testEnvelopeAndValidation();
     testAdmission();
     testLeaseAndDrain();
     testGoldenCases(argc > 1 ? argv[1] : "protocol/fixtures/controller-operations-v1.json");
+    testTransferSessions();
+    testRevocationMidTransfer();
+    testTerminalSessions();
+    (void)system(("rm -rf '" + sandbox + "'").c_str());
     std::cout << "controller dispatcher tests passed\n";
     return 0;
 }

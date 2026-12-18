@@ -77,6 +77,15 @@ extern "C" void rctl_webrtc_set_controller_operations(rctl_controller_request re
     g_controller_request_cb.store(request, std::memory_order_release);
     g_controller_operations_end.store(end, std::memory_order_release);
 }
+static std::atomic<rctl_controller_channel_message> g_controller_channel_message{nullptr};
+static std::atomic<rctl_controller_channel_writable> g_controller_channel_writable{nullptr};
+static std::atomic<size_t> g_controller_channel_low_water{64 * 1024};
+extern "C" void rctl_webrtc_set_controller_channels(rctl_controller_channel_message message,
+    rctl_controller_channel_writable writable, size_t low_water) {
+    g_controller_channel_low_water.store(low_water, std::memory_order_release);
+    g_controller_channel_writable.store(writable, std::memory_order_release);
+    g_controller_channel_message.store(message, std::memory_order_release);
+}
 static std::mutex g_mtx;
 static std::condition_variable g_authWatchCv;
 
@@ -122,6 +131,10 @@ struct Session {
     // lease-bound controller screen session has one; its scopes come from the
     // protected open envelope.
     std::shared_ptr<rtc::DataChannel> controllerOperations;
+    // controller-transfer v2 and, with the terminal scope, controller-terminal
+    // v1. Set before the session is published and never replaced.
+    std::shared_ptr<rtc::DataChannel> controllerTransfer;
+    std::shared_ptr<rtc::DataChannel> controllerTerminal;
     std::string controllerScopes;
     // -1 follows the device-wide Talk route; a controller may choose its own.
     std::atomic<int> controllerTalkRoute{-1};
@@ -436,8 +449,10 @@ static void destroy_session(std::shared_ptr<Session> dead) {
         release_guest_input_locked(dead);
     }
     if (dead->guestOperations) dead->guestOperations->resetCallbacks();
-    // No request can enter the controller dispatcher once this returns.
+    // No request or frame can enter the controller dispatcher once these return.
     if (dead->controllerOperations) dead->controllerOperations->resetCallbacks();
+    if (dead->controllerTransfer) dead->controllerTransfer->resetCallbacks();
+    if (dead->controllerTerminal) dead->controllerTerminal->resetCallbacks();
     if (needsOpsEnd) destroyingGuard.guestDrained = opsEnd(dead->id.c_str());
     if (needsControllerEnd) destroyingGuard.controllerDrained = controllerEnd(dead->id.c_str());
     destroyingGuard.finish();
@@ -794,6 +809,46 @@ static void controller_reply(void *raw, const char *body) {
     if (auto session = reply->session.lock()) send_controller_reply(session, body);
 }
 
+static std::shared_ptr<rtc::DataChannel> controller_channel(const Session &session, int which) {
+    return which == RCTL_CONTROLLER_TRANSFER ? session.controllerTransfer
+         : which == RCTL_CONTROLLER_TERMINAL ? session.controllerTerminal : nullptr;
+}
+static std::shared_ptr<Session> current_controller_session(const char *owner) {
+    std::lock_guard<std::mutex> lk(g_mtx);
+    auto it = g_sessions.find(owner ? owner : "");
+    if (it == g_sessions.end() || it->second->guest || !it->second->lease || !it->second->lease->authorized(authorization_now())) return nullptr;
+    return it->second;
+}
+// Transfer and terminal bytes are fenced like replies: nothing leaves a retired
+// or expired session, and destroy_session's sendGate drain waits for a send in
+// progress. libdatachannel queues instead of blocking; callers bound the queue.
+extern "C" bool rctl_webrtc_controller_channel_send(const char *owner, int which, const void *data, size_t len, bool binary) {
+    auto session = current_controller_session(owner);
+    if (!session || !data) return false;
+    std::lock_guard<std::mutex> gate(session->sendGate);
+    if (session->mediaRetired.load() || !authorized(session->lease)) return false;
+    auto channel = controller_channel(*session, which);
+    if (!channel) return false;
+    try {
+        if (!channel->isOpen()) return false;
+        if (binary) channel->send(reinterpret_cast<const rtc::byte *>(data), len);
+        else channel->send(std::string(static_cast<const char *>(data), len));
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+extern "C" size_t rctl_webrtc_controller_channel_buffered(const char *owner, int which) {
+    auto session = current_controller_session(owner);
+    if (!session) return SIZE_MAX;
+    auto channel = controller_channel(*session, which);
+    try {
+        return channel && channel->isOpen() ? channel->bufferedAmount() : SIZE_MAX;
+    } catch (...) {
+        return SIZE_MAX;
+    }
+}
+
 static void start_session(const std::string &id, const json &ice, bool camera,
                           const rctl::WebRTCPermissions &permissions,
                           std::shared_ptr<rctl::ControllerAuthorizationLease> lease = nullptr) {
@@ -995,6 +1050,35 @@ static void start_session(const std::string &id, const json &ice, bool camera,
             const auto &body = std::get<std::string>(message);
             requestCb(id.c_str(), scopes.c_str(), body.data(), body.size(), controller_reply, new ControllerReply{weakSession});
         });
+        // Bulk bytes and the root terminal, once the dispatcher serves them.
+        // controller-terminal exists only for a session holding `terminal`.
+        if (g_controller_channel_message.load(std::memory_order_acquire)) {
+            auto open = [&](std::string_view label, int which) {
+                auto channel = pc->createDataChannel(std::string(label));
+                channel->setBufferedAmountLowThreshold(g_controller_channel_low_water.load(std::memory_order_acquire));
+                channel->onMessage([id, lease, which](rtc::message_variant message) {
+                    auto messageCb = g_controller_channel_message.load(std::memory_order_acquire);
+                    if (!authorized(lease) || !messageCb) return;
+                    if (const auto *bytes = std::get_if<rtc::binary>(&message))
+                        messageCb(id.c_str(), which, reinterpret_cast<const uint8_t *>(bytes->data()), bytes->size(), true);
+                    else if (const auto *text = std::get_if<std::string>(&message))
+                        messageCb(id.c_str(), which, reinterpret_cast<const uint8_t *>(text->data()), text->size(), false);
+                });
+                // libdatachannel calls the low-water callback synchronously
+                // under its transport send lock, so this must not take g_mtx
+                // (a thread holding g_mtx may be sending on the same
+                // transport). The dispatcher only reschedules; every send it
+                // then makes is fenced by the lease.
+                auto writable = [id, which]() {
+                    if (auto writableCb = g_controller_channel_writable.load(std::memory_order_acquire)) writableCb(id.c_str(), which);
+                };
+                channel->onOpen(writable);
+                channel->onBufferedAmountLow(writable);
+                return channel;
+            };
+            sess->controllerTransfer = open(rctl::controller::transferChannel, RCTL_CONTROLLER_TRANSFER);
+            if (permissions.terminal) sess->controllerTerminal = open(rctl::controller::terminalChannel, RCTL_CONTROLLER_TERMINAL);
+        }
     }
     // Runtime state is separate from encoded media because this H.264 sender
     // works with fixed portrait buffers and RTP therefore reports rotation=0.

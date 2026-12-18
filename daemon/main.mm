@@ -52,6 +52,8 @@
 #import "net/GuestDispatcher.h"
 #import "net/ControllerDispatcher.h"
 #include "net/CaptureResources.h"
+#include "net/ControllerTransfer.h"
+#include "security/ControllerFiles.h"
 #include "protocol/ControllerOperations.generated.h"
 #include <streambuf>
 #include <nlohmann/json.hpp>
@@ -2887,6 +2889,10 @@ int main(int argc, char **argv) {
         rctl_webrtc_set_pointer_cb(on_webrtc_pointer);
         rctl_webrtc_set_guest_input_cb(on_guest_input, on_guest_end);
         rctl_guest_dispatcher_init(guest_device_action);
+        // Temporary controller uploads a previous daemon left mid-transfer.
+        mkdir("/var/mobile/Library/Caches/com.greatlove.rctl", 0755);
+        rctl::transfer::setJournalDirectory("/var/mobile/Library/Caches/com.greatlove.rctl/controller-uploads");
+        if (unsigned orphans = rctl::transfer::recoverJournal()) NSLog(@"[rctld] removed %u interrupted controller uploads", orphans);
         rctl_controller_dispatcher_init(controller_device_action);
         guest_recording_limits_init();
         rctl_webrtc_set_files_cb(on_files_message);                 // file transfer over the files DataChannel

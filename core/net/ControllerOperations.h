@@ -5,6 +5,7 @@
 // neither comes from the controller's RPC payload.
 #include <stddef.h>
 #include <stdbool.h>
+#include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -21,6 +22,24 @@ typedef void (*rctl_controller_request)(const char *owner, const char *scopes,
 // `end` drains the session's admitted work and releases what it owns. False
 // keeps retirement pending; the bridge retries and withholds its `closed` ACK.
 void rctl_webrtc_set_controller_operations(rctl_controller_request request, bool (*end)(const char *owner));
+
+// The session's controller-transfer and controller-terminal channels. They
+// exist only on a lease-bound scoped controller screen session, and only once
+// the dispatcher has installed these callbacks; controller-terminal also needs
+// the `terminal` scope. Payloads are borrowed for the call.
+enum { RCTL_CONTROLLER_TRANSFER = 0, RCTL_CONTROLLER_TERMINAL = 1 };
+typedef void (*rctl_controller_channel_message)(const char *owner, int channel,
+    const uint8_t *data, size_t len, bool binary);
+// The channel opened or drained below its buffered-amount threshold.
+typedef void (*rctl_controller_channel_writable)(const char *owner, int channel);
+void rctl_webrtc_set_controller_channels(rctl_controller_channel_message message,
+    rctl_controller_channel_writable writable, size_t low_water);
+// Fenced like replies: false once the session is retired or expired, or the
+// channel is not open. Never blocks on the peer.
+bool rctl_webrtc_controller_channel_send(const char *owner, int channel,
+    const void *data, size_t len, bool binary);
+// Bytes queued in the channel; SIZE_MAX while it cannot send.
+size_t rctl_webrtc_controller_channel_buffered(const char *owner, int channel);
 
 // Per-session Talk route of a controller session (RCTL_TALK_*); -1 returns it
 // to the device-wide route. False when the session cannot use Talk.

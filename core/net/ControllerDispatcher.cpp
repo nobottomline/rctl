@@ -6,9 +6,16 @@
 // argument validation and confirmation tokens. Device effects live in the
 // daemon adapter; nothing here touches the device before a request is
 // authorized and valid. Guest sessions never reach this code.
+//
+// Each session also owns its transfer engine (controller-transfer v2: the
+// descriptors the adapter opened, temporary uploads) and, with the `terminal`
+// scope, its PTY (controller-terminal v1). Both are released when the session
+// ends, before retirement is confirmed.
 #include "net/ControllerDispatcher.h"
 #include <streambuf>
 #include "net/OperationDispatch.h"
+#include "net/ControllerTerminal.h"
+#include "net/ControllerTransfer.h"
 #include "protocol/ControllerOperations.generated.h"
 #include <dispatch/dispatch.h>
 #include <nlohmann/json.hpp>
@@ -24,6 +31,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unistd.h>
 
 namespace {
 using json = nlohmann::json;
@@ -36,9 +44,9 @@ constexpr uint64_t kMaxSafeInteger = 9007199254740991ULL;
 
 rctl_controller_device_action deviceAction = nullptr;
 double (*clock)() = rctl::ops::continuousSeconds;
-// Stage 1 serves the operations feature only. Transfer and terminal operations
-// are part of the contract and answer operation_unavailable until their data
-// paths and features ship.
+// Features served by this device. rctl_controller_dispatcher_init enables all
+// three once the bridge channels are wired; until then transfer and terminal
+// operations answer operation_unavailable.
 unsigned featureMask = 1u << unsigned(spec::Feature::OperationsV1);
 std::atomic<unsigned> deviceInFlight{0};
 
@@ -66,13 +74,38 @@ const spec::Operation *findOperation(std::string_view name) {
 }
 bool available(spec::Feature feature) { return featureMask & (1u << unsigned(feature)); }
 
+// The session's controller-transfer / controller-terminal channel in the
+// bridge, addressed by owner; sends are fenced by the session lease there.
+struct TransferSink : rctl::transfer::Sink {
+    std::string owner;
+    explicit TransferSink(std::string value) : owner(std::move(value)) {}
+    size_t buffered() override { return rctl_webrtc_controller_channel_buffered(owner.c_str(), RCTL_CONTROLLER_TRANSFER); }
+    bool send(const std::string &frame) override {
+        return rctl_webrtc_controller_channel_send(owner.c_str(), RCTL_CONTROLLER_TRANSFER, frame.data(), frame.size(), true);
+    }
+};
+struct TerminalSink : rctl::terminal::Sink {
+    std::string owner;
+    explicit TerminalSink(std::string value) : owner(std::move(value)) {}
+    size_t buffered() override { return rctl_webrtc_controller_channel_buffered(owner.c_str(), RCTL_CONTROLLER_TERMINAL); }
+    bool send(const void *data, size_t length, bool binary) override {
+        return rctl_webrtc_controller_channel_send(owner.c_str(), RCTL_CONTROLLER_TERMINAL, data, length, binary);
+    }
+};
+
 struct Session : rctl::ops::RequestGate {
     std::string owner;
     std::set<std::string> scopes;
     std::mutex state;                 // rate window and confirmation slot
     rctl::ops::RateWindow rate;
     rctl::ops::ConfirmationSlot confirmation;
+    rctl::transfer::Engine transfers;
+    std::unique_ptr<TransferSink> transferSink;
+    dispatch_queue_t pumpQueue = nullptr;   // serial: one pump per session at a time
+    std::atomic<bool> pumpQueued{false};
+    std::shared_ptr<rctl::terminal::Terminal> terminal;   // only with the terminal scope
     bool has(std::string_view scope) const { return scopes.count(std::string(scope)) != 0; }
+    ~Session() { if (pumpQueue) dispatch_release(pumpQueue); }
 };
 std::mutex sessionsMutex;
 std::map<std::string, std::shared_ptr<Session>> sessions;
@@ -260,7 +293,28 @@ json normalize(const std::string &op, const json &args) {
         return {{"path", absolutePath(args, "path")}, {"size", integer(args, "size", 0, (int64_t)kMaxSafeInteger)},
                 {"overwrite", it != args.end() && it->get<bool>()}};
     }
-    if (op == "terminal.open") return {{"cols", integer(args, "cols", 20, 500)}, {"rows", integer(args, "rows", 5, 200)}};
+    if (op == "terminal.open" || op == "terminal.resize")
+        return {{"cols", integer(args, "cols", 20, 500)}, {"rows", integer(args, "rows", 5, 200)}};
+    // files.read: offsets and etags resume a transfer; they never reach the adapter.
+    if (op == "files.list") return {{"path", absolutePath(args, "path")}, {"cursor", integer(args, "cursor", 0, 10000000, true, 0)}};
+    if (op == "files.stat") return {{"path", absolutePath(args, "path")}};
+    if (op == "files.open")
+        return {{"path", absolutePath(args, "path")}, {"offset", integer(args, "offset", 0, (int64_t)kMaxSafeInteger, true, 0)},
+                {"etag", text(args, "etag", 0, 128, true)}};
+    if (op == "media.browse")
+        return {{"type", choice(args, "type", {"all", "photo", "video"}, true, "all")}, {"cursor", integer(args, "cursor", 0, 1000000, true, 0)}};
+    if (op == "media.preview") return {{"id", text(args, "id", 1, 128)}, {"rendition", choice(args, "rendition", {"preview", "thumb"}, true, "preview")}};
+    if (op == "media.original")
+        return {{"id", text(args, "id", 1, 128)}, {"offset", integer(args, "offset", 0, (int64_t)kMaxSafeInteger, true, 0)},
+                {"etag", text(args, "etag", 0, 128, true)}};
+    if (op == "camera.snapshot") return {{"position", choice(args, "position", {"front", "back"}, true, "back")}};
+    if (op == "files.upload.commit") {
+        auto digest = text(args, "sha256", 64, 64);
+        for (unsigned char c : digest) if (!std::isxdigit(c)) fail("invalid_argument");
+        return {{"transfer", text(args, "transfer", 1, 64)}, {"sha256", digest}};
+    }
+    if (op == "files.upload.cancel" || op == "transfer.status" || op == "transfer.finish" || op == "transfer.cancel")
+        return {{"transfer", text(args, "transfer", 1, 64)}};
     return json::object();   // operations without arguments
 }
 
@@ -304,6 +358,30 @@ void requireCurrent(const Session &session) {
     if (session.ended.load() || !rctl_webrtc_controller_operations_current(session.owner.c_str())) fail("access_ended");
 }
 
+// A descriptor the adapter handed over; closed unless the engine takes it.
+struct OwnedDescriptor {
+    int fd = -1;
+    explicit OwnedDescriptor(int value) : fd(value) {}
+    ~OwnedDescriptor() { if (fd >= 0) close(fd); }
+    OwnedDescriptor(const OwnedDescriptor &) = delete;
+    OwnedDescriptor &operator=(const OwnedDescriptor &) = delete;
+    int release() { int value = fd; fd = -1; return value; }
+};
+int descriptorField(const json &result, const char *key) {
+    auto it = result.find(key);
+    return it != result.end() && it->is_number_integer() ? it->get<int>() : -1;
+}
+
+void schedulePump(const std::shared_ptr<Session> &session) {
+    if (!session->pumpQueue || session->pumpQueued.exchange(true)) return;
+    auto *context = new std::shared_ptr<Session>(session);
+    dispatch_async_f(session->pumpQueue, context, [](void *raw) {
+        std::unique_ptr<std::shared_ptr<Session>> owned(static_cast<std::shared_ptr<Session> *>(raw));
+        Session &target = **owned;
+        target.pumpQueued.store(false);
+        if (!target.ended.load() && target.transferSink) target.transfers.pump(*target.transferSink);
+    });
+}
 json issueConfirmation(Session &session, const json &args) {
     auto targetName = text(args, "operation", 1, 64);
     auto it = args.find("args");
@@ -324,7 +402,23 @@ json issueConfirmation(Session &session, const json &args) {
     return {{"token", token}, {"expires_in", (int)spec::confirmationSeconds}};
 }
 
-json run(Session &session, const Envelope &request) {
+json transferOperation(Session &session, const std::string &op, const std::string &handle) {
+    if (op == "transfer.status") return session.transfers.status(handle);
+    if (op == "transfer.finish") return session.transfers.finish(handle);
+    return session.transfers.cancel(handle, op == "files.upload.cancel");
+}
+
+json terminalOperation(Session &session, const std::string &op, const json &arguments) {
+    if (!session.terminal) fail("operation_unavailable");
+    if (op == "terminal.status") return session.terminal->status();
+    if (op == "terminal.close") { session.terminal->close(); return {{"ok", true}}; }
+    const auto cols = (uint16_t)arguments["cols"].get<int>(), rows = (uint16_t)arguments["rows"].get<int>();
+    if (const char *error = op == "terminal.open" ? session.terminal->open(cols, rows) : session.terminal->resize(cols, rows)) fail(error);
+    return {{"ok", true}};
+}
+
+json run(const std::shared_ptr<Session> &owned, const Envelope &request) {
+    Session &session = *owned;
     requireCurrent(session);
     const auto *operation = findOperation(request.op);
     if (!operation) fail("unknown_operation");
@@ -334,7 +428,17 @@ json run(Session &session, const Envelope &request) {
         // Handles exist only with the transfer feature; their scope is the
         // creating operation's, attached when the handle was opened.
         if (!available(operation->feature)) fail("operation_unavailable");
-        fail("unknown_transfer");
+        auto it = request.args.find("transfer");
+        if (it == request.args.end() || !it->is_string() || it->get<std::string>().empty() || it->get<std::string>().size() > 64)
+            fail("unknown_transfer");
+        const auto handle = it->get<std::string>();
+        const auto scope = session.transfers.scopeOf(handle);
+        if (scope.empty()) fail("unknown_transfer");
+        if (!session.has(scope)) fail("permission_denied");
+        requireCurrent(session);
+        json result = transferOperation(session, request.op, handle);
+        requireCurrent(session);
+        return result;
     }
     auto scope = requiredScope(*operation, request.args);
     if (!session.has(scope)) fail("permission_denied");
@@ -355,7 +459,39 @@ json run(Session &session, const Envelope &request) {
         if (!session.confirmation.consume(token, request.op, arguments.dump(), clock())) fail("invalid_or_expired_confirmation");
     }
     requireCurrent(session);
-    json result = invokeDevice(session, request.op, canonical);
+    json result;
+    if (request.op == "files.upload.commit") {
+        result = session.transfers.commit(canonical["transfer"].get<std::string>(), canonical["sha256"].get<std::string>(),
+                                          [&] { requireCurrent(session); });
+    } else if (request.op == "files.upload.cancel") {
+        result = transferOperation(session, request.op, canonical["transfer"].get<std::string>());
+    } else if (request.op.rfind("terminal.", 0) == 0) {
+        result = terminalOperation(session, request.op, canonical);
+    } else if (operation->transfer == spec::Transfer::Read) {
+        const uint64_t offset = canonical.value("offset", (uint64_t)0);
+        const std::string etag = canonical.value("etag", std::string());
+        canonical.erase("offset");
+        canonical.erase("etag");
+        json opened = invokeDevice(session, request.op, canonical);
+        OwnedDescriptor fd(descriptorField(opened, "_fd"));
+        if (fd.fd < 0) fail("operation_failed");
+        requireCurrent(session);
+        result = session.transfers.openRead(fd.release(), opened.value("name", std::string("download")), std::string(scope), offset, etag);
+        schedulePump(owned);
+    } else if (operation->transfer == spec::Transfer::Write) {
+        json prepared = invokeDevice(session, request.op, canonical);
+        OwnedDescriptor directory(descriptorField(prepared, "_dir_fd"));
+        if (directory.fd < 0) fail("operation_failed");
+        requireCurrent(session);
+        rctl::transfer::UploadTarget target;
+        target.name = prepared.value("name", std::string());
+        target.path = prepared.value("path", std::string());
+        target.overwrite = canonical["overwrite"].get<bool>();
+        target.directory = directory.release();
+        result = session.transfers.openWrite(std::move(target), canonical["size"].get<uint64_t>(), std::string(scope));
+    } else {
+        result = invokeDevice(session, request.op, canonical);
+    }
     requireCurrent(session);
     return result;
 }
@@ -371,8 +507,10 @@ void execute(void *raw) {
     std::unique_ptr<Task> task(static_cast<Task *>(raw));
     json reply;
     try {
-        reply = {{"id", task->request.id}, {"result", run(*task->session, task->request)}};
+        reply = {{"id", task->request.id}, {"result", run(task->session, task->request)}};
     } catch (const OperationError &error) {
+        reply = {{"id", task->request.id}, {"error", contractError(error.what())}};
+    } catch (const rctl::transfer::Failure &error) {
         reply = {{"id", task->request.id}, {"error", contractError(error.what())}};
     } catch (const json::exception &) {
         reply = {{"id", task->request.id}, {"error", "invalid_argument"}};
@@ -396,6 +534,9 @@ std::shared_ptr<Session> sessionFor(const char *owner, const char *scopes) {
         slot->owner = owner;
         for (const auto &scope : parsed)
             if (scope.is_string()) slot->scopes.insert(scope.get<std::string>());
+        slot->transferSink = std::make_unique<TransferSink>(owner);
+        slot->pumpQueue = dispatch_queue_create("com.greatlove.rctl.controller-transfer", DISPATCH_QUEUE_SERIAL);
+        if (slot->has("terminal")) slot->terminal = std::make_shared<rctl::terminal::Terminal>(std::make_shared<TerminalSink>(owner));
     }
     return slot;
 }
@@ -446,6 +587,10 @@ bool end(const char *owner) {
     }
     if (!session->ended.exchange(true)) session->drain(kDrainTimeout);
     if (session->pending.load() != 0) return false;
+    // Transfers and the PTY first: descriptors close, temporary uploads are
+    // deleted and the shell's process group is hung up and reaped.
+    if (session->terminal) session->terminal->close();
+    if (!session->transfers.closeAll()) return false;
     if (deviceAction) {
         int status = 200;
         free(deviceAction(owner, "session.end", "{}", &status));
@@ -461,9 +606,47 @@ bool end(const char *owner) {
     return true;
 }
 
+std::shared_ptr<Session> liveSession(const char *owner) {
+    std::lock_guard<std::mutex> lock(sessionsMutex);
+    auto it = sessions.find(owner ? owner : "");
+    if (it == sessions.end() || it->second->ended.load()) return nullptr;
+    return it->second;
+}
+
+void channelMessage(const char *owner, int channel, const uint8_t *data, size_t length, bool binary) {
+    if (!owner) return;
+    auto session = liveSession(owner);
+    if (channel == RCTL_CONTROLLER_TERMINAL) {
+        if (session && session->terminal) session->terminal->input(data, length, binary);
+        return;
+    }
+    if (channel != RCTL_CONTROLLER_TRANSFER || !binary) return;   // text is not part of transfer v2
+    if (session && session->transferSink) { session->transfers.receive(data, length, *session->transferSink); return; }
+    // No session yet means no transfer exists: answer the frame like any
+    // other one naming an unknown transfer.
+    rctl::transfer::Receiver none;
+    rctl::transfer::Frame frame;
+    bool headerRead = false;
+    const char *error = none.accept(data, length, rctl::transfer::Side::Controller, &frame, &headerRead);
+    if (error && headerRead && frame.number) {
+        auto reply = rctl::transfer::encode(rctl::transfer::FlagError, frame.number, 0, error, strlen(error));
+        rctl_webrtc_controller_channel_send(owner, RCTL_CONTROLLER_TRANSFER, reply.data(), reply.size(), true);
+    }
+}
+
+void channelWritable(const char *owner, int channel) {
+    auto session = liveSession(owner);
+    if (!session) return;
+    if (channel == RCTL_CONTROLLER_TRANSFER) schedulePump(session);
+    else if (channel == RCTL_CONTROLLER_TERMINAL && session->terminal) session->terminal->writable();
+}
+
 } // namespace
 
 extern "C" void rctl_controller_dispatcher_init(rctl_controller_device_action action) {
     deviceAction = action;
+    featureMask = (1u << unsigned(spec::Feature::OperationsV1)) | (1u << unsigned(spec::Feature::TransferV2)) |
+                  (1u << unsigned(spec::Feature::TerminalV1));
+    rctl_webrtc_set_controller_channels(channelMessage, channelWritable, rctl::transfer::lowWater);
     rctl_webrtc_set_controller_operations(request, end);
 }
