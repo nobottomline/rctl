@@ -4,8 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       source_sha:
-        description: Exact reviewed commit on main
-        required: true
+        description: Optional exact reviewed commit on main (defaults to current main HEAD)
+        required: false
         type: string
 
 concurrency:
@@ -13,33 +13,55 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 jobs:
   candidate:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - id: source
-        name: Require exact main source
+        name: Require exact main source with green CI
         env:
-          SOURCE_SHA: ${{ inputs.source_sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REQUESTED_SHA: ${{ inputs.source_sha }}
         run: |
-          test "$GITHUB_REF" = refs/heads/main
-          printf '%s\n' "$SOURCE_SHA" | grep -Eq '^[0-9a-f]{40}$'
-          test "$SOURCE_SHA" = "$GITHUB_SHA"
-          test "$SOURCE_SHA" = "$(git rev-parse HEAD)"
+          test "$GITHUB_REF" = refs/heads/main || {
+            echo "dispatch this workflow from main" >&2
+            exit 1
+          }
+          source_sha="${REQUESTED_SHA:-$GITHUB_SHA}"
+          printf '%s\n' "$source_sha" | grep -Eq '^[0-9a-f]{40}$' || {
+            echo "source_sha must be a 40-hex commit SHA" >&2
+            exit 1
+          }
+          test "$source_sha" = "$GITHUB_SHA" || {
+            echo "requested source_sha ($source_sha) does not match main HEAD ($GITHUB_SHA)" >&2
+            exit 1
+          }
+          test "$source_sha" = "$(git rev-parse HEAD)"
+          successful_ci="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$source_sha&status=success&per_page=1" --jq .total_count)"
+          test "$successful_ci" -ge 1 || {
+            echo "commit $source_sha has no successful CI workflow run" >&2
+            exit 1
+          }
           base="$(sed -n 's/^Version: //p' control)"
           printf '%s\n' "$base" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'
-          echo "version=$base-guest.${SOURCE_SHA:0:12}" >> "$GITHUB_OUTPUT"
-          echo "tag=relay-candidate-${SOURCE_SHA:0:12}" >> "$GITHUB_OUTPUT"
+          {
+            echo "source_sha=$source_sha"
+            echo "version=$base-candidate.${source_sha:0:12}"
+            echo "tag=relay-candidate-${source_sha:0:12}"
+          } >> "$GITHUB_OUTPUT"
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: 1.26.12
+          go-version-file: relay/go.mod
           cache-dependency-path: relay/go.sum
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -48,21 +70,15 @@ jobs:
           cache-dependency-path: |
             web/package-lock.json
             relay/web-admin/package-lock.json
-      - name: Verify protocol and browser clients
+      - name: Build browser clients
         run: |
-          (cd protocol && npm ci && npm test)
           node protocol/generate.mjs --check
-          (cd web && npm ci && npm test && npm run build)
-          (cd relay/web-admin && npm ci && npm run lint && npm run build)
-      - name: Verify relay
-        working-directory: relay
-        run: |
-          go test -race ./...
-          go vet ./...
+          (cd web && npm ci && npm run build)
+          (cd relay/web-admin && npm ci && npm run build)
       - name: Assemble exact candidate
         env:
           VERSION: ${{ steps.source.outputs.version }}
-          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
         run: |
           mkdir -p candidate
           (cd relay && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
@@ -74,14 +90,17 @@ jobs:
       - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: candidate/*
-      - name: Create immutable draft deployment candidate
+      - name: Create draft deployment candidate
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.source.outputs.tag }}
           VERSION: ${{ steps.source.outputs.version }}
-          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
         run: |
-          test -z "$(gh release view "$TAG" --json id --jq .id 2>/dev/null || true)"
+          test -z "$(gh release view "$TAG" --json id --jq .id 2>/dev/null || true)" || {
+            echo "candidate draft already exists: $TAG" >&2
+            exit 1
+          }
           if git rev-parse "$TAG" >/dev/null 2>&1; then
             test "$(git rev-parse "$TAG^{commit}")" = "$SOURCE_SHA"
           fi
