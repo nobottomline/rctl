@@ -160,6 +160,12 @@ static std::set<std::string> g_guestOperationsRetiring;
 // guest operations, a session listed here cannot be acknowledged as closed.
 static std::set<std::string> g_controllerOperationsRetiring;
 static std::map<std::string, unsigned> g_operationsDestroying;
+// The relay asked to close these ids and was answered `close`: teardown was
+// still running or unconfirmed. The watchdog sends `closed` once it is done.
+static std::set<std::string> g_closedOwed;
+// The relay unrouted these ids while their `closed` was still owed. Their
+// route stays until it is sent (or the relay transport goes away).
+static std::set<std::string> g_unrouteAfterClosed;
 extern "C" bool rctl_webrtc_guest_operations_current(const char *owner) {
     std::lock_guard<std::mutex> lock(g_mtx);
     auto it=g_sessions.find(owner?owner:"");
@@ -428,7 +434,7 @@ static void destroy_session(std::shared_ptr<Session> dead) {
             if (dit != g_operationsDestroying.end() && --dit->second == 0) g_operationsDestroying.erase(dit);
             if (guestDrained) g_guestOperationsRetiring.erase(id);
             if (controllerDrained) g_controllerOperationsRetiring.erase(id);
-            if (!guestDrained || !controllerDrained || g_guestRetiring.count(id)) {
+            if (!guestDrained || !controllerDrained || g_guestRetiring.count(id) || g_closedOwed.count(id)) {
                 g_authWatchCv.notify_one();
             }
         }
@@ -455,7 +461,8 @@ static void destroy_session(std::shared_ptr<Session> dead) {
     if (dead->controllerTerminal) dead->controllerTerminal->resetCallbacks();
     if (needsOpsEnd) destroyingGuard.guestDrained = opsEnd(dead->id.c_str());
     if (needsControllerEnd) destroyingGuard.controllerDrained = controllerEnd(dead->id.c_str());
-    destroyingGuard.finish();
+    // The destroying mark stays until the end of teardown: `closed` must not
+    // be acknowledged while media is still retiring or the PeerConnection open.
     if (dead->control) dead->control->resetCallbacks();
     if (dead->pointer) dead->pointer->resetCallbacks();
     if (dead->pointerMotion) dead->pointerMotion->resetCallbacks();
@@ -505,9 +512,26 @@ static void destroy_session(std::shared_ptr<Session> dead) {
     if (lastGone && viewerCb) viewerCb(false);
     if (dead->micIn) mic_teardown_owner(dead->id);   // its onClosed is detached above
     { std::lock_guard<std::mutex> audioDrain(dead->audioGate); }  // in-flight audio sends finish
-    std::lock_guard<std::mutex> drain(dead->sendGate);
-    if (dead->pc) dead->pc->close();  // revoke even while another worker holds a shared_ptr
+    {
+        std::lock_guard<std::mutex> drain(dead->sendGate);
+        if (dead->pc) dead->pc->close();  // revoke even while another worker holds a shared_ptr
+    }
+    destroyingGuard.finish();
     // `dead` drops at the caller: callbacks detached + none in flight -> safe.
+}
+
+// Acknowledges a confirmed retirement and releases a route the relay already
+// asked to remove.
+static void send_closed(const std::string &id) {
+    send_signal(id, "closed", nullptr);
+    std::lock_guard<std::mutex> lk(g_mtx);
+    g_closedOwed.erase(id);
+    if (g_unrouteAfterClosed.erase(id)) g_session_send.erase(id);
+}
+static void owe_closed(const std::string &id) {
+    std::lock_guard<std::mutex> lk(g_mtx);
+    g_closedOwed.insert(id);
+    g_authWatchCv.notify_one();
 }
 
 extern "C" void rctl_webrtc_guest_input_unavailable(void) {
@@ -1400,12 +1424,19 @@ extern "C" void rctl_webrtc_route_session(const char *id, void (*send)(void *ctx
 extern "C" void rctl_webrtc_unroute_session(const char *id) {
     if (!id) return;
     std::lock_guard<std::mutex> lk(g_mtx);
-    g_session_send.erase(std::string(id));
     auto auth = g_authorizations.find(id);
     if (auth != g_authorizations.end()) {
         auth->second.lease->retired = true;
         g_authorizations.erase(auth);
     }
+    // A retirement that is still running or unconfirmed keeps its route, so
+    // the `closed` it owes reaches the relay. The owner's disconnect
+    // (rctl_webrtc_close_owner) still removes it unconditionally.
+    const std::string key(id);
+    const bool awaitingClosed = g_closedOwed.count(key) || g_operationsDestroying.count(key) || g_guestRetiring.count(key) ||
+                                g_guestOperationsRetiring.count(key) || g_controllerOperationsRetiring.count(key);
+    if (awaitingClosed && g_session_send.count(key)) g_unrouteAfterClosed.insert(key);
+    else g_session_send.erase(key);
 }
 
 extern "C" void rctl_webrtc_close_owner(void *ctx) {
@@ -1425,6 +1456,9 @@ extern "C" void rctl_webrtc_close_owner(void *ctx) {
                 closing.push_back(std::move(session->second));
                 g_sessions.erase(session);
             }
+            // Nothing can reach this transport any more.
+            g_closedOwed.erase(it->first);
+            g_unrouteAfterClosed.erase(it->first);
             it = g_session_send.erase(it);
         }
     }
@@ -1455,7 +1489,7 @@ extern "C" void rctl_webrtc_set_sender(void (*send)(const char *)) {
                     std::unique_lock<std::mutex> lk(g_mtx);
                     auto idle = [] {
                         return g_authorizations.empty() && g_guestRetiring.empty() && g_guestOperationsRetiring.empty() &&
-                               g_controllerOperationsRetiring.empty();
+                               g_controllerOperationsRetiring.empty() && g_closedOwed.empty();
                     };
                     if (idle()) {
                         g_authWatchCv.wait(lk, [&] { return !idle(); });
@@ -1616,10 +1650,11 @@ static void authorization_tick(double now) {
             ++it;
         }
     }
+    // The relay answers the device's `close` with its own; that close is
+    // acknowledged over this session's route, which the relay removes after it.
     for (auto &entry : expired) {
         destroy_session(std::move(entry.second));
         send_signal(entry.first, "close", nullptr);
-        rctl_webrtc_unroute_session(entry.first.c_str());
     }
     for (auto &entry : challenges) send_signal(entry.first, "authorization_challenge", entry.second);
     std::set<std::string> retiring;
@@ -1628,17 +1663,19 @@ static void authorization_tick(double now) {
         retiring=g_guestRetiring;
         retiring.insert(g_guestOperationsRetiring.begin(),g_guestOperationsRetiring.end());
         retiring.insert(g_controllerOperationsRetiring.begin(),g_controllerOperationsRetiring.end());
+        retiring.insert(g_closedOwed.begin(),g_closedOwed.end());
     }
     for(const auto &id:retiring) {
-        bool operationsPending=false,controllerPending=false,inputPending=false,destroying=false;
+        bool operationsPending=false,controllerPending=false,inputPending=false,destroying=false,owed=false;
         {
             std::lock_guard<std::mutex> lock(g_mtx);
             destroying=g_operationsDestroying.count(id)!=0;
             operationsPending=g_guestOperationsRetiring.count(id)!=0;
             controllerPending=g_controllerOperationsRetiring.count(id)!=0;
             inputPending=g_guestRetiring.count(id)!=0;
+            owed=g_closedOwed.count(id)!=0;
         }
-        if(destroying || (!operationsPending && !controllerPending && !inputPending))continue;
+        if(destroying || (!operationsPending && !controllerPending && !inputPending && !owed))continue;
         if(operationsPending) {
             auto opsEnd = g_guest_operations_end.load(std::memory_order_acquire);
             if(!opsEnd || !opsEnd(id.c_str()))continue;
@@ -1650,7 +1687,7 @@ static void authorization_tick(double now) {
             std::lock_guard<std::mutex> lock(g_mtx);g_controllerOperationsRetiring.erase(id);
         }
         if(inputPending && !guest_input_fence(id))continue;
-        send_signal(id,"closed",nullptr);
+        send_closed(id);
     }
 }
 
@@ -1756,7 +1793,9 @@ extern "C" void rctl_webrtc_handle_signal(const char *jsonStr) {
                 std::lock_guard<std::mutex> lk(g_mtx);
                 if (!g_session_send.count(id) || g_authorizations.count(id) || g_sessions.count(id) || g_guestRetiring.count(id) ||
                     g_guestOperationsRetiring.count(id) || g_controllerOperationsRetiring.count(id) ||
-                    g_authorizations.size() + g_guestRetiring.size() + g_guestOperationsRetiring.size() + g_controllerOperationsRetiring.size() >= 512) return;
+                    g_operationsDestroying.count(id) || g_closedOwed.count(id) ||
+                    g_authorizations.size() + g_guestRetiring.size() + g_guestOperationsRetiring.size() + g_controllerOperationsRetiring.size() +
+                    g_closedOwed.size() >= 512) return;
                 g_authorizations.emplace(id, AuthorizedOpen{std::make_shared<rctl::ControllerAuthorizationLease>(revision, authorization_now()), payload, permissions.guest});
                 g_authWatchCv.notify_one();
             }
@@ -1782,13 +1821,22 @@ extern "C" void rctl_webrtc_handle_signal(const char *jsonStr) {
             if (it != g_sessions.end()) { dead = it->second; g_sessions.erase(it); }
         }
         destroy_session(dead);
-        bool needsFence = false;
-        { std::lock_guard<std::mutex> lk(g_mtx); needsFence = g_guestRetiring.count(id) != 0; }
+        bool needsFence = false, destroying = false;
         bool operationsReleased = true, controllerReleased = true;
         {
             std::lock_guard<std::mutex> lk(g_mtx);
+            needsFence = g_guestRetiring.count(id) != 0;
+            destroying = g_operationsDestroying.count(id) != 0;
             operationsReleased = !g_guestOperationsRetiring.count(id);
             controllerReleased = !g_controllerOperationsRetiring.count(id);
+        }
+        // Another thread (an expiry, a replaced session) is still tearing this
+        // id down and owns its end calls. Answer `close`; the watchdog sends
+        // `closed` when that teardown has finished.
+        if (destroying) {
+            owe_closed(id);
+            send_signal(id, "close", nullptr);
+            return;
         }
         auto opsEnd = g_guest_operations_end.load(std::memory_order_acquire);
         if (!operationsReleased && opsEnd && opsEnd(id.c_str())) {
@@ -1799,7 +1847,12 @@ extern "C" void rctl_webrtc_handle_signal(const char *jsonStr) {
             std::lock_guard<std::mutex> lk(g_mtx); g_controllerOperationsRetiring.erase(id); controllerReleased = true;
         }
         const bool released = operationsReleased && controllerReleased && (!needsFence || guest_input_fence(id));
-        send_signal(id, released ? "closed" : "close", nullptr);
+        if (released) {
+            send_closed(id);
+        } else {
+            owe_closed(id);
+            send_signal(id, "close", nullptr);
+        }
         return;
     }
 

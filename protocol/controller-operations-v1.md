@@ -290,8 +290,13 @@ frames, drains admitted work, closes descriptors, deletes temporary uploads and
 unexported recordings, releases owned capture and camera control, restores a
 speaker it muted, closes the PTY and releases this session's held input only.
 The device answers the relay's `close` with `closed` only after that cleanup is
-confirmed; an unconfirmed step keeps retirement pending and is retried, and
-`close` is answered with `close` until then. Already delivered bytes and
+confirmed and the PeerConnection is closed; an unconfirmed step keeps
+retirement pending and is retried, and `close` is answered with `close` until
+then. A `close` that arrives while another teardown of the session is still
+running (an expiry, for example) is answered with `close` as well. In both cases
+the device sends `closed` once the teardown has finished, over the session's
+signaling route, which it keeps until then even after the relay asked to
+remove it; a relay disconnect drops the route at once. Already delivered bytes and
 completed actions cannot be recalled.
 
 ## Versioning

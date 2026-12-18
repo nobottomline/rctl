@@ -77,10 +77,14 @@ bool rctl_webrtc_files_channel_alive(void *sender_token);
 // same bridge directly. route_session sends a session's outbound offer/ICE to
 // (send,ctx) instead of the global relay sender (call BEFORE feeding its "open").
 // handle_local_signal wraps a browser {kind,payload} message with the session id
-// and dispatches it. unroute_session detaches the sender on disconnect.
+// and dispatches it. unroute_session detaches the sender after a close; a
+// session whose retirement is still running or unconfirmed keeps its route
+// until its `closed` has been sent, so ctx must stay valid until the owner
+// calls close_owner.
 void rctl_webrtc_route_session(const char *id, void (*send)(void *ctx, const char *json), void *ctx);
 void rctl_webrtc_unroute_session(const char *id);
-// Close only sessions routed to this transport owner; LAN/other relays survive.
+// Close only sessions routed to this transport owner and drop every route it
+// owns, also one still awaiting `closed`; LAN/other relays survive.
 void rctl_webrtc_close_owner(void *ctx);
 // Owner HTTP/legacy input preempts guest held state before its own injection.
 void rctl_webrtc_owner_input_override(void);

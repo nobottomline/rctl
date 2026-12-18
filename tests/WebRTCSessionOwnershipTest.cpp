@@ -526,9 +526,167 @@ static void testControllerChannels() {
     puts("Controller transfer/terminal channels: scoped creation, real open, both directions, low-water callback and lease fence passed");
 }
 
+
+// --- Review round 1: teardown ordering and routes ---------------------------------
+
+static std::mutex signalLogMutex;
+static std::vector<std::pair<std::string, std::string>> signalLog;   // id, kind
+static void recordSignal(void *ctx, const char *raw) {
+    captureChallenge(ctx, raw);
+    auto message = json::parse(raw);
+    std::lock_guard<std::mutex> lock(signalLogMutex);
+    signalLog.emplace_back(message.value("id", std::string()), message.value("kind", std::string()));
+}
+static std::vector<std::string> signalsFor(const std::string &id) {
+    std::lock_guard<std::mutex> lock(signalLogMutex);
+    std::vector<std::string> kinds;
+    for (const auto &entry : signalLog)
+        if (entry.first == id && (entry.second == "close" || entry.second == "closed")) kinds.push_back(entry.second);
+    return kinds;
+}
+static size_t closedCount(const std::string &id) {
+    auto kinds = signalsFor(id);
+    return std::count(kinds.begin(), kinds.end(), std::string("closed"));
+}
+
+// `closed` waits for the whole teardown: a watchdog tick that runs after the
+// operations drained, but while media is retiring and the PeerConnection is
+// still open, must not acknowledge it (review finding: the destroying mark
+// was dropped too early).
+static const char *teardownId = "teardown-order";
+static bool tickDuringTeardown = false, closedDuringTeardown = false;
+static void viewerDuringTeardown(bool any) {
+    if (any) return;
+    tickDuringTeardown = true;
+    const size_t before = closedCount(teardownId);
+    authorization_tick(authorization_now());
+    closedDuringTeardown = closedCount(teardownId) != before;
+}
+static bool operationsDrained(const char *) { return true; }
+static void testClosedAfterTeardown() {
+    int owner;
+    endConfirmed = true;
+    rctl_webrtc_set_guest_input_cb(nullptr, guestEnd);
+    rctl_webrtc_set_guest_operations(nullptr, operationsDrained, nullptr);
+    rctl_webrtc_route_session(teardownId, recordSignal, &owner);
+    rctl_webrtc_handle_signal(json{{"id", teardownId}, {"kind", "open"}, {"payload", {{"access_mode", "guest-v1"}, {"allow_direct", true},
+        {"role", "screen"}, {"authorization_revision", 1}, {"permissions", {"screen.view", "input.keyboard"}}, {"ice", json::array()}}}}.dump().c_str());
+    rctl_webrtc_handle_signal(json{{"id", teardownId}, {"kind", "authorization_renew"}, {"payload", {{"nonce", challengeNonce},
+        {"authorization_revision", 1}, {"remaining_ms", 20000}}}}.dump().c_str());
+    auto session = g_sessions.at(teardownId);
+    {
+        // The viewer callback runs mid-teardown once the last screen track goes.
+        std::lock_guard<std::mutex> lk(g_mtx);
+        g_tracks.push_back(session->track);
+        g_screen_track_count.store(g_tracks.size());
+    }
+    rctl_webrtc_set_viewer_cb(viewerDuringTeardown);
+    rctl_webrtc_handle_signal(json{{"id", teardownId}, {"kind", "close"}}.dump().c_str());
+    rctl_webrtc_set_viewer_cb(nullptr);
+    assert(tickDuringTeardown && !closedDuringTeardown);
+    assert(closedCount(teardownId) == 1 && signalsFor(teardownId).back() == "closed");
+    assert(session->pc->state() == rtc::PeerConnection::State::Closed);
+    rctl_webrtc_unroute_session(teardownId);
+    assert(!g_session_send.count(teardownId));
+    rctl_webrtc_set_guest_input_cb(nullptr, nullptr);
+    rctl_webrtc_set_guest_operations(nullptr, nullptr, nullptr);
+    puts("closed is acknowledged only after teardown completes");
+}
+
+// The relay's close arrives while an expiry is tearing the same id down. It
+// must not run the dispatcher's end a second time or acknowledge early; the
+// watchdog acknowledges once the teardown it raced has finished.
+static unsigned racingEnds = 0;
+static std::string racedCloseReply;
+static bool endRacedByClose(const char *id) {
+    if (racingEnds++ == 0) {
+        rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "close"}}.dump().c_str());
+        racedCloseReply = signalsFor(id).empty() ? "" : signalsFor(id).back();
+    }
+    return true;
+}
+static void testCloseRacingTeardown() {
+    int owner;
+    rctl_webrtc_set_controller_operations(controllerRequest, endRacedByClose);
+    const char *id = "close-race";
+    rctl_webrtc_route_session(id, recordSignal, &owner);
+    rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "open"}, {"payload", {{"role", "screen"}, {"scopes", {"screen.view"}},
+        {"authorization_revision", 4}, {"ice", json::array()}}}}.dump().c_str());
+    rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "authorization_renew"}, {"payload", {{"nonce", challengeNonce}, {"authorization_revision", 4}}}}.dump().c_str());
+    auto session = g_sessions.at(id);
+    { std::lock_guard<std::mutex> lk(g_mtx); session->lease->expiresAt = authorization_now() - 1; }
+    authorization_tick(authorization_now());
+    assert(racingEnds == 1 && racedCloseReply == "close");
+    // The raced close's answer, the expiry's own close, then the owed
+    // acknowledgement once teardown ended.
+    auto kinds = signalsFor(id);
+    assert(kinds == std::vector<std::string>({"close", "close", "closed"}));
+    assert(session->pc->state() == rtc::PeerConnection::State::Closed && !g_closedOwed.count(id));
+    rctl_webrtc_unroute_session(id);
+    assert(!g_session_send.count(id));
+    rctl_webrtc_set_controller_operations(nullptr, nullptr);
+    puts("a close racing teardown is answered close, then closed once, without a second end");
+}
+
+// The relay unroutes right after it delivers `close`. A retirement still owed
+// keeps the route so its `closed` is not silently dropped; an expired session
+// keeps it for the relay's close round trip.
+static void testRouteKeptUntilClosed() {
+    int owner;
+    rctl_webrtc_set_controller_operations(controllerRequest, controllerEnd);
+    const char *id = "route-kept";
+    controllerDrained = false;
+    rctl_webrtc_route_session(id, recordSignal, &owner);
+    rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "open"}, {"payload", {{"role", "screen"}, {"scopes", {"screen.view"}},
+        {"authorization_revision", 4}, {"ice", json::array()}}}}.dump().c_str());
+    rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "authorization_renew"}, {"payload", {{"nonce", challengeNonce}, {"authorization_revision", 4}}}}.dump().c_str());
+    rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "close"}}.dump().c_str());
+    assert(signalsFor(id).back() == "close");
+    rctl_webrtc_unroute_session(id);                 // what RelayClient does after the close
+    assert(g_session_send.count(id) && g_unrouteAfterClosed.count(id));
+    controllerDrained = true;
+    authorization_tick(authorization_now());
+    assert(signalsFor(id).back() == "closed");       // delivered over the kept route
+    assert(!g_session_send.count(id) && !g_unrouteAfterClosed.count(id) && !g_closedOwed.count(id));
+
+    const char *expiring = "route-expiry";
+    rctl_webrtc_route_session(expiring, recordSignal, &owner);
+    rctl_webrtc_handle_signal(json{{"id", expiring}, {"kind", "open"}, {"payload", {{"role", "screen"}, {"scopes", {"screen.view"}},
+        {"authorization_revision", 4}, {"ice", json::array()}}}}.dump().c_str());
+    rctl_webrtc_handle_signal(json{{"id", expiring}, {"kind", "authorization_renew"}, {"payload", {{"nonce", challengeNonce}, {"authorization_revision", 4}}}}.dump().c_str());
+    { std::lock_guard<std::mutex> lk(g_mtx); g_sessions.at(expiring)->lease->expiresAt = authorization_now() - 1; }
+    authorization_tick(authorization_now());
+    assert(signalsFor(expiring).back() == "close" && g_session_send.count(expiring));
+    rctl_webrtc_handle_signal(json{{"id", expiring}, {"kind", "close"}}.dump().c_str());   // the relay answers
+    assert(signalsFor(expiring).back() == "closed");
+    rctl_webrtc_unroute_session(expiring);
+    assert(!g_session_send.count(expiring));
+
+    // A relay disconnect still drops owed routes unconditionally.
+    const char *orphan = "route-orphan";
+    controllerDrained = false;
+    rctl_webrtc_route_session(orphan, recordSignal, &owner);
+    rctl_webrtc_handle_signal(json{{"id", orphan}, {"kind", "open"}, {"payload", {{"role", "screen"}, {"scopes", {"screen.view"}},
+        {"authorization_revision", 4}, {"ice", json::array()}}}}.dump().c_str());
+    rctl_webrtc_handle_signal(json{{"id", orphan}, {"kind", "authorization_renew"}, {"payload", {{"nonce", challengeNonce}, {"authorization_revision", 4}}}}.dump().c_str());
+    rctl_webrtc_handle_signal(json{{"id", orphan}, {"kind", "close"}}.dump().c_str());
+    rctl_webrtc_unroute_session(orphan);
+    assert(g_session_send.count(orphan));
+    rctl_webrtc_close_owner(&owner);
+    assert(!g_session_send.count(orphan) && !g_closedOwed.count(orphan) && !g_unrouteAfterClosed.count(orphan));
+    controllerDrained = true;
+    authorization_tick(authorization_now());   // cleanup completes; nothing left to route to
+    assert(!g_controllerOperationsRetiring.count(orphan));
+    rctl_webrtc_set_controller_operations(nullptr, nullptr);
+    puts("routes stay until closed is sent; relay disconnect still removes them");
+}
+
 int main() {
     testControllerOperations();
     testControllerChannels();
+    testClosedAfterTeardown();
+    testCloseRacingTeardown();
+    testRouteKeptUntilClosed();
     testGuestOperationsRetirement();
     testVideoPacketBudget();
     testLeaseClock();

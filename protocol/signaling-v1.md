@@ -127,7 +127,10 @@ does not wait for a browser close handshake. It sends device `close` and awaits
 device `closed` (with null/absent payload), emitted only after lease retirement,
 media send draining and, for interactive sessions, acknowledged SpringBoard
 input cleanup. Failed cleanup sends `close`, not `closed`; repeated close must
-retry the pending cleanup fence. The administrative result reports
+retry the pending cleanup fence. So does a close that arrives while the device
+is still tearing that session down for another reason. Either way the device
+sends `closed` once the cleanup has finished, over the session's route, which it
+keeps until then; a dropped device transport removes it. The administrative result reports
 `disconnect_confirmed` separately from persisted authorization denial. Device
 transport failure uses the bounded lease fallback and cannot claim instant
 cross-partition revocation. Native controller sessions follow the same device

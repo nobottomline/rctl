@@ -38,6 +38,7 @@
 extern "C" {
 void rctl_webrtc_route_session(const char *, void (*)(void *, const char *), void *) {}
 void rctl_webrtc_unroute_session(const char *) {}
+void rctl_webrtc_close_owner(void *) {}
 void rctl_webrtc_handle_signal(const char *) {}
 void rctl_webrtc_handle_local_signal(const char *, const char *) {}
 }
