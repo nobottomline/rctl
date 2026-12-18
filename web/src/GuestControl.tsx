@@ -20,6 +20,7 @@ import GuestWorkspace from './components/GuestWorkspace'
 import { GuestOperations } from './lib/guestOperations'
 import { AudioPlayer } from './lib/audio'
 import { MicTalk } from './lib/mic'
+import { closeOverlays } from './lib/overlays'
 import { GuestKeys } from './lib/guestKeys'
 
 // Which tool a running activity (GuestWorkspace) belongs to, for its rail dot.
@@ -291,8 +292,8 @@ export default function GuestControl() {
         {activities.map((item) => <li key={item} className="flex items-center gap-2"><span aria-hidden className="size-1.5 shrink-0 rounded-full bg-brand" />{item}</li>)}
       </ul>}
       <div className="flex items-center gap-1.5 border-t border-border pt-3">
-        <Button variant="secondary" size="sm" className="flex-1" onClick={() => show('access')}><ShieldCheck />Permissions</Button>
-        <Button variant="secondary" size="icon-sm" aria-label="Appearance" onClick={() => setThemeOpen(true)}><Palette className="size-3.5" /></Button>
+        <Button variant="secondary" size="sm" className="flex-1" onClick={() => { closeOverlays(); show('access') }}><ShieldCheck />Permissions</Button>
+        <Button variant="secondary" size="icon-sm" aria-label="Appearance" onClick={() => { closeOverlays(); setThemeOpen(true) }}><Palette className="size-3.5" /></Button>
         <Button variant="destructive" size="sm" className="flex-1" disabled={leaving} onClick={() => void leave()}><LogOut />{leaving ? 'Ending…' : 'End access'}</Button>
       </div>
     </div>,
