@@ -45,6 +45,21 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
     private let statusOverlay = RemoteStatusOverlayView()
     private var keyboardPanel: RemoteKeyboardPanelView?
     private weak var toolsController: RemoteToolsViewController?
+    private lazy var toolCoordinator: RemoteToolCoordinator? = makeToolCoordinator()
+
+    private func makeToolCoordinator() -> RemoteToolCoordinator? {
+        if let model { return RemoteToolCoordinator(services: model.services, model: model, host: self) }
+#if DEBUG
+        if demo != nil, let context = currentFeatureContext {
+            let services = RemoteDeviceServices(
+                http: nil, realtime: RctlRealtimeSession { _ in }, deviceName: deviceName,
+                featureContext: context, isDemo: true
+            )
+            return RemoteToolCoordinator(services: services, model: nil, host: self)
+        }
+#endif
+        return nil
+    }
     private var missingState: (topBar: RCTopBar, empty: RCEmptyStateView)?
 
     private var presentation: RemoteSessionPresentation?
@@ -116,10 +131,11 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
                 model = RemoteSessionModel(
                     appModel: environment.appModel,
                     target: .local(device.address),
-                    localClient: environment.localDevices.client
+                    localClient: environment.localDevices.client,
+                    deviceName: device.name
                 )
             case .relay:
-                model = relayDevice.map { RemoteSessionModel(appModel: environment.appModel, deviceID: $0.id) }
+                model = relayDevice.map { RemoteSessionModel(appModel: environment.appModel, deviceID: $0.id, deviceName: $0.name) }
             }
         }
         if let model { path = RemoteAccessPathPresentation(model.accessPath) }
@@ -225,6 +241,11 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
         case .cycle: runDemoCycle(step: 0)
         default: break
         }
+        if let raw = DebugLaunch.argument("rctl-remote-tool"), let tool = RemoteTool(rawValue: raw) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + settle + 0.4) { [weak self] in
+                MainActor.assumeIsolated { self?.toolCoordinator?.open(tool) }
+            }
+        }
 #endif
     }
 
@@ -275,7 +296,9 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
         keyboardPanel?.resignFocus()
         // Release held touches through the model before the session closes.
         viewport?.inputEnabled = false
-        model?.disconnect()
+        // Ends every tool's transfers, sockets and media with the session.
+        model?.endSession()
+        toolCoordinator?.services.invalidate()
         renderer.cancelAll()
     }
 
@@ -298,6 +321,24 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
             errorMessage: model.errorMessage,
             isLocal: accessPath.isLocal
         )
+    }
+
+    private var currentFeatureContext: RemoteFeatureContext? {
+#if DEBUG
+        if let demo {
+            let local = demo.accessPath.label == "LAN"
+            let open: RctlRealtimeChannelState = .open
+            return RemoteFeatureContext(
+                isLocal: local,
+                scopes: local ? nil : ["screen.view", "device.control", "microphone.talk", "camera"],
+                deviceFeatures: ["screen.webrtc", "camera.live", "audio.playback", "audio.room_mic", "audio.virtual_mic",
+                                 "files.streaming", "media.library", "terminal.pty", "destructive.confirmation"],
+                channels: ["control": open, "audio": open, "room-mic": open, "mic-in": open, "pointer": open, "state": open],
+                connected: demo.snapshot.state == .connected
+            )
+        }
+#endif
+        return model?.services.featureContext
     }
 
     private var currentDiagnostics: RctlRealtimeDiagnostics {
@@ -333,7 +374,8 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
         let diagnostics = currentDiagnostics
         let tools = RemoteToolsPresentation(
             diagnostics: diagnostics == toolsDiagnostics ? toolsController.currentDiagnostics : RemoteDiagnosticsPresentation(diagnostics),
-            actionsEnabled: presentation.controlsEnabled
+            actionsEnabled: presentation.controlsEnabled,
+            tools: RemoteToolEntryPresentation.all(in: currentFeatureContext)
         )
         toolsDiagnostics = diagnostics
         toolsController.update(tools)
@@ -398,11 +440,16 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
         let controller = RemoteToolsViewController(
             deviceName: deviceName,
             path: path,
-            tools: RemoteToolsPresentation(diagnostics: RemoteDiagnosticsPresentation(diagnostics), actionsEnabled: presentation.controlsEnabled)
+            tools: RemoteToolsPresentation(diagnostics: RemoteDiagnosticsPresentation(diagnostics), actionsEnabled: presentation.controlsEnabled,
+                                           tools: RemoteToolEntryPresentation.all(in: currentFeatureContext))
         )
         toolsDiagnostics = diagnostics
         controller.onHardware = { [weak self] action in self?.sendHardware(action) }
         controller.onReconnect = { [weak self] in self?.reconnect() }
+        controller.onOpenTool = { [weak self] tool in
+            guard let self, !self.tornDown else { return }
+            self.toolCoordinator?.open(tool)
+        }
         toolsController = controller
         if let model {
             diagnosticsObservation = model.diagnosticsDidChange.sink { [weak self] in

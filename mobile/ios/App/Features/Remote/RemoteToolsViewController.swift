@@ -7,6 +7,8 @@ import UIKit
 final class RemoteToolsViewController: UIViewController, RCSheetScrollable {
     var onHardware: ((RemoteHardwareAction) -> Void)?
     var onReconnect: (() -> Void)?
+    /// The sheet closes first; the session screen then opens the tool.
+    var onOpenTool: ((RemoteTool) -> Void)?
 
     private let deviceName: String
     private let path: RemoteAccessPathPresentation
@@ -51,6 +53,16 @@ final class RemoteToolsViewController: UIViewController, RCSheetScrollable {
             self.close()
         }
         content.onCopyEndpoint = { [weak self] in self?.copyEndpoint() }
+        content.onOpenTool = { [weak self] tool in
+            guard let self else { return }
+            let open = self.onOpenTool
+            RCSheet.dismiss(self)
+            // Opening waits for the sheet to leave so a pushed screen or a
+            // second sheet never races the dismissal.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) {
+                MainActor.assumeIsolated { open?(tool) }
+            }
+        }
         content.onContentHeightChange = { [weak self] in self?.view.setNeedsLayout() }
     }
 
@@ -125,6 +137,10 @@ private final class RemoteToolsContentView: RCView {
     var onReconnect: (() -> Void)?
     var onCopyEndpoint: (() -> Void)?
     var onContentHeightChange: (() -> Void)?
+    var onOpenTool: ((RemoteTool) -> Void)?
+
+    private let toolsHeader = RCSectionHeader(title: "Tools")
+    private let toolTiles: [RemoteToolEntryTile] = RemoteTool.allCases.map { RemoteToolEntryTile(tool: $0) }
 
     private let titleLabel = RCLabel("Session controls", style: .title2)
     private let subtitleLabel = RCLabel(style: .subheadline, color: RCColor.textSecondary)
@@ -178,6 +194,11 @@ private final class RemoteToolsContentView: RCView {
         titleLabel.accessibilityTraits = .header
         doneButton.haptic = .selection
         doneButton.onTap = { [weak self] in self?.onDone?() }
+        addSubview(toolsHeader)
+        for tile in toolTiles {
+            tile.onTap = { [weak self] tool in self?.onOpenTool?(tool) }
+            addSubview(tile)
+        }
         [titleLabel, subtitleLabel, doneButton, connectionHeader, connectionCard, metricsHeader, metricsCard, actionsHeader, actionsNote, lockButton, reconnectButton].forEach(addSubview)
         metricTiles.forEach(metricsCard.contentView.addSubview)
         metricSeparators.forEach(metricsCard.contentView.addSubview)
@@ -191,7 +212,7 @@ private final class RemoteToolsContentView: RCView {
     }
 
     func update(_ next: RemoteToolsPresentation) {
-        let enablementChanged = next.actionsEnabled != tools.actionsEnabled
+        let enablementChanged = next.actionsEnabled != tools.actionsEnabled || next.tools != tools.tools
         tools = next
         apply(next)
         if enablementChanged {
@@ -205,6 +226,10 @@ private final class RemoteToolsContentView: RCView {
             tile.configure(metric)
         }
         for tile in actionTiles { tile.isEnabled = tools.actionsEnabled }
+        for tile in toolTiles {
+            let availability = tools.tools.first { $0.tool == tile.tool }?.availability ?? .unavailable(.notConnected)
+            tile.configure(availability)
+        }
         lockButton.isEnabled = tools.actionsEnabled
         actionsNote.isHidden = tools.actionsEnabled
     }
@@ -257,6 +282,22 @@ private final class RemoteToolsContentView: RCView {
         y += titleHeight + 2
         place(subtitleLabel, CGRect(x: x, y: y, width: inner - 48, height: subtitleHeight))
         y += subtitleHeight + 20
+
+        place(toolsHeader, CGRect(x: x, y: y, width: inner, height: 32))
+        y += 32 + 4
+        let toolColumns = traitCollection.preferredContentSizeCategory.isAccessibilityCategory ? 1 : (inner >= 480 ? 3 : 2)
+        let toolSpacing: CGFloat = 10
+        let toolWidth = (inner - toolSpacing * CGFloat(toolColumns - 1)) / CGFloat(toolColumns)
+        var toolRowTop = y
+        for rowStart in stride(from: 0, to: toolTiles.count, by: toolColumns) {
+            let row = toolTiles[rowStart..<min(rowStart + toolColumns, toolTiles.count)]
+            let height = row.map { $0.sizeThatFits(CGSize(width: toolWidth, height: .greatestFiniteMagnitude)).height }.max() ?? 0
+            for (col, tile) in row.enumerated() {
+                place(tile, CGRect(x: x + CGFloat(col) * (toolWidth + toolSpacing), y: toolRowTop, width: toolWidth, height: height))
+            }
+            toolRowTop += height + toolSpacing
+        }
+        y = toolRowTop - toolSpacing + 20
 
         place(connectionHeader, CGRect(x: x, y: y, width: inner, height: 32))
         y += 32 + 4
@@ -526,5 +567,98 @@ private final class RemoteToolActionTile: RCControl {
     @objc private func handleTap() {
         RCHaptics.play(.light)
         onTap?(action)
+    }
+}
+
+/// Tool tile: icon, title and, when unavailable, the reason in one short line.
+/// Unavailable tiles stay tappable so the full reason can be read.
+@MainActor
+private final class RemoteToolEntryTile: RCControl {
+    let tool: RemoteTool
+    var onTap: ((RemoteTool) -> Void)?
+
+    private let iconView: RCIconView
+    private let titleLabel: RCLabel
+    private let detailLabel = RCLabel(style: .caption, color: RCColor.textTertiary, lines: 1)
+    private var available = false
+
+    init(tool: RemoteTool) {
+        self.tool = tool
+        iconView = RCIconView(tool.icon, pointSize: 18)
+        titleLabel = RCLabel(tool.title, style: .subheadlineStrong, lines: 2)
+        super.init(frame: .zero)
+        addSubview(iconView)
+        addSubview(titleLabel)
+        addSubview(detailLabel)
+        updateAppearance()
+    }
+
+    override func setUp() {
+        isAccessibilityElement = true
+        accessibilityTraits = .button
+        addTapAction { [weak self] in self?.handleTap() }
+    }
+
+    func configure(_ availability: RemoteFeatureAvailability) {
+        available = availability.isAvailable
+        detailLabel.text = availability.block?.shortLabel
+        detailLabel.isHidden = available
+        iconView.alpha = available ? 1 : 0.45
+        titleLabel.alpha = available ? 1 : 0.55
+        accessibilityLabel = tool.title
+        accessibilityValue = availability.block?.shortLabel
+        accessibilityHint = availability.block?.message
+        setNeedsLayout()
+    }
+
+    override var isHighlighted: Bool {
+        didSet {
+            guard isHighlighted != oldValue else { return }
+            if isHighlighted { RCHaptics.prepare(.light) }
+            let highlighted = isHighlighted
+            RCMotion.animate(duration: highlighted ? RCMotion.pressDuration : RCMotion.releaseDuration) {
+                self.transform = highlighted && !RCMotion.reduceMotion ? CGAffineTransform(scaleX: 0.97, y: 0.97) : .identity
+                self.layer.backgroundColor = (highlighted ? RCColor.lineStrong : RCColor.elevated).cgColor(for: self)
+            }
+        }
+    }
+
+    override func updateAppearance() {
+        layer.backgroundColor = RCColor.elevated.cgColor(for: self)
+        layer.borderColor = RCColor.line.cgColor(for: self)
+        layer.borderWidth = RCLayout.hairline
+        iconView.tintColor = RCColor.text
+    }
+
+    private func textHeight(width: CGFloat) -> CGFloat {
+        let title = titleLabel.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+        let detail = detailLabel.isHidden ? 0 : detailLabel.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height + 1
+        return title + detail
+    }
+
+    override func sizeThatFits(_ size: CGSize) -> CGSize {
+        let textWidth = max(0, size.width - 14 - 18 - 12 - 12)
+        return CGSize(width: size.width, height: max(56, ceil(textHeight(width: textWidth) + 22)))
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        applyCornerRadius(RCRadius.md)
+        iconView.frame = CGRect(x: 14, y: (bounds.height - 18) / 2, width: 18, height: 18)
+        let textX: CGFloat = 14 + 18 + 12
+        let textWidth = max(0, bounds.width - textX - 12)
+        let titleHeight = titleLabel.sizeThatFits(CGSize(width: textWidth, height: .greatestFiniteMagnitude)).height
+        var top = (bounds.height - textHeight(width: textWidth)) / 2
+        titleLabel.frame = CGRect(x: textX, y: top, width: textWidth, height: titleHeight)
+        top += titleHeight + 1
+        if !detailLabel.isHidden {
+            let detailHeight = detailLabel.sizeThatFits(CGSize(width: textWidth, height: .greatestFiniteMagnitude)).height
+            detailLabel.frame = CGRect(x: textX, y: top, width: textWidth, height: detailHeight)
+        }
+    }
+
+    private func handleTap() {
+        RCHaptics.play(.light)
+        onTap?(tool)
     }
 }

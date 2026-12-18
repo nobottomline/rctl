@@ -99,8 +99,14 @@ final class RemoteSessionModel: ObservableObject {
     @Published private(set) var errorMessage: String?
     @Published var media: ControllerMediaRole = .screen
     @Published private(set) var interactionMode: RemoteInteractionMode = .view
+    /// Features the device advertised (LAN capabilities or the relay device
+    /// list). Nil until known; tools treat unknown features as unconfirmed.
+    @Published private(set) var deviceFeatures: Set<String>?
 
     let session: RctlRealtimeSession
+    /// Device access for the remote tools; ends with `endSession()`.
+    let services: RemoteDeviceServices
+    private var featureObservation: AnyCancellable?
     let accessPath: RemoteAccessPath
     private let appModel: ControllerAppModel
     private let target: RemoteConnectionTarget
@@ -122,11 +128,12 @@ final class RemoteSessionModel: ObservableObject {
             media == .screen && channelStates["control"] == .open
     }
 
-    convenience init(appModel: ControllerAppModel, deviceID: String) {
-        self.init(appModel: appModel, target: .relay(deviceID))
+    convenience init(appModel: ControllerAppModel, deviceID: String, deviceName: String = "") {
+        self.init(appModel: appModel, target: .relay(deviceID), deviceName: deviceName)
     }
 
-    init(appModel: ControllerAppModel, target: RemoteConnectionTarget, localClient: LocalDeviceClient = LocalDeviceClient()) {
+    init(appModel: ControllerAppModel, target: RemoteConnectionTarget, localClient: LocalDeviceClient = LocalDeviceClient(),
+         deviceName: String = "") {
         self.appModel = appModel
         self.target = target
         self.relayProfile = appModel.profile
@@ -141,7 +148,28 @@ final class RemoteSessionModel: ObservableObject {
         session = RctlRealtimeSession { [router] event in
             router.send(event)
         }
+        let http: LocalDeviceHTTP?
+        let relayFeatures: Set<String>?
+        switch target {
+        case let .local(address):
+            http = LocalDeviceHTTP(address: address)
+            relayFeatures = nil
+        case let .relay(deviceID):
+            http = nil
+            relayFeatures = appModel.devices.first { $0.id == deviceID }.map { Set($0.features) }
+        }
+        deviceFeatures = relayFeatures
+        let scopes: Set<String>? = http == nil ? Set((appModel.profile?.controller.scopes ?? []).map(\.rawValue)) : nil
+        services = RemoteDeviceServices(
+            http: http, realtime: session, deviceName: deviceName,
+            featureContext: RemoteFeatureContext(isLocal: http != nil, scopes: scopes, deviceFeatures: relayFeatures,
+                                                 channels: [:], connected: false)
+        )
         router.owner = self
+        featureObservation = Publishers.CombineLatest3($state, $channelStates, $deviceFeatures)
+            .sink { [weak self] state, channels, features in
+                MainActor.assumeIsolated { self?.publishFeatureContext(state: state, channels: channels, features: features) }
+            }
         if case .relay = target {
             authorizationObserver = appModel.$profile.dropFirst().sink { [weak self] updated in
                 guard let self, let original = self.relayProfile else { return }
@@ -170,6 +198,28 @@ final class RemoteSessionModel: ObservableObject {
         reconnectTask?.cancel()
     }
 
+    private func publishFeatureContext(state: RctlRealtimeConnectionState,
+                                       channels: [String: RctlRealtimeChannelState],
+                                       features: Set<String>?) {
+        var next = services.featureContext
+        next.connected = state == .connected
+        next.channels = channels
+        next.deviceFeatures = features
+        if !next.isLocal {
+            // Scopes are the negotiated grant: a changed grant ends the session
+            // (see authorizationObserver), so the context never widens live.
+            next.scopes = Set((sessionScopes ?? []).map(\.rawValue))
+        }
+        services.updateFeatureContext(next)
+    }
+
+    /// Ends the session for good: disconnects and stops every tool's work.
+    func endSession() {
+        disconnect()
+        services.invalidate()
+        featureObservation = nil
+    }
+
     func connect() async {
         cancelReconnect()
         reconnectAttempt = 0
@@ -193,13 +243,17 @@ final class RemoteSessionModel: ObservableObject {
         interactionMode = .view
         errorMessage = nil
         let selectedMedia = media
-        let preparation = Task { [appModel, target, localClient, relayProfile] in
+        let preparation = Task { [weak self, appModel, target, localClient, relayProfile] in
             switch target {
             case let .relay(deviceID):
                 guard let relayProfile else { throw ControllerClientError.corruptCredential }
                 return try await appModel.signalingRequest(deviceID: deviceID, media: selectedMedia, expectedProfile: relayProfile)
             case let .local(address):
-                _ = try await localClient.capabilities(at: address, camera: selectedMedia == .camera)
+                let capabilities = try await localClient.capabilities(at: address, camera: selectedMedia == .camera)
+                let features = Set(capabilities.features)
+                await MainActor.run { [weak self] in
+                    if self?.deviceFeatures != features { self?.deviceFeatures = features }
+                }
                 return address.signalingRequest(camera: selectedMedia == .camera)
             }
         }

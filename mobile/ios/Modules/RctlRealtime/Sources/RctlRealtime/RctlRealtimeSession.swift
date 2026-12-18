@@ -5,7 +5,7 @@ import RctlProtocol
 public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
     public typealias EventHandler = @MainActor @Sendable (RctlRealtimeEvent) -> Void
 
-    private static let acceptedChannels = Set(["control", "audio", "room-mic", "mic-in", "state"])
+    private static let acceptedChannels = Set(["control", "state"]).union(RealtimeAuxiliaryChannels.labels)
     private static let maximumPendingCandidates = 256
     private static let maximumControlBufferedBytes: UInt64 = 64 * 1_024
     private static let connectionTimeout: TimeInterval = 15
@@ -18,6 +18,7 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
     private let eventDelivery: RealtimeEventDelivery
     private let queue = DispatchQueue(label: "com.greatlove.rctl.realtime.session")
     private let controlBuffer = RealtimeControlBuffer()
+    private let auxiliary = RealtimeAuxiliaryChannels()
     private var controlTimer: DispatchSourceTimer?
     private var controlTimerRevision: UInt64 = 0
     private var pressedControl = PressedControlState()
@@ -70,6 +71,7 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
 
     public func start(with request: URLRequest, localAddress: LocalDeviceAddress? = nil) throws {
         try Self.validateWebSocketRequest(request, localAddress: localAddress)
+        auxiliary.reset()
         eventDelivery.advance { revision in
             queue.async { [weak self] in
                 guard let self, self.eventDelivery.isCurrent(revision) else { return }
@@ -81,6 +83,9 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
 
     public func stop(notify: Bool = true) {
         controlBuffer.reset(open: false)
+        // Media lanes stop synchronously: no packet is delivered or sent for
+        // this peer after stop returns, even before the queue tears it down.
+        auxiliary.reset()
         eventDelivery.advance { revision in
             queue.async { [weak self] in
                 guard let self else { return }
@@ -128,6 +133,37 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
         }
     }
 #endif
+
+    /// Audio packets are delivered on a WebRTC thread while the current peer's
+    /// `audio` / `room-mic` channels are open. The receiver is held weakly.
+    public func setAudioReceiver(_ receiver: (any RctlAudioPacketReceiver)?) {
+        auxiliary.setAudioReceiver(receiver)
+    }
+
+    /// `pointer` replies are delivered on a WebRTC thread. Held weakly.
+    public func setPointerReceiver(_ receiver: (any RctlPointerReplyReceiver)?) {
+        auxiliary.setPointerReceiver(receiver)
+    }
+
+    /// True while the current peer has the named channel open. Safe from any thread.
+    public func isChannelOpen(_ label: String) -> Bool {
+        if RealtimeAuxiliaryChannels.labels.contains(label) { return auxiliary.isOpen(label) }
+        return false
+    }
+
+    /// Sends one raw Opus packet (mono, 48 kHz, 20 ms) on `mic-in`. Returns
+    /// false, without queueing, when the channel is closed or already holds
+    /// more than a few frames: Talk drops stale audio instead of adding delay.
+    /// Safe from any thread; does not consult the app's View/Control mode.
+    public func sendMicrophonePacket(_ packet: Data) -> Bool {
+        auxiliary.sendMicrophone(packet)
+    }
+
+    /// Sends one UTF-8 JSON pointer request. `motion` selects the unordered,
+    /// unreliable `pointer-motion` lane, which only accepts `move` requests.
+    public func sendPointer(_ message: Data, motion: Bool = false) -> Bool {
+        auxiliary.sendPointer(message, motion: motion)
+    }
 
     public func sendControl(_ message: ControlMessage) async throws {
         let data = try WireJSON.encode(message)
@@ -533,6 +569,7 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
                 emit(.channel(label: label, state: .closed))
             }
         }
+        auxiliary.reset()
         channels.values.forEach {
             $0.delegate = nil
             $0.close()
@@ -695,6 +732,7 @@ extension RctlRealtimeSession: LKRTCPeerConnectionDelegate {
             }
             self.channels[dataChannel.label] = dataChannel
             dataChannel.delegate = self
+            if RealtimeAuxiliaryChannels.labels.contains(dataChannel.label) { self.auxiliary.adopt(dataChannel) }
             self.emit(.channel(label: dataChannel.label, state: Self.channelState(dataChannel.readyState)))
         }
     }
@@ -852,12 +890,14 @@ extension RctlRealtimeSession: LKRTCDataChannelDelegate {
             self.emit(.channel(label: dataChannel.label, state: Self.channelState(dataChannel.readyState)))
             if dataChannel.readyState == .closed {
                 dataChannel.delegate = nil
+                self.auxiliary.remove(dataChannel)
                 self.channels.removeValue(forKey: dataChannel.label)
             }
         }
     }
 
     public func dataChannel(_ dataChannel: LKRTCDataChannel, didReceiveMessageWith buffer: LKRTCDataBuffer) {
+        if auxiliary.deliver(buffer, from: dataChannel) { return }
         guard dataChannel.label == "state", !buffer.isBinary else { return }
         let data = buffer.data
         queue.async { [weak self, weak dataChannel] in

@@ -372,4 +372,17 @@ struct RemoteToolsPresentation: Equatable {
     let diagnostics: RemoteDiagnosticsPresentation
     /// Hardware actions and Lock require Control on the screen source.
     let actionsEnabled: Bool
+    /// Every remote tool with its current availability, in display order.
+    var tools: [RemoteToolEntryPresentation] = []
+}
+
+struct RemoteToolEntryPresentation: Equatable {
+    let tool: RemoteTool
+    let availability: RemoteFeatureAvailability
+
+    static func all(in context: RemoteFeatureContext?) -> [RemoteToolEntryPresentation] {
+        RemoteTool.allCases.map { tool in
+            RemoteToolEntryPresentation(tool: tool, availability: context?.availability(of: tool) ?? .unavailable(.notConnected))
+        }
+    }
 }
