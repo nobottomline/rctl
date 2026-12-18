@@ -15,19 +15,23 @@
 
 #import "net/VirtualMicServer.h"
 #import "audio/VirtualMicDSP.h"
+#import "audio/VirtualMicFormat.h"
 #import "VirtualMicClient.h"
 
 static const uint16_t kVirtualMicPort = RCTL_VIRTUAL_MIC_PORT;
-static const uint64_t kRingSamples = 48000 * 2;
+// Power-of-two capacity (>2s at 48 kHz) turns ring wrap modulo into a 1-cycle bitmask.
+static const size_t kRingSamples = 131072;
+static const size_t kRingMask = kRingSamples - 1;
+static_assert((kRingSamples & kRingMask) == 0, "kRingSamples must be a power of two");
 // Allocate only after the process filter has rejected SpringBoard. A namespace-
-// scope array of 96,000 C++ atomics runs initialization before any constructor
-// guard and can prevent later Substitute payloads from loading in SpringBoard.
+// scope array of C++ atomics runs initialization before any constructor guard
+// and can prevent later Substitute payloads from loading in SpringBoard.
 static std::atomic<int16_t> *g_ring = nullptr;
 static_assert(std::atomic<int16_t>::is_always_lock_free, "virtual mic samples must stay realtime-safe");
 static std::atomic<uint64_t> g_reset_epoch{0};
 static std::mutex g_socket_mutex;
 static std::mutex g_ring_producer_mutex;
-static int g_receiver_socket=-1;
+static int g_receiver_socket = -1;
 static std::atomic<uint64_t> g_write{0};
 static std::atomic<uint64_t> g_read{0};
 static std::atomic<uint64_t> g_last_render_ms{0};
@@ -40,24 +44,43 @@ static std::atomic<uint32_t> g_format_flags{0};
 static std::atomic<uint32_t> g_format_bits{0};
 static std::atomic<uint32_t> g_format_channels{0};
 
+static inline void advance_read_monotonic(uint64_t target) {
+    uint64_t cur = g_read.load(std::memory_order_acquire);
+    while (cur < target &&
+           !g_read.compare_exchange_weak(cur, target, std::memory_order_acq_rel, std::memory_order_acquire)) {}
+}
+
 static uint64_t monotonic_ms(void) {
     timespec now = {};
     clock_gettime(CLOCK_MONOTONIC, &now);
     return static_cast<uint64_t>(now.tv_sec) * 1000 + static_cast<uint64_t>(now.tv_nsec / 1000000);
 }
 
-static bool read_input_format(AudioUnit unit, AudioStreamBasicDescription *format) {
-    if (!unit || !format) return false;
+enum FormatReadResult {
+    FormatReadOK,
+    FormatReadUnsupportedUnit,
+    FormatReadTransientFailure,
+};
+
+static FormatReadResult read_input_format(AudioUnit unit, AudioStreamBasicDescription *format) {
+    if (!unit || !format) return FormatReadUnsupportedUnit;
     AudioComponent component = AudioComponentInstanceGetComponent(unit);
     AudioComponentDescription description = {};
-    if (!component || AudioComponentGetDescription(component, &description) != noErr) return false;
+    if (!component || AudioComponentGetDescription(component, &description) != noErr) {
+        return FormatReadTransientFailure;
+    }
     if (description.componentType != kAudioUnitType_Output ||
         (description.componentSubType != kAudioUnitSubType_RemoteIO &&
-         description.componentSubType != kAudioUnitSubType_VoiceProcessingIO)) return false;
+         description.componentSubType != kAudioUnitSubType_VoiceProcessingIO)) {
+        return FormatReadUnsupportedUnit;
+    }
     UInt32 size = sizeof(*format);
-    return AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output,
-                                1, format, &size) == noErr &&
-           format->mFormatID == kAudioFormatLinearPCM && format->mSampleRate >= 8000;
+    if (AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output,
+                             1, format, &size) == noErr &&
+        format->mFormatID == kAudioFormatLinearPCM && format->mSampleRate >= 8000) {
+        return FormatReadOK;
+    }
+    return FormatReadTransientFailure;
 }
 
 static void publish_format(AudioUnit unit, const AudioStreamBasicDescription &format) {
@@ -84,15 +107,24 @@ static bool load_format(AudioUnit unit, AudioStreamBasicDescription *format) {
 
 static void *format_main(void *) {
     pthread_setname_np("com.greatlove.rctl.vmic.format");
+    AudioUnit lastUnsupportedUnit = nullptr;
     for (;;) {
         AudioUnit pending = g_pending_unit.load(std::memory_order_acquire);
-        if (!pending || pending == g_configured_unit.load(std::memory_order_acquire)) {
-            usleep(20000);
+        if (!pending || pending == g_configured_unit.load(std::memory_order_acquire) ||
+            pending == lastUnsupportedUnit) {
+            usleep(g_capture_seen.load(std::memory_order_acquire) ? 100000 : 250000);
             continue;
         }
         AudioStreamBasicDescription format = {};
-        if (read_input_format(pending, &format)) publish_format(pending, format);
-        else usleep(100000);
+        FormatReadResult result = read_input_format(pending, &format);
+        if (result == FormatReadOK) {
+            lastUnsupportedUnit = nullptr;
+            publish_format(pending, format);
+        } else if (result == FormatReadUnsupportedUnit) {
+            lastUnsupportedUnit = pending;
+        } else {
+            usleep(200000);
+        }
     }
     return nullptr;
 }
@@ -100,7 +132,7 @@ static void *format_main(void *) {
 static void ring_clear(void) {
     std::lock_guard<std::mutex> lock(g_ring_producer_mutex);
     uint64_t write = g_write.load(std::memory_order_acquire);
-    g_read.store(write, std::memory_order_release);
+    advance_read_monotonic(write);
     g_last_packet_ms.store(0, std::memory_order_release);
 }
 
@@ -108,12 +140,21 @@ static void ring_push(const int16_t *samples, size_t count) {
     if (!g_ring || !samples || !count) return;
     if (count > kRingSamples) { samples += count - kRingSamples; count = kRingSamples; }
     uint64_t write = g_write.load(std::memory_order_relaxed);
-    for (size_t i = 0; i < count; i++)
-        g_ring[(write + i) % kRingSamples].store(samples[i], std::memory_order_relaxed);
-    write += count;
-    g_write.store(write, std::memory_order_release);
-    uint64_t read = g_read.load(std::memory_order_relaxed);
-    if (write - read > kRingSamples) g_read.store(write - kRingSamples, std::memory_order_release);
+    uint64_t nextWrite = write + count;
+    // Advance read BEFORE overwriting slots if the ring would overflow, keeping
+    // the consumer's read window valid and strictly monotonic.
+    uint64_t read = g_read.load(std::memory_order_acquire);
+    if (nextWrite > read && nextWrite - read > kRingSamples) {
+        advance_read_monotonic(nextWrite - kRingSamples);
+    }
+    size_t idx = static_cast<size_t>(write & kRingMask);
+    size_t first = kRingSamples - idx;
+    if (first > count) first = count;
+    for (size_t i = 0; i < first; ++i)
+        g_ring[idx + i].store(samples[i], std::memory_order_relaxed);
+    for (size_t i = first; i < count; ++i)
+        g_ring[i - first].store(samples[i], std::memory_order_relaxed);
+    g_write.store(nextWrite, std::memory_order_release);
     g_last_packet_ms.store(monotonic_ms(), std::memory_order_release);
 }
 
@@ -123,10 +164,12 @@ static int read_exact(int fd, void *buffer, size_t length) {
     bool started = false;
     while (length) {
         ssize_t got = recv(fd, bytes, length, 0);
-        if (got <= 0) {
+        if (got < 0) {
+            if (errno == EINTR) continue;
             if (!started && (errno == EAGAIN || errno == EWOULDBLOCK)) return -1;
             return 0;
         }
+        if (got == 0) return 0;
         started = true;
         bytes += got;
         length -= static_cast<size_t>(got);
@@ -143,6 +186,8 @@ static void *receiver_main(void *) {
         firstConnection = false;
         int fd = socket(AF_INET, SOCK_STREAM, 0);
         if (fd < 0) { sleep(1); continue; }
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
         sockaddr_in address = {};
         address.sin_family = AF_INET;
         address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -155,12 +200,13 @@ static void *receiver_main(void *) {
         {std::lock_guard<std::mutex> lock(g_socket_mutex);g_receiver_socket=fd;}
         ring_clear();
         for (;;) {
-            uint64_t epoch=g_reset_epoch.load();
+            uint64_t epoch=g_reset_epoch.load(std::memory_order_acquire);
             uint32_t networkLength = 0;
             int headerResult = read_exact(fd, &networkLength, sizeof(networkLength));
             if (headerResult < 0) {
                 uint64_t lastRender = g_last_render_ms.load(std::memory_order_acquire);
-                if (lastRender && monotonic_ms() - lastRender > 10000) {
+                uint64_t now = monotonic_ms();
+                if (lastRender && now > lastRender && now - lastRender > 10000) {
                     g_capture_seen.store(false, std::memory_order_release);
                     break;
                 }
@@ -172,76 +218,19 @@ static void *receiver_main(void *) {
             int16_t samples[5760];
             if (read_exact(fd, samples, length) != 1) break;
             {std::lock_guard<std::mutex> lock(g_ring_producer_mutex);
-            if(epoch!=g_reset_epoch.load())break;
+            if(epoch!=g_reset_epoch.load(std::memory_order_acquire))break;
             ring_push(samples, length / sizeof(int16_t));}
         }
         {std::lock_guard<std::mutex> lock(g_socket_mutex);g_receiver_socket=-1;close(fd);}
         ring_clear();
         uint64_t lastRender = g_last_render_ms.load(std::memory_order_acquire);
-        if (lastRender && monotonic_ms() - lastRender > 10000)
+        uint64_t now = monotonic_ms();
+        if (lastRender && now > lastRender && now - lastRender > 10000)
             g_capture_seen.store(false, std::memory_order_release);
         else
             usleep(500000);
     }
     return nullptr;
-}
-
-static void write_sample(AudioBufferList *io, const AudioStreamBasicDescription &format,
-                         UInt32 frame, int16_t sample) {
-    bool nonInterleaved = (format.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
-    UInt32 channels = MAX(1u, format.mChannelsPerFrame);
-    if (format.mFormatFlags & kAudioFormatFlagIsFloat) {
-        float value = static_cast<float>(sample) / 32768.0f;
-        if (nonInterleaved) {
-            for (UInt32 b = 0; b < io->mNumberBuffers; b++) {
-                if (io->mBuffers[b].mData && io->mBuffers[b].mDataByteSize >= (frame + 1) * sizeof(float))
-                    static_cast<float *>(io->mBuffers[b].mData)[frame] = value;
-            }
-        } else if (io->mNumberBuffers && io->mBuffers[0].mData &&
-                   io->mBuffers[0].mDataByteSize >= (frame + 1) * channels * sizeof(float)) {
-            float *out = static_cast<float *>(io->mBuffers[0].mData) + frame * channels;
-            for (UInt32 channel = 0; channel < channels; channel++) out[channel] = value;
-        }
-    } else if ((format.mFormatFlags & kAudioFormatFlagIsSignedInteger) && format.mBitsPerChannel == 16) {
-        if (nonInterleaved) {
-            for (UInt32 b = 0; b < io->mNumberBuffers; b++) {
-                if (io->mBuffers[b].mData && io->mBuffers[b].mDataByteSize >= (frame + 1) * sizeof(int16_t))
-                    static_cast<int16_t *>(io->mBuffers[b].mData)[frame] = sample;
-            }
-        } else if (io->mNumberBuffers && io->mBuffers[0].mData &&
-                   io->mBuffers[0].mDataByteSize >= (frame + 1) * channels * sizeof(int16_t)) {
-            int16_t *out = static_cast<int16_t *>(io->mBuffers[0].mData) + frame * channels;
-            for (UInt32 channel = 0; channel < channels; channel++) out[channel] = sample;
-        }
-    } else if ((format.mFormatFlags & kAudioFormatFlagIsSignedInteger) && format.mBitsPerChannel == 32) {
-        UInt32 fractionBits = (format.mFormatFlags & kLinearPCMFormatFlagsSampleFractionMask) >>
-                              kLinearPCMFormatFlagsSampleFractionShift;
-        if (!fractionBits) fractionBits = 31;
-        fractionBits = MIN(fractionBits, 31u);
-        int32_t value = fractionBits >= 15
-            ? static_cast<int32_t>(static_cast<int64_t>(sample) * (1LL << (fractionBits - 15)))
-            : static_cast<int32_t>(sample) / (1 << (15 - fractionBits));
-        if (nonInterleaved) {
-            for (UInt32 b = 0; b < io->mNumberBuffers; b++) {
-                if (io->mBuffers[b].mData && io->mBuffers[b].mDataByteSize >= (frame + 1) * sizeof(int32_t))
-                    static_cast<int32_t *>(io->mBuffers[b].mData)[frame] = value;
-            }
-        } else if (io->mNumberBuffers && io->mBuffers[0].mData &&
-                   io->mBuffers[0].mDataByteSize >= (frame + 1) * channels * sizeof(int32_t)) {
-            int32_t *out = static_cast<int32_t *>(io->mBuffers[0].mData) + frame * channels;
-            for (UInt32 channel = 0; channel < channels; channel++) out[channel] = value;
-        }
-    }
-}
-
-struct RenderContext {
-    AudioBufferList *buffers;
-    const AudioStreamBasicDescription *format;
-};
-
-static void render_sample(void *rawContext, uint32_t frame, int16_t sample) {
-    RenderContext *context = static_cast<RenderContext *>(rawContext);
-    write_sample(context->buffers, *context->format, frame, sample);
 }
 
 static void replace_input(const AudioStreamBasicDescription &format, UInt32 frames,
@@ -250,16 +239,18 @@ static void replace_input(const AudioStreamBasicDescription &format, UInt32 fram
     bool supported = ((format.mFormatFlags & kAudioFormatFlagIsFloat) && format.mBitsPerChannel == 32) ||
                      ((format.mFormatFlags & kAudioFormatFlagIsSignedInteger) &&
                       (format.mBitsPerChannel == 16 || format.mBitsPerChannel == 32));
-    if (!supported || monotonic_ms() - g_last_packet_ms.load(std::memory_order_acquire) > 600) return;
+    if (!supported) return;
+    uint64_t lastPacket = g_last_packet_ms.load(std::memory_order_acquire);
+    uint64_t now = monotonic_ms();
+    if (!lastPacket || (now > lastPacket && now - lastPacket > 600)) return;
 
     uint64_t write = g_write.load(std::memory_order_acquire);
-    uint64_t read = g_read.load(std::memory_order_relaxed);
+    uint64_t read = g_read.load(std::memory_order_acquire);
     uint64_t newRead = read;
-    RenderContext context = {io, &format};
     static thread_local RCTLVirtualMicResampler resampler;
-    if (!resampler.render(g_ring, kRingSamples, write, read, 48000.0, format.mSampleRate,
-                          frames, 4800, 2880, render_sample, &context, &newRead)) return;
-    g_read.store(newRead, std::memory_order_release);
+    if (!rctl_virtual_mic_render_abl(resampler, g_ring, kRingSamples, write, read, 48000.0,
+                                     format, frames, 4800, 2880, io, &newRead)) return;
+    advance_read_monotonic(newRead);
 }
 
 static bool infer_format(AudioBufferList *buffers, UInt32 frames,
