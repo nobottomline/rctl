@@ -26,7 +26,11 @@ of `vite build`; it is not evidence of relay or device behavior.
 
 Fixture scenarios: `ADMIN_FIXTURE_SCENARIO=empty` starts a relay with no
 devices (the first run), and `curl 'http://localhost:<port>/__fixture/outage?on=1'`
-makes every API call answer 503 until `?on=0` (the relay-unreachable state).
+makes every API call answer 503 until `?on=0` (the relay-unreachable state). For the
+activity log: `ADMIN_FIXTURE_AUDIT=12000` pads the history past what the
+console polls (so "Load older" pages), and `/__fixture/audit?paging=0`,
+`?fail=1` or `?clear=1` make the audit ignore `before_id` (an older relay),
+answer 500, or come back empty.
 
 ## UI structure
 

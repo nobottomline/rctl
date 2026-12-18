@@ -171,12 +171,21 @@ route('POST', '/api/admin/updates/install', ({ state, body }) => {
   return state.hostUpdates
 })
 
+// Switches for the activity page (see fixtureApi): a relay that ignores
+// before_id, as relays from before paging do, and one whose audit fails.
+const auditSwitch = { paging: true, fail: false }
+
 route('GET', '/api/admin/audit', ({ state, query }) => {
-  const limit = Math.max(1, Math.min(Number(query.get('limit')) || 100, 10000))
+  if (auditSwitch.fail) throw new HttpError(500, 'audit_list_failed')
+  const limit = Math.max(1, Math.min(Number(query.get('limit')) || 100, 20000))
   // Optional paging: rows older than before_id (newer relays only).
-  const before = Number(query.get('before_id')) || 0
-  const rows = before ? state.audit.filter((e) => e.id < before) : state.audit
-  return { audit: rows.slice(0, limit) }
+  const raw = query.get('before_id')
+  if (raw && auditSwitch.paging) {
+    const before = Number(raw)
+    if (!Number.isSafeInteger(before) || before < 1) throw new HttpError(400, 'invalid_before_id')
+    return { audit: state.audit.filter((e) => e.id < before).slice(0, limit) }
+  }
+  return { audit: state.audit.slice(0, limit) }
 })
 
 // ── Devices ──────────────────────────────────────────────────────────────────
@@ -494,6 +503,11 @@ const CONTROL_PAGE = `<!doctype html><meta charset="utf-8"><meta name="viewport"
  *   ADMIN_FIXTURE_SCENARIO=empty   a relay with no devices, guests or tokens
  *   POST /__fixture/outage?on=1    every API call answers 503 until ?on=0,
  *                                  as a relay that stopped answering would
+ *   ADMIN_FIXTURE_AUDIT=12000      a history that long (past what the
+ *                                  console polls, so "Load older" shows)
+ *   /__fixture/audit?paging=0      the audit ignores before_id (older relays)
+ *   /__fixture/audit?fail=1        the audit answers 500
+ *   /__fixture/audit?clear=1       the audit has no rows (until a restart)
  */
 export function fixtureApi(options: { latency?: number } = {}): Plugin {
   const state = createFixtureState()
@@ -515,6 +529,16 @@ export function fixtureApi(options: { latency?: number } = {}): Plugin {
         if (path.startsWith('/control/devices/')) {
           res.setHeader('Content-Type', 'text/html; charset=utf-8')
           res.end(CONTROL_PAGE)
+          return
+        }
+        if (path === '/__fixture/audit') {
+          for (const key of ['paging', 'fail'] as const) {
+            const v = url.searchParams.get(key)
+            if (v !== null) auditSwitch[key] = v === '1'
+          }
+          // Forget the history (the empty log); a restart brings it back.
+          if (url.searchParams.get('clear') === '1') state.audit = []
+          res.end(JSON.stringify(auditSwitch))
           return
         }
         if (path === '/__fixture/outage') {

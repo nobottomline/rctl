@@ -227,7 +227,7 @@ export interface DiagnosticsResponse {
   categories: DiagCategory[]
 }
 
-export type AuditActorKind = 'admin' | 'controller' | 'device' | 'system'
+export type AuditActorKind = 'admin' | 'controller' | 'guest' | 'device' | 'system'
 
 export interface AuditEntry {
   id: number

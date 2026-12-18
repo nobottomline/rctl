@@ -580,6 +580,91 @@ function buildAudit(now: number, s: Omit<FixtureState, 'audit' | 'hostUpdates' |
         actor_label: s.devices[5].name,
       })
   }
+  // Events and actors added after the loop above, so its sequence (and the
+  // rows other screens show) stays as it was: guests acting for themselves,
+  // a phone with relay.admin administering, the relay clearing guest links,
+  // and a controller deleted since (its snapshot keeps the name).
+  const [g0, g1, , g3, g4] = s.grants
+  const phone = activeControllers[0]
+  const byPhone = (ts: number, event: string, detail: Record<string, unknown>, path: string) =>
+    out.push({
+      ts,
+      event,
+      ip: phone.last_ip || ips[0],
+      method: 'POST',
+      path,
+      detail: JSON.stringify(detail),
+      actor_kind: 'controller',
+      actor_id: phone.id,
+      actor_label: phone.name,
+    })
+  const guest = (ts: number, event: string, g: GuestGrant, extra: Record<string, unknown> = {}) =>
+    out.push({
+      ts,
+      event,
+      ip: pick(ips),
+      method: 'POST',
+      path: '/api/guest',
+      detail: JSON.stringify({ grant_id: g.id, ...extra }),
+      actor_kind: 'guest',
+      actor_id: token('gss'),
+      actor_label: event === 'guest_invitation_claimed' ? 'Guest' : g.label,
+    })
+  admin(now - 26 * MIN, 'guest_grant_created', { grant_id: g0.id, permissions: g0.permissions, expires_at: g0.expires_at, allow_direct: g0.allow_direct }, '/api/admin/guest-grants')
+  guest(now - 24 * MIN, 'guest_invitation_claimed', g0)
+  guest(now - 23 * MIN, 'webrtc_signal_open', g0, { device_id: g0.device_id, session_id: token('rtc'), media: 'control' })
+  admin(now - 12 * MIN, 'guest_permissions_changed', { grant_id: g0.id, permissions: g0.permissions, authorization_revision: 2 }, `/api/admin/guest-grants/${g0.id}/permissions`)
+  admin(now - 5 * MIN, 'guest_grant_created', { grant_id: g1.id, permissions: g1.permissions, expires_at: g1.expires_at, allow_direct: false }, '/api/admin/guest-grants')
+  guest(now - 8 * DAY - 2 * HOUR, 'guest_invitation_claimed', g4)
+  guest(now - 8 * DAY, 'guest_session_ended', g4)
+  admin(now - 6 * DAY + 2 * HOUR, 'guest_access_revoked', { grant_id: g3.id, all: false }, `/api/admin/guest-grants/${g3.id}/revoke`)
+  admin(now - 6 * DAY + 3 * HOUR, 'guest_grant_deleted', { grant_id: token('gst') }, '/api/admin/guest-grants/delete')
+  out.push({
+    ts: now - 2 * DAY - 3 * HOUR,
+    event: 'guest_history_retention_applied',
+    ip: '',
+    method: '',
+    path: '',
+    detail: JSON.stringify({ grants: 2 }),
+    actor_kind: 'system',
+    actor_id: 'relay',
+  })
+  byPhone(now - 41 * MIN, 'admin_device_local_access_changed', { device_id: named[0].id, mode: 'relay-only' }, `/api/controller/admin/devices/${named[0].id}/local-access`)
+  byPhone(now - 3 * HOUR, 'admin_device_local_access_changed', { device_id: named[1].id, mode: 'lan' }, `/api/controller/admin/devices/${named[1].id}/local-access`)
+  byPhone(now - 50 * MIN, 'admin_device_respring_requested', { device_id: named[0].id }, `/api/controller/admin/devices/${named[0].id}/respring`)
+  byPhone(now - 5 * HOUR, 'admin_host_update_request', { action: '/check' }, '/api/controller/admin/host-updates/check')
+  byPhone(now - 20 * HOUR, 'admin_session_revoked', { session_id: hex(32), current_revoked: false }, '/api/controller/admin/sessions/revoke')
+  byPhone(now - 4 * DAY, 'admin_all_sessions_revoked', { revoked: 3 }, '/api/controller/admin/sessions/revoke-all')
+  admin(now - 2 * HOUR, 'controller_permissions_changed', {
+    controller_id: phone.id,
+    previous_scopes: ['screen.view', 'device.control'],
+    scopes: ['screen.view', 'device.control', 'relay.admin'],
+    authorization_revision: 4,
+  }, `/api/admin/controllers/${phone.id}/permissions`)
+  const goneId = token('ctl')
+  out.push({
+    ts: now - 15 * DAY,
+    event: 'controller_paired',
+    ip: ips[3],
+    method: 'POST',
+    path: '/api/controller/pair',
+    detail: JSON.stringify({ pairing_id: token('pair'), controller_id: goneId, controller_name: 'Old work iPhone', platform: 'ios' }),
+    actor_kind: 'controller',
+    actor_id: goneId,
+    actor_label: 'Old work iPhone',
+  })
+  admin(now - 9 * DAY, 'controller_deleted', { controller_id: goneId, controller_name: 'Old work iPhone', platform: 'ios' }, `/api/admin/controllers/${goneId}/delete`)
+
+  // A long history (ADMIN_FIXTURE_AUDIT=<rows>) for the virtualized list and
+  // for paging past the newest rows the console polls.
+  const pad = Number(process.env.ADMIN_FIXTURE_AUDIT) || 0
+  for (let i = out.length; i < pad; i++) {
+    const ts = Math.floor(now - 30 * DAY - rand() * 150 * DAY)
+    if (rand() < 0.6) deviceEvent(ts, rand() < 0.5 ? 'device_connected' : 'device_disconnected')
+    else if (rand() < 0.5) controller(ts, 'controller_access_refreshed')
+    else admin(ts, 'admin_login_succeeded', undefined, '/api/admin/login')
+  }
+
   out.sort((a, b) => b.ts - a.ts)
   return out.map((e, i) => ({ ...e, id: out.length - i }))
 }
