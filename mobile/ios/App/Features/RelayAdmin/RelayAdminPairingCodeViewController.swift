@@ -127,10 +127,10 @@ final class RelayAdminPairingCodeViewController: AdminPageViewController {
         ticker?.invalidate()
         ticker = nil
         guard navigationController == nil || isMovingFromParent else { return }
-        // Gone for good (administration closed, stack replaced): close a code
+        // Gone for good (stack replaced, administration closed): close a code
         // nobody can see any more, and drop it from memory. Errors cannot be
-        // shown here. After a relay switch the binding refuses to send it to
-        // the new relay; the code then expires on its own.
+        // shown here. After a relay switch or loss of administration the
+        // binding refuses to send anything, and the code expires on its own.
         shield?.invalidate()
         payload = nil
         qrView.image = nil

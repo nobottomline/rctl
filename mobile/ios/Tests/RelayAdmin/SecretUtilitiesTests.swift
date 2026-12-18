@@ -158,6 +158,8 @@ final class SecretUtilitiesTests: XCTestCase {
         XCTAssertEqual(pasteboard.items.first?[SecretPasteboard.plainTextType] as? String, "enr_secret_value")
         XCTAssertEqual(pasteboard.options[.localOnly] as? Bool, true)
         XCTAssertNotNil(pasteboard.options[.expirationDate])
+        // Dragging the selection would hand it to another app unprotected.
+        XCTAssertEqual(view.textDragInteraction?.isEnabled ?? false, false)
     }
 
     func testQRCodesAreCrispWithAQuietZone() throws {

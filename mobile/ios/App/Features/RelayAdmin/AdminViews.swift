@@ -543,6 +543,18 @@ final class AdminSecretTextView: UITextView {
     /// Where Copy writes; tests record it.
     var pasteboard: SecretPasteboardWriting = UIPasteboard.general
 
+    override init(frame: CGRect, textContainer: NSTextContainer?) {
+        super.init(frame: frame, textContainer: textContainer)
+        // Dragging selected text hands it to other apps (and to a Mac through
+        // Universal Control) without the local, expiring pasteboard.
+        textDragInteraction?.isEnabled = false
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is unavailable")
+    }
+
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
         action == #selector(copy(_:)) || action == #selector(select(_:)) || action == #selector(selectAll(_:))
     }

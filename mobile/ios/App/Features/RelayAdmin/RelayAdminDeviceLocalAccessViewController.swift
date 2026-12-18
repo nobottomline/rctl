@@ -41,9 +41,6 @@ final class RelayAdminDeviceLocalAccessViewController: UIViewController, RCSheet
     /// A failed Apply may still have reached the device; the mode is read
     /// again before Apply is offered.
     private var isRereading = false
-    /// A failed apply may still have reached the device; until a later read
-    /// succeeds the stored mode is not trusted, so Apply always sends.
-    private var modeUncertain = false
     private var finished = false
     private var applyTask: Task<Void, Never>?
 
@@ -69,8 +66,7 @@ final class RelayAdminDeviceLocalAccessViewController: UIViewController, RCSheet
     var sheetScrollView: UIScrollView? { scrollView }
 
     private var current: RelayAdminLocalAccessChoice? {
-        guard !modeUncertain else { return nil }
-        return detail.localAccess.value.map { RelayAdminLocalAccessChoice(enabled: $0.enabled) }
+        detail.localAccess.value.map { RelayAdminLocalAccessChoice(enabled: $0.enabled) }
     }
 
     private var selected: RelayAdminLocalAccessChoice? { picked ?? current }
@@ -99,17 +95,10 @@ final class RelayAdminDeviceLocalAccessViewController: UIViewController, RCSheet
         [titleLabel, messageLabel, lanCard, relayCard, warning, notice, failure, cancelButton, applyButton].forEach(scrollView.addSubview)
         view.accessibilityElements = [titleLabel, messageLabel, lanCard, relayCard, warning, notice, failure, cancelButton, applyButton]
 
-        // A sheet reopened after a failed read does not trust the value it
-        // remembers until a read succeeds.
-        modeUncertain = detail.localAccess.state.failure != nil
         renderer.observe(detail.localAccess)
         renderer.renderNow()
         if !detail.localAccess.hasLoaded || detail.localAccess.state.failure != nil {
-            Task { @MainActor [weak self, detail] in
-                await detail.localAccess.refresh()
-                if case .loaded = detail.localAccess.state { self?.modeUncertain = false }
-                self?.render()
-            }
+            Task { [detail] in await detail.localAccess.refresh() }
         }
     }
 
@@ -158,7 +147,7 @@ final class RelayAdminDeviceLocalAccessViewController: UIViewController, RCSheet
         if loading || isRereading {
             notice.text = "Reading the current mode…"
             notice.isHidden = false
-        } else if modeUncertain || (detail.localAccess.state.failure != nil && !detail.localAccess.hasLoaded) {
+        } else if detail.localAccess.state.failure != nil, !detail.localAccess.hasLoaded {
             notice.text = RelayAdminLocalAccessCopy.currentUnknown
             notice.isHidden = false
         } else {
@@ -257,21 +246,20 @@ final class RelayAdminDeviceLocalAccessViewController: UIViewController, RCSheet
             RCHaptics.play(.error)
             failureText = failure.message
             self.failure.accessibilityHint = failure.accessibilityHint
-            // The request may have reached the device before it failed: show
-            // the mode it reports now before offering Apply again.
+            // The request may have reached the device before it failed, so
+            // the remembered mode is dropped for every screen that shows it;
+            // only a new read says what the device runs now, and until then
+            // Apply always sends.
             picked = nil
             isRereading = true
-            modeUncertain = true
+            detail.localAccess.reset()
             render()
             UIAccessibility.post(notification: .announcement, argument: failureText)
             let detail = detail
             Task { @MainActor [weak self] in
                 await detail.localAccess.refresh()
-                guard let self else { return }
-                self.isRereading = false
-                // Only a completed successful read settles what the device runs now.
-                if case .loaded = detail.localAccess.state { self.modeUncertain = false }
-                self.render()
+                self?.isRereading = false
+                self?.render()
             }
         }
     }
