@@ -31,6 +31,10 @@ activity log: `ADMIN_FIXTURE_AUDIT=12000` pads the history past what the
 console polls (so "Load older" pages), and `/__fixture/audit?paging=0`,
 `?fail=1` or `?clear=1` make the audit ignore `before_id` (an older relay),
 answer 500, or come back empty.
+For controllers: `/__fixture/claim` makes a phone scan the newest pairing
+code, `/__fixture/drift?on=1` makes the next permission save lose a race
+(409, as if a phone with relay administration saved first), and
+`/__fixture/fail-next?status=500` fails the next change of any kind.
 
 ## UI structure
 

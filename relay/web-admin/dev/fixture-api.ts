@@ -369,22 +369,34 @@ route('POST', '/api/admin/sessions/revoke-all', (ctx) => {
 
 route('GET', '/api/admin/controllers', ({ state }) => ({ controllers: state.controllers }))
 route('POST', '/api/admin/controller-pairings', (ctx) => {
-  const ttl = Number(ctx.body.ttl_seconds) || 600
-  record(ctx.state, ctx, 'controller_pairing_created', { name: ctx.body.name })
+  const ttl = Number(ctx.body.ttl_seconds) || 300
+  if (ttl < 60 || ttl > 600) throw new HttpError(400, 'invalid_ttl')
+  const scopes = (Array.isArray(ctx.body.scopes) ? ctx.body.scopes : []) as ControllerScope[]
+  if (!scopes.length) throw new HttpError(400, 'invalid_scopes')
+  const id = token('pair')
+  const name = String(ctx.body.name || '').trim() || 'My controller'
+  pairings.set(id, { name, scopes, expiresAt: now() + ttl })
+  record(ctx.state, ctx, 'controller_pairing_created', { pairing_id: id, name, scopes })
   ctx.res.statusCode = 201
   return {
     pairing: {
       v: 1,
       origin: `http://${ctx.req.headers.host}`,
-      pairing_id: token('pair'),
+      pairing_id: id,
       secret: hex(43),
       expires_at: now() + ttl,
       protocol_major: 1,
-      relay_id: token('relay'),
+      relay_id: RELAY_ID,
     },
   }
 })
-route('POST', '/api/admin/controller-pairings/:id/revoke', () => ok)
+route('POST', '/api/admin/controller-pairings/:id/revoke', (ctx) => {
+  const p = pairings.get(ctx.params.id)
+  if (!p || p.expiresAt <= now()) throw new HttpError(404, 'pairing_not_found')
+  pairings.delete(ctx.params.id)
+  record(ctx.state, ctx, 'controller_pairing_revoked', { pairing_id: ctx.params.id })
+  return ok
+})
 route('POST', '/api/admin/controllers/:id/rename', (ctx) => {
   const c = find(ctx.state.controllers, ctx.params.id, 'controller')
   const name = String(ctx.body.name || '').trim()
@@ -395,14 +407,28 @@ route('POST', '/api/admin/controllers/:id/rename', (ctx) => {
 })
 route('POST', '/api/admin/controllers/:id/permissions', (ctx) => {
   const c = find(ctx.state.controllers, ctx.params.id, 'controller')
+  if (c.status !== 'active') throw new HttpError(409, 'controller_revoked')
+  if (drift) {
+    // Someone else (here: a phone with relay.admin) saved first.
+    drift = false
+    driftPermissions(ctx.state, c)
+  }
   if (Number(ctx.body.expected_revision) !== (c.authorization_revision ?? 0))
-    throw new HttpError(409, 'authorization_revision_conflict')
+    throw new HttpError(409, 'controller_permissions_changed')
   const scopes = (Array.isArray(ctx.body.scopes) ? ctx.body.scopes : []) as ControllerScope[]
-  const changed = scopes.join() !== c.scopes.join()
+  if (!scopes.length) throw new HttpError(400, 'invalid_scopes')
+  const changed = [...scopes].sort().join() !== [...c.scopes].sort().join()
   if (changed) {
+    const previous = c.scopes
     c.scopes = scopes
     c.authorization_revision = (c.authorization_revision ?? 0) + 1
-    record(ctx.state, ctx, 'controller_permissions_changed', { controller_id: c.id, revision: c.authorization_revision })
+    c.open_sessions = 0
+    record(ctx.state, ctx, 'controller_permissions_changed', {
+      controller_id: c.id,
+      previous_scopes: previous,
+      scopes,
+      authorization_revision: c.authorization_revision,
+    })
   }
   return { ok: true, scopes: c.scopes, authorization_revision: c.authorization_revision, changed }
 })
@@ -413,6 +439,8 @@ route('POST', '/api/admin/controllers/:id/revoke', (ctx) => {
   return ok
 })
 route('POST', '/api/admin/controllers/:id/delete', (ctx) => {
+  if (find(ctx.state.controllers, ctx.params.id, 'controller').status === 'active')
+    throw new HttpError(409, 'controller_active')
   ctx.state.controllers = ctx.state.controllers.filter((c) => c.id !== ctx.params.id)
   record(ctx.state, ctx, 'controller_deleted', { controller_id: ctx.params.id })
   return ok
@@ -424,6 +452,75 @@ route('POST', '/api/admin/controllers/clear-history', (ctx) => {
   record(ctx.state, ctx, 'controller_history_cleared', { deleted })
   return { ok: true, deleted }
 })
+
+// Pairing codes issued and not yet used, revoked or claimed.
+const pairings = new Map<string, { name: string; scopes: ControllerScope[]; expiresAt: number }>()
+const RELAY_ID = token('relay')
+// Set by /__fixture/drift: the next permission save loses a race.
+let drift = false
+
+/** Another admin's save, from a phone with relay administration. */
+function driftPermissions(state: FixtureState, c: FixtureState['controllers'][number]) {
+  const has = c.scopes.includes('audio.listen')
+  c.scopes = has ? c.scopes.filter((s) => s !== 'audio.listen') : [...c.scopes, 'audio.listen']
+  c.authorization_revision = (c.authorization_revision ?? 0) + 1
+  const phone = state.controllers.find((x) => x.status === 'active' && x.scopes.includes('relay.admin') && x.id !== c.id)
+  const nextId = (state.audit[0]?.id ?? 0) + 1
+  state.audit.unshift({
+    id: nextId,
+    ts: now(),
+    event: 'controller_permissions_changed',
+    ip: phone?.last_ip || '198.51.100.23',
+    method: 'POST',
+    path: `/api/controller/admin/controllers/${c.id}/permissions`,
+    detail: JSON.stringify({ controller_id: c.id, scopes: c.scopes, authorization_revision: c.authorization_revision }),
+    ...(phone ? { actor_kind: 'controller' as const, actor_id: phone.id, actor_label: phone.name } : { actor_kind: 'admin' as const }),
+  })
+}
+
+/** The newest unexpired pairing code, claimed by an invented phone. */
+function claimPairing(state: FixtureState): string | null {
+  const t = now()
+  const open = [...pairings].filter(([, p]) => p.expiresAt > t)
+  const last = open[open.length - 1]
+  if (!last) return null
+  const [pairingId, p] = last
+  pairings.delete(pairingId)
+  const id = token('ctl')
+  state.controllers.push({
+    id,
+    name: p.name,
+    platform: 'ios',
+    status: 'active',
+    scopes: p.scopes,
+    authorization_revision: 1,
+    created_at: t,
+    last_seen_at: t,
+    presence: 'online',
+    heartbeat_at: t,
+    open_sessions: 0,
+    key_fingerprint: `SHA256:${hex(43)}`,
+    paired_ip: '192.0.2.88',
+    last_ip: '192.0.2.88',
+    client: { model: 'iPhone17,3', model_name: 'iPhone 16', idiom: 'phone', system_name: 'iOS', system_version: '18.3', app_version: '1.6.0', app_build: '214' },
+    client_updated_at: t,
+    telemetry: { battery_level: 81, battery_state: 'unplugged', network: 'wifi', thermal: 'nominal' },
+    telemetry_updated_at: t,
+  })
+  state.audit.unshift({
+    id: (state.audit[0]?.id ?? 0) + 1,
+    ts: t,
+    event: 'controller_paired',
+    ip: '192.0.2.88',
+    method: 'POST',
+    path: '/api/controller/pair',
+    detail: JSON.stringify({ pairing_id: pairingId, controller_id: id, controller_name: p.name, platform: 'ios' }),
+    actor_kind: 'controller',
+    actor_id: id,
+    actor_label: p.name,
+  })
+  return id
+}
 
 // ── Guest access ─────────────────────────────────────────────────────────────
 
@@ -508,6 +605,10 @@ const CONTROL_PAGE = `<!doctype html><meta charset="utf-8"><meta name="viewport"
  *   /__fixture/audit?paging=0      the audit ignores before_id (older relays)
  *   /__fixture/audit?fail=1        the audit answers 500
  *   /__fixture/audit?clear=1       the audit has no rows (until a restart)
+ *   /__fixture/claim               a phone scans the newest pairing code
+ *   /__fixture/drift?on=1          the next controller permission save loses
+ *                                  a race: someone saved first, so it gets 409
+ *   /__fixture/fail-next?status=500  the next change (any POST) fails so
  */
 export function fixtureApi(options: { latency?: number } = {}): Plugin {
   const state = createFixtureState()
@@ -518,6 +619,7 @@ export function fixtureApi(options: { latency?: number } = {}): Plugin {
     state.audit = state.audit.filter((e) => e.actor_kind === 'admin' && e.event.startsWith('admin_log'))
   }
   let outage = false
+  let failNext = 0
   const latency = options.latency ?? 160
   return {
     name: 'rctl-admin-fixture-api',
@@ -544,6 +646,20 @@ export function fixtureApi(options: { latency?: number } = {}): Plugin {
         if (path === '/__fixture/outage') {
           outage = url.searchParams.get('on') === '1'
           res.end(JSON.stringify({ outage }))
+          return
+        }
+        if (path === '/__fixture/claim') {
+          res.end(JSON.stringify({ controller_id: claimPairing(state) }))
+          return
+        }
+        if (path === '/__fixture/drift') {
+          drift = url.searchParams.get('on') !== '0'
+          res.end(JSON.stringify({ drift }))
+          return
+        }
+        if (path === '/__fixture/fail-next') {
+          failNext = Number(url.searchParams.get('status')) || 500
+          res.end(JSON.stringify({ failNext }))
           return
         }
         if (!path.startsWith('/api/') && !path.startsWith('/proxy/')) return next()
@@ -579,6 +695,11 @@ export function fixtureApi(options: { latency?: number } = {}): Plugin {
         const raw = cookie(req, COOKIE)
         const session = raw && state.sessions.some((s) => s.id === raw) ? raw : null
         if (entry.auth !== false && !session) return send(401, { error: 'unauthorized' })
+        if (failNext && method === 'POST') {
+          const status = failNext
+          failNext = 0
+          return send(status, { error: status === 409 ? 'conflict' : 'fixture_failure' })
+        }
 
         try {
           const body = method === 'GET' ? {} : await readBody(req)
