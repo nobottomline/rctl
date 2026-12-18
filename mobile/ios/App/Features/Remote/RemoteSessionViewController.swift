@@ -46,6 +46,39 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
     private var keyboardPanel: RemoteKeyboardPanelView?
     private weak var toolsController: RemoteToolsViewController?
     private lazy var toolCoordinator: RemoteToolCoordinator? = makeToolCoordinator()
+    private(set) var cameraLeaseController: RemoteCameraLeaseController?
+    var lastAppliedQualityPreset: DeviceQualityPreset?
+#if DEBUG
+    private(set) lazy var demoCameraService = DemoRemoteCameraService(
+        initiallyLive: demo?.snapshot.media == .camera
+    )
+    private(set) lazy var demoClipboardService = DemoRemoteClipboardService()
+    private(set) lazy var demoQualityService = DemoRemoteQualityService()
+#endif
+
+    var currentMediaRole: ControllerMediaRole {
+#if DEBUG
+        if let demo { return demo.snapshot.media }
+#endif
+        return model?.media ?? .screen
+    }
+
+    var currentDeviceOrientation: Int {
+#if DEBUG
+        if let demo, demo.orientation == .landscapeRight { return 4 }
+#endif
+        return model?.deviceOrientation ?? 1
+    }
+
+    var latestDiagnostics: RctlRealtimeDiagnostics { currentDiagnostics }
+
+    func captureViewportFrame() async -> UIImage? {
+        await viewport?.snapshotCurrentFrame()
+    }
+
+    func selectMediaRole(_ media: ControllerMediaRole) {
+        selectMedia(media)
+    }
 
     private func makeToolCoordinator() -> RemoteToolCoordinator? {
         if let model { return RemoteToolCoordinator(services: model.services, model: model, host: self) }
@@ -59,6 +92,28 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
         }
 #endif
         return nil
+    }
+
+    private func configureCameraLease() {
+        guard cameraLeaseController == nil, let services = toolCoordinator?.services, services.featureContext.isLocal else {
+            return
+        }
+        let service: (any RemoteCameraServicing)?
+#if DEBUG
+        if services.isDemo {
+            service = demoCameraService
+        } else {
+            service = services.http.map(LiveRemoteCameraService.init)
+        }
+#else
+        service = services.http.map(LiveRemoteCameraService.init)
+#endif
+        let lease = RemoteCameraLeaseController(services: services, service: service)
+        lease.setSessionMedia(currentMediaRole)
+        services.onInvalidate { [weak lease] in
+            MainActor.assumeIsolated { lease?.invalidate() }
+        }
+        cameraLeaseController = lease
     }
     private var missingState: (topBar: RCTopBar, empty: RCEmptyStateView)?
 
@@ -204,6 +259,7 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
             .sink { [weak self] active in
                 MainActor.assumeIsolated { self?.sceneActivityChanged(active) }
             }
+        configureCameraLease()
         renderer.renderNow()
     }
 
@@ -279,7 +335,9 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
 #endif
 
     private func sceneActivityChanged(_ active: Bool) {
-        guard !tornDown, let model else { return }
+        guard !tornDown else { return }
+        cameraLeaseController?.setAppActive(active)
+        guard let model else { return }
         if active {
             Task { await model.resume() }
         } else {
@@ -296,6 +354,8 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
         keyboardPanel?.resignFocus()
         // Release held touches through the model before the session closes.
         viewport?.inputEnabled = false
+        cameraLeaseController?.invalidate()
+        cameraLeaseController = nil
         // Ends every tool's transfers, sockets and media with the session.
         model?.endSession()
         toolCoordinator?.services.invalidate()
@@ -385,6 +445,7 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
 
     private func selectMedia(_ media: ControllerMediaRole) {
         setKeyboardVisible(false)
+        cameraLeaseController?.setSessionMedia(media)
 #if DEBUG
         if demo != nil {
             demo?.selectMedia(media)
