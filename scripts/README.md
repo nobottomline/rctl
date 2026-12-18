@@ -11,3 +11,20 @@ provenance. Never add credentials or personal endpoints to script defaults.
 `publish_apt_release.sh` is the idempotent cross-repository ledger publisher
 used only after an immutable release passes qualification and publication. Its
 SSH deploy key must remain scoped to the public distribution repository.
+
+## Release and relay deployment
+
+[docs/RELEASING.md](../docs/RELEASING.md) is the runbook for these scripts.
+
+- `release.sh` prepares a version, checks release gates, pushes the tag, and
+  dispatches the release and relay-candidate workflows with validated inputs.
+  It never handles signing keys; the workflows' protected environments do.
+- `verify_release_draft.sh` independently verifies a draft's assets,
+  checksums, catalogs, OCI image, and build provenance before publication.
+- `deploy-relay.sh` deploys a verified relay candidate or local build to an
+  unmanaged systemd host with a backup, acceptance checks, and automatic
+  rollback. It refuses wizard-managed hosts.
+- `release_check.sh --git-only` runs only the tracked and staged secret checks.
+
+`bash scripts/test_release_scripts.sh` exercises these scripts offline, using
+a temporary repository and a fake host.

@@ -78,6 +78,10 @@ release-check:
 verify-update-key:
 	@scripts/verify-update-signing-key.sh
 
+.PHONY: test-release-scripts
+test-release-scripts:
+	@bash scripts/test_release_scripts.sh
+
 .PHONY: test-personalize
 test-personalize:
 	@python3 scripts/test_build_packages.py
@@ -125,7 +129,7 @@ test-webrtc-permissions:
 	@/tmp/rctl-webrtc-permissions-test
 
 .PHONY: test
-test: test-guest-dispatcher test-retained-state
+test: test-guest-dispatcher test-retained-state test-release-scripts
 .PHONY: test-retained-state
 test-retained-state:
 	@xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -Icore \
