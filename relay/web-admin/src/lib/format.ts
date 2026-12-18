@@ -115,9 +115,10 @@ export function fmtUptime(sec?: number): string {
   return `${Math.floor(sec)}s`
 }
 
-export function fmtBytes(n?: number): string {
-  if (!n) return '—'
-  const u = ['B', 'KB', 'MB', 'GB']
+/** "1.5 GB"; zero is "0 B" (a full disk), nothing or nonsense is "—". */
+export function fmtBytes(n?: number | null): string {
+  if (n == null || !Number.isFinite(n) || n < 0) return '—'
+  const u = ['B', 'KB', 'MB', 'GB', 'TB']
   let v = n
   let i = 0
   while (v >= 1024 && i < u.length - 1) {

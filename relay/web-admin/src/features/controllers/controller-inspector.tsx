@@ -140,7 +140,8 @@ function ControllerDetail({ controller: c }: { controller: Controller }) {
             <DetailRow label="Region">{[cl?.locale, cl?.timezone].filter(Boolean).join(" · ")}</DetailRow>
           )}
           {cl?.screen && <DetailRow label="Screen" mono>{cl.screen}</DetailRow>}
-          {cl?.memory_bytes !== undefined && (
+          {/* Total memory of 0 is a phone that did not report it. */}
+          {!!cl?.memory_bytes && (
             <DetailRow label="Memory">
               {fmtBytes(cl.memory_bytes)}
               {cl.cpu_count ? `, ${cl.cpu_count} cores` : ""}
