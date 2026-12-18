@@ -44,6 +44,12 @@ final class RemoteFilesViewController: RCViewController, UIScrollViewDelegate {
     private var refreshControl: RCRefreshControl?
     private var keyboardOverlap: CGFloat = 0
     private var didStart = false
+    private var lastAppliedRevision: Int = -1
+    private var lastAppliedPhase: RemoteFilesPhase?
+    private var lastAppliedCanWrite: Bool?
+    private var lastAppliedVisibleCount: Int = 0
+    private var lastBreadcrumbPath: String?
+    private var uploadStageTask: Task<Void, Never>?
 
     /// Testable seams for system pickers/share sheets.
     var presentImportPicker: (@MainActor (_ presenter: UIViewController, _ sourceView: UIView, _ onPick: @escaping @MainActor (URL) -> Void) -> Void)?
@@ -200,59 +206,81 @@ final class RemoteFilesViewController: RCViewController, UIScrollViewDelegate {
         breadcrumbBar.isHidden = hideControls
         searchField.isHidden = hideControls
         if !hideControls {
-            breadcrumbBar.setPath(model.currentPath)
+            if lastBreadcrumbPath != model.currentPath {
+                lastBreadcrumbPath = model.currentPath
+                breadcrumbBar.setPath(model.currentPath)
+            }
             if searchField.text != model.searchQuery {
                 searchField.text = model.searchQuery
             }
         }
+        let wasBannerHidden = transferBanner.isHidden
         transferBanner.apply(model.activeTransfer)
 
-        switch model.phase {
-        case .loading:
-            collectionList.emptyStateView = nil
-            if !collectionList.isShowingSkeleton {
-                collectionList.showSkeleton(rows: 6, animated: false)
-            }
+        let listNeedsUpdate = lastAppliedRevision != model.visibleItemsRevision
+            || lastAppliedPhase != model.phase
+            || lastAppliedCanWrite != model.canWrite
 
-        case let .unavailable(block):
-            emptyState.icon = .wifiOff
-            emptyState.update(title: block.shortLabel, message: block.message)
-            emptyState.setActions([])
-            collectionList.emptyStateView = emptyState
-            collectionList.apply(items: [], animated: false)
+        if listNeedsUpdate {
+            lastAppliedRevision = model.visibleItemsRevision
+            lastAppliedPhase = model.phase
+            lastAppliedCanWrite = model.canWrite
 
-        case let .failed(message, _):
-            emptyState.icon = .circleAlert
-            emptyState.update(title: "Could not load folder", message: message)
-            emptyState.setActions([retryButton])
-            collectionList.emptyStateView = emptyState
-            collectionList.apply(items: [], animated: false)
-
-        case .loaded:
-            if model.visibleItems.isEmpty {
-                if !model.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    emptyState.icon = .search
-                    emptyState.update(
-                        title: "No matching items",
-                        message: "Nothing in \(model.currentPath) matches \"\(model.searchQuery)\"."
-                    )
-                    emptyState.setActions([clearFilterButton])
-                } else {
-                    emptyState.icon = .folderOpen
-                    emptyState.update(
-                        title: "Folder is empty",
-                        message: "\(model.currentPath) has no files or subfolders."
-                    )
-                    emptyState.setActions([])
-                }
-                collectionList.emptyStateView = emptyState
-            } else {
+            switch model.phase {
+            case .loading:
                 collectionList.emptyStateView = nil
+                if !collectionList.isShowingSkeleton {
+                    collectionList.showSkeleton(rows: 6, animated: false)
+                }
+                lastAppliedVisibleCount = 0
+
+            case let .unavailable(block):
+                emptyState.icon = .wifiOff
+                emptyState.update(title: block.shortLabel, message: block.message)
+                emptyState.setActions([])
+                collectionList.emptyStateView = emptyState
+                collectionList.apply(items: [], animated: false)
+                lastAppliedVisibleCount = 0
+
+            case let .failed(message, _):
+                emptyState.icon = .circleAlert
+                emptyState.update(title: "Could not load folder", message: message)
+                emptyState.setActions([retryButton])
+                collectionList.emptyStateView = emptyState
+                collectionList.apply(items: [], animated: false)
+                lastAppliedVisibleCount = 0
+
+            case .loaded:
+                if model.visibleItems.isEmpty {
+                    if !model.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        emptyState.icon = .search
+                        emptyState.update(
+                            title: "No matching items",
+                            message: "Nothing in \(model.currentPath) matches \"\(model.searchQuery)\"."
+                        )
+                        emptyState.setActions([clearFilterButton])
+                    } else {
+                        emptyState.icon = .folderOpen
+                        emptyState.update(
+                            title: "Folder is empty",
+                            message: "\(model.currentPath) has no files or subfolders."
+                        )
+                        emptyState.setActions([])
+                    }
+                    collectionList.emptyStateView = emptyState
+                } else {
+                    collectionList.emptyStateView = nil
+                }
+                let nextCount = model.visibleItems.count
+                let shouldAnimate = nextCount <= 200 && lastAppliedVisibleCount <= 200
+                collectionList.apply(items: model.visibleItems, animated: shouldAnimate)
+                lastAppliedVisibleCount = nextCount
             }
-            collectionList.apply(items: model.visibleItems, animated: true)
         }
 
-        view.setNeedsLayout()
+        if listNeedsUpdate || wasBannerHidden != transferBanner.isHidden || !transferBanner.isHidden {
+            view.setNeedsLayout()
+        }
     }
 
     private var isUnavailablePhase: Bool {
@@ -383,52 +411,86 @@ final class RemoteFilesViewController: RCViewController, UIScrollViewDelegate {
         }
 
         // Copy out of the system inbox / security-scoped URL into an owner-only
-        // temp file so upload streaming never loses sandbox access mid-transfer.
-        let staged: RemoteTempFile
-        do {
-            let scoped = pickedURL.startAccessingSecurityScopedResource()
-            defer { if scoped { pickedURL.stopAccessingSecurityScopedResource() } }
-            let temp = try model.fileStore.makeFile(forRemoteName: filename, fallback: "upload")
-            try FileManager.default.removeItem(at: temp.url)
-            try FileManager.default.copyItem(at: pickedURL, to: temp.url)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temp.url.path)
-            staged = temp
-        } catch {
-            RCToast.show("Could not read selected file", tone: .error, icon: .circleAlert, duration: 3.0)
-            return
-        }
+        // temp file off the main thread so large uploads never stall UIKit.
+        uploadStageTask?.cancel()
+        let fileStore = model.fileStore
+        uploadStageTask = Task { [weak self] in
+            let stagedResult: Result<RemoteTempFile, Error> = await Task.detached(priority: .userInitiated) {
+                let scoped = pickedURL.startAccessingSecurityScopedResource()
+                defer { if scoped { pickedURL.stopAccessingSecurityScopedResource() } }
+                do {
+                    try Task.checkCancellation()
+                    let temp = try fileStore.makeFile(forRemoteName: filename, fallback: "upload")
+                    do {
+                        try FileManager.default.removeItem(at: temp.url)
+                        try FileManager.default.copyItem(at: pickedURL, to: temp.url)
+                        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temp.url.path)
+                        if Task.isCancelled {
+                            fileStore.remove(temp)
+                            throw CancellationError()
+                        }
+                        return .success(temp)
+                    } catch {
+                        fileStore.remove(temp)
+                        throw error
+                    }
+                } catch {
+                    return .failure(error)
+                }
+            }.value
 
-        let startUpload: @MainActor () -> Void = { [weak self] in
-            guard let self else { staged.remove(); return }
-            self.model.upload(localFile: staged.url, to: destination, displayName: filename, cleanupLocalFile: false) { [weak self] result in
-                self?.model.fileStore.remove(staged)
-                switch result {
-                case let .success(bytes):
-                    RCHaptics.play(.success)
-                    RCToast.show("Uploaded \(filename)", message: RemoteFormatters.byteCount(bytes), tone: .success, icon: .check, duration: 2.5)
-                case let .failure(error):
-                    RCHaptics.play(.error)
-                    RCToast.show("Upload failed", message: RemoteFilesModel.describe(error, fallback: "Could not upload \(filename)."), tone: .error, icon: .circleAlert, duration: 3.5)
+            guard let self else {
+                if case let .success(temp) = stagedResult { fileStore.remove(temp) }
+                return
+            }
+            self.uploadStageTask = nil
+            let staged: RemoteTempFile
+            switch stagedResult {
+            case let .success(temp):
+                guard !Task.isCancelled else {
+                    fileStore.remove(temp)
+                    return
+                }
+                staged = temp
+            case let .failure(error):
+                if !(error is CancellationError) {
+                    RCToast.show("Could not read selected file", tone: .error, icon: .circleAlert, duration: 3.0)
+                }
+                return
+            }
+
+            let startUpload: @MainActor () -> Void = { [weak self] in
+                guard let self else { staged.remove(); return }
+                self.model.upload(localFile: staged.url, to: destination, displayName: filename, cleanupLocalFile: false) { [weak self] result in
+                    self?.model.fileStore.remove(staged)
+                    switch result {
+                    case let .success(bytes):
+                        RCHaptics.play(.success)
+                        RCToast.show("Uploaded \(filename)", message: RemoteFormatters.byteCount(bytes), tone: .success, icon: .check, duration: 2.5)
+                    case let .failure(error):
+                        RCHaptics.play(.error)
+                        RCToast.show("Upload failed", message: RemoteFilesModel.describe(error, fallback: "Could not upload \(filename)."), tone: .error, icon: .circleAlert, duration: 3.5)
+                    }
                 }
             }
-        }
 
-        if directory == model.currentPath, model.hasEntryNamed(filename) {
-            RCDialog.present(
-                title: "Replace \"\(filename)\"?",
-                message: "A file already exists at \(destination). Uploading will overwrite it on \(model.services.deviceName).",
-                icon: .upload,
-                tone: .accent,
-                actions: [
-                    RCDialogAction("Replace", style: .primary) { startUpload() },
-                    RCDialogAction("Cancel", style: .cancel) { [weak self] in
-                        self?.model.fileStore.remove(staged)
-                    },
-                ],
-                from: self
-            )
-        } else {
-            startUpload()
+            if directory == self.model.currentPath, self.model.hasEntryNamed(filename) {
+                RCDialog.present(
+                    title: "Replace \"\(filename)\"?",
+                    message: "A file already exists at \(destination). Uploading will overwrite it on \(self.model.services.deviceName).",
+                    icon: .upload,
+                    tone: .accent,
+                    actions: [
+                        RCDialogAction("Replace", style: .primary) { startUpload() },
+                        RCDialogAction("Cancel", style: .cancel) { [weak self] in
+                            self?.model.fileStore.remove(staged)
+                        },
+                    ],
+                    from: self
+                )
+            } else {
+                startUpload()
+            }
         }
     }
 
@@ -587,6 +649,8 @@ final class RemoteFilesViewController: RCViewController, UIScrollViewDelegate {
     // MARK: Lifecycle & keyboard
 
     @objc private func didEnterBackground() {
+        uploadStageTask?.cancel()
+        uploadStageTask = nil
         model.suspendForBackground()
     }
 
@@ -603,6 +667,8 @@ final class RemoteFilesViewController: RCViewController, UIScrollViewDelegate {
 
     private func tearDown() {
         NotificationCenter.default.removeObserver(self)
+        uploadStageTask?.cancel()
+        uploadStageTask = nil
         renderer.cancelAll()
         model.end()
     }

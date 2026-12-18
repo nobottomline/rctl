@@ -2,18 +2,24 @@ import Foundation
 
 /// Compact formatting helpers shared across remote tools (Files and Photos).
 enum RemoteFormatters {
+    private static let units = ["B", "KB", "MB", "GB", "TB"]
+
     static func byteCount(_ bytes: Int64) -> String {
         guard bytes >= 0 else { return "0 B" }
-        let units = ["B", "KB", "MB", "GB", "TB"]
-        var value = Double(bytes)
-        var index = 0
-        while value >= 1024, index < units.count - 1 {
-            value /= 1024
+        if bytes < 1_024 { return "\(bytes) B" }
+        var value = Double(bytes) / 1_024.0
+        var index = 1
+        while value >= 1_024.0, index < 4 {
+            value /= 1_024.0
             index += 1
         }
-        if index == 0 { return "\(bytes) B" }
-        let formatted = value >= 10 ? String(format: "%.0f", value) : String(format: "%.1f", value)
-        return "\(formatted) \(units[index])"
+        let unit = units[index]
+        if value >= 10.0 {
+            let rounded = Int64(value.rounded(.toNearestOrEven))
+            return "\(rounded) \(unit)"
+        }
+        let tenths = Int64((value * 10.0).rounded(.toNearestOrEven))
+        return "\(tenths / 10).\(tenths % 10) \(unit)"
     }
 
     static func transferProgress(completed: Int64, total: Int64?) -> (detail: String, fraction: Double?) {
@@ -44,6 +50,8 @@ enum RemoteFormatters {
     @MainActor
     private static let mediaDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
+        formatter.locale = .autoupdatingCurrent
+        formatter.timeZone = .autoupdatingCurrent
         formatter.dateStyle = .medium
         formatter.timeStyle = .short
         return formatter
