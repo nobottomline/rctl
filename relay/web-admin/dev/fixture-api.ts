@@ -173,7 +173,10 @@ route('POST', '/api/admin/updates/install', ({ state, body }) => {
 
 route('GET', '/api/admin/audit', ({ state, query }) => {
   const limit = Math.max(1, Math.min(Number(query.get('limit')) || 100, 10000))
-  return { audit: state.audit.slice(0, limit) }
+  // Optional paging: rows older than before_id (newer relays only).
+  const before = Number(query.get('before_id')) || 0
+  const rows = before ? state.audit.filter((e) => e.id < before) : state.audit
+  return { audit: rows.slice(0, limit) }
 })
 
 // ── Devices ──────────────────────────────────────────────────────────────────
@@ -486,8 +489,21 @@ const CONTROL_PAGE = `<!doctype html><meta charset="utf-8"><meta name="viewport"
 <body style="font:15px system-ui;display:grid;place-items:center;min-height:90vh;color:#555">
 <p>Fixture mode has no device to control.</p>`
 
+/*
+ * Scenarios for screenshots and edge states:
+ *   ADMIN_FIXTURE_SCENARIO=empty   a relay with no devices, guests or tokens
+ *   POST /__fixture/outage?on=1    every API call answers 503 until ?on=0,
+ *                                  as a relay that stopped answering would
+ */
 export function fixtureApi(options: { latency?: number } = {}): Plugin {
   const state = createFixtureState()
+  if (process.env.ADMIN_FIXTURE_SCENARIO === 'empty') {
+    state.devices = []
+    state.grants = []
+    state.enrollments = []
+    state.audit = state.audit.filter((e) => e.actor_kind === 'admin' && e.event.startsWith('admin_log'))
+  }
+  let outage = false
   const latency = options.latency ?? 160
   return {
     name: 'rctl-admin-fixture-api',
@@ -501,7 +517,17 @@ export function fixtureApi(options: { latency?: number } = {}): Plugin {
           res.end(CONTROL_PAGE)
           return
         }
+        if (path === '/__fixture/outage') {
+          outage = url.searchParams.get('on') === '1'
+          res.end(JSON.stringify({ outage }))
+          return
+        }
         if (!path.startsWith('/api/') && !path.startsWith('/proxy/')) return next()
+        if (outage) {
+          res.statusCode = 503
+          res.end('{"error":"unavailable"}')
+          return
+        }
 
         const method = req.method || 'GET'
         let entry: (typeof routes)[number] | undefined

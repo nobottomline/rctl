@@ -13,6 +13,9 @@ export type ControllerScope =
   | 'terminal'
   | 'system.destructive'
   | 'device.update'
+  // Relay administration from a paired phone. Only the browser admin grants
+  // or removes it; never part of a preset. Older relays never send it.
+  | 'relay.admin'
 
 export interface ControllerPairing {
   v: 1

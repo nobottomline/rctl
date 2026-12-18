@@ -15,12 +15,29 @@ export const SCOPE_OPTIONS: Array<{ id: ControllerScope; label: string; elevated
   { id: 'system.destructive', label: 'Destructive actions', elevated: true },
 ]
 
-const byId = new Map(SCOPE_OPTIONS.map((scope) => [scope.id, scope]))
+/**
+ * Relay administration from a paired phone (relays advertising
+ * `controller.relay_admin_v1`). Kept out of SCOPE_OPTIONS on purpose: the
+ * presets are built from that list, and this scope is never in a preset.
+ * Only the browser admin can grant or remove it.
+ */
+export const RELAY_ADMIN_SCOPE = {
+  id: 'relay.admin' as ControllerScope,
+  label: 'Administer relay',
+  warning:
+    'Lets this phone manage devices, enrollment, controllers, guest access and relay updates. Only the browser admin can grant or remove it.',
+  feature: 'controller.relay_admin_v1',
+}
+
+const byId = new Map<string, { label: string; elevated?: boolean }>([
+  ...SCOPE_OPTIONS.map((scope) => [scope.id, scope] as const),
+  [RELAY_ADMIN_SCOPE.id, { label: RELAY_ADMIN_SCOPE.label, elevated: true }],
+])
 
 export function scopeLabel(scope: ControllerScope | string): string {
-  return byId.get(scope as ControllerScope)?.label ?? scope
+  return byId.get(scope)?.label ?? scope
 }
 
 export function scopeElevated(scope: ControllerScope | string): boolean {
-  return byId.get(scope as ControllerScope)?.elevated ?? false
+  return byId.get(scope)?.elevated ?? false
 }

@@ -5,6 +5,7 @@ import {
   Download,
   History,
   KeyRound,
+  Link2,
   LogIn,
   LogOut,
   Package,
@@ -18,6 +19,7 @@ import {
   ShieldCheck,
   Smartphone,
   Trash2,
+  Wifi,
   type LucideProps,
 } from 'lucide-react'
 import { humanizeEvent } from './format'
@@ -37,6 +39,9 @@ export const AUDIT_META: Record<string, { label: string; tone: Tone; icon: Compo
   admin_device_revoked: { label: 'Device access revoked', tone: 'danger', icon: Ban },
   admin_device_deleted: { label: 'Device deleted', tone: 'danger', icon: Trash2 },
   admin_device_update_started: { label: 'Device update started', tone: 'signal', icon: Download },
+  admin_device_local_access_changed: { label: 'Local network access changed', tone: 'signal', icon: Wifi },
+  admin_device_respring_requested: { label: 'Device restart requested', tone: 'muted', icon: RefreshCw },
+  admin_host_update_request: { label: 'Relay update requested', tone: 'signal', icon: Download },
   admin_device_package_created: { label: 'Device package created', tone: 'signal', icon: Package },
   admin_device_package_failed: { label: 'Device package failed', tone: 'danger', icon: AlertTriangle },
   admin_device_package_download_interrupted: { label: 'Package download interrupted', tone: 'muted', icon: AlertTriangle },
@@ -65,6 +70,10 @@ export const AUDIT_META: Record<string, { label: string; tone: Tone; icon: Compo
   device_auth_failed: { label: 'Device auth failed', tone: 'danger', icon: AlertTriangle },
   device_protocol_rejected: { label: 'Device rejected: protocol mismatch', tone: 'danger', icon: AlertTriangle },
   webrtc_signal_open: { label: 'Live control session', tone: 'signal', icon: Radio },
+  guest_grant_created: { label: 'Guest link created', tone: 'signal', icon: Link2 },
+  guest_permissions_changed: { label: 'Guest permissions changed', tone: 'signal', icon: ShieldCheck },
+  guest_access_revoked: { label: 'Guest access revoked', tone: 'danger', icon: Ban },
+  guest_grant_deleted: { label: 'Guest link deleted', tone: 'danger', icon: Trash2 },
   history_retention_applied: { label: 'Old history auto-cleared', tone: 'muted', icon: History },
 }
 
@@ -76,4 +85,12 @@ export function auditLabel(event: string): string {
 /** The tone and glyph of an event; unknown events read as quiet. */
 export function auditMeta(event: string): { label: string; tone: Tone; icon: ComponentType<LucideProps> } {
   return AUDIT_META[event] ?? { label: humanizeEvent(event), tone: 'muted', icon: History }
+}
+
+/** The text color of each tone, for an event's glyph. */
+export const TONE_TEXT: Record<Tone, string> = {
+  online: 'text-positive',
+  danger: 'text-destructive',
+  signal: 'text-brand',
+  muted: 'text-muted-foreground',
 }

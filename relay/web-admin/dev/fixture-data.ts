@@ -234,7 +234,7 @@ function buildControllers(now: number): Controller[] {
       name: "Ilsa's iPhone",
       platform: 'ios',
       status: 'active',
-      scopes: ALL_SCOPES,
+      scopes: [...ALL_SCOPES, 'relay.admin'],
       authorization_revision: 3,
       created_at: now - 63 * DAY,
       last_seen_at: now - 25,
@@ -549,7 +549,24 @@ function buildAudit(now: number, s: Omit<FixtureState, 'audit' | 'hostUpdates' |
         actor_kind: 'system',
         actor_id: 'system',
       })
-    else if (r < 0.98) admin(ts, 'admin_host_update_request', { action: pick(['check', 'install']) })
+    else if (r < 0.97) admin(ts, 'admin_host_update_request', { action: pick(['check', 'install']) })
+    else if (r < 0.98) {
+      // Administered from a phone with relay.admin: the admin event carries
+      // the controller as its actor.
+      const d = pick(named)
+      const c = activeControllers[0]
+      out.push({
+        ts,
+        event: rand() < 0.5 ? 'admin_device_local_access_changed' : 'admin_device_respring_requested',
+        ip: c.last_ip || pick(ips),
+        method: 'POST',
+        path: '/api/controller/admin',
+        detail: JSON.stringify({ device_id: d.id, mode: pick(['lan', 'relay-only']) }),
+        actor_kind: 'controller',
+        actor_id: c.id,
+        actor_label: c.name,
+      })
+    }
     else
       out.push({
         ts,
@@ -624,6 +641,7 @@ export function relayStatus(state: FixtureState): RelayStatus {
       'capability.negotiation',
       'update.orchestration',
       'package.personalization',
+      'controller.relay_admin_v1',
     ],
     update_configured: true,
     update_target_version: DEVICE_TARGET,
