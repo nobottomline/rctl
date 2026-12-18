@@ -149,6 +149,17 @@ class AdminSectionViewController: RCViewController, AppRoutable, UIScrollViewDel
 
     func topBarActions() -> [UIView] { [] }
 
+    /// Widest the content column grows on a wide window. Two-column detail
+    /// screens raise it; it is capped at `maximumWideContentWidth`.
+    var maximumContentWidth: CGFloat { RCLayout.maxContentWidth }
+
+    static let maximumWideContentWidth: CGFloat = 960
+
+    /// `maximumContentWidth` within the supported range.
+    final var contentColumnWidth: CGFloat {
+        min(Self.maximumWideContentWidth, max(RCLayout.maxFormWidth, maximumContentWidth))
+    }
+
     /// Pull to refresh and Retry.
     func refreshContent() async {
         let stores = observedStores
@@ -176,7 +187,7 @@ class AdminSectionViewController: RCViewController, AppRoutable, UIScrollViewDel
         contentView.alpha = 0
         [largeTitle, staleNotice, skeleton, stateView, contentView].forEach(scrollView.addSubview)
         topBar.title = title
-        topBar.contentColumnWidth = RCLayout.maxContentWidth
+        topBar.contentColumnWidth = contentColumnWidth
         topBar.onBack = { [weak self] in self?.environment.router.pop() }
         applyPresentation()
         view.addSubview(topBar)
@@ -272,10 +283,12 @@ class AdminSectionViewController: RCViewController, AppRoutable, UIScrollViewDel
         phase = next
         switch next {
         case let .failed(failure):
+            stateView.icon = .circleAlert
             stateView.update(title: "Could not load \(section?.title.lowercased() ?? "this page")", message: failure.message)
             stateView.accessibilityHint = failure.accessibilityHint
             stateView.setActions([retryButton])
         case let .empty(empty):
+            stateView.icon = empty.glyph
             stateView.update(title: empty.title, message: empty.message)
             stateView.accessibilityHint = nil
             stateView.setActions([])
@@ -348,7 +361,7 @@ class AdminSectionViewController: RCViewController, AppRoutable, UIScrollViewDel
     private func layoutPage() {
         let bounds = view.bounds
         let safe = view.safeAreaInsets
-        let inset = RCLayout.columnInset(width: bounds.width, safeArea: safe)
+        let inset = RCLayout.columnInset(width: bounds.width, safeArea: safe, maxWidth: contentColumnWidth)
         let width = max(0, bounds.width - inset.left - inset.right)
         let fit = CGSize(width: width, height: .greatestFiniteMagnitude)
         var y = topBar.preferredHeight(safeAreaTop: safe.top) + RCSpace.xs
@@ -468,10 +481,14 @@ class AdminSectionViewController: RCViewController, AppRoutable, UIScrollViewDel
         success: ((Output) -> AdminToast?)? = nil,
         _ operation: () async throws -> Output
     ) async -> Output? {
+        // The relay the user is looking at now. A relay switch while the
+        // dialog or the system prompt is up must not send the action to the
+        // relay selected afterwards, so the request is bound to this one.
+        guard let relay = admin.context else { return nil }
         if let confirmation, !(await confirm(confirmation)) { return nil }
         if let ownerReason, !(await confirmDeviceOwner(reason: ownerReason)) { return nil }
         do {
-            let output = try await operation()
+            let output = try await RelayAdminActionScope.confirmedRelay.withValue(relay) { try await operation() }
             RCHaptics.play(.success)
             if let toast = success?(output) { showToast(toast) }
             return output
@@ -489,6 +506,10 @@ class AdminSectionViewController: RCViewController, AppRoutable, UIScrollViewDel
     func open(_ route: AppRoute) {
         environment.router.push(route)
     }
+
+#if DEBUG
+    var stateGlyphForTesting: RCIconGlyph { stateView.icon }
+#endif
 }
 
 /// Resumes a continuation exactly once: dialog handlers and `onFinish` can both fire.

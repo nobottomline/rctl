@@ -5,14 +5,14 @@ import UIKit
 /// latest versions, the current phase and the last check.
 @MainActor
 final class RelayAdminUpdatesViewController: AdminSectionViewController {
-    private let details = AdminGroupSectionView(title: "Relay server")
-    private var rows: [String: AdminKeyValueRowView] = [:]
+    private let details = RCSection(title: "Relay server")
+    private var rows: [String: RCKeyValueRow] = [:]
 
     init(environment: AppEnvironment, presentation: Presentation) {
         super.init(environment: environment, route: .relayAdminSection(.updates), section: .updates,
                    title: RelayAdminSection.updates.title, presentation: presentation)
-        details.group.separatorInset = 16
-        details.group.onHeightChange = { [weak self] _ in self?.setNeedsContentLayout(animated: UIView.inheritedAnimationDuration > 0) }
+        details.group.separatorInset = RCKeyValueRow.insets.left
+        details.onHeightChange = { [weak self] _ in self?.setNeedsContentLayout(animated: UIView.inheritedAnimationDuration > 0) }
         contentView.addSubview(details)
     }
 
@@ -40,9 +40,9 @@ final class RelayAdminUpdatesViewController: AdminSectionViewController {
             ("Automatic updates", updates.policy.automatic ? String(format: "%02d:00 UTC", updates.policy.hourUTC) : "Off"),
         ]
         details.setRows(values.map { key, value in
-            let row = rows[key] ?? AdminKeyValueRowView()
+            let row = rows[key] ?? RCKeyValueRow(label: key)
             rows[key] = row
-            row.configure(key: key, value: value)
+            row.configure(RCKeyValueRow.Content(label: key, value: value), animated: animated)
             return RCListGroupView.Item(id: key, view: row)
         }, animated: animated)
     }

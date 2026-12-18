@@ -12,12 +12,12 @@ struct AdminRowModel: Equatable {
 /// renders, so content changes animate in place. Taps report the row id.
 @MainActor
 final class AdminRowList {
-    let section: AdminGroupSectionView
+    let section: RCSection
     var onSelect: ((String) -> Void)?
     private var rows: [String: RCListRow] = [:]
 
     init(title: String) {
-        section = AdminGroupSectionView(title: title)
+        section = RCSection(title: title)
     }
 
     func apply(_ models: [AdminRowModel], animated: Bool) {

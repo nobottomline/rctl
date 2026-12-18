@@ -1,139 +1,16 @@
 import UIKit
 
-// Building blocks private to relay administration. Frame layout with exact
-// `sizeThatFits`, reconfigured in place, tokens only.
-//
-// Integration note: `AdminGroupSectionView` and `AdminKeyValueRowView` stand
-// in for the shared section wrapper and key/value row being added to the
-// design system; swap them when those land. `AdminSectionRow` and
-// `AdminStatTileView` are specific to the hub and the overview.
+// Building blocks specific to relay administration: the hub's area rows and
+// the overview's status tiles. Frame layout with exact `sizeThatFits`,
+// reconfigured in place, tokens only. Sections and key/value rows use the
+// design system's `RCSection` and `RCKeyValueRow`.
 
-/// Overline header, grouped rows and an optional footnote.
-@MainActor
-final class AdminGroupSectionView: RCView {
-    let header: RCSectionHeader
-    let group = RCListGroupView()
-    private let footnote = RCLabel(style: .caption, color: RCColor.textTertiary, lines: 0)
-    private static let headerGap: CGFloat = RCSpace.sm
-    private static let footnoteGap: CGFloat = RCSpace.sm + 2
-
-    init(title: String) {
-        header = RCSectionHeader(title: title)
-        super.init(frame: .zero)
-        addSubview(header)
-        addSubview(group)
-        addSubview(footnote)
-        footnote.isHidden = true
-    }
-
-    var footnoteText: String? {
-        get { footnote.text }
-        set {
-            footnote.text = newValue
-            footnote.isHidden = newValue?.isEmpty != false
-            setNeedsLayout()
-        }
-    }
-
+extension RCSection {
+    /// Shows `items`, skipping the group update when the same rows are
+    /// already shown in the same order (reused rows reconfigure in place).
     func setRows(_ items: [RCListGroupView.Item], animated: Bool) {
         guard group.isTargetPlaceholder || group.targetItemIDs != items.map(\.id) else { return }
-        group.setItems(items, animated: animated)
-    }
-
-    private func heights(width: CGFloat) -> (header: CGFloat, group: CGFloat, footnote: CGFloat) {
-        let fit = CGSize(width: width, height: .greatestFiniteMagnitude)
-        let footnoteWidth = max(0, width - 12)
-        let footnoteHeight = footnote.isHidden ? 0 : ceil(footnote.sizeThatFits(CGSize(width: footnoteWidth, height: .greatestFiniteMagnitude)).height)
-        return (header.sizeThatFits(fit).height, group.sizeThatFits(fit).height, footnoteHeight)
-    }
-
-    override func sizeThatFits(_ size: CGSize) -> CGSize {
-        let measured = heights(width: size.width)
-        let footnote = measured.footnote > 0 ? Self.footnoteGap + measured.footnote : 0
-        return CGSize(width: size.width, height: ceil(measured.header + Self.headerGap + measured.group + footnote))
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        let measured = heights(width: bounds.width)
-        header.frame = CGRect(x: 0, y: 0, width: bounds.width, height: measured.header)
-        group.frame = CGRect(x: 0, y: measured.header + Self.headerGap, width: bounds.width, height: measured.group)
-        footnote.frame = CGRect(x: 6, y: group.frame.maxY + Self.footnoteGap, width: max(0, bounds.width - 12), height: measured.footnote)
-        UIView.performWithoutAnimation { header.layoutIfNeeded() }
-        group.layoutIfNeeded()
-    }
-}
-
-/// A label and its value on one line, wrapping onto two at large text sizes.
-/// VoiceOver reads it as one element with the full value.
-@MainActor
-final class AdminKeyValueRowView: RCView {
-    private let keyLabel = RCLabel(style: .callout, color: RCColor.textSecondary)
-    private let valueLabel = RCLabel(style: .callout, color: RCColor.text, lines: 0, alignment: .natural)
-    private static let insets = UIEdgeInsets(top: 12, left: 16, bottom: 12, right: 16)
-    private static let gap: CGFloat = RCSpace.md
-
-    var isMonospaced = false {
-        didSet { valueLabel.style = isMonospaced ? .mono : .callout }
-    }
-
-    override func setUp() {
-        isAccessibilityElement = true
-        accessibilityTraits = .staticText
-        keyLabel.isAccessibilityElement = false
-        valueLabel.isAccessibilityElement = false
-        addSubview(keyLabel)
-        addSubview(valueLabel)
-    }
-
-    func configure(key: String, value: String) {
-        keyLabel.text = key
-        valueLabel.text = value
-        accessibilityLabel = key
-        accessibilityValue = value
-        setNeedsLayout()
-    }
-
-    private struct Layout {
-        var key: CGRect
-        var value: CGRect
-        var height: CGFloat
-    }
-
-    private func makeLayout(width: CGFloat) -> Layout {
-        let insets = Self.insets
-        let inner = max(0, width - insets.left - insets.right)
-        let keyLine = RCTypography.lineHeight(.callout, compatibleWith: traitCollection)
-        let keyWidth = min(inner, ceil(keyLabel.sizeThatFits(CGSize(width: .greatestFiniteMagnitude, height: keyLine)).width))
-        let valueNatural = ceil(valueLabel.sizeThatFits(CGSize(width: .greatestFiniteMagnitude, height: keyLine)).width)
-        let stacked = traitCollection.preferredContentSizeCategory.isAccessibilityCategory || keyWidth + Self.gap + valueNatural > inner
-        if stacked {
-            valueLabel.textAlignment = .natural
-            let valueHeight = ceil(valueLabel.sizeThatFits(CGSize(width: inner, height: .greatestFiniteMagnitude)).height)
-            let key = CGRect(x: insets.left, y: insets.top, width: inner, height: keyLine)
-            let value = CGRect(x: insets.left, y: key.maxY + 2, width: inner, height: valueHeight)
-            return Layout(key: key, value: value, height: value.maxY + insets.bottom)
-        }
-        valueLabel.textAlignment = effectiveUserInterfaceLayoutDirection == .rightToLeft ? .left : .right
-        let valueWidth = inner - keyWidth - Self.gap
-        return Layout(key: CGRect(x: insets.left, y: insets.top, width: keyWidth, height: keyLine),
-                      value: CGRect(x: insets.left + keyWidth + Self.gap, y: insets.top, width: valueWidth, height: keyLine),
-                      height: insets.top + keyLine + insets.bottom)
-    }
-
-    override func sizeThatFits(_ size: CGSize) -> CGSize {
-        CGSize(width: size.width, height: ceil(makeLayout(width: size.width).height))
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        let layout = makeLayout(width: bounds.width)
-        let rtl = effectiveUserInterfaceLayoutDirection == .rightToLeft
-        func place(_ rect: CGRect) -> CGRect {
-            RCLayout.pixelAligned(rtl ? CGRect(x: bounds.width - rect.maxX, y: rect.minY, width: rect.width, height: rect.height) : rect)
-        }
-        keyLabel.frame = place(layout.key)
-        valueLabel.frame = place(layout.value)
+        setItems(items, animated: animated)
     }
 }
 
@@ -193,8 +70,8 @@ final class AdminStatTileView: RCSurfaceView {
     }
 }
 
-/// Tiles in two columns on phones, three when the column is wide; tiles in
-/// a row share the tallest height.
+/// Tiles in two columns on phones, three when the column is wide, one at
+/// accessibility text sizes; tiles in a row share the tallest height.
 @MainActor
 final class AdminTileGridView: UIView {
     var tiles: [AdminStatTileView] = [] {
@@ -207,8 +84,21 @@ final class AdminTileGridView: UIView {
 
     private static let spacing: CGFloat = RCSpace.md
 
+    static func columns(width: CGFloat, traits: UITraitCollection) -> Int {
+        if traits.preferredContentSizeCategory.isAccessibilityCategory { return 1 }
+        return width >= 540 ? 3 : 2
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if traitCollection.preferredContentSizeCategory != previousTraitCollection?.preferredContentSizeCategory {
+            superview?.setNeedsLayout()
+            setNeedsLayout()
+        }
+    }
+
     private func frames(width: CGFloat) -> [CGRect] {
-        let columns = width >= 540 ? 3 : 2
+        let columns = Self.columns(width: width, traits: traitCollection)
         let tileWidth = floor((width - Self.spacing * CGFloat(columns - 1)) / CGFloat(columns))
         var frames: [CGRect] = []
         var y: CGFloat = 0
@@ -238,10 +128,14 @@ final class AdminTileGridView: UIView {
 
 /// One administration area in the hub: tile, title, trailing count or
 /// status, and a chevron (single column) or a selection highlight (sidebar).
-/// The trailing slot keeps a fixed minimum width, so values arriving or
-/// changing never move the title.
+///
+/// The trailing slot reserves the width of the widest content the row is
+/// expected to show (`reservedTrailing`), so a badge replacing a count never
+/// narrows or rewraps the title. At accessibility sizes the trailing content
+/// moves under the title, and rows that can show one keep that second line
+/// even before it arrives, so the list does not grow when data loads.
 @MainActor
-final class AdminSectionRow: RCControl {
+final class AdminSectionRow: RCControl, RCListGroupRow {
     enum Trailing: Equatable {
         case none
         case value(String)
@@ -256,18 +150,35 @@ final class AdminSectionRow: RCControl {
     var isChosen = false {
         didSet { guard isChosen != oldValue else { return }; updateChrome() }
     }
+    /// The widest trailing content this row expects (e.g. `.badge("00 pending")`).
+    var reservedTrailing: Trailing = .none {
+        didSet {
+            guard reservedTrailing != oldValue else { return }
+            if case let .badge(text, tone) = reservedTrailing { sizingBadge.configure(text: text, tone: tone) }
+            sizeDidChange(animated: false)
+        }
+    }
+
+    /// Set by `RCListGroupView` to hide separators beside a pressed row.
+    var groupHighlightHandler: ((UIView, Bool) -> Void)?
+    /// Set by `RCListGroupView` to animate its height when the row's changes.
+    var groupSizeHandler: ((UIView, Bool) -> Void)?
 
     private let tile: RCIconTile
-    private let titleLabel = RCLabel(style: .bodyStrong, lines: 2)
-    private let valueLabel = RCLabel(style: .callout, color: RCColor.textSecondary, alignment: .right)
+    private let titleLabel = RCLabel(style: .bodyStrong, lines: 0)
+    private let valueLabel = RCLabel(style: .callout, color: RCColor.textSecondary)
     private let badge = RCStatusBadge()
+    /// Never shown: measures `reservedTrailing` badges with the row's traits.
+    private let sizingBadge = RCStatusBadge()
     private let chevron = RCIconView(.chevronRight, pointSize: 16)
     private let selectionLayer = CALayer()
     private let pressLayer = CALayer()
-    private var trailing: Trailing = .none
+    private(set) var trailing: Trailing = .none
     /// Same geometry as `RCListRow`, so tiles and separators line up with neighboring groups.
     private static let insets = RCListRow.insets
     private static let tileSide = RCListRow.tileSide
+    private static let stackedSpacing: CGFloat = 6
+    private static let chevronSide: CGFloat = 16
 
     init(section: RelayAdminSection) {
         tile = RCIconTile(glyph: section.glyph, tone: .neutral, side: Self.tileSide)
@@ -286,12 +197,13 @@ final class AdminSectionRow: RCControl {
         layer.insertSublayer(pressLayer, above: selectionLayer)
         pressLayer.opacity = 0
         valueLabel.usesMonospacedDigits = true
-        for view in [titleLabel, valueLabel, badge, chevron] as [UIView] {
+        for view in [titleLabel, valueLabel, badge, chevron, sizingBadge] as [UIView] {
             view.isUserInteractionEnabled = false
             view.isAccessibilityElement = false
             addSubview(view)
         }
         badge.isHidden = true
+        sizingBadge.isHidden = true
         addTapAction { [weak self] in
             RCHaptics.play(.selection)
             self?.onTap?()
@@ -307,6 +219,14 @@ final class AdminSectionRow: RCControl {
             pressLayer.backgroundColor = RCColor.pressWash.cgColor(for: self)
         }
         chevron.tintColor = RCColor.textQuaternary
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if traitCollection.preferredContentSizeCategory != previousTraitCollection?.preferredContentSizeCategory
+            || traitCollection.layoutDirection != previousTraitCollection?.layoutDirection {
+            sizeDidChange(animated: false)
+        }
     }
 
     func setTrailing(_ trailing: Trailing, animated: Bool) {
@@ -328,7 +248,20 @@ final class AdminSectionRow: RCControl {
             badge.isHidden = false
             accessibilityValue = text
         }
+        sizeDidChange(animated: animated)
+    }
+
+    /// Lets the enclosing group follow a height change (badge wider than its
+    /// reservation, Dynamic Type), animated with it when asked.
+    private func sizeDidChange(animated: Bool) {
+        invalidateIntrinsicContentSize()
         setNeedsLayout()
+        guard bounds.width > 0 else { return }
+        if let groupSizeHandler {
+            groupSizeHandler(self, animated && window != nil)
+        } else if abs(makeLayout(width: bounds.width).height - bounds.height) > 0.5 {
+            superview?.setNeedsLayout()
+        }
     }
 
     private func crossfade(_ view: UIView) {
@@ -351,16 +284,37 @@ final class AdminSectionRow: RCControl {
         didSet {
             guard isHighlighted != oldValue else { return }
             withoutImplicitAnimations { pressLayer.opacity = isHighlighted ? 1 : 0 }
+            groupHighlightHandler?(self, isHighlighted)
         }
     }
 
-    /// Reserved width for counts up to three digits.
-    private var reservedTrailingWidth: CGFloat {
-        let digit = RCTypography.font(.callout, compatibleWith: traitCollection, monospacedDigits: true)
-        return ceil(("000" as NSString).size(withAttributes: [.font: digit]).width)
+    // MARK: Layout
+
+    /// Width for counts up to three digits, the least any row reserves.
+    private var minimumTrailingWidth: CGFloat {
+        ListTextMetrics.naturalWidth("000", style: .callout, traits: traitCollection, monospacedDigits: true)
     }
 
-    private struct Layout {
+    private var valueLineHeight: CGFloat { RCTypography.lineHeight(.callout, compatibleWith: traitCollection) }
+
+    private func size(of trailing: Trailing, measuringWith badgeView: RCStatusBadge) -> CGSize {
+        switch trailing {
+        case .none:
+            return .zero
+        case let .value(text):
+            return CGSize(width: ListTextMetrics.naturalWidth(text, style: .callout, traits: traitCollection, monospacedDigits: true),
+                          height: valueLineHeight)
+        case .badge:
+            return badgeView.sizeThatFits(.zero)
+        }
+    }
+
+    /// The trailing content sits under the title.
+    var isStacked: Bool {
+        traitCollection.preferredContentSizeCategory.isAccessibilityCategory && (trailing != .none || reservedTrailing != .none)
+    }
+
+    struct Layout: Equatable {
         var tile: CGRect
         var title: CGRect
         var trailing: CGRect
@@ -368,33 +322,52 @@ final class AdminSectionRow: RCControl {
         var height: CGFloat
     }
 
-    private func makeLayout(width: CGFloat) -> Layout {
+    func makeLayout(width: CGFloat) -> Layout {
         let insets = Self.insets
-        let chevronWidth: CGFloat = showsSelection ? 0 : 16 + RCSpace.sm
-        let trailingSize: CGSize
-        switch trailing {
-        case .badge:
-            trailingSize = badge.sizeThatFits(CGSize(width: width / 2, height: .greatestFiniteMagnitude))
-        case .value, .none:
-            let natural = ceil(valueLabel.sizeThatFits(CGSize(width: width / 3, height: .greatestFiniteMagnitude)).width)
-            trailingSize = CGSize(width: max(reservedTrailingWidth, min(width / 3, natural)),
-                                  height: RCTypography.lineHeight(.callout, compatibleWith: traitCollection))
-        }
+        let chevronWidth: CGFloat = showsSelection ? 0 : Self.chevronSide + RCSpace.sm
         let textX = insets.left + Self.tileSide + RCSpace.md
-        let textRight = width - insets.right - chevronWidth - trailingSize.width - RCSpace.sm
+        let content = size(of: trailing, measuringWith: badge)
+        let chevronFrame = { (height: CGFloat) in
+            CGRect(x: width - insets.right - Self.chevronSide, y: (height - Self.chevronSide) / 2, width: Self.chevronSide, height: Self.chevronSide)
+        }
+        if isStacked {
+            let textWidth = max(0, width - insets.right - chevronWidth - textX)
+            let titleHeight = ceil(titleLabel.sizeThatFits(CGSize(width: textWidth, height: .greatestFiniteMagnitude)).height)
+            // The second line keeps its height while nothing is shown yet.
+            let reserved = size(of: reservedTrailing, measuringWith: sizingBadge)
+            let lineHeight = max(content.height, reserved.height, valueLineHeight)
+            let column = titleHeight + Self.stackedSpacing + lineHeight
+            let height = max(RCLayout.minimumHitTarget + 8, insets.top + max(Self.tileSide, column) + insets.bottom)
+            let top = (height - max(Self.tileSide, column)) / 2
+            let tile = CGRect(x: insets.left, y: top, width: Self.tileSide, height: Self.tileSide)
+            let title = CGRect(x: textX, y: top, width: textWidth, height: titleHeight)
+            let trailingWidth = min(textWidth, content.width)
+            let trailingFrame = CGRect(x: textX, y: title.maxY + Self.stackedSpacing + (lineHeight - content.height) / 2,
+                                       width: trailingWidth, height: content.height)
+            return Layout(tile: tile, title: title, trailing: trailingFrame, chevron: chevronFrame(height), height: height)
+        }
+        // The slot is as wide as the widest expected content, so the title's
+        // width does not change when the content does.
+        let reserved = size(of: reservedTrailing, measuringWith: sizingBadge)
+        let slotWidth = min(width / 2, max(minimumTrailingWidth, reserved.width, content.width))
+        let textRight = width - insets.right - chevronWidth - slotWidth - RCSpace.sm
         let textWidth = max(0, textRight - textX)
         let titleHeight = ceil(titleLabel.sizeThatFits(CGSize(width: textWidth, height: .greatestFiniteMagnitude)).height)
-        let height = max(RCLayout.minimumHitTarget + 8, insets.top + max(Self.tileSide, titleHeight) + insets.bottom)
+        let height = max(RCLayout.minimumHitTarget + 8, insets.top + max(Self.tileSide, titleHeight, content.height) + insets.bottom)
         let tile = CGRect(x: insets.left, y: (height - Self.tileSide) / 2, width: Self.tileSide, height: Self.tileSide)
         let title = CGRect(x: textX, y: (height - titleHeight) / 2, width: textWidth, height: titleHeight)
-        let trailingX = width - insets.right - chevronWidth - trailingSize.width
-        let trailingFrame = CGRect(x: trailingX, y: (height - trailingSize.height) / 2, width: trailingSize.width, height: trailingSize.height)
-        let chevron = CGRect(x: width - insets.right - 16, y: (height - 16) / 2, width: 16, height: 16)
-        return Layout(tile: tile, title: title, trailing: trailingFrame, chevron: chevron, height: height)
+        let contentWidth = min(slotWidth, content.width)
+        let trailingX = width - insets.right - chevronWidth - contentWidth
+        let trailingFrame = CGRect(x: trailingX, y: (height - content.height) / 2, width: contentWidth, height: content.height)
+        return Layout(tile: tile, title: title, trailing: trailingFrame, chevron: chevronFrame(height), height: height)
     }
 
     override func sizeThatFits(_ size: CGSize) -> CGSize {
         CGSize(width: size.width, height: ceil(makeLayout(width: size.width).height))
+    }
+
+    override var intrinsicContentSize: CGSize {
+        CGSize(width: UIView.noIntrinsicMetric, height: bounds.width > 0 ? ceil(makeLayout(width: bounds.width).height) : RCLayout.minimumHitTarget + 8)
     }
 
     override func layoutSubviews() {
@@ -404,6 +377,8 @@ final class AdminSectionRow: RCControl {
         func place(_ rect: CGRect) -> CGRect {
             RCLayout.pixelAligned(rtl ? CGRect(x: bounds.width - rect.maxX, y: rect.minY, width: rect.width, height: rect.height) : rect)
         }
+        // Counts hug the trailing edge beside the title and start the line under it.
+        valueLabel.textAlignment = isStacked ? .natural : (rtl ? .left : .right)
         tile.frame = place(layout.tile)
         titleLabel.frame = place(layout.title)
         valueLabel.frame = place(layout.trailing)
@@ -418,4 +393,9 @@ final class AdminSectionRow: RCControl {
             }
         }
     }
+
+#if DEBUG
+    var valueAlignmentForTesting: NSTextAlignment { valueLabel.textAlignment }
+    var valueFrameForTesting: CGRect { valueLabel.frame }
+#endif
 }
