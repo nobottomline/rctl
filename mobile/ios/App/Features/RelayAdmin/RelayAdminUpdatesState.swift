@@ -1,5 +1,6 @@
 import Foundation
 import RctlClient
+import UIKit
 
 /// Pure view state for the Updates screen: relay server status, action
 /// availability, confirmation copy, UTC-to-local maintenance hour helper, and
@@ -213,6 +214,34 @@ struct RelayAdminUpdatesViewState: Equatable, Sendable {
     private static let maxCachedTimeFormatters = 32
     nonisolated(unsafe) private static var timeFormatters: [TimeFormatterKey: DateFormatter] = [:]
 
+    /// Clears cached `DateFormatter`s when system 12h/24h, region, or time-zone settings change.
+    nonisolated(unsafe) private static let timeFormatterInvalidationObservers: [NSObjectProtocol] = {
+        let names: [Notification.Name] = [
+            NSLocale.currentLocaleDidChangeNotification,
+            .NSSystemTimeZoneDidChange,
+            UIApplication.significantTimeChangeNotification,
+        ]
+        return names.map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { _ in
+                invalidateTimeFormatterCache()
+            }
+        }
+    }()
+
+    static func invalidateTimeFormatterCache() {
+        timeFormatterLock.lock()
+        timeFormatters.removeAll(keepingCapacity: true)
+        timeFormatterLock.unlock()
+    }
+
+#if DEBUG
+    static var cachedTimeFormatterCountForTesting: Int {
+        timeFormatterLock.lock()
+        defer { timeFormatterLock.unlock() }
+        return timeFormatters.count
+    }
+#endif
+
     static func utcHourLabel(_ hourUTC: Int) -> String {
         let clamped = min(23, max(0, hourUTC))
         return utcHourLabels[clamped]
@@ -312,6 +341,7 @@ struct RelayAdminUpdatesViewState: Equatable, Sendable {
     }
 
     private static func formatShortTime(_ date: Date, locale: Locale, timeZone: TimeZone) -> String {
+        _ = timeFormatterInvalidationObservers
         let key = TimeFormatterKey(localeID: locale.identifier, timeZoneID: timeZone.identifier)
         timeFormatterLock.lock()
         defer { timeFormatterLock.unlock() }

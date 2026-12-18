@@ -361,6 +361,14 @@ final class RCListRow: RCControl, RCListGroupRow {
             NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(showPendingHighlight), object: nil)
             NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(hideFlashedHighlight), object: nil)
             isFlashingHighlight = false
+            if isHighlightVisible, !isHighlighted {
+                isHighlightVisible = false
+                withoutImplicitAnimations {
+                    highlightLayer.removeAnimation(forKey: "opacity")
+                    highlightLayer.opacity = 0
+                }
+                groupHighlightHandler?(self, false)
+            }
         }
     }
 
@@ -1422,7 +1430,7 @@ final class RCListGroupView: RCSurfaceView {
             rowCount += 1
         }
         guard rowCount > 1, width > 0 else {
-            if rowCount == 1 {
+            if rowCount > 0 {
                 for item in items {
                     if let row = item.view as? RCListRow { row.groupStacksBadges = false }
                 }

@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import RctlClient
+import UIKit
 
 /// Display text for relay administration. Pure functions of their inputs
 /// (pass `now` and `locale`), so every rule is unit-tested without UIKit.
@@ -371,9 +372,38 @@ enum RelayAdminFormat {
     private static let maxCachedFormatters = 32
     nonisolated(unsafe) private static var formatters: [FormatterKey: DateFormatter] = [:]
 
+    /// Clears cached `DateFormatter`s when system 12h/24h, region, or time-zone settings change.
+    nonisolated(unsafe) private static let formatterInvalidationObservers: [NSObjectProtocol] = {
+        let names: [Notification.Name] = [
+            NSLocale.currentLocaleDidChangeNotification,
+            .NSSystemTimeZoneDidChange,
+            UIApplication.significantTimeChangeNotification,
+        ]
+        return names.map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { _ in
+                invalidateFormatterCache()
+            }
+        }
+    }()
+
+    static func invalidateFormatterCache() {
+        formatterLock.lock()
+        formatters.removeAll(keepingCapacity: true)
+        formatterLock.unlock()
+    }
+
+#if DEBUG
+    static var cachedFormatterCountForTesting: Int {
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        return formatters.count
+    }
+#endif
+
     /// Formats while holding `formatterLock` so shared `DateFormatter` instances
     /// are never touched concurrently across threads.
     private static func formatShortDate(_ seconds: Int64, locale: Locale, timeZone: TimeZone) -> String {
+        _ = formatterInvalidationObservers
         let key = FormatterKey(localeID: locale.identifier, timeZoneID: timeZone.identifier)
         formatterLock.lock()
         defer { formatterLock.unlock() }

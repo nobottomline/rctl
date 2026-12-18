@@ -520,7 +520,7 @@ struct RelayAdminActivityViewState: Equatable, Sendable {
         return haystack.contains(queryLower)
     }
 
-    private static func fieldMatches(_ field: String, queryLower: String, queryASCIIBytes: [UInt8]?) -> Bool {
+    static func fieldMatches(_ field: String, queryLower: String, queryASCIIBytes: [UInt8]?) -> Bool {
         guard let needle = queryASCIIBytes else {
             return field.lowercased().contains(queryLower)
         }
@@ -531,11 +531,11 @@ struct RelayAdminActivityViewState: Equatable, Sendable {
             let count = buf.count
             let limit = count - needleCount
             let first = needle[0]
-            var hasNonLatin1 = false
+            var needsFallback = false
             var i = 0
             while i < count {
                 var b = base[i]
-                if b >= 0xC4 { hasNonLatin1 = true }
+                if b >= 0xC4 { needsFallback = true }
                 if i <= limit {
                     if b >= 0x41 && b <= 0x5A { b &+= 0x20 }
                     if b == first {
@@ -546,13 +546,22 @@ struct RelayAdminActivityViewState: Equatable, Sendable {
                             if c != needle[j] { break }
                             j += 1
                         }
-                        if j == needleCount { return true }
+                        if j == needleCount {
+                            let after = i + needleCount
+                            let splitsTrailing = after < count && (base[after] >= 0x80 || (base[after] == 0x0A && base[after - 1] == 0x0D))
+                            let splitsLeading = i > 0 && (base[i - 1] >= 0x80 || (base[i] == 0x0A && base[i - 1] == 0x0D))
+                            if !splitsTrailing && !splitsLeading {
+                                return true
+                            }
+                            needsFallback = true
+                        }
                     }
                 }
                 i += 1
             }
-            // UTF-8 bytes < 0xC4 (ASCII + Latin-1 U+0080..U+00FF) never case-fold to ASCII.
-            return hasNonLatin1 ? nil : false
+            // UTF-8 bytes < 0xC4 (ASCII + Latin-1 U+0080..U+00FF) never case-fold to ASCII;
+            // any grapheme-boundary ambiguity falls back to String.lowercased().contains.
+            return needsFallback ? nil : false
         } ?? nil
         if let fastResult { return fastResult }
         return field.lowercased().contains(queryLower)

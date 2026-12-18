@@ -33,6 +33,7 @@ final class RelayAdminPairingCodeViewController: AdminPageViewController {
     private var tickCount = 0
     private var previousIdleTimerDisabled: Bool?
     private var isViewVisible = false
+    private var isSceneActive = false
     private var lifecycleObservation: AnyCancellable?
     private var state: RelayAdminPairingCodeState?
     private var renderedQRSide: CGFloat = 0
@@ -103,9 +104,10 @@ final class RelayAdminPairingCodeViewController: AdminPageViewController {
         view.addGestureRecognizer(edgeSwipe)
         [plate, confirmation, expiredCallout, details, copyButton, doneButton].forEach(contentView.addSubview)
 
+        isSceneActive = environment.lifecycle.isActive
         lifecycleObservation = environment.lifecycle.$isActive
-            .dropFirst()
             .removeDuplicates()
+            .dropFirst()
             .sink { [weak self] active in
                 MainActor.assumeIsolated { self?.sceneActivityChanged(active) }
             }
@@ -152,9 +154,10 @@ final class RelayAdminPairingCodeViewController: AdminPageViewController {
     }
 
     private func sceneActivityChanged(_ active: Bool) {
+        isSceneActive = active
         if active {
             guard isViewVisible else { return }
-            setNeedsRender()
+            renderer.renderNow()
             acquireIdleTimerIfNeeded()
             startTicker()
         } else {
@@ -165,8 +168,8 @@ final class RelayAdminPairingCodeViewController: AdminPageViewController {
     }
 
     private func acquireIdleTimerIfNeeded() {
-        // Awake only while someone may still be scanning.
-        if isActive, previousIdleTimerDisabled == nil {
+        // Awake only while the scene is active and someone may still be scanning.
+        if isSceneActive, isActive, previousIdleTimerDisabled == nil {
             previousIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
             UIApplication.shared.isIdleTimerDisabled = true
         }
@@ -181,7 +184,7 @@ final class RelayAdminPairingCodeViewController: AdminPageViewController {
     // MARK: Clock
 
     private func startTicker() {
-        guard ticker == nil, !isClosedOnRelay, state?.phase ?? .active == .active else { return }
+        guard isSceneActive, ticker == nil, !isClosedOnRelay, state?.phase ?? .active == .active else { return }
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] timer in
             guard let self else {
                 timer.invalidate()

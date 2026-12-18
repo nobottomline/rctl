@@ -143,7 +143,7 @@ final class RelayAdminModel: ObservableObject {
 
     /// Reloads every area a screen has used, e.g. after pull to refresh on the hub.
     func refreshLoaded() async {
-        // Loads overlap with structured concurrency so parent cancellation propagates cleanly.
+        // Loads overlap across stores; each store coalesces its own in-flight load.
         let loadedStores: [any RelayAdminStoring] = allStores.filter(\.hasLoaded)
         await withTaskGroup(of: Void.self) { group in
             for store in loadedStores {

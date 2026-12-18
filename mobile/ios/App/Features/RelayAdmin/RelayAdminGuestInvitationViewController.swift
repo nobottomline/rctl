@@ -34,6 +34,7 @@ final class RelayAdminGuestInvitationViewController: RCViewController, UIScrollV
     nonisolated(unsafe) private var ticker: Task<Void, Never>?
     nonisolated(unsafe) private var copiedReset: Task<Void, Never>?
     private var isViewVisible = false
+    private var isSceneActive = false
     private var lifecycleObservation: AnyCancellable?
 
     deinit {
@@ -91,9 +92,10 @@ final class RelayAdminGuestInvitationViewController: RCViewController, UIScrollV
         topBar.showsBackButton = false
         topBar.trailingViews = [doneButton]
         view.addSubview(topBar)
+        isSceneActive = environment.lifecycle.isActive
         lifecycleObservation = environment.lifecycle.$isActive
-            .dropFirst()
             .removeDuplicates()
+            .dropFirst()
             .sink { [weak self] active in
                 MainActor.assumeIsolated { self?.sceneActivityChanged(active) }
             }
@@ -117,6 +119,7 @@ final class RelayAdminGuestInvitationViewController: RCViewController, UIScrollV
     }
 
     private func sceneActivityChanged(_ active: Bool) {
+        isSceneActive = active
         if active {
             guard isViewVisible else { return }
             renderNotes()
@@ -127,7 +130,7 @@ final class RelayAdminGuestInvitationViewController: RCViewController, UIScrollV
     }
 
     private func startTicker() {
-        guard invitation != nil else { return }
+        guard isSceneActive, invitation != nil else { return }
         ticker?.cancel()
         ticker = Task { @MainActor [weak self] in
             while !Task.isCancelled {

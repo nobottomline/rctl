@@ -335,6 +335,7 @@ enum RelayAdminActivityFormat {
 
         var pairs: [(key: String, value: String)] = []
         pairs.reserveCapacity(4)
+        var nullKeys: [String] = []
 
         while true {
             skipWhitespace()
@@ -401,13 +402,18 @@ enum RelayAdminActivityFormat {
                 return nil
             }
 
-            // Duplicate key falls back so dictionary last-wins matches JSONSerialization
-            // (including a later `null` overwriting an earlier scalar value).
+            // Duplicate key falls back so collision semantics match JSONSerialization
+            // (including a `null` before or after a scalar value).
             for existing in pairs where existing.key == key {
+                return nil
+            }
+            for existing in nullKeys where existing == key {
                 return nil
             }
             if let value = parsedValue {
                 pairs.append((key: key, value: value))
+            } else {
+                nullKeys.append(key)
             }
 
             skipWhitespace()

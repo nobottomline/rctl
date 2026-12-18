@@ -402,12 +402,26 @@ final class AppPerformanceBenchmarks: XCTestCase {
         list.haptic = nil
         list.frame = CGRect(x: 0, y: 0, width: 402, height: 600)
         host.host(list)
-        var rows = (0..<2_000).map { BenchRow(id: $0, title: "Event \($0)", detail: "2m ago · Safari · macOS") }
+        func makeBenchRows() -> [BenchRow] {
+            let detailBytes = Array("2m ago · Safari · macOS".utf8)
+            return (0..<2_000).map {
+                BenchRow(
+                    id: $0,
+                    title: "Event \($0)",
+                    detail: String(decoding: detailBytes, as: UTF8.self)
+                )
+            }
+        }
+        var rows = makeBenchRows()
+        let unchangedA = makeBenchRows()
+        let unchangedB = makeBenchRows()
         list.apply(items: rows, animated: false)
         list.collectionView.layoutIfNeeded()
 
+        var toggleUnchanged = false
         _ = measureBench("collection_list_apply_2000_unchanged", warmup: 2, trials: 15, opsPerTrial: 2_000) {
-            list.apply(items: rows, animated: false)
+            toggleUnchanged.toggle()
+            list.apply(items: toggleUnchanged ? unchangedA : unchangedB, animated: false)
             return UInt64(list.items.count)
         }
 

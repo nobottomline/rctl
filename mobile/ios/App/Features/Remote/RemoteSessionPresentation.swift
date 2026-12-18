@@ -243,10 +243,36 @@ struct RemoteDiagnosticsPresentation: Equatable {
     private static let maxCachedLocales = 16
     nonisolated(unsafe) private static var localeCache: [String: CachedLocaleFormatters] = [:]
 
+    /// Clears cached locale formatters when user region/number-format overrides change.
+    nonisolated(unsafe) private static let localeInvalidationObserver: NSObjectProtocol = {
+        NotificationCenter.default.addObserver(
+            forName: NSLocale.currentLocaleDidChangeNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            invalidateFormatterCache()
+        }
+    }()
+
+    static func invalidateFormatterCache() {
+        formatterLock.lock()
+        localeCache.removeAll(keepingCapacity: true)
+        formatterLock.unlock()
+    }
+
+#if DEBUG
+    static var cachedLocaleFormatterCountForTesting: Int {
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        return localeCache.count
+    }
+#endif
+
     private static func formatMetrics(
         _ diagnostics: RctlRealtimeDiagnostics,
         locale: Locale
     ) -> (fps: String, bitrate: String, loss: String, rtt: String) {
+        _ = localeInvalidationObserver
         let localeID = locale.identifier
         formatterLock.lock()
         defer { formatterLock.unlock() }

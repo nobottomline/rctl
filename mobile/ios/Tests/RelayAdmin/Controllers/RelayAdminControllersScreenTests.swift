@@ -26,6 +26,7 @@ final class RelayAdminControllersScreenTests: XCTestCase {
             relayAdmin: harness.model,
             deviceOwnerAuthentication: auth
         )
+        environment.lifecycle.setActive(true)
         navigation = environment.router.makeRootNavigationController()
         if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
             window = UIWindow(windowScene: scene)

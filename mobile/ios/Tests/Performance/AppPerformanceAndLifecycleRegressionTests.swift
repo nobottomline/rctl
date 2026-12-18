@@ -92,6 +92,8 @@ final class AppPerformanceAndLifecycleRegressionTests: XCTestCase {
             #"{"device_id":"dev-studio","count":42,"ok":true,"fail":false,"empty":null}"#,
             #"{"controller_id":"ctl_abcdefghijklmnopqrstuvwxyz","controller_name":"Phone","session_id":"sess_1"}"#,
             #"{"a":"1","a":null}"#,
+            #"{"a":null,"a":"hello"}"#,
+            #"{"a":null,"a":null}"#,
             #"{"a":"1","a":"2"}"#,
             #"{"escaped":"hello \"world\"","unicode":"\u0041\u0042"}"#,
             #"{"nested":{"x":1},"arr":["a","b"],"flat":"ok"}"#,
@@ -166,6 +168,56 @@ final class AppPerformanceAndLifecycleRegressionTests: XCTestCase {
         XCTAssertEqual(count(query: "istanbul"), 0, "Turkish dotted İ lowercases to i + combining dot, not plain i+s")
         XCTAssertEqual(count(query: "i"), 1, "Exotic uppercase İ still matches ASCII 'i' via fallback")
         XCTAssertEqual(count(query: "nonexistent"), 0)
+
+        // NFD combining marks, Unicode Prepend, and CRLF grapheme clusters must not be split by ASCII fast path.
+        var nfdEntry = RelayAdminAuditEntry(id: 2, event: "admin_device_approved")
+        nfdEntry.timestamp = Int64(fixedNow.timeIntervalSince1970 - 60)
+        nfdEntry.detail = "{\"device_id\":\"cafe\u{0301}\"}"
+        func nfdResult(_ query: String) -> Int {
+            RelayAdminActivityViewState(
+                entries: [nfdEntry],
+                hasMore: false,
+                isLoadingMore: false,
+                filter: RelayAdminActivityFilter(query: query),
+                sessions: [],
+                controllers: [],
+                now: fixedNow,
+                locale: us,
+                timeZone: utc
+            ).rows.count
+        }
+        XCTAssertEqual(nfdResult("cafe"), 0, "NFD 'cafe\\u{0301}' must not false-match 'cafe'")
+        XCTAssertEqual(nfdResult("caf"), 1, "Prefix before combining cluster still matches")
+
+        var prependEntry = RelayAdminAuditEntry(id: 3, event: "admin_device_approved")
+        prependEntry.timestamp = Int64(fixedNow.timeIntervalSince1970 - 60)
+        prependEntry.detail = "{\"device_id\":\"\u{0600}123\"}"
+        let prependMatches = RelayAdminActivityViewState(
+            entries: [prependEntry],
+            hasMore: false,
+            isLoadingMore: false,
+            filter: RelayAdminActivityFilter(query: "123"),
+            sessions: [],
+            controllers: [],
+            now: fixedNow,
+            locale: us,
+            timeZone: utc
+        ).rows.count
+        XCTAssertEqual(prependMatches, 0, "Unicode Prepend grapheme '\\u{0600}1' must not be split by '123'")
+
+        // Direct fieldMatches parity for CRLF grapheme boundaries (trimmedQuery strips edge newlines).
+        XCTAssertFalse(
+            RelayAdminActivityViewState.fieldMatches("line1\r\nline2", queryLower: "line1\r", queryASCIIBytes: Array("line1\r".utf8)),
+            "Query ending in CR must not split CRLF grapheme"
+        )
+        XCTAssertFalse(
+            RelayAdminActivityViewState.fieldMatches("line1\r\nline2", queryLower: "\nline2", queryASCIIBytes: Array("\nline2".utf8)),
+            "Query starting with LF must not split CRLF grapheme"
+        )
+        XCTAssertTrue(
+            RelayAdminActivityViewState.fieldMatches("line1\r\nline2", queryLower: "line1\r\nline2", queryASCIIBytes: Array("line1\r\nline2".utf8)),
+            "Full CRLF grapheme still matches"
+        )
     }
 
     func testUpdatesUTCHourConversionAcrossTimeZonesAndPre1970() throws {
@@ -312,6 +364,121 @@ final class AppPerformanceAndLifecycleRegressionTests: XCTestCase {
             icon.removeFromSuperview()
         }
         XCTAssertNil(weakIcon, "Removing an animating RCIconView from its window must cancel pending settle selectors")
+    }
+
+    func testListGroupResetsSharedBadgeStackingWhenWidthDropsToZero() {
+        let host = ListsTraitHost(category: .large)
+        defer { host.tearDown() }
+
+        let rowA = RCListRow(content: RCListRow.Content(
+            title: "Very long studio device name that forces stacking in narrow widths",
+            detail: "192.168.1.25:8080",
+            trailing: .badgeAndChevron(text: "Connected", tone: .success, busy: false)
+        ))
+        let rowB = RCListRow(content: RCListRow.Content(
+            title: "Short",
+            trailing: .badgeAndChevron(text: "Online", tone: .success, busy: false)
+        ))
+        let group = host.host(RCListGroupView())
+        group.setItems([
+            RCListGroupView.Item(id: "a", view: rowA),
+            RCListGroupView.Item(id: "b", view: rowB),
+        ], animated: false)
+
+        let narrowFit = CGSize(width: 240, height: CGFloat.greatestFiniteMagnitude)
+        let unstackedBHeight = rowB.sizeThatFits(narrowFit).height
+        _ = group.sizeThatFits(narrowFit)
+        let stackedBHeight = rowB.sizeThatFits(narrowFit).height
+        XCTAssertGreaterThan(stackedBHeight, unstackedBHeight, "Narrow sibling must force shared badge stacking on rowB")
+
+        _ = group.sizeThatFits(CGSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
+        let resetBHeight = rowB.sizeThatFits(narrowFit).height
+        XCTAssertEqual(resetBHeight, unstackedBHeight, "Zero width must reset shared badge stacking on every row")
+    }
+
+    func testListRowFlashHighlightClearsOnImmediateDetachAndReattach() {
+        let host = ListsTraitHost(category: .large)
+        defer { host.tearDown() }
+
+        let row = host.host(RCListRow(content: RCListRow.Content(title: "Studio iPad", trailing: .chevron)))
+        row.frame = CGRect(x: 0, y: 0, width: 360, height: 56)
+        row.layoutIfNeeded()
+
+        // Fast tap triggers a flashed highlight without `isHighlighted` staying true.
+        row.sendActions(for: .touchUpInside)
+        XCTAssertTrue(row.isHighlightVisible)
+
+        // Detaching immediately (e.g., non-animated navigation or column switch) must clear highlight.
+        row.removeFromSuperview()
+        XCTAssertFalse(row.isHighlightVisible, "Detaching during flash must clear highlight immediately")
+
+        // Re-attaching the row must not present a stuck highlight.
+        host.host(row)
+        XCTAssertFalse(row.isHighlightVisible, "Re-attached row must remain unhighlighted")
+    }
+
+    func testAmbientBackgroundViewRebuildsOnReattachAfterCancelledLiveResize() async throws {
+        let host = PrimitiveTestHost()
+        defer { host.tearDown() }
+
+        let ambient = RCAmbientBackgroundView()
+        host.add(ambient, frame: CGRect(x: 0, y: 0, width: 320, height: 640))
+        ambient.layoutIfNeeded()
+        XCTAssertEqual(ambient.composition?.size, CGSize(width: 320, height: 640))
+
+        // First resize updates immediately and records `lastResizeTime`; second resize enters deferred live-resize.
+        ambient.frame = CGRect(x: 0, y: 0, width: 340, height: 640)
+        ambient.layoutIfNeeded()
+        XCTAssertEqual(ambient.composition?.size, CGSize(width: 340, height: 640))
+
+        ambient.frame = CGRect(x: 0, y: 0, width: 360, height: 640)
+        ambient.layoutIfNeeded()
+        XCTAssertEqual(ambient.composition?.size, CGSize(width: 340, height: 640))
+
+        // Detaching cancels `settleResize`; waiting proves it stays idle while detached.
+        ambient.removeFromSuperview()
+        try await Task.sleep(seconds: 0.22)
+        XCTAssertEqual(ambient.composition?.size, CGSize(width: 340, height: 640))
+
+        // Re-attaching with unchanged bounds must schedule layout and rebuild to current bounds.
+        host.container.addSubview(ambient)
+        ambient.layoutIfNeeded()
+        XCTAssertEqual(ambient.composition?.size, CGSize(width: 360, height: 640))
+    }
+
+    func testCachedFormattersClearOnLocaleTimeZoneAndSignificantTimeChangeNotifications() {
+        var diag = RctlRealtimeDiagnostics()
+        diag.framesPerSecond = 60.0
+        diag.bitsPerSecond = 4_000_000
+        diag.packetLossPercent = 0.0
+        diag.roundTripMilliseconds = 12
+        diag.route = .direct
+
+        func populateAll() {
+            _ = RelayAdminFormat.absolute(1_797_560_520, locale: us, timeZone: utc)
+            _ = RelayAdminUpdatesViewState.localTimeShort(forHourUTC: 5, now: fixedNow, locale: us, timeZone: utc)
+            _ = RemoteDiagnosticsPresentation(diag, locale: us)
+        }
+
+        populateAll()
+        XCTAssertGreaterThan(RelayAdminFormat.cachedFormatterCountForTesting, 0)
+        XCTAssertGreaterThan(RelayAdminUpdatesViewState.cachedTimeFormatterCountForTesting, 0)
+        XCTAssertGreaterThan(RemoteDiagnosticsPresentation.cachedLocaleFormatterCountForTesting, 0)
+
+        NotificationCenter.default.post(name: NSLocale.currentLocaleDidChangeNotification, object: nil)
+        XCTAssertEqual(RelayAdminFormat.cachedFormatterCountForTesting, 0)
+        XCTAssertEqual(RelayAdminUpdatesViewState.cachedTimeFormatterCountForTesting, 0)
+        XCTAssertEqual(RemoteDiagnosticsPresentation.cachedLocaleFormatterCountForTesting, 0)
+
+        populateAll()
+        NotificationCenter.default.post(name: .NSSystemTimeZoneDidChange, object: nil)
+        XCTAssertEqual(RelayAdminFormat.cachedFormatterCountForTesting, 0)
+        XCTAssertEqual(RelayAdminUpdatesViewState.cachedTimeFormatterCountForTesting, 0)
+
+        populateAll()
+        NotificationCenter.default.post(name: UIApplication.significantTimeChangeNotification, object: nil)
+        XCTAssertEqual(RelayAdminFormat.cachedFormatterCountForTesting, 0)
+        XCTAssertEqual(RelayAdminUpdatesViewState.cachedTimeFormatterCountForTesting, 0)
     }
 
     // MARK: - Remote Session & Touch Tracker
@@ -505,6 +672,86 @@ final class AppPerformanceAndLifecycleRegressionTests: XCTestCase {
             window.layoutIfNeeded()
         }
         try await awaitCondition("guest invitation screen deallocates") { weakScreen == nil }
+    }
+
+    func testPairingAndGuestScreensStayIdleWhenAppearingWhileSceneInactive() async throws {
+        let suite = "rctl.tests.inactive.appear.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
+
+        let harness = RelayAdminModelHarness()
+        let env = AppEnvironment(
+            appModel: makeIsolatedControllerAppModel(),
+            localDevices: LocalDevicesModel(defaults: defaults),
+            appearance: RCAppearanceStore(defaults: defaults),
+            relayAdmin: harness.model,
+            deviceOwnerAuthentication: StubDeviceOwnerAuthentication()
+        )
+        // Scene starts inactive (`env.lifecycle.isActive == false`).
+        XCTAssertFalse(env.lifecycle.isActive)
+
+        let pairing = try await harness.model.controllers.createPairing(name: "Phone", scopes: RelayAdminScopeCatalog.everyday, ttlSeconds: 300)
+        let relay = try XCTUnwrap(harness.model.context)
+
+        let nav = env.router.makeRootNavigationController()
+        let window = makeSceneWindow()
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        window.rootViewController = nav
+        window.isHidden = false
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        let pairingScreen = RelayAdminPairingCodeViewController(
+            environment: env,
+            pairing: pairing,
+            relay: relay,
+            scopes: RelayAdminScopeCatalog.everyday,
+            knownControllerIDs: []
+        )
+        nav.pushViewController(pairingScreen, animated: false)
+        window.layoutIfNeeded()
+        try await Task.sleep(seconds: 0.05)
+        XCTAssertFalse(pairingScreen.isTickerRunningForTesting, "Pairing ticker must not start while scene is inactive")
+        XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled, "Idle timer must not be disabled while scene is inactive")
+
+        env.lifecycle.setActive(true)
+        XCTAssertTrue(pairingScreen.isTickerRunningForTesting, "Pairing ticker starts once scene becomes active")
+        XCTAssertTrue(UIApplication.shared.isIdleTimerDisabled, "Idle timer activates once scene becomes active")
+
+        env.lifecycle.setActive(false)
+        XCTAssertFalse(pairingScreen.isTickerRunningForTesting)
+        XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled)
+        nav.popViewController(animated: false)
+        window.layoutIfNeeded()
+
+        let nowSec = Int64(Date().timeIntervalSince1970)
+        let invitation = RelayAdminGuestInvitation(
+            id: "g_inactive",
+            invitationURL: "https://relay.example/share/demo-token",
+            expiresAt: nowSec + 3_600,
+            claimDeadline: nowSec + 600
+        )
+        let guestScreen = RelayAdminGuestInvitationViewController(
+            environment: env,
+            invitation: invitation,
+            label: "Guest",
+            device: "Studio iPad"
+        )
+        nav.pushViewController(guestScreen, animated: false)
+        window.layoutIfNeeded()
+        try await Task.sleep(seconds: 0.05)
+        XCTAssertFalse(guestScreen.isTickerRunningForTesting, "Guest ticker must not start while scene is inactive")
+
+        env.lifecycle.setActive(true)
+        XCTAssertTrue(guestScreen.isTickerRunningForTesting, "Guest ticker starts once scene becomes active")
+
+        nav.popViewController(animated: false)
+        window.layoutIfNeeded()
     }
 
     func testLocalDevicesModelBatchesReachabilityUpdatesOnCancel() throws {
