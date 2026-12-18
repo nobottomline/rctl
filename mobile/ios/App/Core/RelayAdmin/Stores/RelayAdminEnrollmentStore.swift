@@ -5,8 +5,16 @@ import RctlClient
 /// packages are returned once to the caller and never kept here.
 @MainActor
 final class RelayAdminEnrollmentStore: RelayAdminStore<[RelayAdminEnrollment]> {
+    /// Last jailbreak architecture picked in Pair a device during this session.
+    /// Cleared when the relay changes or administration ends.
+    var preferredPackageArchitecture: RelayAdminPackageArchitecture?
+
     init(service: RelayAdminService) {
         super.init(section: .enrollment, service: service)
+    }
+
+    override func didReset() {
+        preferredPackageArchitecture = nil
     }
 
     override func load(using service: RelayAdminService) async throws -> [RelayAdminEnrollment] {
