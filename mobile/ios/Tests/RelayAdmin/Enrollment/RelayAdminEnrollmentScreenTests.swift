@@ -13,7 +13,6 @@ final class RelayAdminEnrollmentScreenTests: XCTestCase {
 
     override func tearDown() async throws {
         retainedHarnesses.removeAll()
-        try await super.tearDown()
     }
 
     // MARK: - Section
