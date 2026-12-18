@@ -126,7 +126,7 @@ static void broadcast(const VirtualMicSamples &samples, uint64_t generation) {
     }
     g_clients.count = keep;
     if (g_clients.count > 0) {
-        g_frames_broadcast.fetch_add(samples.sample_count, std::memory_order_relaxed);
+        g_frames_broadcast.fetch_add(samples.sample_count, std::memory_order_release);
     }
     pthread_mutex_unlock(&g_clients_mutex);
 }
@@ -289,5 +289,5 @@ uint64_t rctl_vmic_frames_pushed(void) {
 }
 
 uint64_t rctl_vmic_frames_broadcast(void) {
-    return g_frames_broadcast.load(std::memory_order_relaxed);
+    return g_frames_broadcast.load(std::memory_order_acquire);
 }

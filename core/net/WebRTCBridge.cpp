@@ -353,6 +353,25 @@ static void destroy_session(std::shared_ptr<Session> dead) {
     if (!dead) return;
     auto opsEnd = g_guest_operations_end.load(std::memory_order_acquire);
     const bool needsOpsEnd = (dead->guest && opsEnd != nullptr);
+    struct DestroyingGuard {
+        const std::string &id;
+        bool active = false;
+        bool drained = false;
+        void finish() {
+            if (!active) return;
+            active = false;
+            std::lock_guard<std::mutex> lk(g_mtx);
+            auto dit = g_guestDestroying.find(id);
+            if (dit != g_guestDestroying.end() && --dit->second == 0) g_guestDestroying.erase(dit);
+            if (drained) {
+                g_guestOperationsRetiring.erase(id);
+            }
+            if (!drained || g_guestRetiring.count(id)) {
+                g_authWatchCv.notify_one();
+            }
+        }
+        ~DestroyingGuard() { finish(); }
+    } destroyingGuard{dead->id, false, false};
     {
         std::lock_guard<std::mutex> lk(g_mtx);
         // Mark operations retiring and in-flight destruction BEFORE releasing
@@ -362,22 +381,15 @@ static void destroy_session(std::shared_ptr<Session> dead) {
         if (needsOpsEnd) {
             g_guestOperationsRetiring.insert(dead->id);
             ++g_guestDestroying[dead->id];
+            destroyingGuard.active = true;
         }
         release_guest_input_locked(dead);
     }
     if (dead->guestOperations) dead->guestOperations->resetCallbacks();
     if (needsOpsEnd) {
-        const bool drained = opsEnd(dead->id.c_str());
-        std::lock_guard<std::mutex> lk(g_mtx);
-        auto dit = g_guestDestroying.find(dead->id);
-        if (dit != g_guestDestroying.end() && --dit->second == 0) g_guestDestroying.erase(dit);
-        if (drained) {
-            g_guestOperationsRetiring.erase(dead->id);
-        }
-        if (!drained || g_guestRetiring.count(dead->id)) {
-            g_authWatchCv.notify_one();
-        }
+        destroyingGuard.drained = opsEnd(dead->id.c_str());
     }
+    destroyingGuard.finish();
     if (dead->control) dead->control->resetCallbacks();
     if (dead->pointer) dead->pointer->resetCallbacks();
     if (dead->pointerMotion) dead->pointerMotion->resetCallbacks();

@@ -55,6 +55,9 @@ int main() {
     assert(read_all(fd, received, sizeof(received)));
     assert(memcmp(received, samples, sizeof(samples)) == 0);
     assert(rctl_vmic_frames_pushed() == 5);
+    // sender_main increments frames_broadcast right after send() returns, which
+    // may race client recv() by a few microseconds; wait briefly before asserting.
+    for (int i = 0; i < 100 && rctl_vmic_frames_broadcast() < 5; ++i) usleep(1000);
     assert(rctl_vmic_frames_broadcast() == 5);
 
     rctl_vmic_set_route(RCTL_TALK_BOTH);

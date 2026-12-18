@@ -595,13 +595,6 @@ static void sync_session_state(rctl_http_server *s) {
     if (now_active != s->was_active) {
         s->was_active = now_active;
         active = now_active;
-        if (!now_active) {
-            // Idle means idle: release cached keyframe buffer when the last viewer leaves.
-            free(s->keyframe);
-            s->keyframe = NULL;
-            s->keyframe_len = 0;
-            s->keyframe_cap = 0;
-        }
         scb = s->session_cb;
         sctx = s->session_ctx;
         fire = (scb != NULL);

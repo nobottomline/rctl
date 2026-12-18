@@ -647,6 +647,81 @@ static void test_http_server_regression() {
         }
     }
 
+    // 3f. Cached keyframe survives a brief 1->0->1 /stream reload (avoiding a
+    // black screen during the daemon's 4s idle debounce), and is cleared only
+    // by rctl_http_signal_reset().
+    {
+        auto wait_idle = [&] {
+            auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (rctl_http_has_clients(srv) && std::chrono::steady_clock::now() < dl) {
+                uint8_t delta[16] = {0, 0, 0, 1, 0x41};
+                rctl_http_push_au(srv, delta, sizeof(delta), false, 2);
+                usleep(5000);
+            }
+            CHECK(!rctl_http_has_clients(srv));
+        };
+        auto read_initial_types = [&](bool &saw_kf, bool &saw_orient) {
+            saw_kf = false;
+            saw_orient = false;
+            const char *sreq = "GET /stream HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+            int fd = connect_loopback_port(port);
+            CHECK(fd >= 0);
+            struct timeval tv = {0, 60000};
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            CHECK(send_all_sock(fd, sreq, strlen(sreq)));
+            std::string raw;
+            char buf[4096];
+            auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+            while (std::chrono::steady_clock::now() < dl && !saw_orient) {
+                ssize_t r = recv(fd, buf, sizeof(buf), 0);
+                if (r > 0) raw.append(buf, (size_t)r);
+                else if (r == 0) break;
+                size_t sep = raw.find("\r\n\r\n");
+                if (sep == std::string::npos) continue;
+                size_t pos = sep + 4;
+                saw_kf = false;
+                saw_orient = false;
+                while (pos < raw.size()) {
+                    size_t crlf = raw.find("\r\n", pos);
+                    if (crlf == std::string::npos) break;
+                    size_t clen = (size_t)strtoul(raw.c_str() + pos, nullptr, 16);
+                    pos = crlf + 2;
+                    if (clen == 0 || pos + clen + 2 > raw.size()) break;
+                    const uint8_t *ch = (const uint8_t *)(raw.data() + pos);
+                    if (clen >= 5) {
+                        if (ch[0] == 1) saw_kf = true;
+                        else if (ch[0] == 2) saw_orient = true;
+                    }
+                    pos += clen + 2;
+                }
+            }
+            shutdown(fd, SHUT_RDWR);
+            close(fd);
+        };
+
+        wait_idle();
+        std::vector<uint8_t> reload_kf(192, 0x65);
+        reload_kf[0] = 0; reload_kf[1] = 0; reload_kf[2] = 0; reload_kf[3] = 1;
+        rctl_http_push_au(srv, reload_kf.data(), reload_kf.size(), true, 55555ULL);
+
+        bool saw_kf = false, saw_orient = false;
+        // Viewer 1 connects, gets cached KF, and disconnects (active_subs 1->0).
+        read_initial_types(saw_kf, saw_orient);
+        CHECK(saw_kf && saw_orient);
+        wait_idle();
+
+        // Viewer 2 reloads immediately without a new keyframe -> MUST still get cached KF!
+        read_initial_types(saw_kf, saw_orient);
+        CHECK(saw_kf && saw_orient);
+        wait_idle();
+
+        // After explicit rctl_http_signal_reset(), cached KF MUST be cleared.
+        rctl_http_signal_reset(srv);
+        read_initial_types(saw_kf, saw_orient);
+        CHECK(!saw_kf && saw_orient);
+        wait_idle();
+    }
+
     rctl_http_stop(srv);
     puts("[PASS] http server regression (concurrency, framing, sendfile, slow sub, atomic /stream, clean stop)");
 }
