@@ -11,7 +11,7 @@ import * as data from './fixture-data'
 
 type Device = 'ipad' | 'iphone'
 type Entry = 'lan' | 'relay' | 'guest'
-type Params = { device: Device; orient: number; entry: Entry; perms: string; fail: Set<string>; compat: boolean }
+type Params = { device: Device; orient: number; entry: Entry; perms: string; label: string; fail: Set<string>; compat: boolean }
 
 const DEVICE_ID = 'fixture-tablet'
 const root = new URL('../../', import.meta.url)
@@ -37,6 +37,7 @@ function params(url: URL): Params {
     orient: landscape ? 3 : 1,
     entry,
     perms: GUEST_PRESETS[url.searchParams.get('perms') || ''] ? url.searchParams.get('perms')! : 'full',
+    label: (url.searchParams.get('label') || 'Design review').slice(0, 120),
     fail: new Set((url.searchParams.get('fail') || '').split(',').filter(Boolean)),
     compat: url.searchParams.has('compat'),
   }
@@ -135,10 +136,10 @@ export default function fixtures(): Plugin {
     const seconds = m.recording ? Math.floor((Date.now() - m.startedAt) / 1000) : m.seconds
     return { recording: m.recording, seconds, bytes: m.recording ? seconds * 26_000 : m.bytes }
   }
-  const guestAccess = (perms: string) => ({
+  const guestAccess = (perms: string, label: string) => ({
     session_id: 'fixture-session-1',
     grant_id: 'fixture-grant-1',
-    label: 'Design review',
+    label,
     permissions: GUEST_PRESETS[perms],
     authorization_revision: 1,
     expires_at: Math.floor(state.guest.expiresAt / 1000),
@@ -292,7 +293,7 @@ export default function fixtures(): Plugin {
         try {
           if (url.pathname === '/api/guest/session') {
             if (state.guest.ended) return send(res, 401, { error: 'unauthorized' })
-            return send(res, 200, guestAccess(page.perms))
+            return send(res, 200, guestAccess(page.perms, page.label))
           }
           if (url.pathname === '/api/guest/session/end') { state.guest.ended = true; return send(res, 200, { ok: true }) }
           const prefix = url.pathname.match(/^\/(?:proxy|stream)\/devices\/[^/]+(\/.*)$/)
@@ -321,7 +322,7 @@ export default function fixtures(): Plugin {
           RCTL_TERM_WS_BASE: `/term/devices/${DEVICE_ID}`, RCTL_RELAY_DEVICE_ID: DEVICE_ID, RCTL_WEBRTC: 1,
           RCTL_RELAY_VERSION: productVersion, RCTL_RELAY_PROTOCOL_MAJOR: protocolVersion.major, RCTL_RELAY_PROTOCOL_MINOR: protocolVersion.minor,
         })
-        if (page.entry === 'guest') Object.assign(globals, { RCTL_GUEST_BOOTSTRAP: guestAccess(page.perms), RCTL_WEBRTC: 1 })
+        if (page.entry === 'guest') Object.assign(globals, { RCTL_GUEST_BOOTSTRAP: guestAccess(page.perms, page.label), RCTL_WEBRTC: 1 })
         const assign = Object.entries(globals).map(([key, value]) => `window.${key}=${JSON.stringify(value)};`).join('')
         // Same placement as the relay: globals first in <head>, then the fake
         // device, which must evaluate before the app's modules read them.

@@ -22,7 +22,7 @@ that state.
 | --- | --- |
 | `/` | owner on a direct LAN connection |
 | `/control/devices/fixture-tablet` | owner through the relay |
-| `/guest/control` | guest with every permission (`?perms=view`, `control` or `tools` for narrower grants) |
+| `/guest/control` | guest with every permission (`?perms=view`, `control` or `tools` for narrower grants; `?label=` names the invitation) |
 
 Add `?device=iphone`, `?orient=portrait|landscape`, `?fail=files,media,system,console`
 (the panel's endpoints fail, to see error and Retry states), `?net=degraded`
