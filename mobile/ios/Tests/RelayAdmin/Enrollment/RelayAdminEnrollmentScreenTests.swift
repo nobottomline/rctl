@@ -213,7 +213,7 @@ final class RelayAdminEnrollmentScreenTests: XCTestCase {
 
         try await awaitCondition("share sheet presented") { sharedFile != nil }
         let file = try XCTUnwrap(sharedFile)
-        XCTAssertEqual(file.url.lastPathComponent, "rctl-relay-device_0.4.2_iphoneos-arm64.deb")
+        XCTAssertEqual(file.url.lastPathComponent, "rctl_0.4.2+relay_iphoneos-arm64.deb", "The relay's package name survives sanitizing")
         XCTAssertTrue(FileManager.default.fileExists(atPath: file.url.path))
 
         // Demo package with Never expiry stays active (not immediately expired).
@@ -288,8 +288,8 @@ final class RelayAdminEnrollmentScreenTests: XCTestCase {
         let screen = RelayAdminEnrollmentTokenViewController(created: created)
         let pasteboard = RecordingPasteboard()
         screen.pasteboard = pasteboard
-        var sharedText: String?
-        screen.presentTextShareSheet = { text, _ in sharedText = text }
+        var sharedSheet: UIActivityViewController?
+        screen.presentShareSheet = { sheet, _ in sharedSheet = sheet }
 
         let navigation = RCNavigationController(rootViewController: UIViewController())
         navigation.pushViewController(screen, animated: false)
@@ -315,9 +315,21 @@ final class RelayAdminEnrollmentScreenTests: XCTestCase {
         XCTAssertNotNil(pasteboard.expirationDate)
         XCTAssertEqual(screen.copyButtonTitleForTesting, "Copied")
 
-        // Share passes the two-line text.
+        // Share offers the real sheet, without the system Copy or synced lists.
         screen.shareConfig()
-        XCTAssertEqual(sharedText, created.relayEnvironment)
+        let excluded = Set(try XCTUnwrap(sharedSheet).excludedActivityTypes ?? [])
+        XCTAssertTrue(excluded.contains(.copyToPasteboard), "The token never reaches the shared pasteboard")
+        XCTAssertTrue(excluded.contains(.addToReadingList))
+
+        // The relay.env text is selectable, but its Copy stays local and expires.
+        let textView = try XCTUnwrap(screen.envTextViewForTesting)
+        let envPasteboard = RecordingPasteboard()
+        textView.pasteboard = envPasteboard
+        XCTAssertFalse(textView.canPerformAction(NSSelectorFromString("_share:"), withSender: nil))
+        textView.selectAll(nil)
+        textView.copy(nil)
+        XCTAssertEqual(envPasteboard.localOnly, true)
+        XCTAssertNotNil(envPasteboard.expirationDate)
 
         // Closing clears secret from memory and UI and invalidates shield.
         screen.close()

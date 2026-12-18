@@ -115,11 +115,16 @@ final class RelayAdminOverviewViewController: AdminSectionViewController {
         let rows = next.details.map { detail -> RCListGroupView.Item in
             let row = detailRows[detail.key] ?? RCKeyValueRow(label: detail.key)
             detailRows[detail.key] = row
-            row.configure(RCKeyValueRow.Content(label: detail.key, value: detail.value, valueIsMonospaced: detail.isMonospaced), animated: animated)
+            // Long values (package lists, memory figures) wrap in full under
+            // their label instead of being cut in the middle.
+            row.configure(RCKeyValueRow.Content(label: detail.key, value: detail.value, valueIsMonospaced: detail.isMonospaced,
+                                                wrapsValue: detail.value.count > Self.wrappingValueLength), animated: animated)
             return RCListGroupView.Item(id: detail.key, view: row)
         }
         details.setRows(rows, animated: animated)
     }
+
+    static let wrappingValueLength = 28
 
     override func contentHeight(forWidth width: CGFloat) -> CGFloat {
         let fit = CGSize(width: width, height: .greatestFiniteMagnitude)

@@ -64,16 +64,17 @@ final class RelayAdminControllerActions {
     // MARK: Commands
 
     func presentRename(_ controller: RelayAdminController) {
-        guard let host, let store else { return }
+        // The relay this name is for: a switch while the sheet is up drops it.
+        guard let host, let relay = host.admin.context else { return }
         let id = controller.id
-        let sheet = RelayAdminControllerRenameSheet(name: controller.name) { [weak store] name in
-            guard let store else { return nil }
+        let admin = host.admin
+        let sheet = RelayAdminControllerRenameSheet(name: controller.name) { [weak admin] name in
+            guard let admin else { return .relayChanged }
             do {
-                _ = try await store.rename(id: id, to: name)
+                _ = try await admin.run(on: relay) { try await admin.controllers.rename(id: id, to: name) }
                 return nil
             } catch {
-                let failure = RelayAdminFailure(error)
-                return failure.isSilent ? nil : failure
+                return RelayAdminFailure(error)
             }
         }
         sheet.onRenamed = { [weak host] in host?.showToast(RelayAdminControllerCopy.renamed) }
@@ -159,14 +160,21 @@ final class RelayAdminControllerActions {
     }
 }
 
-/// Rename a controller: one field, Return submits, the relay's 80-character limit.
+/// Rename a controller: one field, Return submits, the relay's 80-character
+/// limit. It cannot be dismissed while the rename is saving, and its content
+/// scrolls when large text and the keyboard leave little room.
 @MainActor
-final class RelayAdminControllerRenameSheet: UIViewController {
+final class RelayAdminControllerRenameSheet: UIViewController, RCSheetScrollable {
+    private let scrollView = UIScrollView()
     private let titleLabel = RCLabel("Rename controller", style: .title2, lines: 0)
     private let field = RCTextField(label: "Name", placeholder: "Controller name", icon: .tag)
     private let renameButton = RCButton(title: "Rename", variant: .primary, size: .large)
+    /// Nil when renamed; a silent failure (cancelled, already running,
+    /// relay switched) leaves the sheet as it is without feedback.
     private let submit: (String) async -> RelayAdminFailure?
-    private var isSaving = false
+    private(set) var isSaving = false {
+        didSet { isModalInPresentation = isSaving }
+    }
     /// Called after the sheet closed with a confirmed rename.
     var onRenamed: (() -> Void)?
 
@@ -175,15 +183,22 @@ final class RelayAdminControllerRenameSheet: UIViewController {
     init(name: String, submit: @escaping (String) async -> RelayAdminFailure?) {
         self.submit = submit
         super.init(nibName: nil, bundle: nil)
-        field.text = String(name.prefix(RelayAdminChoices.maximumNameLength))
+        field.text = RelayAdminChoices.clampedName(name)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 
+    var sheetScrollView: UIScrollView? { scrollView }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .clear
+        scrollView.backgroundColor = .clear
+        scrollView.alwaysBounceVertical = false
+        scrollView.keyboardDismissMode = .interactive
+        scrollView.contentInsetAdjustmentBehavior = .never
+        view.addSubview(scrollView)
         titleLabel.accessibilityTraits = .header
         field.textField.returnKeyType = .done
         field.textField.autocapitalizationType = .words
@@ -195,7 +210,7 @@ final class RelayAdminControllerRenameSheet: UIViewController {
         }
         renameButton.accessibilityIdentifier = "admin-controller-rename-save"
         renameButton.onTap = { [weak self] in self?.save() }
-        [titleLabel, field, renameButton].forEach(view.addSubview)
+        [titleLabel, field, renameButton].forEach(scrollView.addSubview)
         updateButton()
     }
 
@@ -204,11 +219,18 @@ final class RelayAdminControllerRenameSheet: UIViewController {
         field.textField.becomeFirstResponder()
     }
 
+    override func accessibilityPerformEscape() -> Bool {
+        guard !isSaving else { return false }
+        RCSheet.dismiss(self)
+        return true
+    }
+
     private var trimmed: String { field.text.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private func textChanged(_ text: String) {
-        if text.count > RelayAdminChoices.maximumNameLength {
-            field.text = String(text.prefix(RelayAdminChoices.maximumNameLength))
+        // Leave an IME composition alone; the committed text is clamped.
+        if field.textField.markedTextRange == nil, RelayAdminChoices.exceedsNameLimit(text) {
+            field.text = RelayAdminChoices.clampedName(text)
         }
         if field.errorMessage != nil { field.errorMessage = nil }
         updateButton()
@@ -219,7 +241,7 @@ final class RelayAdminControllerRenameSheet: UIViewController {
         renameButton.isEnabled = !trimmed.isEmpty && !isSaving
     }
 
-    private func save() {
+    func save() {
         guard !isSaving, !trimmed.isEmpty else {
             if trimmed.isEmpty { field.shake() }
             return
@@ -237,6 +259,7 @@ final class RelayAdminControllerRenameSheet: UIViewController {
             field.isEnabled = true
             updateButton()
             if let failure {
+                guard !failure.isSilent else { return }
                 field.errorMessage = failure.message
                 field.accessibilityHint = failure.accessibilityHint
                 field.shake()
@@ -264,6 +287,7 @@ final class RelayAdminControllerRenameSheet: UIViewController {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         let width = view.bounds.width
+        scrollView.frame = view.bounds
         let column = min(width, RCLayout.maxFormWidth)
         let inner = column - Self.insets.left - Self.insets.right
         let x = (width - column) / 2 + Self.insets.left
@@ -273,7 +297,10 @@ final class RelayAdminControllerRenameSheet: UIViewController {
             subview.frame = CGRect(x: x, y: y, width: inner, height: height)
             y += height + spacing
         }
-        let preferred = CGSize(width: 0, height: height(for: width))
+        let total = height(for: width)
+        let contentSize = CGSize(width: width, height: total)
+        if scrollView.contentSize != contentSize { scrollView.contentSize = contentSize }
+        let preferred = CGSize(width: 0, height: total)
         if width > 0, preferredContentSize != preferred { preferredContentSize = preferred }
     }
 }

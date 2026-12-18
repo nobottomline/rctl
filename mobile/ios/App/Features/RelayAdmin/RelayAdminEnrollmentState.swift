@@ -211,13 +211,19 @@ struct RelayAdminEnrollmentPairState: Equatable, Sendable {
     let primaryButtonTitle: String
     let showsTokenOnlyButton: Bool
     let credentialNotice: String?
+    /// The relay's status has not arrived yet: whether it offers packages is
+    /// unknown, so the primary button waits rather than create a token where
+    /// a package was meant. A failed read falls back to the token workflow.
+    let waitsForStatus: Bool
 
     init(
         status: RelayAdminStatus?,
         isLoadingStatus: Bool,
+        statusFailed: Bool = false,
         preferredArchitecture: RelayAdminPackageArchitecture?,
         ttlSeconds: Int
     ) {
+        waitsForStatus = status == nil && !statusFailed
         let options = Self.packageOptions(for: status)
         packageOptions = options
         packageAvailable = !options.isEmpty
@@ -235,7 +241,7 @@ struct RelayAdminEnrollmentPairState: Equatable, Sendable {
             showsTokenOnlyButton = true
             credentialNotice = "This package contains a one-time enrollment credential and should only be sent to the device being set up."
         } else {
-            description = status == nil && isLoadingStatus
+            description = waitsForStatus
                 ? "Checking relay package availability…"
                 : "Create a one-time token for the manual package workflow."
             primaryButtonTitle = "Create token"
@@ -268,7 +274,7 @@ struct RelayAdminEnrollmentPairState: Equatable, Sendable {
     }
 
     static func clampDeviceName(_ value: String) -> String {
-        String(value.prefix(RelayAdminChoices.maximumNameLength))
+        RelayAdminChoices.clampedName(value)
     }
 
     static func normalizedLabel(_ value: String) -> String? {
@@ -308,19 +314,17 @@ struct RelayAdminEnrollmentPairState: Equatable, Sendable {
 }
 
 /// Pure display state for the one-time token reveal screen.
+/// Display values of the token screen. The token itself stays in
+/// `RelayAdminCreatedEnrollment`, held only by the screen, so this value can
+/// be compared, logged by a test failure or captured in a snapshot without
+/// carrying the secret.
 struct RelayAdminEnrollmentTokenState: Equatable, Sendable {
     let title = "Token created"
     let blockTitle = "relay.env"
-    let relayURL: String
-    let token: String
-    let relayEnvironment: String
     let expiryNote: String
     let copyToastTitle = "Enrollment config copied"
 
     init(created: RelayAdminCreatedEnrollment, locale: Locale = .current, timeZone: TimeZone = .current) {
-        relayURL = created.relayURL
-        token = created.token
-        relayEnvironment = created.relayEnvironment
         expiryNote = Self.expiryNote(for: created, locale: locale, timeZone: timeZone)
     }
 

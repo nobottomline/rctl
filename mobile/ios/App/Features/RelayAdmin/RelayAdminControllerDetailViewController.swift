@@ -44,6 +44,8 @@ final class RelayAdminControllerDetailViewController: AdminColumnsSectionViewCon
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        // Disconnecting this phone runs on the app model; its progress disables the commands.
+        renderer.observe(environment.appModel)
         for section in [manage, access, permissions, device, capabilities, condition, network, identity, activity] {
             section.onHeightChange = { [weak self] _ in self?.setNeedsContentLayout(animated: UIView.inheritedAnimationDuration > 0) }
         }
@@ -210,7 +212,7 @@ final class RelayAdminControllerDetailViewController: AdminColumnsSectionViewCon
             }
             return
         }
-        let context = RelayAdminActivityFormat.Context(controllers: admin.controllers.value ?? [])
+        let context = RelayAdminActivityFormat.Context(controllers: admin.controllers.value)
         let entries = RelayAdminControllerDetailState.activity(for: controllerID, entries: feed.entries, context: context, now: now)
         guard !entries.isEmpty else {
             activityMessage.configure(text: "No recent activity for this controller.")
@@ -246,7 +248,8 @@ final class RelayAdminControllerDetailViewController: AdminColumnsSectionViewCon
         switch action {
         case .delete:
             Task {
-                if await actions.delete(controller) { environment.router.pop() }
+                // Only when this screen is still on top: another one pushed meanwhile stays.
+                if await actions.delete(controller), navigationController?.topViewController === self { environment.router.pop() }
             }
         default:
             actions.run(action, for: controller)

@@ -179,7 +179,9 @@ class RelayAdminStore<Value: Sendable>: ObservableObject, RelayAdminStoring {
     }
 
     private func performLoad(coalesce: Bool, silent: Bool, background: Bool) async {
-        if coalesce, let inFlight {
+        // A poll's load cancelled with its polling ends without a value;
+        // joining it would leave this caller with nothing.
+        if coalesce, let inFlight, !inFlight.task.isCancelled {
             // A caller that waits for a poll's load makes it foreground work.
             if !background { self.inFlight?.isBackground = false }
             await inFlight.task.value
@@ -313,6 +315,11 @@ class RelayAdminStore<Value: Sendable>: ObservableObject, RelayAdminStoring {
         _ operation: @MainActor (RelayAdminService) async throws -> Output
     ) async throws -> Output {
         guard !pendingMutations.contains(key) else { throw RelayAdminFailure.alreadyRunning }
+        // A confirmed action carries its relay; after a switch it is dropped
+        // here, before any request, whichever service backs the store.
+        if let confirmed = RelayAdminActionScope.confirmedRelay.get(), !confirmed.hasSameIdentity(as: coordinator?.context) {
+            throw RelayAdminFailure.relayChanged
+        }
         let generation = generation
         pendingMutations.insert(key)
         defer { if self.generation == generation { pendingMutations.remove(key) } }

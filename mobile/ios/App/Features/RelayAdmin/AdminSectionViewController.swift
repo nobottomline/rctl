@@ -499,7 +499,7 @@ class AdminSectionViewController: RCViewController, AppRoutable, UIScrollViewDel
         if let confirmation, !(await confirm(confirmation)) { return nil }
         if let ownerReason, !(await confirmDeviceOwner(reason: ownerReason)) { return nil }
         do {
-            let output = try await RelayAdminActionScope.confirmedRelay.withValue(relay) { try await operation() }
+            let output = try await admin.run(on: relay, operation)
             RCHaptics.play(.success)
             if let toast = success?(output) { showToast(toast) }
             return output

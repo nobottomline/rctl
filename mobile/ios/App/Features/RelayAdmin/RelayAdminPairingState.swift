@@ -63,7 +63,7 @@ struct RelayAdminPairingDraft: Equatable, Sendable {
 
     /// Names longer than the relay accepts are cut while typing.
     mutating func setName(_ text: String) {
-        name = String(text.prefix(RelayAdminChoices.maximumNameLength))
+        name = RelayAdminChoices.clampedName(text)
     }
 
     var choices: [RelayAdminScopeChoice] { RelayAdminScopeChoice.rows(selected: scopes) }
@@ -74,7 +74,7 @@ struct RelayAdminPairingDraft: Equatable, Sendable {
     /// Blank names become "My phone", like the browser admin.
     var resolvedName: String {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        return String((trimmed.isEmpty ? RelayAdminChoices.defaultPairingName : trimmed).prefix(RelayAdminChoices.maximumNameLength))
+        return RelayAdminChoices.clampedName(trimmed.isEmpty ? RelayAdminChoices.defaultPairingName : trimmed)
     }
 
     var validationMessage: String? { scopes.isEmpty ? "Select at least one permission" : nil }
@@ -212,6 +212,11 @@ struct RelayAdminPermissionsEditorState: Equatable, Sendable {
     static let unavailableMessage = "This controller is no longer authorized."
     static let unsupportedMessage = "This relay cannot edit permissions safely. Update the relay first."
     static let interruptedMessage = "Could not confirm the update. Refresh controller details before retrying."
+
+    /// A reload that brought nothing new leaves the editor stale.
+    static func reloadFailedMessage(_ reason: String?) -> String {
+        ["Could not reload the current permissions.", reason].compactMap { $0 }.joined(separator: " ")
+    }
 
     /// How a failed save is told: a conflict or revocation changes the
     /// screen's state, a lost answer may or may not have applied, and

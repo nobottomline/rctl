@@ -134,6 +134,8 @@ final class RelayAdminDeviceDetailViewController: AdminColumnsSectionViewControl
 
     override func renderContent(animated: Bool) {
         guard let device else {
+            // Removed: stop asking it for live info and update status.
+            updateDetailPolling()
             if closesAfterDelete { closeAfterDelete() }
             return
         }

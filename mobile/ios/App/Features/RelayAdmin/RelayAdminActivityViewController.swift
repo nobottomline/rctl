@@ -64,6 +64,7 @@ final class RelayAdminActivityViewController: AdminSectionViewController {
     private var appliedBaseTopInset: CGFloat = 0
     private var hasAppliedInitialInset = false
     private var keyboardOverlap: CGFloat = 0
+    private var announcedLoadMoreFailure: String?
     private var isActivityViewReady = false
 
     init(environment: AppEnvironment, presentation: Presentation) {
@@ -102,6 +103,17 @@ final class RelayAdminActivityViewController: AdminSectionViewController {
         }
         collectionList.onReachEnd = { [weak self] in
             self?.loadMore()
+        }
+        collectionList.onRetry = { [weak self] in
+            self?.loadMore()
+        }
+        // The long-press filter, for VoiceOver.
+        collectionList.accessibilityActionsProvider = { [weak self] row in
+            guard row.canFilterByActor, let key = row.actorKey, let label = row.actorLabel else { return [] }
+            return [UIAccessibilityCustomAction(name: "Filter by \(label)") { [weak self] _ in
+                self?.updateFilter { $0.actorKey = key }
+                return self != nil
+            }]
         }
         activityRefreshControl = collectionList.attachRefreshControl { [weak self] in
             await self?.refreshContent()
@@ -160,9 +172,6 @@ final class RelayAdminActivityViewController: AdminSectionViewController {
         headerView.loadOlderButton.onTap = { [weak self] in
             self?.loadMore()
         }
-        headerView.loadMoreErrorCallout.setAction(title: "Try again") { [weak self] in
-            self?.retryLoadMore()
-        }
     }
 
     private func observeKeyboard() {
@@ -177,8 +186,11 @@ final class RelayAdminActivityViewController: AdminSectionViewController {
     @objc private func keyboardFrameWillChange(_ notification: Notification) {
         guard let endFrame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect,
               let window = view.window else { return }
-        let local = view.convert(endFrame, from: window)
-        let overlap = max(0, view.bounds.maxY - local.minY - view.safeAreaInsets.bottom)
+        // The frame is in screen coordinates; only a keyboard docked to the
+        // bottom edge covers rows (a floating or split iPad keyboard does not).
+        let local = view.convert(endFrame, from: window.screen.coordinateSpace)
+        let docked = local.intersects(view.bounds) && local.maxY >= view.bounds.maxY - 1
+        let overlap = docked ? max(0, view.bounds.maxY - local.minY - view.safeAreaInsets.bottom) : 0
         guard abs(overlap - keyboardOverlap) > 0.5 else { return }
         keyboardOverlap = overlap
         layoutActivityViews()
@@ -192,7 +204,6 @@ final class RelayAdminActivityViewController: AdminSectionViewController {
         guard let feed = admin.activity.value else {
             viewState = nil
             headerView.staleNotice.isHidden = true
-            headerView.loadMoreErrorCallout.isHidden = true
             headerView.loadOlderButton.isHidden = true
             headerView.clearChip.isHidden = true
             headerView.setFiltersEnabled(false)
@@ -223,12 +234,10 @@ final class RelayAdminActivityViewController: AdminSectionViewController {
             headerView.staleNotice.isHidden = true
         }
 
-        if let loadMoreFailure = admin.activity.loadMoreFailure {
-            headerView.loadMoreErrorCallout.text = loadMoreFailure.message
-            headerView.loadMoreErrorCallout.accessibilityHint = loadMoreFailure.accessibilityHint
-            headerView.loadMoreErrorCallout.isHidden = false
-        } else {
-            headerView.loadMoreErrorCallout.isHidden = true
+        let loadMoreFailure = admin.activity.loadMoreFailure
+        if loadMoreFailure?.message != announcedLoadMoreFailure {
+            announcedLoadMoreFailure = loadMoreFailure?.message
+            if let loadMoreFailure { UIAccessibility.post(notification: .announcement, argument: loadMoreFailure.message) }
         }
 
         let next = RelayAdminActivityViewState(
@@ -236,8 +245,8 @@ final class RelayAdminActivityViewController: AdminSectionViewController {
             hasMore: feed.hasMore,
             isLoadingMore: admin.activity.isLoadingMore,
             filter: filter,
-            sessions: admin.sessions.value ?? [],
-            controllers: admin.controllers.value ?? [],
+            sessions: admin.sessions.value,
+            controllers: admin.controllers.value,
             now: Date()
         )
         viewState = next
@@ -257,7 +266,9 @@ final class RelayAdminActivityViewController: AdminSectionViewController {
         headerView.loadOlderButton.isEnabled = !next.isLoadingMore
 
         if let empty = next.emptyState {
-            feedEmptyView.update(title: empty.title, message: empty.message)
+            // No rows means no footer: a failed page explains itself here.
+            let message = [empty.message, loadMoreFailure?.message].compactMap { $0 }.joined(separator: " ")
+            feedEmptyView.update(title: empty.title, message: message)
             switch empty {
             case .noEvents:
                 feedEmptyView.setActions([])
@@ -273,6 +284,8 @@ final class RelayAdminActivityViewController: AdminSectionViewController {
 
         if next.isLoadingMore {
             collectionList.footerState = .loading
+        } else if let loadMoreFailure, next.hasMore {
+            collectionList.footerState = .failed(message: loadMoreFailure.message, hint: loadMoreFailure.accessibilityHint)
         } else if next.hasMore && !next.rows.isEmpty {
             collectionList.footerState = .idle
         } else {
@@ -447,11 +460,6 @@ final class RelayAdminActivityViewController: AdminSectionViewController {
         }
     }
 
-    private func retryLoadMore() {
-        collectionList.resetReachEndTrigger()
-        loadMore()
-    }
-
     private func presentDetail(forRowID id: Int64) {
         guard let entry = admin.activity.entries.first(where: { $0.id == id }) else { return }
         if headerView.searchField.isFirstResponder {
@@ -459,8 +467,8 @@ final class RelayAdminActivityViewController: AdminSectionViewController {
         }
         let detail = RelayAdminActivityDetailState(
             entry: entry,
-            sessions: admin.sessions.value ?? [],
-            controllers: admin.controllers.value ?? [],
+            sessions: admin.sessions.value,
+            controllers: admin.controllers.value,
             now: Date()
         )
         let isAlreadyFiltered = detail.filterableActorKey != nil && filter.actorKey == detail.filterableActorKey

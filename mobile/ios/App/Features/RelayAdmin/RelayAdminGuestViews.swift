@@ -229,6 +229,8 @@ final class RelayAdminGuestCategoryRow: RCControl, RCListGroupRow {
         self.category = category
         self.style = style
         titleLabel.text = category.title
+        // The row is one element: without its title VoiceOver would read only the count.
+        accessibilityLabel = category.title
         summaryLabel.text = category.summary
         countLabel.text = category.count
         let selected: Bool
@@ -512,7 +514,7 @@ final class RelayAdminGuestNoteView: RCView {
 /// Selection lets the owner copy part of it or use the system Share menu.
 @MainActor
 final class RelayAdminGuestLinkBlock: RCSurfaceView {
-    let textView = RelayAdminGuestSecretTextView()
+    let textView = AdminSecretTextView()
     private static let padding: CGFloat = 14
 
     init() {
@@ -562,23 +564,5 @@ final class RelayAdminGuestLinkBlock: RCSurfaceView {
         let inner = max(0, bounds.width - Self.padding * 2)
         let height = ceil(textView.sizeThatFits(CGSize(width: inner, height: .greatestFiniteMagnitude)).height)
         textView.frame = CGRect(x: Self.padding, y: Self.padding, width: inner, height: height)
-    }
-}
-
-/// Selectable text whose Copy goes through the local-only, expiring
-/// pasteboard. Only selection and Copy are offered: Share, Look Up and
-/// Translate would hand the secret to other services.
-@MainActor
-final class RelayAdminGuestSecretTextView: UITextView {
-    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-        action == #selector(copy(_:)) || action == #selector(select(_:)) || action == #selector(selectAll(_:))
-    }
-
-    override func copy(_ sender: Any?) {
-        let whole = text ?? ""
-        let range = selectedRange
-        let selected = range.length > 0 ? (whole as NSString).substring(with: range) : whole
-        guard !selected.isEmpty else { return }
-        SecretPasteboard.copy(selected)
     }
 }

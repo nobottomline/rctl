@@ -6,7 +6,8 @@ final class EnrollmentEnvBlockView: RCSurfaceView {
     private let headerIcon = RCIconView(.keyRound, pointSize: 14)
     private let headerLabel = RCLabel("relay.env", style: .monoSmall, color: RCColor.textTertiary)
     private let separator = RCSeparator()
-    let textView = UITextView()
+    /// Selectable, but Copy stays on this phone and expires.
+    let textView = AdminSecretTextView()
 
     private var relayURL = ""
     private var token = ""

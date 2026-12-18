@@ -112,10 +112,10 @@ struct RelayAdminDeviceDetailState: Equatable {
             compatibility.append(RelayAdminDeviceFact(label: "Reason", value: RelayAdminDeviceDisplay.incompatibilityReason(device)))
         }
         if let target = RelayAdminDeviceDisplay.updateTarget(for: device, status: status), device.status == .approved {
-            let current = RelayAdminDeviceDisplay.version(of: device)
-            let behind = RelayAdminDeviceDisplay.canUpdate(device, status: status)
-                || RelayAdminDeviceDisplay.needsManualUpdate(device, status: status)
-            compatibility.append(RelayAdminDeviceFact(label: "Relay target", value: behind || current == nil ? "\(target) available" : "Up to date",
+            // From the versions, not from whether an update can start now: an
+            // offline or incompatible device can be behind too.
+            let behind = RelayAdminDeviceDisplay.isBehind(device, target: target)
+            compatibility.append(RelayAdminDeviceFact(label: "Relay target", value: behind ? "\(target) available" : "Up to date",
                                                       tone: behind ? .accent : nil))
         }
         self.compatibility = compatibility

@@ -188,6 +188,7 @@ final class RelayAdminEnrollmentPairViewController: RCViewController, UIScrollVi
         let next = RelayAdminEnrollmentPairState(
             status: admin.overview.value,
             isLoadingStatus: admin.overview.state.isLoading,
+            statusFailed: admin.overview.state.failure != nil,
             preferredArchitecture: selectedArchitecture,
             ttlSeconds: ttlSeconds
         )
@@ -241,7 +242,8 @@ final class RelayAdminEnrollmentPairViewController: RCViewController, UIScrollVi
         let downloading = activeOperation == .downloadingPackage
 
         primaryButton.setLoading(creatingFromPrimary || downloading, animated: view.window != nil)
-        primaryButton.isEnabled = !busy || creatingFromPrimary || downloading
+        let waiting = renderedState?.waitsForStatus ?? true
+        primaryButton.isEnabled = (!busy && !waiting) || creatingFromPrimary || downloading
         tokenOnlyButton.setLoading(creatingFromSecondary, animated: view.window != nil)
         tokenOnlyButton.isEnabled = !busy || creatingFromSecondary
 
@@ -342,7 +344,7 @@ final class RelayAdminEnrollmentPairViewController: RCViewController, UIScrollVi
 
     private func handleNameChange(_ value: String) {
         // Keep IME composition intact; clamp once text is committed.
-        if nameField.textField.markedTextRange == nil, value.count > RelayAdminChoices.maximumNameLength {
+        if nameField.textField.markedTextRange == nil, RelayAdminChoices.exceedsNameLimit(value) {
             nameField.text = RelayAdminEnrollmentPairState.clampDeviceName(value)
         }
     }
@@ -389,6 +391,7 @@ final class RelayAdminEnrollmentPairViewController: RCViewController, UIScrollVi
     // MARK: Submission
 
     private func handlePrimaryAction() {
+        guard renderedState?.waitsForStatus == false else { return }
         if renderedState?.packageAvailable == true {
             startPackageDownload()
         } else {
@@ -397,7 +400,8 @@ final class RelayAdminEnrollmentPairViewController: RCViewController, UIScrollVi
     }
 
     func startCreateToken() {
-        guard !isBusy else { return }
+        // The relay this token is confirmed for, captured before the prompt.
+        guard !isBusy, let relay = admin.context else { return }
         view.endEditing(true)
         setError(nil, animated: true)
 
@@ -424,7 +428,10 @@ final class RelayAdminEnrollmentPairViewController: RCViewController, UIScrollVi
             self.renderBusyState()
             let request = RelayAdminEnrollmentPairState.tokenRequest(deviceName: deviceName, ttlSeconds: ttl)
             do {
-                let created = try await self.admin.enrollment.createToken(label: request.label, ttlSeconds: request.ttlSeconds)
+                let admin = self.admin
+                let created = try await admin.run(on: relay) {
+                    try await admin.enrollment.createToken(label: request.label, ttlSeconds: request.ttlSeconds)
+                }
                 guard self.operationGeneration == generation, !Task.isCancelled else { return }
                 self.activeOperation = nil
                 self.operationTask = nil
@@ -444,7 +451,8 @@ final class RelayAdminEnrollmentPairViewController: RCViewController, UIScrollVi
     }
 
     func startPackageDownload() {
-        guard !isBusy, let state = renderedState, state.packageAvailable else { return }
+        // The relay this package is confirmed for, captured before the prompt.
+        guard !isBusy, let state = renderedState, state.packageAvailable, let relay = admin.context else { return }
         view.endEditing(true)
         setError(nil, animated: true)
 
@@ -498,10 +506,12 @@ final class RelayAdminEnrollmentPairViewController: RCViewController, UIScrollVi
             )
             let package: RelayAdminDevicePackage
             do {
-                // On any failure, cancellation included, the store has
-                // already deleted the file and its directory.
-                package = try await self.admin.enrollment.downloadPackage(request, to: tempFile)
+                let admin = self.admin
+                package = try await admin.run(on: relay) { try await admin.enrollment.downloadPackage(request, to: tempFile) }
             } catch {
+                // The store deletes the file on any failure it sees; this also
+                // covers an action dropped before reaching it (relay switched).
+                self.environment.shareFiles.remove(tempFile)
                 self.finishPackageDownload(failure: RelayAdminFailure(error), generation: generation)
                 return
             }

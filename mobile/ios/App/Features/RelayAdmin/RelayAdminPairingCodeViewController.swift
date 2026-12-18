@@ -2,22 +2,28 @@ import RctlClient
 import UIKit
 
 /// A one-time pairing code for another phone or tablet to scan. The code is
-/// a secret: it never enters a route, a log or the shared pasteboard, the
-/// screen is covered while the app is inactive, and leaving the screen before
-/// the code is claimed or expires closes it on the relay. The screen stays
-/// awake while visible, and switches to a calm confirmation when the new
-/// controller appears.
+/// a secret: it never enters a route, a log or the shared pasteboard, and the
+/// screen is covered while the app is inactive. Every way out (Done, Back,
+/// the edge swipe, the VoiceOver escape, administration closing) closes the
+/// code on the relay unless the relay already said it is closed: neither a
+/// controller that looks like the claimant nor the phone's clock is proof.
+/// The screen stays awake while the code is active, and switches to a calm
+/// confirmation when the new controller appears.
 @MainActor
 final class RelayAdminPairingCodeViewController: AdminPageViewController {
     private let pairing: ControllerPairingPayload
-    private let payload: Data?
+    /// The QR payload, dropped when the screen goes away for good.
+    private var payload: Data?
+    /// The relay the code was created on; closing it is bound to that relay.
+    private let relay: RelayAdminContext
     private let scopes: [ControllerScope]
     private let knownControllerIDs: Set<String>
-    private let createdAt: Date
+    /// For recognizing the claimant on screen only; see the type comment.
+    private let createdAt = Date()
 
     private var pairedName: String?
-    /// The relay no longer holds the code: closed here, claimed, or expired.
-    private var isSettled = false
+    /// The relay answered a close: the code is gone there (closed, claimed or expired).
+    private var isClosedOnRelay = false
     private var isClosing = false
     private var shield: SecretSnapshotShield?
     private var ticker: Timer?
@@ -42,26 +48,25 @@ final class RelayAdminPairingCodeViewController: AdminPageViewController {
         return recognizer
     }()
 
-    init(environment: AppEnvironment, pairing: ControllerPairingPayload, scopes: [ControllerScope],
-         knownControllerIDs: Set<String>, createdAt: Date) {
+    init(environment: AppEnvironment, pairing: ControllerPairingPayload, relay: RelayAdminContext, scopes: [ControllerScope],
+         knownControllerIDs: Set<String>) {
         self.pairing = pairing
         payload = try? RelayAdminPairingCodeState.payload(pairing)
+        self.relay = relay
         self.scopes = scopes
         self.knownControllerIDs = knownControllerIDs
-        self.createdAt = createdAt
         super.init(environment: environment, title: "Scan to pair", subtitle: RelayAdminPairingCodeState.instructions)
     }
 
     override var observedStores: [any RelayAdminStoring] { [admin.controllers] }
     override var pollingStores: [any RelayAdminStoring] { [admin.controllers] }
 
-    /// While the code is open, an edge swipe runs the same close as Back
-    /// (see `edgeSwiped`) so it can stay when closing fails.
-    override var allowsInteractivePop: Bool { !holdsOpenCode && !isClosing }
+    /// Until the relay confirmed the close, an edge swipe runs the same close
+    /// as Back (see `edgeSwiped`) so the screen can stay when closing fails.
+    override var allowsInteractivePop: Bool { isClosedOnRelay && !isClosing }
 
-    private var holdsOpenCode: Bool {
-        !isSettled && state?.phase == .active
-    }
+    /// Counting down and scannable.
+    private var isActive: Bool { !isClosedOnRelay && state?.phase == .active }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -96,11 +101,18 @@ final class RelayAdminPairingCodeViewController: AdminPageViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        if previousIdleTimerDisabled == nil {
+        // Awake only while someone may still be scanning.
+        if isActive, previousIdleTimerDisabled == nil {
             previousIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
             UIApplication.shared.isIdleTimerDisabled = true
         }
         startTicker()
+    }
+
+    override func accessibilityPerformEscape() -> Bool {
+        guard !isClosing else { return false }
+        finish()
+        return true
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -113,14 +125,19 @@ final class RelayAdminPairingCodeViewController: AdminPageViewController {
         ticker?.invalidate()
         ticker = nil
         guard navigationController == nil || isMovingFromParent else { return }
-        // Gone for good (administration closed, relay switched, stack replaced):
-        // close a code nobody can see any more. Errors cannot be shown here.
+        // Gone for good (administration closed, stack replaced): close a code
+        // nobody can see any more, and drop it from memory. Errors cannot be
+        // shown here. After a relay switch the binding refuses to send it to
+        // the new relay; the code then expires on its own.
         shield?.invalidate()
-        if holdsOpenCode {
-            isSettled = true
-            let store = admin.controllers
+        payload = nil
+        qrView.image = nil
+        if !isClosedOnRelay {
+            isClosedOnRelay = true
+            let admin = admin
+            let relay = relay
             let id = pairing.pairingID
-            Task { try? await store.closePairing(id: id) }
+            Task { try? await admin.run(on: relay) { try await admin.controllers.closePairing(id: id) } }
         }
     }
 
@@ -133,14 +150,14 @@ final class RelayAdminPairingCodeViewController: AdminPageViewController {
     // MARK: Clock
 
     private func startTicker() {
-        guard ticker == nil, state?.phase ?? .active == .active else { return }
+        guard ticker == nil, !isClosedOnRelay, state?.phase ?? .active == .active else { return }
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.tickCount += 1
                 self.setNeedsRender()
                 // Faster than the list's polling, so the confirmation follows a claim closely.
-                if self.tickCount % 3 == 0, self.holdsOpenCode {
+                if self.tickCount % 3 == 0, self.isActive {
                     Task { await self.admin.controllers.refreshIfStale(maxAge: 2.5) }
                 }
             }
@@ -158,18 +175,17 @@ final class RelayAdminPairingCodeViewController: AdminPageViewController {
            let claimed = RelayAdminPairingCodeState.claimedController(in: controllers, knownIDs: knownControllerIDs,
                                                                       createdAt: createdAt, scopes: scopes) {
             pairedName = claimed.name
-            isSettled = true
             RCHaptics.play(.success)
             UIAccessibility.post(notification: .announcement, argument: "Paired with \(claimed.name)")
         }
         let next = RelayAdminPairingCodeState(pairing: pairing, pairedName: pairedName, now: now)
         let previous = state
         state = next
-        if next.phase == .expired { isSettled = true }
         if next.phase != .active {
-            // Nothing counts down any more.
+            // Nothing counts down any more, and nobody needs the screen awake.
             ticker?.invalidate()
             ticker = nil
+            restoreIdleTimer()
         }
 
         relayRow.configure(RCKeyValueRow.Content(label: "Relay", value: next.relay, valueIsMonospaced: true), animated: false)
@@ -187,7 +203,7 @@ final class RelayAdminPairingCodeViewController: AdminPageViewController {
         doneButton.isEnabled = !isClosing
         topBar.backButton.isEnabled = !isClosing
         // The system back swipe takes over once nothing needs closing.
-        edgeSwipe.isEnabled = holdsOpenCode
+        edgeSwipe.isEnabled = !isClosedOnRelay
         plate.accessibilityValue = next.isExpired ? RelayAdminPairingCodeState.expiredMessage : "Expires \(next.expires)"
 
         let dimmed: CGFloat = next.isExpired ? 0.18 : 1
@@ -220,29 +236,31 @@ final class RelayAdminPairingCodeViewController: AdminPageViewController {
     }
 
     @objc private func edgeSwiped(_ recognizer: UIScreenEdgePanGestureRecognizer) {
-        guard recognizer.state == .began, holdsOpenCode else { return }
+        guard recognizer.state == .began, !isClosedOnRelay else { return }
         finish()
     }
 
-    /// Done, Back and the edge swipe: an open code is closed on the relay
-    /// first. A code already claimed or expired (404) counts as closed; any
+    /// Done, Back, the edge swipe and the VoiceOver escape: the code is
+    /// closed on the relay first, also when it looks claimed or expired here.
+    /// The relay's 404 for a claimed or expired code counts as closed; any
     /// other failure keeps the screen so the code is not left open unseen.
     private func finish() {
         guard !isClosing else { return }
-        guard holdsOpenCode else {
+        guard !isClosedOnRelay else {
             pop()
             return
         }
         isClosing = true
         doneButton.setLoading(true, animated: true)
         setNeedsRender()
-        let store = admin.controllers
+        let admin = admin
+        let relay = relay
         let id = pairing.pairingID
         Task { @MainActor [weak self] in
             do {
-                try await store.closePairing(id: id)
+                try await admin.run(on: relay) { try await admin.controllers.closePairing(id: id) }
                 guard let self else { return }
-                isSettled = true
+                isClosedOnRelay = true
                 isClosing = false
                 pop()
             } catch {
@@ -252,7 +270,7 @@ final class RelayAdminPairingCodeViewController: AdminPageViewController {
                 let failure = RelayAdminFailure(error)
                 if failure.isSilent {
                     // Administration was reset (relay switched); the router closes this screen.
-                    isSettled = true
+                    isClosedOnRelay = true
                 } else {
                     RCHaptics.play(.error)
                     showToast(AdminToast(title: "Could not close pairing", message: failure.message, tone: .error))
@@ -267,6 +285,10 @@ final class RelayAdminPairingCodeViewController: AdminPageViewController {
         guard navigationController?.topViewController === self else { return }
         environment.router.pop()
     }
+
+#if DEBUG
+    var holdsCodeForTesting: Bool { payload != nil || qrView.image != nil }
+#endif
 
     // MARK: Layout
 

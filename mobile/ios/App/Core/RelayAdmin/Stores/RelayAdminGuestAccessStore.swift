@@ -35,7 +35,7 @@ final class RelayAdminGuestAccessStore: RelayAdminStore<[RelayAdminGuestGrant]> 
     func create(_ request: RelayAdminGuestRequest) async throws -> RelayAdminGuestInvitation {
         var request = request
         let label = request.label.trimmingCharacters(in: .whitespacesAndNewlines)
-        request.label = String((label.isEmpty ? RelayAdminChoices.defaultGuestLabel : label).prefix(RelayAdminChoices.maximumNameLength))
+        request.label = RelayAdminChoices.clampedName(label.isEmpty ? RelayAdminChoices.defaultGuestLabel : label)
         guard !request.permissions.isEmpty else { throw RelayAdminFailure(message: "Select at least one permission to continue.") }
         let prepared = request
         return try await mutate("create") { try await $0.createGuestGrant(prepared) }

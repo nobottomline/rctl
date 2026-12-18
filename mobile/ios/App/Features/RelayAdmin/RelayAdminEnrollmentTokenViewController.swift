@@ -15,7 +15,8 @@ final class RelayAdminEnrollmentTokenViewController: RCViewController, UIScrollV
     /// Injectable for tests so secret copies never mutate the shared simulator pasteboard.
     var pasteboard: SecretPasteboardWriting = UIPasteboard.general
     /// Testable seam for Share; production presents `UIActivityViewController`.
-    var presentTextShareSheet: (@MainActor (_ text: String, _ sourceView: UIView) -> Void)?
+    /// Shows the configured share sheet; tests capture it instead.
+    var presentShareSheet: (@MainActor (_ sheet: UIActivityViewController, _ sourceView: UIView) -> Void)?
 
     // MARK: Views
 
@@ -117,12 +118,12 @@ final class RelayAdminEnrollmentTokenViewController: RCViewController, UIScrollV
 
     func shareConfig() {
         guard let created else { return }
-        let text = created.relayEnvironment
-        if let presentTextShareSheet {
-            presentTextShareSheet(text, shareButton)
+        // No system Copy: the shared pasteboard syncs and never expires.
+        let sheet = SecretShareSheet.make(items: [created.relayEnvironment])
+        if let presentShareSheet {
+            presentShareSheet(sheet, shareButton)
             return
         }
-        let sheet = UIActivityViewController(activityItems: [text], applicationActivities: nil)
         if let popover = sheet.popoverPresentationController {
             popover.sourceView = shareButton
             popover.sourceRect = shareButton.bounds
@@ -267,6 +268,7 @@ final class RelayAdminEnrollmentTokenViewController: RCViewController, UIScrollV
 #if DEBUG
     var hasSecretInMemoryForTesting: Bool { created != nil }
     var envTextForTesting: String { envBlock.textView.text ?? "" }
+    var envTextViewForTesting: AdminSecretTextView? { envBlock.textView }
     var copyButtonTitleForTesting: String? { copyButton.title }
 #endif
 }

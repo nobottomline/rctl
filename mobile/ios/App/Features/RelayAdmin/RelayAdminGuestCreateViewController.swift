@@ -24,6 +24,7 @@ final class RelayAdminGuestCreateViewController: RelayAdminGuestFormViewControll
     private(set) var lifetime = RelayAdminGuestCreateViewController.sessionLifetime
     private(set) var allowDirect = false
     private var footerState: RelayAdminGuestFooterState?
+    private var createTask: Task<Void, Never>?
 
     init(environment: AppEnvironment) {
         super.init(environment: environment, title: RelayAdminGuestCopy.createTitle, intro: RelayAdminGuestCopy.createIntro,
@@ -38,7 +39,8 @@ final class RelayAdminGuestCreateViewController: RelayAdminGuestFormViewControll
         labelField.textField.returnKeyType = .done
         labelField.textField.autocapitalizationType = .sentences
         labelField.onChange = { [weak self] text in
-            guard let self else { return }
+            // Leave an IME composition alone; the committed text is clamped.
+            guard let self, self.labelField.textField.markedTextRange == nil else { return }
             let limited = RelayAdminGuestCreateRules.limitedLabel(text)
             if limited != text { self.labelField.text = limited }
         }
@@ -172,17 +174,21 @@ final class RelayAdminGuestCreateViewController: RelayAdminGuestFormViewControll
         guard !isBusy, let deviceID, let device = chosenDevice, footerState?.canSubmit == true else { return }
         let request = RelayAdminGuestCreateRules.request(device: deviceID, label: labelField.text, permissions: selection,
                                                          lifetime: lifetime, allowDirect: allowDirect)
+        // The relay this link is confirmed for, captured before the prompt.
+        guard createTask == nil, let relay = admin.context else { return }
         view.endEditing(true)
         // Busy from the first tap, so a second tap cannot raise a second prompt.
         isBusy = true
-        Task { @MainActor [weak self] in
+        createTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            guard await self.confirmDeviceOwner(reason: "create a guest link for “\(device.name)”") else {
+            defer { self.createTask = nil }
+            guard await self.confirmDeviceOwner(reason: "create a guest link for “\(device.name)”"), !Task.isCancelled else {
                 self.isBusy = false
                 return
             }
             do {
-                let invitation = try await self.admin.guests.create(request)
+                let admin = self.admin
+                let invitation = try await admin.run(on: relay) { try await admin.guests.create(request) }
                 RCHaptics.play(.success)
                 let label = request.label.isEmpty ? RelayAdminChoices.defaultGuestLabel : request.label
                 self.showInvitation(invitation, label: label, device: device.name)
@@ -194,6 +200,12 @@ final class RelayAdminGuestCreateViewController: RelayAdminGuestFormViewControll
                 self.showToast(AdminToast(title: "Could not create the link", message: failure.message, tone: .error))
             }
         }
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        // Gone while the prompt was up: the prompt goes with the task.
+        if isMovingFromParent || navigationController == nil { createTask?.cancel() }
     }
 
     private func showInvitation(_ invitation: RelayAdminGuestInvitation, label: String, device: String) {

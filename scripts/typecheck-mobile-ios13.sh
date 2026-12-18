@@ -38,15 +38,11 @@ find_webrtc() {
         printf '%s\n' "$RCTL_WEBRTC_XCFRAMEWORK"
         return
     fi
-    local candidate
-    for root in "$ios/.derivedData/SourcePackages/artifacts" "$ios/.derivedData/Build/Products"; do
-        [[ -d "$root" ]] || continue
-        candidate=$(find "$root" -type d -name "LiveKitWebRTC.xcframework" -print -quit 2>/dev/null || true)
-        if [[ -n "$candidate" ]]; then
-            printf '%s\n' "$candidate"
-            return
-        fi
-    done
+    # Only the resolved package artifact holds the xcframework; build
+    # products contain a bare framework for one platform.
+    local root="$ios/.derivedData/SourcePackages/artifacts"
+    [[ -d "$root" ]] || return 0
+    find "$root" -type d -name "LiveKitWebRTC.xcframework" -print -quit 2>/dev/null || true
 }
 
 xcframework=$(find_webrtc)

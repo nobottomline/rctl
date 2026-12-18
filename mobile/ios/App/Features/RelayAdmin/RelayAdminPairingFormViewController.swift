@@ -7,8 +7,10 @@ import UIKit
 @MainActor
 final class RelayAdminPairingFormViewController: AdminPageViewController {
     private var draft = RelayAdminPairingDraft()
+    /// From the device-owner prompt until the code exists or creation failed.
     private var isCreating = false
     private var failure: RelayAdminFailure?
+    private var createTask: Task<Void, Never>?
 
     private let nameField = RCTextField(label: "Controller name", placeholder: RelayAdminChoices.defaultPairingName, icon: .tag)
     private let accessHeader = RCSectionHeader(title: "Access")
@@ -75,7 +77,7 @@ final class RelayAdminPairingFormViewController: AdminPageViewController {
         for choice in draft.choices {
             rows[choice.scope]?.configure(RCCheckRow.Content(
                 title: choice.label, trailingCaption: choice.isElevated ? RelayAdminScopeChoice.elevatedCaption : nil,
-                isChecked: choice.isSelected), animated: animated)
+                isChecked: choice.isSelected, availability: isCreating ? .disabled : .enabled), animated: animated)
         }
         validation.text = draft.validationMessage ?? ""
         validation.isHidden = draft.validationMessage == nil
@@ -85,11 +87,15 @@ final class RelayAdminPairingFormViewController: AdminPageViewController {
             errorCallout.accessibilityHint = failure.accessibilityHint
         }
         createButton.isEnabled = draft.canCreate && !isCreating
-        [nameField, presets, scopesSection, lifetimes].forEach { $0.isUserInteractionEnabled = !isCreating }
+        nameField.isEnabled = !isCreating
+        presets.isEnabled = !isCreating
+        lifetimes.isEnabled = !isCreating
         topBar.backButton.isEnabled = !isCreating
     }
 
     private func nameChanged(_ text: String) {
+        // Leave an IME composition alone; the committed text is clamped.
+        guard nameField.textField.markedTextRange == nil else { return }
         draft.setName(text)
         if nameField.text != draft.name { nameField.text = draft.name }
     }
@@ -119,51 +125,69 @@ final class RelayAdminPairingFormViewController: AdminPageViewController {
         super.handleBack()
     }
 
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        // Left while the prompt was up: the prompt goes with the task. A code
+        // created meanwhile is closed below, since nobody can see it.
+        if isMovingFromParent || navigationController == nil { createTask?.cancel() }
+    }
+
     private func create() {
-        guard draft.canCreate, !isCreating else {
+        guard draft.canCreate, !isCreating, createTask == nil else {
             if !draft.canCreate { validation.shake() }
             return
         }
+        // The relay this code is confirmed for, captured before the prompt.
+        guard let relay = admin.context else { return }
         view.endEditing(true)
         let request = draft
-        let store = admin.controllers
-        Task { @MainActor [weak self] in
+        isCreating = true
+        failure = nil
+        setNeedsRender()
+        createTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            guard await confirmDeviceOwner(reason: "create a pairing code for “\(request.resolvedName)”") else { return }
-            isCreating = true
-            failure = nil
-            createButton.setLoading(true, animated: true)
-            setNeedsRender()
-            // Controllers that exist before the code, so the code screen can
-            // recognize the one that claims it.
-            let known = Set((store.value ?? []).map(\.id))
-            let createdAt = Date()
-            do {
-                let pairing = try await store.createPairing(name: request.resolvedName, scopes: request.orderedScopes,
-                                                            ttlSeconds: request.ttlSeconds)
-                isCreating = false
-                createButton.setLoading(false, animated: false)
-                guard let navigationController, let index = navigationController.viewControllers.firstIndex(of: self) else {
-                    // Closed while the code was being created: nobody can see it, so close it now.
-                    Task { try? await store.closePairing(id: pairing.pairingID) }
-                    return
-                }
-                let code = RelayAdminPairingCodeViewController(
-                    environment: environment, pairing: pairing, scopes: request.orderedScopes,
-                    knownControllerIDs: known, createdAt: createdAt)
-                var stack = navigationController.viewControllers
-                stack[index] = code
-                navigationController.setViewControllers(stack, animated: true)
-            } catch {
-                isCreating = false
-                createButton.setLoading(false, animated: true)
-                let failure = RelayAdminFailure(error)
-                if !failure.isSilent {
-                    self.failure = failure
-                    RCHaptics.play(.error)
-                }
-                setNeedsRender()
+            defer { self.createTask = nil }
+            guard await self.confirmDeviceOwner(reason: "create a pairing code for “\(request.resolvedName)”"), !Task.isCancelled else {
+                self.isCreating = false
+                self.setNeedsRender()
+                return
             }
+            await self.createCode(request, on: relay)
+        }
+    }
+
+    private func createCode(_ request: RelayAdminPairingDraft, on relay: RelayAdminContext) async {
+        let admin = admin
+        let store = admin.controllers
+        createButton.setLoading(true, animated: true)
+        // Controllers that exist before the code, so the code screen can
+        // recognize the one that claims it.
+        let known = Set((store.value ?? []).map(\.id))
+        do {
+            let pairing = try await admin.run(on: relay) {
+                try await store.createPairing(name: request.resolvedName, scopes: request.orderedScopes, ttlSeconds: request.ttlSeconds)
+            }
+            isCreating = false
+            createButton.setLoading(false, animated: false)
+            guard !Task.isCancelled, let navigationController, let index = navigationController.viewControllers.firstIndex(of: self) else {
+                // Closed while the code was being created: nobody can see it, so close it now.
+                Task { try? await admin.run(on: relay) { try await store.closePairing(id: pairing.pairingID) } }
+                return
+            }
+            let code = RelayAdminPairingCodeViewController(environment: environment, pairing: pairing, relay: relay,
+                                                           scopes: request.orderedScopes, knownControllerIDs: known)
+            var stack = navigationController.viewControllers
+            stack[index] = code
+            navigationController.setViewControllers(stack, animated: true)
+        } catch {
+            isCreating = false
+            createButton.setLoading(false, animated: true)
+            let failure = RelayAdminFailure(error)
+            if !failure.isSilent {
+                self.failure = failure
+                RCHaptics.play(.error)
+            }
+            setNeedsRender()
         }
     }
 

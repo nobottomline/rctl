@@ -53,6 +53,14 @@ enum RelayAdminDeviceDisplay {
         return isRelease(current, olderThan: target)
     }
 
+    /// The device runs something older than `target`. The relay's own answer
+    /// wins when it sent one; an unknown version counts as behind.
+    static func isBehind(_ device: RelayAdminDevice, target: String) -> Bool {
+        if let answer = device.updateAvailable { return answer }
+        guard let current = version(of: device) else { return true }
+        return isRelease(current, olderThan: target)
+    }
+
     /// Numeric comparison of dotted releases ("0.4.10" is newer than "0.4.9").
     /// Releases that do not parse compare as different, so a mismatch is
     /// still reported.

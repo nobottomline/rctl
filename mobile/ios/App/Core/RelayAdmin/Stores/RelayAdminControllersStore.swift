@@ -36,7 +36,7 @@ final class RelayAdminControllersStore: RelayAdminStore<[RelayAdminController]> 
         }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let request = RelayAdminPairingRequest(
-            name: String((trimmed.isEmpty ? RelayAdminChoices.defaultPairingName : trimmed).prefix(RelayAdminChoices.maximumNameLength)),
+            name: RelayAdminChoices.clampedName(trimmed.isEmpty ? RelayAdminChoices.defaultPairingName : trimmed),
             scopes: deviceScopes, ttlSeconds: ttlSeconds)
         return try await mutate("pairing") { try await $0.createControllerPairing(request) }
     }
@@ -52,7 +52,7 @@ final class RelayAdminControllersStore: RelayAdminStore<[RelayAdminController]> 
     }
 
     func rename(id: String, to name: String) async throws -> String {
-        let trimmed = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(RelayAdminChoices.maximumNameLength))
+        let trimmed = RelayAdminChoices.clampedName(name.trimmingCharacters(in: .whitespacesAndNewlines))
         guard !trimmed.isEmpty else { throw RelayAdminFailure(message: "Enter a name for the controller.") }
         return try await mutate("rename:\(id)") { try await $0.renameController(id: id, name: trimmed) }
     }

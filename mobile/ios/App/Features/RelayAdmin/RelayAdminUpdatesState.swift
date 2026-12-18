@@ -325,4 +325,8 @@ struct RelayAdminUpdatesViewState: Equatable, Sendable {
     )
 
     static let enableAutomaticOwnerReason = "Confirm to enable automatic relay updates"
+
+    static func maintenanceHourOwnerReason(hourUTC: Int) -> String {
+        "Confirm to move automatic relay updates to \(utcHourLabel(hourUTC))"
+    }
 }

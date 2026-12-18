@@ -310,9 +310,11 @@ final class RelayAdminEnrollmentViewController: AdminSectionViewController {
     }
 
     private func deleteHistoryToken(id: String) {
+        guard let relay = admin.context else { return }
         Task {
             do {
-                try await admin.enrollment.delete(id: id)
+                let admin = admin
+                try await admin.run(on: relay) { try await admin.enrollment.delete(id: id) }
                 RCHaptics.play(.success)
                 showToast(AdminToast(title: "Token removed from history"))
             } catch {

@@ -309,9 +309,25 @@ final class AdminSectionRow: RCControl, RCListGroupRow {
         }
     }
 
-    /// The trailing content sits under the title.
-    var isStacked: Bool {
-        traitCollection.preferredContentSizeCategory.isAccessibilityCategory && (trailing != .none || reservedTrailing != .none)
+    /// The trailing content sits under the title at the current width.
+    var isStacked: Bool { isStacked(width: bounds.width) }
+
+    /// Under the title at accessibility sizes, and whenever the title would
+    /// not fit on one line beside the reserved slot (a narrow column, a long
+    /// area name at a large text size): the slot is kept only while it costs
+    /// the title nothing.
+    func isStacked(width: CGFloat) -> Bool {
+        guard trailing != .none || reservedTrailing != .none else { return false }
+        if traitCollection.preferredContentSizeCategory.isAccessibilityCategory { return true }
+        guard width > 0 else { return false }
+        let chevronWidth: CGFloat = showsSelection ? 0 : Self.chevronSide + RCSpace.sm
+        let textX = Self.insets.left + Self.tileSide + RCSpace.md
+        let content = size(of: trailing, measuringWith: badge)
+        let reserved = size(of: reservedTrailing, measuringWith: sizingBadge)
+        let slotWidth = min(width / 2, max(minimumTrailingWidth, reserved.width, content.width))
+        let textWidth = width - Self.insets.right - chevronWidth - slotWidth - RCSpace.sm - textX
+        let titleWidth = ListTextMetrics.naturalWidth(titleLabel.text ?? "", style: .bodyStrong, traits: traitCollection)
+        return titleWidth > textWidth
     }
 
     struct Layout: Equatable {
@@ -330,7 +346,7 @@ final class AdminSectionRow: RCControl, RCListGroupRow {
         let chevronFrame = { (height: CGFloat) in
             CGRect(x: width - insets.right - Self.chevronSide, y: (height - Self.chevronSide) / 2, width: Self.chevronSide, height: Self.chevronSide)
         }
-        if isStacked {
+        if isStacked(width: width) {
             let textWidth = max(0, width - insets.right - chevronWidth - textX)
             let titleHeight = ceil(titleLabel.sizeThatFits(CGSize(width: textWidth, height: .greatestFiniteMagnitude)).height)
             // The second line keeps its height while nothing is shown yet.
@@ -515,5 +531,27 @@ final class AdminNoticeRow: RCView, RCListGroupRow {
     override func layoutSubviews() {
         super.layoutSubviews()
         label.frame = bounds.inset(by: Self.insets)
+    }
+}
+
+/// Selectable text whose Copy goes through the local-only, expiring
+/// pasteboard. Only selection and Copy are offered: Share, Look Up and
+/// Translate would hand the secret to other services. Used wherever a secret
+/// is shown as text (guest links, the enrollment configuration).
+@MainActor
+final class AdminSecretTextView: UITextView {
+    /// Where Copy writes; tests record it.
+    var pasteboard: SecretPasteboardWriting = UIPasteboard.general
+
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        action == #selector(copy(_:)) || action == #selector(select(_:)) || action == #selector(selectAll(_:))
+    }
+
+    override func copy(_ sender: Any?) {
+        let whole = text ?? ""
+        let range = selectedRange
+        let selected = range.length > 0 ? (whole as NSString).substring(with: range) : whole
+        guard !selected.isEmpty else { return }
+        SecretPasteboard.copy(selected, to: pasteboard)
     }
 }

@@ -228,6 +228,47 @@ final class RelayAdminStoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: discarded.directory.path))
     }
 
+    /// A poll's load that stopped with polling is not joined: a caller who
+    /// wants the value starts a load of its own.
+    func testRefreshIfStaleDoesNotJoinACancelledPoll() async throws {
+        let harness = RelayAdminModelHarness()
+        let store = harness.model.sessions
+        harness.service.hold("browserSessions")
+        let token = store.beginPolling()
+        try await awaitCondition("poll running") { harness.service.isWaiting("browserSessions") }
+        token.end()
+        let refresh = Task { await store.refreshIfStale(maxAge: 60) }
+        try await awaitCondition("a second load started") { harness.service.count("browserSessions") == 2 }
+        harness.service.release("browserSessions")
+        await refresh.value
+        XCTAssertTrue(store.hasLoaded, "The caller got a value")
+    }
+
+    /// An action confirmed on one relay is dropped by the store after a
+    /// switch, before anything is sent, whatever service backs it.
+    func testAConfirmedActionIsDroppedAfterARelaySwitch() async throws {
+        let harness = RelayAdminModelHarness()
+        await harness.model.devices.refresh()
+        let relay = try XCTUnwrap(harness.model.context)
+        harness.context.send(RelayAdminModelHarness.otherRelay)
+        do {
+            try await harness.model.run(on: relay) { try await harness.model.devices.revoke(id: "dev-studio") }
+            XCTFail("The relay changed")
+        } catch {
+            XCTAssertTrue(RelayAdminFailure(error).isSilent)
+        }
+        XCTAssertEqual(harness.service.count("revokeDevice"), 0)
+        // Bound to the relay inside the call too: a store cannot be asked to
+        // send it to the relay selected since.
+        await RelayAdminActionScope.confirmedRelay.withValue(relay) {
+            do {
+                try await harness.model.devices.revoke(id: "dev-studio")
+                XCTFail("The store refuses another relay's action")
+            } catch {}
+        }
+        XCTAssertEqual(harness.service.count("revokeDevice"), 0)
+    }
+
     func testDroppingATokenEndsPolling() async throws {
         let harness = RelayAdminModelHarness()
         let store = harness.model.sessions

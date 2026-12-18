@@ -142,6 +142,47 @@ final class RelayAdminDevicesScreenTests: XCTestCase {
         XCTAssertTrue(auth.reasons.isEmpty, "No device-owner prompt for an approval that cannot run")
     }
 
+    /// Approving, updating and respringing ask for the device owner after the
+    /// confirmation; revoking and deleting only confirm.
+    func testOwnerIsAskedForGrantsButNotForRemovals() async throws {
+        await loadDevices()
+        let screen = RelayAdminDevicesViewController(environment: makeEnvironment(), presentation: .pushed)
+        let host = host(screen)
+        settle(host)
+        let actions = RelayAdminDeviceActions(host: screen)
+        func run(_ title: String, _ action: @escaping @MainActor () async -> Void) async throws {
+            let task = Task { await action() }
+            try await confirmDialog(title, in: host.window)
+            await task.value
+        }
+        let hall = try XCTUnwrap(harness.model.devices.device(id: "dev-hall"))
+        try await run("Approve device") { await actions.approve(hall) }
+        XCTAssertEqual(auth.reasons, ["approve “Hall iPad”"])
+        let kitchen = try XCTUnwrap(harness.model.devices.device(id: "dev-kitchen"))
+        try await run("Start update") { _ = await actions.update(kitchen) }
+        let studio = try XCTUnwrap(harness.model.devices.device(id: "dev-studio"))
+        try await run("Restart SpringBoard") { await actions.respring(studio) }
+        XCTAssertEqual(auth.reasons.count, 3)
+        try await run("Revoke access") { await actions.revoke(studio) }
+        let lent = try XCTUnwrap(harness.model.devices.device(id: "dev-lent"))
+        try await run("Delete device") { await actions.delete(lent) }
+        XCTAssertEqual(auth.reasons.count, 3, "Removals are never slowed down by a prompt")
+        XCTAssertEqual(harness.service.count("revokeDevice"), 1)
+        XCTAssertEqual(harness.service.count("deleteDevice"), 1)
+    }
+
+    /// Taps the dialog button titled `title` once the dialog is on screen.
+    private func confirmDialog(_ title: String, in window: UIWindow) async throws {
+        var button: RCButton?
+        try await awaitCondition("dialog with \(title)") {
+            button = self.views(in: window).compactMap { $0 as? RCButton }.first { $0.title == title && $0.window != nil && !self.hidden($0) }
+            return button != nil
+        }
+        try await Task.sleep(seconds: 0.4)
+        button?.sendActions(for: .touchUpInside)
+        try await Task.sleep(seconds: 0.6)
+    }
+
     func testARunningMutationShowsProgressOnItsRowAndBlocksOtherActions() async throws {
         await loadDevices()
         let screen = RelayAdminDevicesViewController(environment: makeEnvironment(), presentation: .pushed)
@@ -338,6 +379,27 @@ final class RelayAdminDevicesScreenTests: XCTestCase {
         XCTAssertTrue(error.text.contains("approved relay"))
         XCTAssertFalse(error.text.contains("_"))
         XCTAssertEqual(harness.service.count("setDeviceLocalAccess"), 1, "No automatic retry")
+        // The request may have reached the device: the mode is read again
+        // before Apply is offered, and the pick returns to what it reports.
+        try await awaitCondition("the mode was read again") { self.harness.service.count("deviceLocalAccess") >= 2 }
+        let apply = try XCTUnwrap(views(in: sheet.view).first { $0.accessibilityIdentifier == "admin-local-access-apply" } as? UIControl)
+        try await awaitCondition("Apply is offered again") { apply.isEnabled }
+    }
+
+    /// The relay's answer is the new mode: the detail shows it at once,
+    /// before the delayed re-read.
+    func testAppliedModeIsShownFromTheRelaysAnswer() async throws {
+        await loadDevices()
+        let screen = RelayAdminDevicesViewController(environment: makeEnvironment(), presentation: .pushed)
+        _ = host(screen)
+        let (sheet, detail) = try makeSheet("dev-studio", host: screen)
+        try await awaitCondition("the current mode loads") { detail.localAccess.hasLoaded }
+        let reads = harness.service.count("deviceLocalAccess")
+        try tap("admin-local-access-relay-only", in: sheet)
+        try tap("admin-local-access-apply", in: sheet)
+        try await awaitCondition("applied") { self.harness.service.count("setDeviceLocalAccess") == 1 }
+        try await awaitCondition("the answer is stored") { detail.localAccess.value?.enabled == false }
+        XCTAssertEqual(harness.service.count("deviceLocalAccess"), reads, "No read needed to show the new mode")
     }
 }
 

@@ -124,4 +124,24 @@ enum RelayAdminChoices {
 
     /// Names, labels and controller names are limited to 80 characters by the relay.
     static let maximumNameLength = 80
+
+    /// `text` within the relay's name limit. The relay counts runes (Unicode
+    /// scalars), so "👍🏽" is two; the cut falls between whole characters.
+    static func clampedName(_ text: String, limit: Int = maximumNameLength) -> String {
+        guard text.unicodeScalars.count > limit else { return text }
+        var scalars = 0
+        var end = text.startIndex
+        for index in text.indices {
+            let next = scalars + text[index].unicodeScalars.count
+            guard next <= limit else { break }
+            scalars = next
+            end = text.index(after: index)
+        }
+        return String(text[..<end])
+    }
+
+    /// Whether `text` is over the relay's name limit.
+    static func exceedsNameLimit(_ text: String) -> Bool {
+        text.unicodeScalars.count > maximumNameLength
+    }
 }

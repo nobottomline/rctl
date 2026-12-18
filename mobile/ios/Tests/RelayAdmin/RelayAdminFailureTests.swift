@@ -20,6 +20,7 @@ final class RelayAdminFailureTests: XCTestCase {
         (409, "controller_revoked"), (409, "guest_permissions_changed"), (409, "guest_grant_active"), (400, "invalid_guest_grant"),
         (409, "device_guest_access_not_supported"), (409, "device_guest_operations_not_supported"), (409, "webrtc_disabled"),
         (503, "turn_unavailable"), (409, "guest_https_required"), (409, "guest_grant_limit"), (503, "host_updates_not_managed"),
+        (409, "update_request_rejected"), (503, "host_updater_unavailable"), (502, "invalid_updater_response"),
     ]
 
     func testEveryDocumentedCodeHasASentence() {

@@ -236,6 +236,11 @@ final class RelayAdminEnrollmentStateTests: XCTestCase {
 
     func testPairStateWithoutPackagesAndWhileLoading() {
         let loading = RelayAdminEnrollmentPairState(status: nil, isLoadingStatus: true, preferredArchitecture: nil, ttlSeconds: 1_800)
+        XCTAssertTrue(loading.waitsForStatus, "A quick tap cannot create a token where a package was meant")
+        XCTAssertTrue(RelayAdminEnrollmentPairState(status: nil, isLoadingStatus: false, preferredArchitecture: nil, ttlSeconds: 1_800).waitsForStatus,
+                      "Before the first read starts, too")
+        XCTAssertFalse(RelayAdminEnrollmentPairState(status: nil, isLoadingStatus: false, statusFailed: true, preferredArchitecture: nil,
+                                                     ttlSeconds: 1_800).waitsForStatus, "A failed read falls back to the token workflow")
         XCTAssertFalse(loading.packageAvailable)
         XCTAssertEqual(loading.description, "Checking relay package availability…")
         XCTAssertEqual(loading.primaryButtonTitle, "Create token")
@@ -288,7 +293,8 @@ final class RelayAdminEnrollmentStateTests: XCTestCase {
         let finiteState = RelayAdminEnrollmentTokenState(created: finite, locale: fixedLocale, timeZone: fixedTimeZone)
         XCTAssertEqual(finiteState.title, "Token created")
         XCTAssertEqual(finiteState.blockTitle, "relay.env")
-        XCTAssertEqual(finiteState.relayEnvironment, "RELAY_URL=wss://relay.example.net/ws\nENROLL_TOKEN=tok_abc123")
+        XCTAssertEqual(finite.relayEnvironment, "RELAY_URL=wss://relay.example.net/ws\nENROLL_TOKEN=tok_abc123")
+        XCTAssertFalse(String(describing: finiteState).contains("tok_abc123"), "The display state never carries the token")
         XCTAssertEqual(finiteState.copyToastTitle, "Enrollment config copied")
         let expectedAbs = RelayAdminFormat.absolute(Int64(fixedNow.timeIntervalSince1970), locale: fixedLocale, timeZone: fixedTimeZone)
         XCTAssertEqual(

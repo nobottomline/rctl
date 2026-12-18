@@ -41,6 +41,10 @@ struct RelayAdminFailure: Error, Equatable, Sendable {
 
     static let alreadyRunning = RelayAdminFailure(message: "", isSilent: true)
 
+    /// A confirmed action whose relay is no longer the selected one: dropped
+    /// without a word, like a cancelled task.
+    static let relayChanged = RelayAdminFailure(message: "", isSilent: true)
+
     /// The selected relay no longer lets this phone administer it.
     var revokesAdministration: Bool {
         status == 403 && code == "insufficient_scope"
@@ -123,11 +127,14 @@ struct RelayAdminFailure: Error, Equatable, Sendable {
         "device_guest_access_not_supported": "This device does not support temporary guest access. Update the device first.",
         "device_guest_operations_not_supported": "This device supports only view, touch, keyboard and button access for guests. Update the device to allow more.",
         "webrtc_disabled": "Guest access needs live video, which is turned off on this relay.",
-        "turn_unavailable": "Guest access needs a TURN server, and the relay has none available.",
+        "turn_unavailable": "This relay has no TURN server for guests. Turn on Allow direct connection, or add TURN to the relay.",
         "guest_https_required": "Guest links need the relay to use an HTTPS address.",
-        "guest_grant_limit": "This relay already has the maximum number of guest grants. Delete ended ones and try again.",
+        "guest_grant_limit": "This relay already has the maximum number of live guest links. Revoke one that is no longer needed and try again.",
         // Relay server updates
         "host_updates_not_managed": "Server updates are not managed by the setup wizard on this relay.",
+        "update_request_rejected": "The relay's updater refused the request. Check the relay's update status, then try again.",
+        "host_updater_unavailable": "The relay could not reach its updater. Check that the updater is running, then try again.",
+        "invalid_updater_response": "The relay's updater sent an answer the relay cannot read. Check the updater, then try again.",
     ]
 
     private static func statusMessage(_ status: Int) -> String {

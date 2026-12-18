@@ -170,7 +170,8 @@ final class RelayAdminFilterChipControl: RCControl {
 
 /// Scrolling header hosted at the top of `RelayAdminActivityViewController`'s
 /// collection view: large title, optional stale notice, search field, fixed-row
-/// horizontal filter chip bar, and local filter status strip.
+/// horizontal filter chip bar, and local filter status strip. A failed page
+/// shows in the list's footer, where the next page would be.
 @MainActor
 final class RelayAdminActivityHeaderView: RCView {
     let largeTitle = RCLargeTitleView(title: RelayAdminSection.activity.title)
@@ -183,7 +184,6 @@ final class RelayAdminActivityHeaderView: RCView {
     let clearChip = RelayAdminFilterChipControl(filterKindName: "Clear filters", title: "Clear", icon: .x, showsChevron: false)
     let statusLabel = RCLabel(style: .footnote, color: RCColor.textTertiary, lines: 0)
     let loadOlderButton = RCButton(title: "Load older events", icon: .history, variant: .secondary, size: .small)
-    let loadMoreErrorCallout = RCCallout(text: "", icon: .circleAlert, tone: .danger)
 
     private static let chipSpacing: CGFloat = RCSpace.sm
 
@@ -222,10 +222,8 @@ final class RelayAdminActivityHeaderView: RCView {
         loadOlderButton.accessibilityIdentifier = "admin-activity-load-more"
         loadOlderButton.isHidden = true
 
-        loadMoreErrorCallout.isHidden = true
-        loadMoreErrorCallout.accessibilityIdentifier = "admin-activity-load-more-error"
 
-        [largeTitle, staleNotice, searchField, chipScrollView, statusLabel, loadOlderButton, loadMoreErrorCallout].forEach(addSubview)
+        [largeTitle, staleNotice, searchField, chipScrollView, statusLabel, loadOlderButton].forEach(addSubview)
     }
 
     /// The filter strip extends past the header's sides; touches there still
@@ -251,7 +249,6 @@ final class RelayAdminActivityHeaderView: RCView {
         var chipContentWidth: CGFloat
         var statusFrame: CGRect
         var loadOlderFrame: CGRect
-        var errorFrame: CGRect
         var height: CGFloat
     }
 
@@ -326,13 +323,6 @@ final class RelayAdminActivityHeaderView: RCView {
             y += RCSpace.sm
         }
 
-        var errorFrame = CGRect.zero
-        if !loadMoreErrorCallout.isHidden {
-            let errorHeight = ceil(loadMoreErrorCallout.sizeThatFits(fit).height)
-            errorFrame = CGRect(x: 0, y: y, width: width, height: errorHeight)
-            y = errorFrame.maxY + RCSpace.sm
-        }
-
         return Layout(
             titleFrame: titleFrame,
             staleFrame: staleFrame,
@@ -342,7 +332,6 @@ final class RelayAdminActivityHeaderView: RCView {
             chipContentWidth: chipContentWidth,
             statusFrame: statusFrame,
             loadOlderFrame: loadOlderFrame,
-            errorFrame: errorFrame,
             height: ceil(y + RCSpace.xs)
         )
     }
@@ -373,9 +362,6 @@ final class RelayAdminActivityHeaderView: RCView {
         statusLabel.frame = RCLayout.pixelAligned(layout.statusFrame)
         if !loadOlderButton.isHidden {
             loadOlderButton.frame = RCLayout.pixelAligned(layout.loadOlderFrame)
-        }
-        if !loadMoreErrorCallout.isHidden {
-            loadMoreErrorCallout.frame = layout.errorFrame
         }
     }
 }

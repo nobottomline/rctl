@@ -80,8 +80,7 @@ enum RelayAdminActivityPresentation {
         case "webrtc_signal_open": .radioTower
         case "history_retention_applied", "guest_history_retention_applied": .history
         case "guest_grant_created", "guest_invitation_claimed": .link
-        case "guest_session_opened": .users
-        case "guest_session_closed": .user
+        case "guest_session_ended": .user
         default: .history
         }
     }
@@ -286,8 +285,8 @@ struct RelayAdminActivityViewState: Equatable, Sendable {
         hasMore: Bool,
         isLoadingMore: Bool,
         filter: RelayAdminActivityFilter,
-        sessions: [RelayAdminBrowserSession],
-        controllers: [RelayAdminController],
+        sessions: [RelayAdminBrowserSession]?,
+        controllers: [RelayAdminController]?,
         now: Date,
         locale: Locale = .current,
         timeZone: TimeZone = .current
@@ -454,8 +453,8 @@ struct RelayAdminActivityDetailState: Equatable, Sendable {
 
     init(
         entry: RelayAdminAuditEntry,
-        sessions: [RelayAdminBrowserSession],
-        controllers: [RelayAdminController],
+        sessions: [RelayAdminBrowserSession]?,
+        controllers: [RelayAdminController]?,
         now: Date,
         locale: Locale = .current,
         timeZone: TimeZone = .current

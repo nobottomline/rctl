@@ -355,12 +355,14 @@ public struct RelayAdminClient: Sendable {
     // MARK: - Package filename
 
     /// A name that is safe to show, write and share: the last path component
-    /// of the `Content-Disposition` filename, letters, digits, `.`, `_`, `-`
-    /// only, ending in `.deb`. Anything else becomes `rctl-device.deb`.
+    /// of the `Content-Disposition` filename, letters, digits, `.`, `_`, `-`,
+    /// `+` and `~` only (the relay names packages `rctl_<version>+relay_<arch>.deb`
+    /// and Debian versions may carry `~`), ending in `.deb`. Anything else
+    /// becomes `rctl-device.deb`.
     static func packageFilename(contentDisposition: String?) -> String {
         guard let header = contentDisposition, let raw = filenameParameter(in: header) else { return fallbackPackageName }
         let lastComponent = raw.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? ""
-        let allowed = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-".utf8)
+        let allowed = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-+~".utf8)
         guard !lastComponent.isEmpty, lastComponent.utf8.count <= 128,
               lastComponent.utf8.allSatisfy({ allowed.contains($0) }),
               !lastComponent.hasPrefix("."), lastComponent.lowercased().hasSuffix(".deb"),

@@ -45,10 +45,27 @@ final class RelayAdminDeviceDiagnosticsViewController: AdminColumnsSectionViewCo
 
     override var observedStores: [any RelayAdminStoring] { [admin.devices, detail.info, detail.diagnostics] }
 
-    /// Device reads only while the device can answer.
-    override var pollingStores: [any RelayAdminStoring] {
-        guard let device = admin.devices.device(id: deviceID), RelayAdminDeviceRules.isReachable(device) else { return [admin.devices] }
-        return [admin.devices, detail.info, detail.diagnostics]
+    /// The device list always; the device's own reads are polled only while
+    /// it can answer, and that changes while the screen is shown.
+    override var pollingStores: [any RelayAdminStoring] { [admin.devices] }
+
+    private var isOnScreen = false
+    private var devicePolling: [RelayAdminPollingToken] = []
+
+    private func updateDevicePolling() {
+        let reachable = admin.devices.device(id: deviceID).map(RelayAdminDeviceRules.isReachable) ?? false
+        if isOnScreen, reachable {
+            if devicePolling.isEmpty { devicePolling = [detail.info.beginPolling(), detail.diagnostics.beginPolling()] }
+        } else if !devicePolling.isEmpty {
+            devicePolling.forEach { $0.end() }
+            devicePolling = []
+        }
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        isOnScreen = false
+        updateDevicePolling()
     }
 
     override func refreshContent() async {
@@ -64,6 +81,10 @@ final class RelayAdminDeviceDiagnosticsViewController: AdminColumnsSectionViewCo
         guard admin.devices.hasLoaded else { return .from(admin.devices.state) }
         guard let device = admin.devices.device(id: deviceID) else {
             return .empty(AdminEmptyState(glyph: .tabletSmartphone, title: "Device removed", message: "This device is no longer on the relay."))
+        }
+        if device.status == .revoked {
+            return .empty(AdminEmptyState(glyph: .gauge, title: "Diagnostics unavailable",
+                                          message: "Revoked devices no longer connect, so diagnostics are unavailable."))
         }
         if device.status != .approved {
             return .empty(AdminEmptyState(glyph: .gauge, title: "Diagnostics unavailable", message: "Approve the device to read its diagnostics."))
@@ -81,6 +102,8 @@ final class RelayAdminDeviceDiagnosticsViewController: AdminColumnsSectionViewCo
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        isOnScreen = true
+        updateDevicePolling()
         if let device = admin.devices.device(id: deviceID), RelayAdminDeviceRules.isReachable(device), !detail.diagnostics.hasLoaded {
             Task { [detail] in await detail.diagnostics.refreshIfStale(maxAge: 60) }
         }
@@ -89,6 +112,7 @@ final class RelayAdminDeviceDiagnosticsViewController: AdminColumnsSectionViewCo
     // MARK: Render
 
     override func renderContent(animated: Bool) {
+        updateDevicePolling()
         if let value = detail.info.value {
             let next = RelayAdminDeviceDiagnosticsState(info: value)
             if next != info {

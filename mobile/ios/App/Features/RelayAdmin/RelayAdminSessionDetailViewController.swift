@@ -168,8 +168,8 @@ final class RelayAdminSessionDetailViewController: AdminColumnsSectionViewContro
         guard let entry = admin.activity.entries.first(where: { $0.id == entryID }) else { return }
         let state = RelayAdminActivityDetailState(
             entry: entry,
-            sessions: admin.sessions.value ?? [],
-            controllers: admin.controllers.value ?? [],
+            sessions: admin.sessions.value,
+            controllers: admin.controllers.value,
             now: Date()
         )
         let sheet = RelayAdminActivityDetailSheetController(state: state)
