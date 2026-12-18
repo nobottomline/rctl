@@ -157,6 +157,7 @@ struct RctlClientPerformanceBenchmarksTests {
 
         blackHole(sink)
         #expect(sink > 0)
+        #expect(BenchSink.shared.read() != 0)
 
         if Self.isFullBench {
             print("\n=== RctlClient Benchmarks ===")
@@ -184,11 +185,38 @@ private struct BenchResult {
     }
 }
 
-@inline(never)
-private func blackHole<T>(_ value: T) {
-    withUnsafePointer(to: value) { _ = $0 }
+private final class BenchSink: @unchecked Sendable {
+    static let shared = BenchSink()
+    private let lock = NSLock()
+    private var state: UInt64 = 0x9E37_79B9_7F4A_7C15
+
+    @inline(never)
+    func mix(_ value: UInt64) {
+        lock.lock()
+        state = (state ^ value) &* 0x517C_C1B7_2722_0A95
+        lock.unlock()
+    }
+
+    @inline(never)
+    func read() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return state
+    }
 }
 
+@inline(never)
+private func blackHole<T>(_ value: T) {
+    withUnsafeBytes(of: value) { bytes in
+        var hash: UInt64 = 0xCBF2_9CE4_8422_2325
+        for byte in bytes {
+            hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01B3
+        }
+        BenchSink.shared.mix(hash)
+    }
+}
+
+@inline(never)
 private func measure(name: String, iterations: Int, samples: Int, body: () -> Void) -> BenchResult {
     for _ in 0..<max(1, iterations / 10) { body() }
     var nsPerOp: [Double] = []
@@ -203,6 +231,7 @@ private func measure(name: String, iterations: Int, samples: Int, body: () -> Vo
         let comps = elapsed.components
         let totalNs = Double(comps.seconds) * 1e9 + Double(comps.attoseconds) * 1e-9
         nsPerOp.append(totalNs / Double(iterations))
+        blackHole(totalNs)
     }
     nsPerOp.sort()
     let median = nsPerOp[nsPerOp.count / 2]

@@ -219,12 +219,47 @@ struct RctlClientOptimizationRegressionTests {
         for raw in cases {
             var entry = RelayAdminAuditEntry(id: 1, event: "test")
             entry.detail = raw
-            #expect(entry.detailFields == referenceDetailFields(raw), "Mismatch for detail: \(raw)")
+            let fastFields = entry.detailFields
+            #expect(fastFields == referenceDetailFields(raw), "Mismatch for detail: \(raw)")
+
+            // Paired equivalence: adding an escaped sentinel key forces the JSONSerialization
+            // fallback path; removing that sentinel key must yield identical fields.
+            var fallbackEntry = RelayAdminAuditEntry(id: 1, event: "test")
+            fallbackEntry.detail = String(raw.dropLast()) + #","__fallback_sentinel__":"\u0041"}"#
+            var forcedFields = fallbackEntry.detailFields
+            forcedFields.removeValue(forKey: "__fallback_sentinel__")
+            #expect(fastFields == forcedFields, "Fast vs forced-fallback mismatch for detail: \(raw)")
         }
         // Explicitly verify overflowing nested exponents reject cleanly.
         var overflow = RelayAdminAuditEntry(id: 2, event: "test")
         overflow.detail = #"{"k":"ok","nested":{"huge":1e999999}}"#
         #expect(overflow.detailFields.isEmpty)
+    }
+
+    @Test("Intentional parser tightenings and Unicode whitespace parity")
+    func intentionalTighteningsAndWhitespaceParity() throws {
+        // Strict Base64URL padding rejects malformed or non-multiple-of-4 padded inputs.
+        for badPadded in ["rh=", "===", "====", "A==", "AB="] {
+            #expect(Data(base64URLString: badPadded) == nil, "Expected nil for \(badPadded)")
+        }
+
+        // Canonical query intentionally rejects raw CR/LF in parameter names or values.
+        #expect(throws: ControllerClientError.invalidResponse) {
+            _ = try ControllerAPIClient.canonicalQuery([URLQueryItem(name: "a\nb", value: "1")])
+        }
+        #expect(throws: ControllerClientError.invalidResponse) {
+            _ = try ControllerAPIClient.canonicalQuery([URLQueryItem(name: "a", value: "1\r\n2")])
+        }
+
+        // RFC 3339 parser accepts >9 fractional digits (truncating beyond nanosecond precision).
+        let overNine = try #require(RelayAdminTime.date(rfc3339: "2026-12-18T10:30:45.123456789999Z"))
+        let exactNine = try #require(RelayAdminTime.date(rfc3339: "2026-12-18T10:30:45.123456789Z"))
+        #expect(abs(overNine.timeIntervalSince1970 - exactNine.timeIntervalSince1970) < 1e-9)
+
+        // Capability trimming includes VT (\u{0B}), FF (\u{0C}), and NBSP (\u{00A0}) matching .whitespacesAndNewlines.
+        var profile = ControllerClientProfile()
+        profile.capabilities = ["\u{0B}video", "\u{0C}audio\u{0C}", "\u{00A0}input.touch\u{00A0}", " \t\r\nrelay.admin\u{0B} "]
+        #expect(profile.bounded().capabilities == ["audio", "input.touch", "relay.admin", "video"])
     }
 
     @Test("BoundedControllerRequest concurrent start and cancel never touches suspended timer")
@@ -259,12 +294,19 @@ struct RctlClientOptimizationRegressionTests {
         }
     }
 
-    @Test("Package filename sanitization handles percent-encoding and case-insensitive extensions")
+    @Test("Package filename sanitization handles percent-encoding, NBSP whitespace, trailing empty filename=, and case-insensitive extensions")
     func packageFilenameEdgeCases() {
         #expect(RelayAdminClient.packageFilename(contentDisposition: #"attachment; FILENAME="RCTL_1.0.DEB""#) == "RCTL_1.0.DEB")
         #expect(RelayAdminClient.packageFilename(contentDisposition: #"attachment; filename*=UTF-8''bad%ZZ.deb; filename="ok.deb""#) == "ok.deb")
         #expect(RelayAdminClient.packageFilename(contentDisposition: #"attachment; filename*=UTF-8''bad%FF.deb; filename="ok.deb""#) == "ok.deb")
         #expect(RelayAdminClient.packageFilename(contentDisposition: #"attachment; filename="dir/pkg.deb/""#) == "pkg.deb")
+        // Empty trailing filename= (or whitespace/empty quotes) must not overwrite an earlier valid filename.
+        #expect(RelayAdminClient.packageFilename(contentDisposition: #"attachment; filename="valid.deb"; filename="#) == "valid.deb")
+        #expect(RelayAdminClient.packageFilename(contentDisposition: #"attachment; filename="valid.deb"; filename=   "#) == "valid.deb")
+        #expect(RelayAdminClient.packageFilename(contentDisposition: #"attachment; filename="valid.deb"; filename="""#) == "valid.deb")
+        // NBSP (U+00A0) around parameter names/values is trimmed like CharacterSet.whitespaces.
+        #expect(RelayAdminClient.packageFilename(contentDisposition: "attachment; \u{00A0}filename\u{00A0}=\u{00A0}\"nbsp.deb\"\u{00A0}") == "nbsp.deb")
+        #expect(RelayAdminClient.packageFilename(contentDisposition: "attachment; \u{00A0}filename*\u{00A0}=\u{00A0}UTF-8''nbsp_ext.deb\u{00A0}") == "nbsp_ext.deb")
     }
 }
 

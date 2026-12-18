@@ -346,6 +346,7 @@ enum FastWireJSON {
 
     @inline(__always)
     static func appendUnitDouble(_ value: Double, to out: UnsafeMutablePointer<UInt8>, capacity: Int, count: inout Int) {
+        // Intentionally canonicalizes both +0.0 and -0.0 to "0" for normalized [0, 1] coordinates.
         if value == 0 {
             precondition(count < capacity)
             out[count] = 0x30 // '0'

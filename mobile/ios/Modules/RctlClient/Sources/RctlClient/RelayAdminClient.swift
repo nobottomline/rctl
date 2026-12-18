@@ -412,7 +412,29 @@ public struct RelayAdminClient: Sendable {
             var pos = 0
 
             @inline(__always)
-            func isSpace(_ b: UInt8) -> Bool { b == 0x20 || b == 0x09 }
+            func trimSpaces(_ start: inout Int, _ end: inout Int) {
+                while start < end {
+                    let b = utf8[start]
+                    if b == 0x20 || b == 0x09 {
+                        start &+= 1
+                    } else if b == 0xC2, start &+ 1 < end, utf8[start &+ 1] == 0xA0 {
+                        // UTF-8 NBSP (U+00A0), included in Foundation's CharacterSet.whitespaces.
+                        start &+= 2
+                    } else {
+                        break
+                    }
+                }
+                while end > start {
+                    let b = utf8[end &- 1]
+                    if b == 0x20 || b == 0x09 {
+                        end &-= 1
+                    } else if b == 0xA0, end &- 2 >= start, utf8[end &- 2] == 0xC2 {
+                        end &-= 2
+                    } else {
+                        break
+                    }
+                }
+            }
 
             @inline(__always)
             func hexNibble(_ b: UInt8) -> UInt8? {
@@ -439,16 +461,14 @@ public struct RelayAdminClient: Sendable {
                 while segEnd < len && utf8[segEnd] != 0x3B { segEnd &+= 1 } // ';'
                 var eq = pos
                 while eq < segEnd && utf8[eq] != 0x3D { eq &+= 1 } // '='
-                if eq < segEnd {
+                if eq > pos && eq &+ 1 < segEnd {
                     var kStart = pos
                     var kEnd = eq
-                    while kStart < kEnd && isSpace(utf8[kStart]) { kStart &+= 1 }
-                    while kEnd > kStart && isSpace(utf8[kEnd &- 1]) { kEnd &-= 1 }
+                    trimSpaces(&kStart, &kEnd)
 
                     var vStart = eq &+ 1
                     var vEnd = segEnd
-                    while vStart < vEnd && isSpace(utf8[vStart]) { vStart &+= 1 }
-                    while vEnd > vStart && isSpace(utf8[vEnd &- 1]) { vEnd &-= 1 }
+                    trimSpaces(&vStart, &vEnd)
 
                     if matchesASCIIFold(kStart, kEnd, "filename*") {
                         // RFC 5987: charset'language'percent-encoded. Preferred when present.
@@ -490,8 +510,10 @@ public struct RelayAdminClient: Sendable {
                             vStart &+= 1
                             vEnd &-= 1
                         }
-                        plainStart = vStart
-                        plainEnd = vEnd
+                        if vStart < vEnd {
+                            plainStart = vStart
+                            plainEnd = vEnd
+                        }
                     }
                 }
                 pos = segEnd &+ 1

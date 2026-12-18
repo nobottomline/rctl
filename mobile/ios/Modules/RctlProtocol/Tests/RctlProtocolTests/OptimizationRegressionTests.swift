@@ -110,11 +110,21 @@ struct OptimizationRegressionTests {
             #"{"t":"k","pg":7,"u":40,"d":1,"d":0}"#,
             #"{"t":"t","p":1,"i":0,"x":0.5,"y":0.5,"t":"k"}"#,
         ]
+        // Inject an escaped unknown key to force the slow JSONDecoder path and assert
+        // paired equivalence against the plain input (without escaped key).
+        func withForcedFallback(_ json: String) -> String {
+            precondition(json.hasSuffix("}"))
+            return String(json.dropLast()) + #","z":"\u0041"}"#
+        }
+
         for json in controlDupes {
             let data = Data(json.utf8)
+            let fallbackData = Data(withForcedFallback(json).utf8)
             let expected = try WireJSON.decode(ControlMessage.self, from: data, using: refDecoder)
             let actual = try WireJSON.decode(ControlMessage.self, from: data)
+            let forcedFallback = try WireJSON.decode(ControlMessage.self, from: fallbackData)
             #expect(actual == expected, "Mismatch for duplicate ControlMessage keys: \(json)")
+            #expect(actual == forcedFallback, "Fast vs forced-fallback mismatch for ControlMessage: \(json)")
         }
 
         let stateDupes = [
@@ -123,9 +133,12 @@ struct OptimizationRegressionTests {
         ]
         for json in stateDupes {
             let data = Data(json.utf8)
+            let fallbackData = Data(withForcedFallback(json).utf8)
             let expected = try WireJSON.decode(RemoteStateMessage.self, from: data, using: refDecoder)
             let actual = try WireJSON.decode(RemoteStateMessage.self, from: data)
+            let forcedFallback = try WireJSON.decode(RemoteStateMessage.self, from: fallbackData)
             #expect(actual == expected, "Mismatch for duplicate RemoteStateMessage keys: \(json)")
+            #expect(actual == forcedFallback, "Fast vs forced-fallback mismatch for RemoteStateMessage: \(json)")
         }
 
         let signalingDupes = [
@@ -137,10 +150,21 @@ struct OptimizationRegressionTests {
         ]
         for json in signalingDupes {
             let data = Data(json.utf8)
+            let fallbackData = Data(withForcedFallback(json).utf8)
             let expected = try WireJSON.decode(SignalingMessage.self, from: data, using: refDecoder)
             let actual = try WireJSON.decode(SignalingMessage.self, from: data)
+            let forcedFallback = try WireJSON.decode(SignalingMessage.self, from: fallbackData)
             #expect(actual == expected, "Mismatch for duplicate SignalingMessage keys: \(json)")
+            #expect(actual == forcedFallback, "Fast vs forced-fallback mismatch for SignalingMessage: \(json)")
         }
+
+        // Intentional canonicalization: normalized unit coordinate -0.0 encodes as canonical "0"
+        // (not "-0"), and decodes back to an equal touch message.
+        let negZeroTouch = ControlMessage.touch(phase: 1, finger: 0, x: -0.0, y: 0.5)
+        let negZeroEncoded = try WireJSON.encode(negZeroTouch)
+        let negZeroText = try #require(String(data: negZeroEncoded, encoding: .utf8))
+        #expect(negZeroText == #"{"t":"t","p":1,"i":0,"x":0,"y":0.5}"#)
+        #expect(try WireJSON.decode(ControlMessage.self, from: negZeroEncoded) == negZeroTouch)
 
         // Unknown field with overflowing scientific notation must match JSONDecoder behavior exactly.
         let unknownOverflow = Data(#"{"t":"t","p":1,"i":0,"x":0.5,"y":0.5,"overflow":1e999999}"#.utf8)

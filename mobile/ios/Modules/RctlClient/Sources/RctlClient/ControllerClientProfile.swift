@@ -153,13 +153,13 @@ public struct ControllerClientProfile: Codable, Equatable, Sendable {
             var end = utf8.count
             while start < end {
                 let b = utf8[start]
-                if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D { start &+= 1 }
+                if b == 0x20 || (b >= 0x09 && b <= 0x0D) { start &+= 1 }
                 else if b >= 0x80 { return .fallback }
                 else { break }
             }
             while end > start {
                 let b = utf8[end &- 1]
-                if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D { end &-= 1 }
+                if b == 0x20 || (b >= 0x09 && b <= 0x0D) { end &-= 1 }
                 else if b >= 0x80 { return .fallback }
                 else { break }
             }
