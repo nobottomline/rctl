@@ -26,7 +26,8 @@ final class DemoRelayAdminService: RelayAdminService {
     private var hostCheckStartedAt: Date?
     private var deviceJobs: [String: (jobID: String, from: String, to: String, startedAt: Date)] = [:]
     private var localAccess: [String: (enabled: Bool, changedAt: Date)] = [:]
-    private var pairings: Set<String> = []
+    /// Open pairing codes and what they grant, until claimed or closed.
+    private var pairings: [String: RelayAdminPairingRequest] = [:]
     private var nextAuditID: Int64 = 0
     private var serial = 0
     private let startedAt: Date
@@ -345,8 +346,16 @@ final class DemoRelayAdminService: RelayAdminService {
         try await pause()
         guard !request.scopes.contains(.relayAdmin) else { throw http(403, "relay_admin_requires_browser") }
         let id = "pair_demo\(nextSerial())abcdefghijklmnop"
-        pairings.insert(id)
+        pairings[id] = request
         record("controller_pairing_created", detail: ["pairing_id": id, "name": request.name])
+        // `--rctl-demo-pairing=claim` lets screenshots and UI tests see a
+        // code being claimed by another phone a few seconds later.
+        if DebugLaunch.argument("rctl-demo-pairing") == "claim" {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(seconds: 4)
+                self?.claimPairing(id: id, name: "Studio iPad", idiom: "pad")
+            }
+        }
         let payload = """
         {"v":1,"origin":"https://\(Self.host)","pairing_id":"\(id)","secret":"demo-pairing-secret-not-usable-0123456789",\
         "expires_at":\(seconds(now()) + Int64(request.ttlSeconds)),"protocol_major":1,"relay_id":"demo-relay-identity-0123456789abcdefghij"}
@@ -356,8 +365,47 @@ final class DemoRelayAdminService: RelayAdminService {
 
     func revokeControllerPairing(id: String) async throws {
         try await pause()
-        guard pairings.remove(id) != nil else { throw http(404, "not_found") }
+        guard pairings.removeValue(forKey: id) != nil else { throw http(404, "not_found") }
         record("controller_pairing_revoked", detail: ["pairing_id": id])
+    }
+
+    /// Another phone claims an open code: it becomes an authorized controller
+    /// with the code's device scopes, and the code stops working.
+    @discardableResult
+    func claimPairing(id: String, name: String, idiom: String = "phone") -> RelayAdminController? {
+        guard let request = pairings.removeValue(forKey: id) else { return nil }
+        let current = now()
+        var controller = RelayAdminController(id: "ctl_demo_paired\(nextSerial())", name: name, status: .active)
+        controller.platform = "ios"
+        controller.scopes = request.scopes
+        controller.authorizationRevision = 1
+        controller.createdAt = seconds(current)
+        controller.lastSeenAt = seconds(current)
+        controller.presence = .online
+        controller.heartbeatAt = seconds(current)
+        controller.keyFingerprint = "p7Rt2demoFingerprintNotReal1111111111111XyZ"
+        controller.pairedIP = "198.51.100.77"
+        controller.lastIP = "198.51.100.77"
+        var client = RelayAdminControllerClient()
+        client.idiom = idiom
+        client.model = idiom == "pad" ? "iPad13,18" : "iPhone15,4"
+        client.modelName = idiom == "pad" ? "iPad (10th generation)" : "iPhone 15"
+        client.systemName = idiom == "pad" ? "iPadOS" : "iOS"
+        client.systemVersion = "18.1"
+        controller.client = client
+        controller.clientUpdatedAt = seconds(current)
+        controllerList.append(controller)
+        nextAuditID += 1
+        var entry = RelayAdminAuditEntry(id: nextAuditID, event: "controller_paired")
+        entry.timestamp = seconds(current)
+        entry.ip = "198.51.100.77"
+        entry.method = "POST"
+        if let data = try? JSONSerialization.data(withJSONObject: ["pairing_id": id, "controller_id": controller.id, "controller_name": name],
+                                                  options: [.sortedKeys]) {
+            entry.detail = String(decoding: data, as: UTF8.self)
+        }
+        audit.insert(entry, at: 0)
+        return controller
     }
 
     func renameController(id: String, name: String) async throws -> String {
