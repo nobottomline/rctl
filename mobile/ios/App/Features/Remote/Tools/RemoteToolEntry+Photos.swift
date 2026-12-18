@@ -2,6 +2,8 @@ import UIKit
 
 extension RemoteToolCoordinator {
     func openPhotos() {
-        showPending(.photos)
+        let model = RemotePhotosModel(services: services)
+        let controller = RemotePhotosViewController(model: model)
+        push(controller)
     }
 }
