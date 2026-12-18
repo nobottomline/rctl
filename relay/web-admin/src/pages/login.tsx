@@ -5,9 +5,10 @@ import { Field, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field
 import { Input } from "@/components/ui/input"
 import { Spinner } from "@/components/ui/spinner"
 import { api, ApiError } from "@/lib/api"
+import type { LoadResult } from "@/lib/admin-data"
 import { errorText } from "@/lib/errors"
 
-export function LoginPage({ onSignedIn }: { onSignedIn: () => void }) {
+export function LoginPage({ onSignedIn }: { onSignedIn: () => Promise<LoadResult> }) {
   const [secret, setSecret] = useState("")
   const [error, setError] = useState<string | null>(null)
   const [pending, setPending] = useState(false)
@@ -19,8 +20,6 @@ export function LoginPage({ onSignedIn }: { onSignedIn: () => void }) {
     setError(null)
     try {
       await api.login(secret)
-      setSecret("")
-      onSignedIn()
     } catch (err) {
       setError(
         err instanceof ApiError && err.status === 401
@@ -28,7 +27,21 @@ export function LoginPage({ onSignedIn }: { onSignedIn: () => void }) {
           : errorText(err, "Sign-in failed. Try again.")
       )
       setPending(false)
+      return
     }
+    // Signed in; the console opens once the relay's state has loaded. If
+    // that fails, say so here rather than spin.
+    const loaded = await onSignedIn()
+    if (loaded.ok) {
+      setSecret("")
+    } else {
+      setError(
+        loaded.error instanceof ApiError && loaded.error.status === 401
+          ? "The relay did not keep the sign-in. Try again."
+          : errorText(loaded.error, "Signed in, but the relay’s state did not load. Try again.")
+      )
+    }
+    setPending(false)
   }
 
   return (

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useState, useSyncExternalStore } from "react"
-import { useAdminData, AUDIT_LIMIT } from "@/lib/admin-data"
-import { api } from "@/lib/api"
+import { useAdminData, AUDIT_LIMIT, onForget } from "@/lib/admin-data"
+import { api, ApiError } from "@/lib/api"
 import { NO_FILTERS, type Filters } from "@/features/activity/model"
 import type { AuditEntry } from "@/types"
 
@@ -12,7 +12,12 @@ import type { AuditEntry } from "@/types"
  * Older pages come from GET /api/admin/audit?before_id=. A relay without
  * paging ignores the parameter and answers with the newest rows; then the
  * page asks once for everything the relay keeps (its cap is 20 000 rows,
- * which is also the largest `limit` it accepts) and stops.
+ * which is also the largest `limit` it accepts) and stops. A link to one
+ * older entry does the same when the relay ignores before_id.
+ *
+ * All of it belongs to the signed-in session: signing out (or a 401)
+ * resets it through onForget, and an answer asked for before then is
+ * dropped.
  */
 
 const PAGE = 2000
@@ -31,8 +36,14 @@ type State = {
   single: Map<string, AuditEntry | null>
 }
 
-let state: State = { filters: NO_FILTERS, older: [], paging: "idle", lastPoll: [], single: new Map() }
+const INITIAL: State = { filters: NO_FILTERS, older: [], paging: "idle", lastPoll: [], single: new Map() }
+let state: State = INITIAL
 const listeners = new Set<() => void>()
+// Moves on with every reset; requests check it before writing back.
+let generation = 0
+// Everything the relay keeps, fetched once per session for links to older
+// entries when the relay cannot page (see useAuditEntry).
+let wholeLog: Promise<AuditEntry[]> | null = null
 
 function set(next: Partial<State>) {
   state = { ...state, ...next }
@@ -72,10 +83,22 @@ function absorb(poll: AuditEntry[]) {
   set({ lastPoll: poll, older: carried.length ? carried.concat(state.older) : state.older })
 }
 
+/** Forgets the filters and every loaded entry (on sign-out). */
+export function resetActivity() {
+  generation++
+  wholeLog = null
+  set({ ...INITIAL, single: new Map() })
+}
+onForget(resetActivity)
+
 function forget() {
   if (!state.older.length && !state.lastPoll.length && !state.single.size && state.paging === "idle") return
+  generation++
+  wholeLog = null
   set({ older: [], paging: "idle", lastPoll: [], single: new Map() })
 }
+
+const unauthorized = (err: unknown) => err instanceof ApiError && err.status === 401
 
 /** The whole loaded log, newest first, and the way to load older entries. */
 export function useActivityLog() {
@@ -102,17 +125,21 @@ export function useActivityLog() {
     const oldest = state.older.length ? state.older[state.older.length - 1] : state.lastPoll[state.lastPoll.length - 1]
     if (!oldest || state.paging === "loading" || state.paging === "end") return
     const before = oldest.id
+    const asking = generation
     set({ paging: "loading" })
     try {
       const page = (await api.auditBefore(before, PAGE)).audit || []
+      if (asking !== generation) return
       if (page.some((e) => e.id >= before)) {
         // This relay ignored before_id: take everything it keeps, once.
         const all = (await api.audit(RELAY_MAX)).audit || []
+        if (asking !== generation) return
         set({ older: state.older.concat(all.filter((e) => e.id < before)), paging: "end" })
         return
       }
       set({ older: state.older.concat(page), paging: page.length < PAGE ? "end" : "idle" })
     } catch (err) {
+      if (asking !== generation) return
       set({ paging: "error" })
       handleError(err, "Could not load older activity.")
     }
@@ -123,14 +150,15 @@ export function useActivityLog() {
 
 /**
  * One entry by id: from the loaded log, or, for a link to an entry older
- * than that, fetched once by itself (a relay without paging cannot, and
- * the entry then reads as gone).
+ * than that, fetched once by itself. A relay without paging ignores
+ * before_id and answers with its newest row; then the entry is looked up
+ * in everything the relay keeps, fetched once for the session.
  */
 export function useAuditEntry(
   id: string,
   entries: AuditEntry[]
 ): { entry: AuditEntry | undefined; pending: boolean; failed: boolean } {
-  const { auditStatus } = useAdminData()
+  const { auditStatus, handleError } = useAdminData()
   const { single } = useSyncExternalStore(subscribe, read)
   const loaded = useMemo(() => entries.find((e) => String(e.id) === id), [entries, id])
   const n = Number(id)
@@ -140,20 +168,37 @@ export function useAuditEntry(
   useEffect(() => {
     if (!fetchable || single.has(id)) return
     let cancelled = false
+    const asking = generation
+    const settle = (found: AuditEntry | null) => {
+      if (cancelled || asking !== generation) return
+      set({ single: new Map(state.single).set(id, found) })
+    }
     api
       .auditBefore(n + 1, 1)
-      .then((r) => {
-        if (cancelled) return
-        const found = r.audit?.[0]
-        set({ single: new Map(state.single).set(id, found && found.id === n ? found : null) })
+      .then(async (r) => {
+        const row = r.audit?.[0]
+        if (!row || row.id <= n) return settle(row?.id === n ? row : null)
+        // A row newer than asked for: this relay ignored before_id.
+        if (!wholeLog) {
+          const all = api.audit(RELAY_MAX).then((x) => x.audit || [])
+          wholeLog = all
+          // A failed fetch is not kept, so the next link asks again.
+          all.catch(() => {
+            if (wholeLog === all) wholeLog = null
+          })
+        }
+        const all = await wholeLog
+        settle(all.find((e) => e.id === n) ?? null)
       })
-      .catch(() => {
-        if (!cancelled) setFailed(id)
+      .catch((err) => {
+        if (cancelled || asking !== generation) return
+        if (unauthorized(err)) handleError(err)
+        else setFailed(id)
       })
     return () => {
       cancelled = true
     }
-  }, [fetchable, id, n, single])
+  }, [fetchable, id, n, single, handleError])
 
   if (loaded) return { entry: loaded, pending: false, failed: false }
   if (auditStatus === "loading") return { entry: undefined, pending: true, failed: false }

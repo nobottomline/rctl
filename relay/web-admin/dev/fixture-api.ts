@@ -649,6 +649,9 @@ const CONTROL_PAGE = `<!doctype html><meta charset="utf-8"><meta name="viewport"
  *   ADMIN_FIXTURE_SCENARIO=empty   a relay with no devices, guests or tokens
  *   POST /__fixture/outage?on=1    every API call answers 503 until ?on=0,
  *                                  as a relay that stopped answering would
+ *   /__fixture/latency?ms=4000     every answer takes about that long (no
+ *                                  ms: back to 160); ADMIN_FIXTURE_LATENCY
+ *                                  sets it at start
  *   ADMIN_FIXTURE_AUDIT=12000      a history that long (past what the
  *                                  console polls, so "Load older" shows)
  *   /__fixture/audit?paging=0      the audit ignores before_id (older relays)
@@ -677,7 +680,9 @@ export function fixtureApi(options: { latency?: number } = {}): Plugin {
   let outage = false
   let failNext = 0
   const failures: { match: string; status: number; error: string; left: number }[] = []
-  const latency = options.latency ?? 160
+  // Round-trip time of every API answer; /__fixture/latency?ms= changes it
+  // (a slow relay, to race a poll against a sign-out or an action).
+  let latency = Number(process.env.ADMIN_FIXTURE_LATENCY) || options.latency || 160
   return {
     name: 'rctl-admin-fixture-api',
     apply: 'serve',
@@ -715,6 +720,11 @@ export function fixtureApi(options: { latency?: number } = {}): Plugin {
             })
           else failures.length = 0
           res.end(JSON.stringify({ failures: failures.length, failNextUpdate }))
+          return
+        }
+        if (path === '/__fixture/latency') {
+          latency = Math.max(0, Number(url.searchParams.get('ms')) || 160)
+          res.end(JSON.stringify({ latency }))
           return
         }
         if (path === '/__fixture/outage') {
@@ -777,11 +787,14 @@ export function fixtureApi(options: { latency?: number } = {}): Plugin {
           res.setHeader('Content-Type', 'application/json')
           res.end(JSON.stringify(body))
         }
+        // The session is checked as the request arrives, as the relay does;
+        // the answer then takes the latency to come back. A poll sent just
+        // before a sign-out still succeeds and lands after it.
+        const raw = cookie(req, COOKIE)
+        const session = raw && state.sessions.some((s) => s.id === raw) ? raw : null
         await new Promise((r) => setTimeout(r, latency * (0.6 + Math.random() * 0.8)))
         if (!entry || !params) return send(404, { error: 'not_found' })
 
-        const raw = cookie(req, COOKIE)
-        const session = raw && state.sessions.some((s) => s.id === raw) ? raw : null
         if (entry.auth !== false && !session) return send(401, { error: 'unauthorized' })
         if (failNext && method === 'POST') {
           const status = failNext

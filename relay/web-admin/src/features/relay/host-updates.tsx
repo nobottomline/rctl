@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/select"
 import { Spinner } from "@/components/ui/spinner"
 import { Switch } from "@/components/ui/switch"
+import { useAdminData } from "@/lib/admin-data"
 import { api, ApiError } from "@/lib/api"
 import { errorText } from "@/lib/errors"
 import { fmtAbs, fmtRel } from "@/lib/format"
@@ -52,8 +53,9 @@ export type HostUpdates = {
   setStatus: (status: HostUpdateStatus) => void
 }
 
-/** The updater's state, polled every few seconds while mounted. */
+/** The updater's state, polled every few seconds while mounted; a 401 stops it and signs out. */
 export function useHostUpdates(): HostUpdates {
+  const { handleError } = useAdminData()
   const [status, setStatus] = useState<HostUpdateStatus | null>(null)
   const [unavailable, setUnavailable] = useState("")
   useEffect(() => {
@@ -67,12 +69,17 @@ export function useHostUpdates(): HostUpdates {
           setUnavailable("")
         }
       } catch (err) {
-        if (!stopped)
-          setUnavailable(
-            err instanceof ApiError && err.code === "host_updates_not_managed"
-              ? "Server updates are not managed by the setup wizard."
-              : "Waiting for the update service. The relay may be restarting."
-          )
+        if (stopped) return
+        if (err instanceof ApiError && err.status === 401) {
+          stopped = true
+          handleError(err)
+          return
+        }
+        setUnavailable(
+          err instanceof ApiError && err.code === "host_updates_not_managed"
+            ? "Server updates are not managed by the setup wizard."
+            : "Waiting for the update service. The relay may be restarting."
+        )
       } finally {
         if (!stopped) timer = setTimeout(poll, POLL_MS)
       }
@@ -82,7 +89,7 @@ export function useHostUpdates(): HostUpdates {
       stopped = true
       clearTimeout(timer)
     }
-  }, [])
+  }, [handleError])
   return {
     status,
     unavailable,
@@ -97,6 +104,7 @@ const HOURS = Array.from({ length: 24 }, (_, h) => ({
 }))
 
 export function UpdatesSection() {
+  const { handleError } = useAdminData()
   const { status, unavailable, active, setStatus } = useHostUpdates()
   const [pending, setPending] = useState(false)
   const [error, setError] = useState("")
@@ -111,12 +119,13 @@ export function UpdatesSection() {
         setStatus(await api.hostUpdateAction(action, body))
         setConfirm(null)
       } catch (err) {
-        setError(errorText(err, "The update request failed."))
+        if (err instanceof ApiError && err.status === 401) handleError(err)
+        else setError(errorText(err, "The update request failed."))
       } finally {
         setPending(false)
       }
     },
-    [setStatus]
+    [setStatus, handleError]
   )
 
   const busy = pending || !!unavailable || active

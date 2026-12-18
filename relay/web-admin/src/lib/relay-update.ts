@@ -1,11 +1,13 @@
 import { useEffect, useSyncExternalStore } from "react"
-import { api } from "@/lib/api"
+import { onForget, useAdminData } from "@/lib/admin-data"
+import { api, ApiError } from "@/lib/api"
 import type { HostUpdateStatus } from "@/types"
 
 /*
  * Whether a newer relay is waiting, for the avatar's dot and the overview's
  * attention tray. Checked once a minute while something shows it; the
  * Server updates tab polls the updater itself, much faster, only while open.
+ * A 401 stops the clock and signs out; signing out forgets the answer.
  */
 
 const POLL_MS = 60_000
@@ -13,6 +15,23 @@ const POLL_MS = 60_000
 let status: HostUpdateStatus | null = null
 let timer = 0
 const listeners = new Set<() => void>()
+// The mounted readers' way to report a lost session (useAdminData's handleError).
+let reportUnauthorized: ((err: unknown) => void) | null = null
+
+function stop() {
+  if (timer) window.clearInterval(timer)
+  timer = 0
+}
+
+function setStatus(next: HostUpdateStatus | null) {
+  status = next
+  for (const l of listeners) l()
+}
+
+onForget(() => {
+  stop()
+  if (status) setStatus(null)
+})
 
 async function check() {
   try {
@@ -21,12 +40,14 @@ async function check() {
       next.available !== status?.available ||
       next.latest !== status?.latest ||
       next.installed !== status?.installed
-    ) {
-      status = next
-      for (const l of listeners) l()
+    )
+      setStatus(next)
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401) {
+      stop()
+      reportUnauthorized?.(err)
     }
-  } catch {
-    /* not managed by the setup wizard, or restarting: no dot */
+    /* otherwise not managed by the setup wizard, or restarting: no dot */
   }
 }
 
@@ -37,6 +58,10 @@ function subscribe(listener: () => void) {
 
 /** The relay version waiting to be installed, and the one running now. */
 export function useRelayUpdate(): { latest: string; installed: string } | null {
+  const { handleError } = useAdminData()
+  useEffect(() => {
+    reportUnauthorized = handleError
+  }, [handleError])
   useEffect(() => {
     if (!timer) {
       void check()
@@ -45,10 +70,7 @@ export function useRelayUpdate(): { latest: string; installed: string } | null {
     return () => {
       // The last reader stops the clock.
       queueMicrotask(() => {
-        if (!listeners.size && timer) {
-          window.clearInterval(timer)
-          timer = 0
-        }
+        if (!listeners.size) stop()
       })
     }
   }, [])

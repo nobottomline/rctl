@@ -130,6 +130,42 @@ function writeStore(value: Record<string, Reported>) {
 let known: Record<string, Reported> = readStore()
 const asked = new Set<string>()
 const listeners = new Set<() => void>()
+// Moves on when the store is forgotten, so an answer asked for before then
+// is not written back.
+let generation = 0
+
+function changed() {
+  for (const listener of listeners) listener()
+}
+
+/**
+ * Forgets every remembered shape, in this page and in the browser: they
+ * name the relay's devices, which belong to the signed-in session.
+ */
+export function forgetDeviceShapes() {
+  generation++
+  asked.clear()
+  try {
+    localStorage.removeItem(STORE_KEY)
+  } catch {
+    /* nothing stored */
+  }
+  if (!Object.keys(known).length) return
+  known = {}
+  changed()
+}
+
+/** Drops remembered shapes of devices the relay no longer has. */
+export function pruneDeviceShapes(ids: readonly string[]) {
+  const keep = new Set(ids)
+  const gone = Object.keys(known).filter((id) => !keep.has(id))
+  if (!gone.length) return
+  const next = { ...known }
+  for (const id of gone) delete next[id]
+  known = next
+  writeStore(known)
+  changed()
+}
 
 function subscribe(listener: () => void) {
   listeners.add(listener)
@@ -139,8 +175,10 @@ function subscribe(listener: () => void) {
 function ask(id: string) {
   if (asked.has(id)) return
   asked.add(id)
+  const asking = generation
   api.deviceInfo(id).then(
     (info) => {
+      if (asking !== generation) return
       const next: Reported = { model: info.model, model_id: info.model_id }
       const orientation = (info as { orientation?: unknown }).orientation
       if (orientation === "landscape" || orientation === "portrait") next.orientation = orientation
@@ -149,9 +187,11 @@ function ask(id: string) {
         return
       known = { ...known, [id]: next }
       writeStore(known)
-      for (const listener of listeners) listener()
+      changed()
     },
-    () => asked.delete(id)
+    () => {
+      if (asking === generation) asked.delete(id)
+    }
   )
 }
 
