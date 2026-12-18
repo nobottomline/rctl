@@ -20,6 +20,7 @@ import GuestWorkspace from './components/GuestWorkspace'
 import { GuestOperations } from './lib/guestOperations'
 import { AudioPlayer } from './lib/audio'
 import { MicTalk } from './lib/mic'
+import { GuestKeys } from './lib/guestKeys'
 
 // Which tool a running activity (GuestWorkspace) belongs to, for its rail dot.
 const ACTIVITY_TOOL: [RegExp, GuestTool][] = [[/^Camera/, 'camera'], [/^(Microphone|Listening|Talking)/, 'sound'], [/input$/, 'console'], [/^Terminal/, 'terminal']]
@@ -209,27 +210,15 @@ export default function GuestControl() {
 
   useEffect(() => {
     if (!keyboard || ended || !guestHas('input.keyboard')) return
-    const held = new Set<number>()
-    const key = (event: KeyboardEvent, down: number) => {
-      if (event.target instanceof Element && event.target.closest('button, a, input, textarea, select, summary, [contenteditable="true"], [role="dialog"], [role="menu"], [data-local-ui]')) return
-      if (event.code === 'Escape') {
-        if (down === 1) { event.preventDefault(); setKeyboard(false) }
-        return
-      }
-      const usage = codeToUsage(event.code)
-      if (!usage) return
-      if (down === 1) held.add(usage)
-      else held.delete(usage)
-      event.preventDefault()
-      engine.current?.key(usage, down)
-    }
-    const down = (event: KeyboardEvent) => { if (!event.repeat) key(event, 1) }
-    const up = (event: KeyboardEvent) => key(event, 0)
-    const release = () => { for (const usage of held) engine.current?.key(usage, 0); held.clear() }
+    const keys = new GuestKeys((usage, down) => engine.current?.key(usage, down), codeToUsage, () => setKeyboard(false))
+    const down = (event: KeyboardEvent) => keys.keydown(event)
+    const up = (event: KeyboardEvent) => keys.keyup(event)
+    const focusin = (event: FocusEvent) => keys.focusin(event)
+    const release = () => keys.release()
     const visibility = () => { if (document.hidden) release() }
     document.addEventListener('visibilitychange', visibility)
-    window.addEventListener('keydown', down); window.addEventListener('keyup', up); window.addEventListener('blur', release)
-    return () => { release(); document.removeEventListener('visibilitychange', visibility); window.removeEventListener('keydown', down); window.removeEventListener('keyup', up); window.removeEventListener('blur', release) }
+    window.addEventListener('keydown', down); window.addEventListener('keyup', up); window.addEventListener('blur', release); window.addEventListener('focusin', focusin)
+    return () => { release(); document.removeEventListener('visibilitychange', visibility); window.removeEventListener('keydown', down); window.removeEventListener('keyup', up); window.removeEventListener('blur', release); window.removeEventListener('focusin', focusin) }
   }, [keyboard, ended])
 
   async function leave() {
