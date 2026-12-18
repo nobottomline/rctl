@@ -30,8 +30,6 @@ const KEYS = {
   custom: 'rctl.theme.custom',
   /** Resolved palettes the admin's pre-paint script reads (public/theme-init.js). */
   cache: 'rctl.theme.cache',
-  /** The control client before this design system: 'dark' or 'warm'. */
-  legacy: 'rctl-control-theme',
 }
 const QUERY = '(prefers-color-scheme: dark)'
 
@@ -59,11 +57,16 @@ function write(key: string, value: string) {
   }
 }
 
-/** A fresh browser opens on the light theme (Frost). */
+/**
+ * A fresh browser opens on the light theme (Frost). The control client before
+ * this design system stored 'rctl-control-theme', but it wrote 'dark' on every
+ * load whether or not anyone chose it, so that key says nothing about the
+ * person's preference and is deliberately ignored: existing clients start on
+ * Frost too.
+ */
 function readMode(): ThemeMode {
   const value = read(KEYS.mode)
-  if (value === 'light' || value === 'dark' || value === 'system') return value
-  return read(KEYS.legacy) === 'dark' ? 'dark' : 'light'
+  return value === 'light' || value === 'dark' || value === 'system' ? value : 'light'
 }
 
 function readCustom(): CustomTheme[] {
