@@ -206,7 +206,7 @@ public enum SignalingMessage: ValidatedWireMessage, Encodable {
                 FastWireJSON.skipWhitespace(buf, &i)
 
                 if matches(keyRange, "kind") {
-                    guard let val = FastWireJSON.readPlainStringRange(buf, &i) else { return nil }
+                    guard kind == nil, let val = FastWireJSON.readPlainStringRange(buf, &i) else { return nil }
                     if matches(val, "candidate") { kind = .candidate }
                     else if matches(val, "offer") { kind = .offer }
                     else if matches(val, "answer") { kind = .answer }
@@ -225,13 +225,13 @@ public enum SignalingMessage: ValidatedWireMessage, Encodable {
                         FastWireJSON.skipWhitespace(buf, &i)
 
                         if matches(subKey, "candidate") {
-                            guard let v = FastWireJSON.readPlainStringRange(buf, &i) else { return nil }
+                            guard candidateRange == nil, let v = FastWireJSON.readPlainStringRange(buf, &i) else { return nil }
                             candidateRange = v
                         } else if matches(subKey, "mid") {
-                            guard let v = FastWireJSON.readPlainStringRange(buf, &i) else { return nil }
+                            guard midRange == nil, let v = FastWireJSON.readPlainStringRange(buf, &i) else { return nil }
                             midRange = v
                         } else if matches(subKey, "sdp") {
-                            guard let v = FastWireJSON.readPlainStringRange(buf, &i) else { return nil }
+                            guard sdpRange == nil, let v = FastWireJSON.readPlainStringRange(buf, &i) else { return nil }
                             sdpRange = v
                         } else {
                             guard FastWireJSON.skipSimpleValue(buf, &i) else { return nil }

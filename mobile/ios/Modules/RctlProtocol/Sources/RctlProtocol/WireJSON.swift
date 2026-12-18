@@ -278,21 +278,27 @@ enum FastWireJSON {
             let d0 = buf[i]
             guard d0 >= 0x30, d0 <= 0x39 else { return false }
             i &+= 1
+            var digits = 1
             if d0 == 0x30 {
                 if i < buf.count, buf[i] >= 0x30, buf[i] <= 0x39 { return false }
             } else {
-                while i < buf.count, buf[i] >= 0x30, buf[i] <= 0x39 { i &+= 1 }
+                while i < buf.count, buf[i] >= 0x30, buf[i] <= 0x39 {
+                    digits &+= 1
+                    if digits > 18 { return false }
+                    i &+= 1
+                }
             }
             if i < buf.count, buf[i] == 0x2E {
                 i &+= 1
                 guard i < buf.count, buf[i] >= 0x30, buf[i] <= 0x39 else { return false }
-                while i < buf.count, buf[i] >= 0x30, buf[i] <= 0x39 { i &+= 1 }
+                while i < buf.count, buf[i] >= 0x30, buf[i] <= 0x39 {
+                    digits &+= 1
+                    if digits > 18 { return false }
+                    i &+= 1
+                }
             }
             if i < buf.count, (buf[i] == 0x65 || buf[i] == 0x45) {
-                i &+= 1
-                if i < buf.count, (buf[i] == 0x2B || buf[i] == 0x2D) { i &+= 1 }
-                guard i < buf.count, buf[i] >= 0x30, buf[i] <= 0x39 else { return false }
-                while i < buf.count, buf[i] >= 0x30, buf[i] <= 0x39 { i &+= 1 }
+                return false
             }
             return true
         }

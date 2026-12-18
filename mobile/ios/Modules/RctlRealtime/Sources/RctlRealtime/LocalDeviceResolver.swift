@@ -53,12 +53,24 @@ public final class LocalDeviceResolver {
     }
 }
 
-/// Holds `DNSServiceRef` handles across isolation boundaries so `LocalDNSQuery.deinit`
-/// can guarantee mDNS file descriptors are released even if teardown skips `finish`.
+/// Holds `DNSServiceRef` handles and a weak back-reference to `LocalDNSQuery`.
+/// Passed as the mDNS C callback `context` so off-main-thread deallocation can
+/// retain the box until `DNSServiceRefDeallocate` runs on `.main`, preventing
+/// any use-after-free while `query` safely zeroes on deinit.
 private final class DNSRefBox: @unchecked Sendable {
     private let lock = NSLock()
+    private weak var queryRef: LocalDNSQuery?
     private var resolveRef: DNSServiceRef?
     private var addressRef: DNSServiceRef?
+
+    func setQuery(_ query: LocalDNSQuery?) {
+        lock.lock(); queryRef = query; lock.unlock()
+    }
+
+    func takeQuery() -> LocalDNSQuery? {
+        lock.lock(); defer { lock.unlock() }
+        return queryRef
+    }
 
     func setResolveRef(_ ref: DNSServiceRef?) {
         lock.lock(); resolveRef = ref; lock.unlock()
@@ -75,6 +87,7 @@ private final class DNSRefBox: @unchecked Sendable {
 
     func deallocateAll() {
         lock.lock()
+        queryRef = nil
         let r = resolveRef; resolveRef = nil
         let a = addressRef; addressRef = nil
         lock.unlock()
@@ -85,7 +98,10 @@ private final class DNSRefBox: @unchecked Sendable {
         } else {
             let rAddr = r.map { Int(bitPattern: $0) }
             let aAddr = a.map { Int(bitPattern: $0) }
-            DispatchQueue.main.async {
+            // Retain `self` until both refs are deallocated on `.main` so any
+            // already-queued mDNS callback sees a live `DNSRefBox` with `queryRef == nil`.
+            DispatchQueue.main.async { [self] in
+                _ = self
                 if let rAddr, let ptr = DNSServiceRef(bitPattern: rAddr) { DNSServiceRefDeallocate(ptr) }
                 if let aAddr, let ptr = DNSServiceRef(bitPattern: aAddr) { DNSServiceRefDeallocate(ptr) }
             }
@@ -112,6 +128,7 @@ private final class LocalDNSQuery {
     init(identity: LocalServiceIdentity, interfaceIndex: UInt32, timeout: TimeInterval, wakeOnResolve: Bool) {
         self.identity = identity; self.interfaceIndex = interfaceIndex; self.timeout = timeout
         self.wakeOnResolve = wakeOnResolve
+        refs.setQuery(self)
     }
 
     deinit {
@@ -126,11 +143,12 @@ private final class LocalDNSQuery {
         let error = DNSServiceResolve(&resolveRef, flags, interfaceIndex, identity.name, identity.type, identity.domain,
             { _, _, interface, error, _, hostname, port, length, txt, context in
                 guard let context else { return }
+                let box = Unmanaged<DNSRefBox>.fromOpaque(context).takeUnretainedValue()
+                guard let query = box.takeQuery() else { return }
                 MainActor.assumeIsolated {
-                    let query = Unmanaged<LocalDNSQuery>.fromOpaque(context).takeUnretainedValue()
                     query.resolved(interface: interface, error: error, hostname: hostname, port: port, length: length, txt: txt)
                 }
-            }, Unmanaged.passUnretained(self).toOpaque())
+            }, Unmanaged.passUnretained(refs).toOpaque())
         refs.setResolveRef(resolveRef)
         guard error == kDNSServiceErr_NoError, let resolveRef else { finish(.failure(LocalDiscoveryError.unavailable)); return }
         guard DNSServiceSetDispatchQueue(resolveRef, .main) == kDNSServiceErr_NoError else {
@@ -168,11 +186,12 @@ private final class LocalDNSQuery {
         let error = DNSServiceGetAddrInfo(&addressRef, 0, interface, DNSServiceProtocol(kDNSServiceProtocol_IPv4), host,
             { _, flags, interface, error, _, address, _, context in
                 guard let context else { return }
+                let box = Unmanaged<DNSRefBox>.fromOpaque(context).takeUnretainedValue()
+                guard let query = box.takeQuery() else { return }
                 MainActor.assumeIsolated {
-                    let query = Unmanaged<LocalDNSQuery>.fromOpaque(context).takeUnretainedValue()
                     query.addressed(flags: flags, interface: interface, error: error, address: address)
                 }
-            }, Unmanaged.passUnretained(self).toOpaque())
+            }, Unmanaged.passUnretained(refs).toOpaque())
         refs.setAddressRef(addressRef)
         guard error == kDNSServiceErr_NoError, let addressRef,
               DNSServiceSetDispatchQueue(addressRef, .main) == kDNSServiceErr_NoError else {

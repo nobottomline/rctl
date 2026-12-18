@@ -185,22 +185,61 @@ struct RctlRealtimeOptimizationRegressionTests {
         #expect(weakBrowser == nil)
     }
 
-    @Test("LocalDiscoveryCatalog expire returns change flag accurately")
+    @Test("LocalDiscoveryCatalog expire returns change flag accurately and updates in-place cleanly")
     func catalogExpireReturnValue() throws {
-        let id = try LocalServiceIdentity(name: "ipad", type: "_rctl._tcp", domain: "local.")
+        let idA = try LocalServiceIdentity(name: "alpha-ipad", type: "_rctl._tcp", domain: "local.")
+        let idB = try LocalServiceIdentity(name: "beta-ipad", type: "_rctl._tcp", domain: "local.")
+        let idC = try LocalServiceIdentity(name: "charlie-ipad", type: "_rctl._tcp", domain: "local.")
         var catalog = LocalDiscoveryCatalog()
-        catalog.update([id: [1]], changed: [id], now: 0)
+        catalog.update([idA: [1], idB: [1]], changed: [idA, idB], now: 0)
         let r1 = catalog.expire(now: 100)
         #expect(!r1)
         #expect(catalog.hasReady(now: 100))
-        catalog.update([:], changed: [], now: 10)
+
+        // Mark idA missing at t=10 while keeping idB present.
+        catalog.update([idB: [1]], changed: [], now: 10)
+        #expect(catalog.devices.map(\.id) == [idA, idB])
+        #expect(catalog.devices[0].isPresent == false)
+        #expect(catalog.devices[1].isPresent == true)
         let r2 = catalog.expire(now: 39)
         #expect(!r2)
-        let r3 = catalog.expire(now: 40)
+
+        // Single update at t=40 simultaneously expires idA, marks idB missing, and inserts idC.
+        catalog.update([idC: [2]], changed: [idC], now: 40)
+        #expect(catalog.devices.map(\.id) == [idB, idC])
+        #expect(catalog.devices[0].isPresent == false)
+        #expect(catalog.devices[1].isPresent == true)
+
+        let r3 = catalog.expire(now: 70)
         #expect(r3)
-        #expect(catalog.devices.isEmpty)
-        let r4 = catalog.expire(now: 50)
+        #expect(catalog.devices.map(\.id) == [idC])
+        let r4 = catalog.expire(now: 80)
         #expect(!r4)
+    }
+
+    @MainActor
+    @Test("LocalDeviceResolver rapid cancel and deinit stress is safe")
+    func resolverRapidCancelStress() async throws {
+        let id = try LocalServiceIdentity(name: "nonexistent-rctl-test", type: "_rctl._tcp", domain: "local.")
+        for _ in 0..<10 {
+            let resolver = LocalDeviceResolver()
+            let task = Task { @MainActor in
+                try await resolver.resolve(id, interfaceIndex: 0, timeout: 0.25)
+            }
+            await Task.yield()
+            resolver.cancelAll()
+            task.cancel()
+            do {
+                _ = try await task.value
+                Issue.record("Expected cancellation or discovery error")
+            } catch {
+                // Expected cancellation/timeout/unavailable
+            }
+        }
+        // Drain main queue to confirm no deferred mDNS callback dereferences freed state.
+        await withCheckedContinuation { cont in
+            DispatchQueue.main.async { cont.resume() }
+        }
     }
 
     @MainActor

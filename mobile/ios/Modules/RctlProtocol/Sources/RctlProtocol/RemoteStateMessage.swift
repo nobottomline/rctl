@@ -59,7 +59,7 @@ public struct RemoteStateMessage: ValidatedWireMessage, Encodable {
 
                 let len = keyRange.count
                 if len == 1, buf[keyRange.lowerBound] == 0x76 { // "v"
-                    guard let v = FastWireJSON.readInt(buf, &i) else { return nil }
+                    guard version == nil, let v = FastWireJSON.readInt(buf, &i) else { return nil }
                     version = v
                 } else if len == 11,
                           buf[keyRange.lowerBound] == 0x6F, // 'o'
@@ -74,7 +74,7 @@ public struct RemoteStateMessage: ValidatedWireMessage, Encodable {
                           buf[keyRange.lowerBound &+ 9] == 0x6F, // 'o'
                           buf[keyRange.lowerBound &+ 10] == 0x6E // 'n'
                 {
-                    guard let v = FastWireJSON.readInt(buf, &i) else { return nil }
+                    guard orientation == nil, let v = FastWireJSON.readInt(buf, &i) else { return nil }
                     orientation = v
                 } else {
                     guard FastWireJSON.skipSimpleValue(buf, &i) else { return nil }

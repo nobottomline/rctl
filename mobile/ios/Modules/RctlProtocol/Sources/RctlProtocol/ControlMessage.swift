@@ -169,34 +169,34 @@ public enum ControlMessage: ValidatedWireMessage, Encodable {
                 if keyLen == 1 {
                     switch k0 {
                     case 0x74: // "t"
-                        guard let val = FastWireJSON.readPlainStringRange(buf, &i), val.count == 1 else { return nil }
+                        guard kind == 0, let val = FastWireJSON.readPlainStringRange(buf, &i), val.count == 1 else { return nil }
                         let c = buf[val.lowerBound]
                         if c == 0x74 { kind = 1 }
                         else if c == 0x6B { kind = 2 }
                         else { return nil }
                     case 0x70: // "p"
-                        guard let v = FastWireJSON.readInt(buf, &i) else { return nil }
+                        guard phase == nil, let v = FastWireJSON.readInt(buf, &i) else { return nil }
                         phase = v
                     case 0x69: // "i"
-                        guard let v = FastWireJSON.readInt(buf, &i) else { return nil }
+                        guard finger == nil, let v = FastWireJSON.readInt(buf, &i) else { return nil }
                         finger = v
                     case 0x78: // "x"
-                        guard let v = FastWireJSON.readUnitDouble(buf, &i) else { return nil }
+                        guard x == nil, let v = FastWireJSON.readUnitDouble(buf, &i) else { return nil }
                         x = v
                     case 0x79: // "y"
-                        guard let v = FastWireJSON.readUnitDouble(buf, &i) else { return nil }
+                        guard y == nil, let v = FastWireJSON.readUnitDouble(buf, &i) else { return nil }
                         y = v
                     case 0x75: // "u"
-                        guard let v = FastWireJSON.readInt(buf, &i) else { return nil }
+                        guard usage == nil, let v = FastWireJSON.readInt(buf, &i) else { return nil }
                         usage = v
                     case 0x64: // "d"
-                        guard let v = FastWireJSON.readInt(buf, &i) else { return nil }
+                        guard down == nil, let v = FastWireJSON.readInt(buf, &i) else { return nil }
                         down = v
                     default:
                         guard FastWireJSON.skipSimpleValue(buf, &i) else { return nil }
                     }
                 } else if keyLen == 2, k0 == 0x70, buf[keyRange.lowerBound &+ 1] == 0x67 { // "pg"
-                    guard let v = FastWireJSON.readInt(buf, &i) else { return nil }
+                    guard page == nil, let v = FastWireJSON.readInt(buf, &i) else { return nil }
                     page = v
                 } else {
                     guard FastWireJSON.skipSimpleValue(buf, &i) else { return nil }

@@ -93,8 +93,10 @@ final class BoundedControllerRequest: NSObject, URLSessionDataDelegate, @uncheck
             self?.finish(.failure(URLError(.timedOut)))
         }
         self.timeout = timer
-        lock.unlock()
+        // Resume before releasing `lock` so a concurrent `cancel()`/`finish()`
+        // can never cancel and release a still-suspended DispatchSourceTimer.
         timer.resume()
+        lock.unlock()
         task.resume()
     }
 

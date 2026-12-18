@@ -96,6 +96,66 @@ struct OptimizationRegressionTests {
         }
     }
 
+    @Test("Fast decoders match JSONDecoder on duplicate known keys and overflowing unknown numbers")
+    func duplicateKeyAndOverflowParity() throws {
+        let refDecoder = JSONDecoder()
+
+        let controlDupes = [
+            #"{"t":"t","p":1,"p":2,"i":0,"x":0.5,"y":0.5}"#,
+            #"{"t":"t","p":1,"i":0,"i":3,"x":0.5,"y":0.5}"#,
+            #"{"t":"t","p":1,"i":0,"x":0.25,"x":0.75,"y":0.5}"#,
+            #"{"t":"t","p":1,"i":0,"x":0.5,"y":0.25,"y":0.75}"#,
+            #"{"t":"k","pg":7,"pg":12,"u":40,"d":1}"#,
+            #"{"t":"k","pg":7,"u":40,"u":41,"d":1}"#,
+            #"{"t":"k","pg":7,"u":40,"d":1,"d":0}"#,
+            #"{"t":"t","p":1,"i":0,"x":0.5,"y":0.5,"t":"k"}"#,
+        ]
+        for json in controlDupes {
+            let data = Data(json.utf8)
+            let expected = try WireJSON.decode(ControlMessage.self, from: data, using: refDecoder)
+            let actual = try WireJSON.decode(ControlMessage.self, from: data)
+            #expect(actual == expected, "Mismatch for duplicate ControlMessage keys: \(json)")
+        }
+
+        let stateDupes = [
+            #"{"v":1,"orientation":1,"orientation":3}"#,
+            #"{"v":1,"v":2,"orientation":2}"#,
+        ]
+        for json in stateDupes {
+            let data = Data(json.utf8)
+            let expected = try WireJSON.decode(RemoteStateMessage.self, from: data, using: refDecoder)
+            let actual = try WireJSON.decode(RemoteStateMessage.self, from: data)
+            #expect(actual == expected, "Mismatch for duplicate RemoteStateMessage keys: \(json)")
+        }
+
+        let signalingDupes = [
+            #"{"kind":"offer","payload":{"sdp":"v=0"},"kind":"answer"}"#,
+            #"{"kind":"offer","payload":{"sdp":"v=0","sdp":"v=1"}}"#,
+            #"{"kind":"candidate","payload":{"candidate":"a","candidate":"b","mid":"0"}}"#,
+            #"{"kind":"candidate","payload":{"candidate":"a","mid":"0","mid":"1"}}"#,
+            #"{"kind":"offer","payload":{"sdp":"v=0"},"payload":{"sdp":"v=1"}}"#,
+        ]
+        for json in signalingDupes {
+            let data = Data(json.utf8)
+            let expected = try WireJSON.decode(SignalingMessage.self, from: data, using: refDecoder)
+            let actual = try WireJSON.decode(SignalingMessage.self, from: data)
+            #expect(actual == expected, "Mismatch for duplicate SignalingMessage keys: \(json)")
+        }
+
+        // Unknown field with overflowing scientific notation must match JSONDecoder behavior exactly.
+        let unknownOverflow = Data(#"{"t":"t","p":1,"i":0,"x":0.5,"y":0.5,"overflow":1e999999}"#.utf8)
+        let refResult = Result { try WireJSON.decode(ControlMessage.self, from: unknownOverflow, using: refDecoder) }
+        let fastResult = Result { try WireJSON.decode(ControlMessage.self, from: unknownOverflow) }
+        switch (refResult, fastResult) {
+        case let (.success(a), .success(b)):
+            #expect(a == b)
+        case (.failure, .failure):
+            break
+        default:
+            Issue.record("Fast path diverged from JSONDecoder on overflowing unknown number")
+        }
+    }
+
     @Test("HIDKeyboard lookup table matches full ASCII contract and Unicode edge cases")
     func hidKeyboardExhaustiveParity() throws {
         let expectedPunctuation: [UInt8: HIDKeyStroke] = [

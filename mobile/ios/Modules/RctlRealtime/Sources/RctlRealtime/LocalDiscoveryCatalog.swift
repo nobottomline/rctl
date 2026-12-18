@@ -15,48 +15,43 @@ struct LocalDiscoveryCatalog {
     private var revision: UInt64 = 0
     private var missingCount = 0
     private var cachedDevices: [DiscoveredLocalDevice] = []
-    private var devicesDirty = false
     static let retention: TimeInterval = 30
     static let capacity = 64
 
     var devices: [DiscoveredLocalDevice] {
-        if !devicesDirty {
-            return cachedDevices
-        }
-        return Self.sortedDevices(from: entries)
+        cachedDevices
     }
 
-    private static func sortedDevices(from entries: [LocalServiceIdentity: Entry]) -> [DiscoveredLocalDevice] {
+    private mutating func rebuildCache() {
         var list: [DiscoveredLocalDevice] = []
         list.reserveCapacity(entries.count)
         for entry in entries.values {
             list.append(entry.device)
         }
         list.sort { $0.id.name < $1.id.name }
-        return list
-    }
-
-    private mutating func rebuildCache() {
-        cachedDevices = Self.sortedDevices(from: entries)
-        devicesDirty = false
+        cachedDevices = list
     }
 
     mutating func update(_ sources: [LocalServiceIdentity: [UInt32]], changed: Set<LocalServiceIdentity>, now: TimeInterval) {
         var mutated = false
-        for id in entries.keys where sources[id] == nil {
-            guard var entry = entries[id], entry.missingSince == nil else { continue }
-            revision &+= 1
-            entry.revision = revision
-            entry.missingSince = now
-            entry.retryAt = nil
-            entry.device.isPresent = false
-            entry.device.endpoint = nil
-            entry.device.error = .unavailable
-            entries[id] = entry
-            missingCount &+= 1
-            mutated = true
+        // Mutate values in place via indices so iterating keys never forces a Dictionary COW copy.
+        var idx = entries.startIndex
+        while idx != entries.endIndex {
+            let id = entries.keys[idx]
+            if sources[id] == nil, entries.values[idx].missingSince == nil {
+                revision &+= 1
+                entries.values[idx].revision = revision
+                entries.values[idx].missingSince = now
+                entries.values[idx].retryAt = nil
+                entries.values[idx].device.isPresent = false
+                entries.values[idx].device.endpoint = nil
+                entries.values[idx].device.error = .unavailable
+                missingCount &+= 1
+                mutated = true
+            }
+            entries.formIndex(after: &idx)
         }
-        if expire(now: now) {
+        if expireEntries(now: now) {
             mutated = true
         }
         for (id, interfaces) in sources.prefix(Self.capacity) {
@@ -86,21 +81,27 @@ struct LocalDiscoveryCatalog {
         }
     }
 
-    @discardableResult
-    mutating func expire(now: TimeInterval) -> Bool {
+    private mutating func expireEntries(now: TimeInterval) -> Bool {
         guard missingCount > 0 else { return false }
-        var expiredAny = false
-        for id in entries.keys {
-            if let since = entries[id]?.missingSince, now - since >= Self.retention {
-                entries[id] = nil
-                missingCount &-= 1
-                expiredAny = true
+        var expiredIDs: [LocalServiceIdentity] = []
+        for (id, entry) in entries {
+            if let since = entry.missingSince, now - since >= Self.retention {
+                expiredIDs.append(id)
             }
         }
-        if expiredAny {
-            rebuildCache()
+        guard !expiredIDs.isEmpty else { return false }
+        for id in expiredIDs {
+            entries.removeValue(forKey: id)
+            missingCount &-= 1
         }
-        return expiredAny
+        return true
+    }
+
+    @discardableResult
+    mutating func expire(now: TimeInterval) -> Bool {
+        guard expireEntries(now: now) else { return false }
+        rebuildCache()
+        return true
     }
 
     func hasReady(now: TimeInterval) -> Bool {

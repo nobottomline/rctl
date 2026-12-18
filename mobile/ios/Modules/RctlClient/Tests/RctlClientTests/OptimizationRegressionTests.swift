@@ -178,6 +178,87 @@ struct RctlClientOptimizationRegressionTests {
         }
     }
 
+    @Test("AuditEntry detailFields matches JSONSerialization on duplicate keys and overflowing nested numbers")
+    func auditDetailFieldsDuplicateAndOverflowParity() {
+        func referenceDetailFields(_ raw: String) -> [String: String] {
+            guard let data = raw.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else { return [:] }
+            var out: [String: String] = [:]
+            for (key, value) in object {
+                if let text = value as? String {
+                    out[key] = text
+                } else if let number = value as? NSNumber {
+                    if CFGetTypeID(number) == CFBooleanGetTypeID() {
+                        out[key] = number.boolValue ? "true" : "false"
+                    } else {
+                        out[key] = number.stringValue
+                    }
+                }
+            }
+            return out
+        }
+
+        let cases = [
+            // Overflowing nested numbers rejected by JSONSerialization
+            #"{"k":"ok","nested":{"huge":1e999999}}"#,
+            #"{"k":"ok","nested":[1e309]}"#,
+            #"{"k":"ok","nested":{"big":123456789012345678901234567890}}"#,
+            // Duplicate top-level keys across every value/dropped combination
+            #"{"k":"first","k":"second"}"#,
+            #"{"k":"first","k":null}"#,
+            #"{"k":"first","k":{}}"#,
+            #"{"k":"first","k":[]}"#,
+            #"{"k":null,"k":"second"}"#,
+            #"{"k":{},"k":"second"}"#,
+            #"{"k":[],"k":"second"}"#,
+            #"{"k":null,"k":null}"#,
+            #"{"k":1,"k":true}"#,
+            #"{"a":"ok","k":null,"k":"late","b":2}"#,
+        ]
+        for raw in cases {
+            var entry = RelayAdminAuditEntry(id: 1, event: "test")
+            entry.detail = raw
+            #expect(entry.detailFields == referenceDetailFields(raw), "Mismatch for detail: \(raw)")
+        }
+        // Explicitly verify overflowing nested exponents reject cleanly.
+        var overflow = RelayAdminAuditEntry(id: 2, event: "test")
+        overflow.detail = #"{"k":"ok","nested":{"huge":1e999999}}"#
+        #expect(overflow.detailFields.isEmpty)
+    }
+
+    @Test("BoundedControllerRequest concurrent start and cancel never touches suspended timer")
+    func boundedRequestConcurrentCancelSafety() async {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [SilentCancelURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        let url = URL(string: "https://relay.example/silent")!
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<24 {
+                group.addTask {
+                    let operation = BoundedControllerRequest(
+                        session: session,
+                        request: URLRequest(url: url),
+                        limit: 1024,
+                        deadline: 10
+                    )
+                    let cancelTask = Task.detached {
+                        operation.cancel()
+                    }
+                    do {
+                        _ = try await withCheckedThrowingContinuation { operation.start($0) }
+                        Issue.record("Expected cancellation error for silent stub")
+                    } catch {
+                        // Expected cancellation or timeout error
+                    }
+                    _ = await cancelTask.value
+                }
+            }
+        }
+    }
+
     @Test("Package filename sanitization handles percent-encoding and case-insensitive extensions")
     func packageFilenameEdgeCases() {
         #expect(RelayAdminClient.packageFilename(contentDisposition: #"attachment; FILENAME="RCTL_1.0.DEB""#) == "RCTL_1.0.DEB")
@@ -185,4 +266,11 @@ struct RctlClientOptimizationRegressionTests {
         #expect(RelayAdminClient.packageFilename(contentDisposition: #"attachment; filename*=UTF-8''bad%FF.deb; filename="ok.deb""#) == "ok.deb")
         #expect(RelayAdminClient.packageFilename(contentDisposition: #"attachment; filename="dir/pkg.deb/""#) == "pkg.deb")
     }
+}
+
+private final class SilentCancelURLProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {}
+    override func stopLoading() {}
 }

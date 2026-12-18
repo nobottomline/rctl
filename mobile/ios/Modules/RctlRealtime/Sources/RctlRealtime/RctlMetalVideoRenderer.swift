@@ -21,6 +21,7 @@ final class RctlMetalVideoView: UIView {
     private var metalLayer: CAMetalLayer {
         layer as! CAMetalLayer
     }
+    private var lastDrawableSize = CGSize.zero
 
     override init(frame: CGRect) {
         guard
@@ -68,6 +69,9 @@ final class RctlMetalVideoView: UIView {
         }
         if metalLayer.drawableSize != drawableSize {
             metalLayer.drawableSize = drawableSize
+        }
+        if lastDrawableSize != drawableSize {
+            lastDrawableSize = drawableSize
             presenter.setDrawableSize(drawableSize)
         }
     }

@@ -563,22 +563,27 @@ public struct RelayAdminAuditEntry: Decodable, Equatable, Identifiable, Sendable
                     let d0 = utf8[i]
                     guard d0 >= 0x30, d0 <= 0x39 else { return false }
                     i &+= 1
+                    var digits = 1
                     if d0 == 0x30 {
                         if i < len, utf8[i] >= 0x30, utf8[i] <= 0x39 { return false }
                     } else {
-                        while i < len, utf8[i] >= 0x30, utf8[i] <= 0x39 { i &+= 1 }
+                        while i < len, utf8[i] >= 0x30, utf8[i] <= 0x39 {
+                            digits &+= 1
+                            if digits > 18 { return false }
+                            i &+= 1
+                        }
                     }
                     if i < len, utf8[i] == 0x2E {
                         i &+= 1
                         guard i < len, utf8[i] >= 0x30, utf8[i] <= 0x39 else { return false }
-                        while i < len, utf8[i] >= 0x30, utf8[i] <= 0x39 { i &+= 1 }
+                        while i < len, utf8[i] >= 0x30, utf8[i] <= 0x39 {
+                            digits &+= 1
+                            if digits > 18 { return false }
+                            i &+= 1
+                        }
                     }
-                    if i < len, (utf8[i] == 0x65 || utf8[i] == 0x45) {
-                        i &+= 1
-                        if i < len, (utf8[i] == 0x2B || utf8[i] == 0x2D) { i &+= 1 }
-                        guard i < len, utf8[i] >= 0x30, utf8[i] <= 0x39 else { return false }
-                        while i < len, utf8[i] >= 0x30, utf8[i] <= 0x39 { i &+= 1 }
-                    }
+                    // Fall back to JSONSerialization for exponents (e.g. overflow validation).
+                    if i < len, (utf8[i] == 0x65 || utf8[i] == 0x45) { return false }
                     return true
                 default:
                     return false
@@ -596,6 +601,24 @@ public struct RelayAdminAuditEntry: Decodable, Equatable, Identifiable, Sendable
             }
 
             var fields: [String: String] = [:]
+            var droppedKeys: Set<String>?
+
+            @inline(__always)
+            func recordField(_ key: String, _ value: String) -> Bool {
+                if let droppedKeys, droppedKeys.contains(key) { return false }
+                return fields.updateValue(value, forKey: key) == nil
+            }
+
+            @inline(__always)
+            func recordDropped(_ key: String) -> Bool {
+                if !fields.isEmpty, fields[key] != nil { return false }
+                if droppedKeys == nil {
+                    droppedKeys = [key]
+                    return true
+                }
+                return droppedKeys!.insert(key).inserted
+            }
+
             while true {
                 guard let keyRange = readPlainASCIIString() else { return nil }
                 skipWS()
@@ -604,23 +627,25 @@ public struct RelayAdminAuditEntry: Decodable, Equatable, Identifiable, Sendable
                 skipWS()
                 guard i < len else { return nil }
 
+                let key = makeString(keyRange)
                 let b = utf8[i]
                 if b == 0x22 {
-                    guard let valRange = readPlainASCIIString() else { return nil }
-                    fields[makeString(keyRange)] = makeString(valRange)
+                    guard let valRange = readPlainASCIIString(),
+                          recordField(key, makeString(valRange)) else { return nil }
                 } else if b == 0x74 { // true
-                    guard i &+ 4 <= len, utf8[i &+ 1] == 0x72, utf8[i &+ 2] == 0x75, utf8[i &+ 3] == 0x65 else { return nil }
+                    guard i &+ 4 <= len, utf8[i &+ 1] == 0x72, utf8[i &+ 2] == 0x75, utf8[i &+ 3] == 0x65,
+                          recordField(key, "true") else { return nil }
                     i &+= 4
-                    fields[makeString(keyRange)] = "true"
                 } else if b == 0x66 { // false
-                    guard i &+ 5 <= len, utf8[i &+ 1] == 0x61, utf8[i &+ 2] == 0x6C, utf8[i &+ 3] == 0x73, utf8[i &+ 4] == 0x65 else { return nil }
+                    guard i &+ 5 <= len, utf8[i &+ 1] == 0x61, utf8[i &+ 2] == 0x6C, utf8[i &+ 3] == 0x73, utf8[i &+ 4] == 0x65,
+                          recordField(key, "false") else { return nil }
                     i &+= 5
-                    fields[makeString(keyRange)] = "false"
                 } else if b == 0x6E { // null -> dropped
-                    guard i &+ 4 <= len, utf8[i &+ 1] == 0x75, utf8[i &+ 2] == 0x6C, utf8[i &+ 3] == 0x6C else { return nil }
+                    guard i &+ 4 <= len, utf8[i &+ 1] == 0x75, utf8[i &+ 2] == 0x6C, utf8[i &+ 3] == 0x6C,
+                          recordDropped(key) else { return nil }
                     i &+= 4
                 } else if b == 0x7B || b == 0x5B { // nested object or array -> validated & dropped
-                    guard skipValue(depth: 0) else { return nil }
+                    guard skipValue(depth: 0), recordDropped(key) else { return nil }
                 } else if b == 0x2D || (b >= 0x30 && b <= 0x39) {
                     let numStart = i
                     var isNeg = false
@@ -654,7 +679,7 @@ public struct RelayAdminAuditEntry: Decodable, Equatable, Identifiable, Sendable
                             }
                         }
                     }
-                    fields[makeString(keyRange)] = makeString(numStart..<i)
+                    guard recordField(key, makeString(numStart..<i)) else { return nil }
                 } else {
                     return nil
                 }
