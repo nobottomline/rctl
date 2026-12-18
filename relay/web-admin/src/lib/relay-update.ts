@@ -17,6 +17,9 @@ let timer = 0
 const listeners = new Set<() => void>()
 // The mounted readers' way to report a lost session (useAdminData's handleError).
 let reportUnauthorized: ((err: unknown) => void) | null = null
+// Bumped on sign-out: an answer asked for in an earlier session is dropped,
+// so it can neither show a dot nor sign out the session that followed.
+let session = 0
 
 function stop() {
   if (timer) window.clearInterval(timer)
@@ -29,13 +32,16 @@ function setStatus(next: HostUpdateStatus | null) {
 }
 
 onForget(() => {
+  session++
   stop()
   if (status) setStatus(null)
 })
 
 async function check() {
+  const asked = session
   try {
     const next = await api.hostUpdates()
+    if (asked !== session) return
     if (
       next.available !== status?.available ||
       next.latest !== status?.latest ||
@@ -43,6 +49,7 @@ async function check() {
     )
       setStatus(next)
   } catch (err) {
+    if (asked !== session) return
     if (err instanceof ApiError && err.status === 401) {
       stop()
       reportUnauthorized?.(err)
