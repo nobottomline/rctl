@@ -63,6 +63,7 @@ final class RemoteAudioViewController: UIViewController, RCSheetScrollable {
         }
         content.talkButton.onPressBegan = { [weak self] in self?.talkPressBegan() }
         content.talkButton.onPressEnded = { [weak self] duration in self?.talkPressEnded(after: duration) }
+        content.talkButton.onPressCancelled = { [weak self] in self?.talkPressCancelled() }
         content.talkButton.onAccessibilityToggle = { [weak self] in self?.toggleLatchedTalk() }
         content.recordingView.onAction = { [weak self] action in self?.perform(action) }
         content.onContentHeightChange = { [weak self] in self?.view.setNeedsLayout() }
@@ -161,7 +162,7 @@ final class RemoteAudioViewController: UIViewController, RCSheetScrollable {
 
     // MARK: Talk
 
-    private func talkPressBegan() {
+    func talkPressBegan() {
         pressStartedTalk = false
         pressStopsTalk = false
         switch controller.talk {
@@ -174,7 +175,7 @@ final class RemoteAudioViewController: UIViewController, RCSheetScrollable {
         }
     }
 
-    private func talkPressEnded(after duration: TimeInterval) {
+    func talkPressEnded(after duration: TimeInterval) {
         if pressStopsTalk {
             pressStopsTalk = false
             controller.stopTalk()
@@ -187,6 +188,15 @@ final class RemoteAudioViewController: UIViewController, RCSheetScrollable {
         } else {
             controller.stopTalk()
         }
+    }
+
+    /// A cancelled press never latches. Talk this press started stops; Talk
+    /// that was already running before the press keeps running.
+    func talkPressCancelled() {
+        pressStopsTalk = false
+        guard pressStartedTalk else { return }
+        pressStartedTalk = false
+        controller.stopTalk()
     }
 
     private func toggleLatchedTalk() {

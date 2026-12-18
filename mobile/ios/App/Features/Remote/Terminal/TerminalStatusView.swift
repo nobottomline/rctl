@@ -59,7 +59,6 @@ final class TerminalStatusView: RCSurfaceView {
         contentView.addSubview(button)
         button.onTap = { [weak self] in self?.onAction?() }
         isAccessibilityElement = false
-        accessibilityElements = [titleLabel, messageLabel, button]
         apply(.connecting)
     }
 
@@ -75,6 +74,8 @@ final class TerminalStatusView: RCSurfaceView {
         if connecting { spinner.startAnimating() } else { spinner.stopAnimating() }
         icon.isHidden = connecting
         icon.glyph = if case .failed = next { .circleAlert } else if case .unavailable = next { .wifiOff } else { .unplug }
+        // VoiceOver reads only what is shown.
+        accessibilityElements = [titleLabel, messageLabel, button].filter { !$0.isHidden }
         setNeedsLayout()
     }
 

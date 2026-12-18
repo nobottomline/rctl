@@ -192,6 +192,7 @@ final class TerminalViewController: RCViewController, UIScrollViewDelegate, Term
             return
         }
         self.connection = connection
+        resetLatches()
         connection.onStateChange = { [weak self] state in self?.connectionChanged(state) }
         connection.onOutput = { [weak self] in self?.scheduleFrame() }
         if hasOutput, let engine {
@@ -225,11 +226,13 @@ final class TerminalViewController: RCViewController, UIScrollViewDelegate, Term
             let reason = pendingCloseReason ?? "The shell ended."
             pendingCloseReason = nil
             apply(.closed(reason))
+            resetLatches()
             terminalView.resignFirstResponder()
             scheduleFrame()
         case let .failed(failure):
             pendingCloseReason = nil
             apply(.failed(failure.message))
+            resetLatches()
             terminalView.resignFirstResponder()
             scheduleFrame()
         }
@@ -608,6 +611,13 @@ final class TerminalViewController: RCViewController, UIScrollViewDelegate, Term
         case .hideKeyboard:
             terminalView.resignFirstResponder()
         }
+        syncLatches()
+    }
+
+    /// A latched Ctrl or Alt belongs to the shell it was pressed for; a new
+    /// or ended shell starts without one.
+    private func resetLatches() {
+        input = TerminalInput()
         syncLatches()
     }
 

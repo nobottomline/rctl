@@ -173,11 +173,15 @@ private final class ScriptedConsoleService: RemoteConsoleServicing {
     var diagnosticsResult: Result<DeviceDiagnostics, Error> = .success(DeviceDiagnostics(categories: []))
     var appsResult: Result<[DeviceApp], Error> = .success([])
     var onSetBrightness: (@MainActor (Double) async -> Void)?
+    var onDiagnostics: (@MainActor () async -> Void)?
 
     func deviceInfo() async throws -> DeviceInfo { try infoResult.get() }
     func audioOutputInfo() async throws -> DeviceAudioOutputInfo { try audioResult.get() }
     func setBrightness(_ value: Double) async throws { await onSetBrightness?(value) }
-    func diagnostics() async throws -> DeviceDiagnostics { try diagnosticsResult.get() }
+    func diagnostics() async throws -> DeviceDiagnostics {
+        await onDiagnostics?()
+        return try diagnosticsResult.get()
+    }
     func apps() async throws -> [DeviceApp] { try appsResult.get() }
     func launchApp(bundleID: String) async throws {}
     func openURL(_ urlString: String) async throws {}
@@ -191,4 +195,71 @@ private final class ScriptedConsoleService: RemoteConsoleServicing {
     func spook(_ text: String) async throws {}
     func runScript(_ jsonString: String) async throws {}
     func respring() async throws {}
+}
+
+extension RemoteConsoleModelTests {
+    func testCancelledSendFinishingLateDoesNotUnblockTheNextSend() async {
+        let stub = ScriptedConsoleService()
+        var calls: [Double] = []
+        var waiting: [CheckedContinuation<Void, Never>] = []
+        stub.onSetBrightness = { value in
+            calls.append(value)
+            await withCheckedContinuation { waiting.append($0) }
+        }
+        let model = RemoteConsoleModel(services: makeServices(), service: stub)
+        model.setBrightness(0.2)
+        let firstStarted = await waitFor { calls.count == 1 }
+        XCTAssertTrue(firstStarted)
+
+        // Backgrounding cancels; on return the slider sends again.
+        model.cancelInFlightWork()
+        model.setBrightness(0.7)
+        let secondStarted = await waitFor { calls.count == 2 }
+        XCTAssertTrue(secondStarted)
+
+        // The cancelled first send answers now. It must not clear the flags
+        // of the second, so the next value waits instead of being sent.
+        waiting.removeFirst().resume()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        model.setBrightness(0.9)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(calls, [0.2, 0.7], "one brightness request at a time")
+
+        waiting.removeFirst().resume()
+        let coalesced = await waitFor { calls == [0.2, 0.7, 0.9] }
+        XCTAssertTrue(coalesced)
+        waiting.forEach { $0.resume() }
+        model.stop()
+    }
+
+    func testLoadsCutShortByBackgroundingDoNotStayLoading() async {
+        let stub = ScriptedConsoleService()
+        var release: CheckedContinuation<Void, Never>?
+        stub.onDiagnostics = { await withCheckedContinuation { release = $0 } }
+        let model = RemoteConsoleModel(services: makeServices(), service: stub)
+        model.runDiagnostics()
+        let loading = await waitFor { model.diagnostics.isLoading && release != nil }
+        XCTAssertTrue(loading)
+
+        model.cancelInFlightWork()
+        XCTAssertEqual(model.diagnostics, .idle, "a cancelled load returns to idle")
+        release?.resume()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(model.diagnostics, .idle, "its late answer is ignored")
+
+        stub.onDiagnostics = nil
+        model.runDiagnostics()
+        let loaded = await waitFor { model.diagnostics.value != nil }
+        XCTAssertTrue(loaded)
+        model.stop()
+    }
+
+    private func waitFor(_ timeout: TimeInterval = 2, _ condition: @MainActor () -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() {
+            if Date() > deadline { return false }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        return true
+    }
 }

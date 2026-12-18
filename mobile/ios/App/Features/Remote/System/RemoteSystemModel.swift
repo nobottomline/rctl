@@ -38,6 +38,7 @@ final class RemoteSystemModel: ObservableObject {
     private var metaCacheOrder: [String] = []
     private var featureObserver: AnyCancellable?
     private var backgroundObserver: AnyCancellable?
+    private var foregroundObserver: AnyCancellable?
 
     init(services: RemoteDeviceServices, service: (any RemoteSystemServicing)? = nil) {
         self.services = services
@@ -52,6 +53,11 @@ final class RemoteSystemModel: ObservableObject {
             .publisher(for: UIApplication.didEnterBackgroundNotification)
             .sink { [weak self] _ in
                 MainActor.assumeIsolated { self?.cancelInFlightWork() }
+            }
+        foregroundObserver = NotificationCenter.default
+            .publisher(for: UIApplication.willEnterForegroundNotification)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated { self?.resumeFromBackground() }
             }
         services.onInvalidate { [weak self] in
             self?.stop()
@@ -127,6 +133,13 @@ final class RemoteSystemModel: ObservableObject {
         activeTasks.removeAll()
         tasks.forEach { $0.cancel() }
         busyTabs.removeAll()
+    }
+
+    /// A tab whose first load was cut short by backgrounding shows its
+    /// skeleton until it loads, so it loads again on return.
+    func resumeFromBackground() {
+        guard !isStopped, !isLoaded(selectedTab), error(for: selectedTab) == nil, !isBusy(selectedTab) else { return }
+        loadTab(selectedTab)
     }
 
     func stop() {
@@ -223,14 +236,22 @@ final class RemoteSystemModel: ObservableObject {
     // MARK: - Destructive mutations (called only after RCDialog confirmation)
 
     @discardableResult
+    /// Toggles a tweak and re-reads the list. Throws `tweakNotChanged` when
+    /// the device answers without changing it; the list is re-read first.
     func toggleTweak(_ tweak: DeviceTweak) async throws -> DeviceTweakToggleResult {
         let nextEnabled = !tweak.enabled
         let result = try await service.toggleTweak(path: tweak.path, enabled: nextEnabled)
         await loadTabAsync(.tweaks, force: true)
-        if result.ok {
-            needsRespring = true
-        }
+        guard result.ok else { throw RemoteSystemError.tweakNotChanged(tweak.name) }
+        needsRespring = true
         return result
+    }
+
+    /// The listed state of `tweak`, enabled or not (the path gains or loses
+    /// `.disabled` when it is toggled).
+    func currentTweak(for tweak: DeviceTweak) -> DeviceTweak? {
+        let base = tweak.path.hasSuffix(".disabled") ? String(tweak.path.dropLast(".disabled".count)) : tweak.path
+        return self.tweak(path: base) ?? self.tweak(path: base + ".disabled")
     }
 
     @discardableResult

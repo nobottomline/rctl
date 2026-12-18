@@ -43,6 +43,31 @@ final class RemoteAudioViewControllerTests: XCTestCase {
         }
     }
 
+    func testCancelledTalkPressNeverLatchesTheMicrophone() async {
+        let controller = makeController(AudioTestContext.lan, api: FakeRemoteAudioAPI())
+        let sheet = RemoteAudioViewController(controller: controller,
+                                              shareFiles: TemporaryShareFiles(root: FileManager.default.temporaryDirectory
+                                                  .appendingPathComponent("rctl-audio-ui-\(UUID().uuidString)")))
+        sheet.loadViewIfNeeded()
+
+        // A press that starts Talk, then a scroll or sheet drag takes the touch
+        // within the tap threshold: Talk stops instead of latching on.
+        sheet.talkPressBegan()
+        await waitForAudio("talk on") { controller.talk == .on }
+        sheet.talkPressCancelled()
+        await waitForAudio("talk off") { controller.talk == .off }
+        XCTAssertNotEqual(controller.talkMode, .latched)
+
+        // Talk that was latched before the press keeps running.
+        _ = await controller.startTalk(mode: .latched)
+        XCTAssertEqual(controller.talk, .on)
+        sheet.talkPressBegan()
+        sheet.talkPressCancelled()
+        XCTAssertEqual(controller.talk, .on)
+        XCTAssertEqual(controller.talkMode, .latched)
+        controller.stopTalk()
+    }
+
     func testRelayPresentationExplainsLocalOnlyLanes() {
         let controller = makeController(AudioTestContext.relay, api: nil)
         let presentation = RemoteAudioPresentation(controller)
