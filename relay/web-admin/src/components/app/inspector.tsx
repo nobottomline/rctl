@@ -107,12 +107,23 @@ function useFrame(): FrameContext {
   return ctx
 }
 
-/** The title's ref: takes focus when the inspector asked for it. */
+/** Whether focus is in a field the person may be typing in. */
+function typing(): boolean {
+  const el = document.activeElement
+  return el instanceof HTMLElement && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName))
+}
+
+/**
+ * The title's ref: takes focus when the inspector asked for it and the
+ * content was not there yet (still loading). The request is used once; a
+ * later render (the poll, a clock tick) never moves focus, and neither does
+ * a title that arrives after the person started typing somewhere.
+ */
 function useTitleFocus() {
   const { consumeFocus } = useFrame()
   const ref = useRef<HTMLHeadingElement>(null)
   useEffect(() => {
-    if (ref.current && consumeFocus()) ref.current.focus({ preventScroll: true })
+    if (ref.current && consumeFocus() && !typing()) ref.current.focus({ preventScroll: true })
   })
   return ref
 }
@@ -288,10 +299,13 @@ export function InspectorHost({
   useEffect(() => {
     const open = !!id
     if (open && !wasOpen.current) {
-      // The content may still be loading; its title focuses itself.
-      focusRequest.current = true
-      document.querySelector<HTMLElement>("[data-inspector-title]")?.focus({ preventScroll: true })
+      // The title takes focus now, or, while the content still loads (or
+      // the drawer has not drawn it yet), once it appears.
+      const title = document.querySelector<HTMLElement>("[data-inspector-title]")
+      title?.focus({ preventScroll: true })
+      focusRequest.current = !title
     }
+    if (!open) focusRequest.current = false
     if (!open && wasOpen.current && lastRow.current) {
       const inside = panel.current?.contains(document.activeElement) || document.activeElement === document.body
       if (inside) rowFocusTarget(lastRow.current)?.focus({ preventScroll: true })
