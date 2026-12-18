@@ -206,9 +206,10 @@ Rctl
   AppEnvironment (per scene)
     ControllerAppModel        relay profiles, credentials, devices, presence
     LocalDevicesModel         saved and discovered LAN devices
+    RelayAdminModel           per-area relay administration stores
     AppRouter                 typed routes, one navigation stack
   Features
-    Devices / Pairing / LocalDevice / Remote
+    Devices / Pairing / LocalDevice / Remote / RelayAdmin
   DesignSystem
     tokens, components, menus, sheets, dialogs, RenderScheduler
   Packages

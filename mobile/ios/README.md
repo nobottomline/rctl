@@ -211,6 +211,39 @@ The original single-profile store migrates automatically. Re-pairing an
 already saved relay is rejected before making a claim; select its profile
 instead. A session cannot reconnect through a different selected relay.
 
+## Relay Administration
+
+A controller paired with the `relay.admin` scope, on a relay that advertises
+`controller.relay_admin_v1`, administers that relay natively
+([contract](../../protocol/controller-admin-v1.md)). Devices shows a
+**Relay administration** row (with pending approvals or an available relay
+update as a badge) and **Manage relay** in the Relay menu; nothing changes for
+other controllers. Showing the screens is only a UI gate: the relay checks the
+scope on every request, and a `403 insufficient_scope` re-reads `/me` so the
+screens close at once.
+
+- `RctlClient` holds the signed requests and leniently decoded models: unknown
+  fields, enum values and scope strings never fail a response or a saved
+  profile, and one malformed row never hides a list.
+- `ControllerAppModel.authorizedRequest` is the only way admin requests run:
+  shared token refresh, one retry after 401, results discarded after a relay
+  switch.
+- `RelayAdminModel` (owned by `AppEnvironment`) has one store per area. Stores
+  keep stale values with a notice, poll only while a screen holding a token is
+  visible and the scene is active, and reset when the relay identity changes or
+  administration is lost. `DemoRelayAdminService` backs `--rctl-demo`, UI tests
+  and screenshots with an in-memory relay.
+- The hub is one column on compact widths and a sidebar with the chosen area
+  beside it on regular widths of at least 700 pt; resizing moves that screen
+  between the column and the navigation stack without rebuilding it.
+- Secrets returned once (pairing codes, enrollment tokens, invitations,
+  packages) are presented by their screen, never routed, logged or stored.
+  Copies are local-only and expire, a shield covers them while the scene is
+  inactive, and packages stream to an app-private file deleted after sharing.
+  Creating a secret, granting access, approving, changing local access,
+  respringing or starting an update asks for Face ID or the passcode first;
+  revocation and deletion only confirm.
+
 ## Local Network
 
 Choose **Add local device**, enter its private IP (port 8080 by default), and
@@ -313,6 +346,8 @@ Release builds ignore these; Debug handles them in
 - `--rctl-remote-demo=connecting|live|control|camera|failed|reconnecting|stalled|ended|keyboard|tools|lock|source-menu|missing|cycle` with `--rctl-route=remote` (`--rctl-remote-demo-path=relay`, `--rctl-remote-demo-orientation=landscape`) — remote session states without a connection
 - `--rctl-demo=first-run|nearby-denied|nearby-searching|nearby-empty|relay-loading`, `--rctl-demo-menu=<menu or dialog>`, `--rctl-demo-sheet`, `--rctl-demo-cycle`, `--rctl-scroll=<pt>` — Devices screen fixtures, menus and states
 - `--rctl-allow-insecure-loopback` / `RCTL_CONTROLLER_ALLOW_INSECURE_LOOPBACK=1` — loopback HTTP relay for tests
+- `--rctl-route=relay-admin` with `--rctl-demo` (`--rctl-admin-section=overview|devices|enrollment|controllers|guests|sessions|activity|updates`) — relay administration on the in-memory demo relay: synthetic profile with `relay.admin`, no network, no Keychain or stored data
+- `--rctl-device-auth=allow|deny|cancel` — device-owner prompts answer without Face ID or a passcode
 
 ## Architecture
 
@@ -324,13 +359,15 @@ Tools/           App icon renderer and the Lucide icon generator
 App/
   Application/   AppDelegate, SceneDelegate, AppEnvironment, AppRouter, RCNavigationController, DebugLaunch
   Core/          Domain models (auth, presence, LAN, sessions)
+    RelayAdmin/  Relay administration service, model, per-area stores, formatting
+    Security/    Device-owner authentication, secret pasteboard, snapshot shield, QR, share files
   DesignSystem/
     Tokens/      RCColor, RCTypography, RCSpace/RCRadius/RCLayout, RCMotion, RCShadow, RCHaptics, RCAppearance
     Foundation/  RCView/RCControl base classes, RCLabel, RenderScheduler
     Icons/       RCIconGlyph (generated), RCIcon, RCIconView
     Components/  Buttons, indicators, surfaces, lists, inputs, chrome (top bar, ambient, refresh)
     Overlays/    RCMenu, RCContextMenuInteraction, RCSheet, RCDialog, RCToast
-  Features/      Devices, Pairing, LocalDevice, Remote, Gallery (DEBUG)
+  Features/      Devices, Pairing, LocalDevice, Remote, RelayAdmin, Gallery (DEBUG)
   Resources/     Info.plist, assets, launch screen, privacy manifest
 Tests/           XCTest target (hosted)
 UITests/         XCUITest smoke tests with real taps, long presses, typing and swipes
