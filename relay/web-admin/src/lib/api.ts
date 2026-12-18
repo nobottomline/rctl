@@ -127,6 +127,9 @@ async function setLocalAccess(id: string, enabled: boolean): Promise<LocalAccess
   })
 }
 
+const controllerPairingRevokeUrl = (id: string) =>
+  `/api/admin/controller-pairings/${encodeURIComponent(id)}/revoke`
+
 export const api = {
   hostUpdates: () => request<HostUpdateStatus>('/api/admin/updates'),
   hostUpdateAction: (action: 'check' | 'install' | 'policy', body?: unknown) =>
@@ -204,9 +207,11 @@ export const api = {
       body: JSON.stringify(options),
     }),
   revokeControllerPairing: (id: string) =>
-    request<Ok>(`/api/admin/controller-pairings/${encodeURIComponent(id)}/revoke`, {
+    request<Ok>(controllerPairingRevokeUrl(id), {
       method: 'POST',
     }),
+  /** For a keepalive revoke as the page goes away, which cannot use request(). */
+  controllerPairingRevokeUrl,
   renameController: (id: string, name: string) =>
     request<Ok & { name: string }>(`/api/admin/controllers/${encodeURIComponent(id)}/rename`, {
       method: 'POST',

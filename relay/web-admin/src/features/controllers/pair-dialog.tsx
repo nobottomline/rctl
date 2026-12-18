@@ -43,23 +43,34 @@ type Issued = { pairing: ControllerPairing; name: string; known: Set<string> }
  * The controller this code paired, if any. The relay's own record of the
  * code's use names it exactly (`controller_paired` with the pairing id);
  * until the audit poll brings that, an active controller that was not in
- * the list when the code was issued is it (by name when several are new).
+ * the list when the code was issued may be it, but only when nothing else
+ * could be: the one new controller, or the one new controller with the
+ * chosen name (the phone sends its own name, so it may differ). Someone
+ * pairing another phone at the same time makes that ambiguous; then the
+ * dialog keeps waiting for the audit. Controllers the audit gives to
+ * another code are never this one.
  * No clock is compared: the browser's and the relay's may disagree.
  */
 function pairedBy(issued: Issued, controllers: Controller[], audit: AuditEntry[]): Controller | undefined {
+  const others = new Set<unknown>()
   for (const e of audit) {
-    if (e.event !== "controller_paired" || !e.detail?.includes(issued.pairing.pairing_id)) continue
+    if (e.event !== "controller_paired" || !e.detail) continue
     try {
       const d = JSON.parse(e.detail) as { pairing_id?: unknown; controller_id?: unknown }
-      if (d.pairing_id !== issued.pairing.pairing_id) continue
+      if (d.pairing_id !== issued.pairing.pairing_id) {
+        others.add(d.controller_id)
+        continue
+      }
       const c = controllers.find((x) => x.id === d.controller_id)
       if (c) return c
     } catch {
       /* not this one */
     }
   }
-  const fresh = controllers.filter((c) => c.status === "active" && !issued.known.has(c.id))
-  return fresh.find((c) => c.name === issued.name) ?? fresh[0]
+  const fresh = controllers.filter((c) => c.status === "active" && !issued.known.has(c.id) && !others.has(c.id))
+  const named = fresh.filter((c) => c.name === issued.name)
+  if (named.length === 1) return named[0]
+  return fresh.length === 1 ? fresh[0] : undefined
 }
 
 const nowSec = () => Math.floor(Date.now() / 1000)
@@ -75,6 +86,9 @@ export function PairDialog({ open, onClose }: { open: boolean; onClose: () => vo
   const [confirmAdmin, setConfirmAdmin] = useState(false)
   const [showText, setShowText] = useState(false)
   const [now, setNow] = useState(0)
+  // A code revoked as the page was hidden, in case the page comes back
+  // from the back/forward cache: it shows as expired, with New code.
+  const [hidden, setHidden] = useState<string | null>(null)
 
   // Each opening starts afresh. The dialog itself stays mounted, so on
   // close focus goes back to what opened it; what it showed stays while
@@ -93,6 +107,7 @@ export function PairDialog({ open, onClose }: { open: boolean; onClose: () => vo
       setConfirmAdmin(false)
       setShowText(false)
       setNow(0)
+      setHidden(null)
     }
   }
 
@@ -102,7 +117,8 @@ export function PairDialog({ open, onClose }: { open: boolean; onClose: () => vo
     [issued, controllers, audit]
   )
   const remaining = issued ? Math.max(0, issued.pairing.expires_at - Math.floor(now / 1000)) : 0
-  const expired = !!issued && !claimed && now > 0 && remaining === 0
+  const expired =
+    !!issued && !claimed && ((now > 0 && remaining === 0) || hidden === issued.pairing.pairing_id)
   const waiting = open && !!issued && !claimed && !expired
 
   // The countdown, once a second while the code waits.
@@ -112,22 +128,29 @@ export function PairDialog({ open, onClose }: { open: boolean; onClose: () => vo
     return () => window.clearInterval(timer)
   }, [waiting])
 
-  // Watch for the phone to pair.
+  // Watch for the phone to pair: the list for a new controller, the audit
+  // for the relay's record of which code it used.
   useEffect(() => {
     if (!waiting) return
-    const timer = window.setInterval(() => void reload({ silent: true }), WATCH_MS)
+    const timer = window.setInterval(() => {
+      void reload({ silent: true })
+      reloadAudit()
+    }, WATCH_MS)
     return () => window.clearInterval(timer)
-  }, [waiting, reload])
+  }, [waiting, reload, reloadAudit])
 
   /*
    * A code that can still be used is revoked however the dialog goes away:
-   * closed, or unmounted with its page (Back, another tab, a sign-out). The
-   * dialog is modal, so a sign-out while it shows means the session ended
-   * elsewhere (a 401); the relay then refuses the revoke and the code
+   * closed, unmounted with its page (Back, another tab, a sign-out), or the
+   * browser tab closed or navigated away. A code whose creation was still
+   * in flight when the dialog unmounted is revoked as soon as it arrives.
+   * The dialog is modal, so a sign-out while it shows means the session
+   * ended elsewhere (a 401); the relay then refuses the revoke and the code
    * simply expires.
    */
   const settled = useRef(new Set<string>())
   const unused = useRef<ControllerPairing | null>(null)
+  const mounted = useRef(false)
   useEffect(() => {
     unused.current = issued && !claimed ? issued.pairing : null
   })
@@ -141,7 +164,33 @@ export function PairDialog({ open, onClose }: { open: boolean; onClose: () => vo
       /* used or expired meanwhile: nothing left to revoke */
     }
   }, [])
-  useEffect(() => () => void revokeUnused(), [revokeUnused])
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      void revokeUnused()
+    }
+  }, [revokeUnused])
+  useEffect(() => {
+    // The page is going away: a keepalive request outlives it, where an
+    // ordinary fetch or an unmount effect would not run or would be cut off.
+    // Same-origin, with the session cookie, as the relay's admin routes need.
+    const onHide = () => {
+      const p = unused.current
+      if (!p || settled.current.has(p.pairing_id) || p.expires_at <= nowSec()) return
+      settled.current.add(p.pairing_id)
+      setHidden(p.pairing_id)
+      void fetch(api.controllerPairingRevokeUrl(p.pairing_id), {
+        method: "POST",
+        keepalive: true,
+        credentials: "same-origin",
+      }).catch(() => {
+        /* used or expired meanwhile, or the browser dropped it: it expires */
+      })
+    }
+    window.addEventListener("pagehide", onHide)
+    return () => window.removeEventListener("pagehide", onHide)
+  }, [])
 
   async function create() {
     setConfirmAdmin(false)
@@ -154,6 +203,13 @@ export function PairDialog({ open, onClose }: { open: boolean; onClose: () => vo
         scopes,
         ttl_seconds: Number(ttl),
       })
+      // The dialog went away (Back) while the code was being made: nobody
+      // can scan it, so it must not stay usable.
+      if (!mounted.current) {
+        settled.current.add(res.pairing.pairing_id)
+        void api.revokeControllerPairing(res.pairing.pairing_id).catch(() => {})
+        return
+      }
       setNow(Date.now())
       setShowText(false)
       setIssued({ pairing: res.pairing, name: chosen, known })
