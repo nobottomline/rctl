@@ -1,0 +1,43 @@
+import Foundation
+import RctlClient
+
+/// Enrollment tokens and personalized device packages. Created tokens and
+/// packages are returned once to the caller and never kept here.
+@MainActor
+final class RelayAdminEnrollmentStore: RelayAdminStore<[RelayAdminEnrollment]> {
+    init(service: RelayAdminService) {
+        super.init(section: .enrollment, service: service)
+    }
+
+    override func load(using service: RelayAdminService) async throws -> [RelayAdminEnrollment] {
+        try await service.enrollments().sorted { $0.createdAt > $1.createdAt }
+    }
+
+    var active: [RelayAdminEnrollment] { (value ?? []).filter(\.isActive) }
+    /// Used, expired and revoked tokens.
+    var history: [RelayAdminEnrollment] { (value ?? []).filter { !$0.isActive } }
+
+    /// A token for the manual package workflow.
+    func createToken(label: String?, ttlSeconds: Int) async throws -> RelayAdminCreatedEnrollment {
+        try await mutate("create-token") { try await $0.createEnrollment(RelayAdminEnrollmentRequest(label: label, ttlSeconds: ttlSeconds)) }
+    }
+
+    /// Streams a personalized package to `destination` (an app-private
+    /// temporary file from `TemporaryShareFiles`).
+    func downloadPackage(_ request: RelayAdminPackageRequest, to destination: URL) async throws -> RelayAdminDevicePackage {
+        try await mutate("download-package") { try await $0.downloadDevicePackage(request, to: destination) }
+    }
+
+    func revoke(id: String) async throws {
+        try await mutate("revoke:\(id)") { try await $0.revokeEnrollment(id: id) }
+    }
+
+    func delete(id: String) async throws {
+        try await mutate("delete:\(id)") { try await $0.deleteEnrollment(id: id) }
+    }
+
+    /// Removes used, expired and revoked tokens. Returns how many.
+    func clearHistory() async throws -> Int {
+        try await mutate("clear-history") { try await $0.clearEnrollmentHistory() }
+    }
+}

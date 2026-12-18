@@ -11,6 +11,10 @@ final class ControllerAppModel: ObservableObject {
     @Published private(set) var isBusy = false
     @Published private(set) var isRevoking = false
     @Published var presentedError: String?
+    /// Public capabilities of the selected relay, fetched after restore,
+    /// selection and refresh (never before the first frame). Nil until known
+    /// or when the relay does not publish them.
+    @Published private(set) var relayCapabilities: RelayCapabilities?
     /// Set when "Delete relay" could not get the relay's revocation acknowledgement.
     /// The view offers to delete locally anyway; nothing is removed until then.
     @Published var relayDeletionFailure: RelayDeletionFailure?
@@ -38,6 +42,10 @@ final class ControllerAppModel: ObservableObject {
     private var signingKeys: [String: ControllerSigningKey] = [:]
     private var profileSyncAttempt: (relayID: String, at: Date)?
     private var controllerSyncRevision: UInt64 = 0
+    private var capabilitiesTask: Task<Void, Never>?
+    private var capabilitiesFetchedAt: Date?
+    /// Capabilities are re-read at most this often by routine refreshes.
+    private static let capabilitiesRefreshInterval: TimeInterval = 60
 
     init(
         api: ControllerAPIClient = ControllerAPIClient(),
@@ -114,6 +122,7 @@ final class ControllerAppModel: ObservableObject {
                 revision: revision
             )
             syncClientProfile(for: newProfile)
+            refreshRelayCapabilities(force: true)
             return true
         } catch {
             if profileRevision == revision, !(error is CancellationError), !Task.isCancelled {
@@ -137,6 +146,7 @@ final class ControllerAppModel: ObservableObject {
 
     func refreshDevices() async {
         guard profile != nil, !isBusy else { return }
+        refreshRelayCapabilities()
         let revision = profileRevision
         isBusy = true
         defer { if profileRevision == revision { isBusy = false } }
@@ -296,6 +306,101 @@ final class ControllerAppModel: ObservableObject {
     static func isAlreadyRevoked(_ error: Error) -> Bool {
         if case ControllerClientError.http(status: 401, code: _) = error { return true }
         return false
+    }
+
+    // MARK: - Relay administration
+
+    /// The selected relay advertises native administration and this
+    /// controller holds `relay.admin`. A UI gate only: the relay checks the
+    /// scope on every request.
+    var canAdministerRelay: Bool {
+        profile?.controller.scopes.contains(.relayAdmin) == true &&
+            relayCapabilities?.supportsRelayAdministration == true
+    }
+
+    /// Re-reads the selected relay's public capabilities in the background.
+    /// Routine refreshes reuse a recent answer; a failure keeps the last one
+    /// for the same relay. A profile change cancels the read.
+    func refreshRelayCapabilities(force: Bool = false) {
+        guard let selected = profile else { return }
+        if !force, capabilitiesTask != nil { return }
+        if !force, let fetched = capabilitiesFetchedAt,
+           Date().timeIntervalSince(fetched) < Self.capabilitiesRefreshInterval { return }
+        let revision = profileRevision
+        capabilitiesTask?.cancel()
+        capabilitiesTask = Task { [weak self, api, allowInsecureLoopback] in
+            let result: RelayCapabilities?
+            do {
+                result = try await api.relayCapabilities(origin: selected.origin, allowInsecureLoopback: allowInsecureLoopback)
+            } catch ControllerClientError.http(status: 404, code: _) {
+                // Relays that predate capability negotiation administer nothing natively.
+                result = nil
+            } catch {
+                guard let self, self.profileRevision == revision, !Task.isCancelled else { return }
+                self.capabilitiesTask = nil
+                return
+            }
+            guard let self, self.profileRevision == revision, !Task.isCancelled else { return }
+            self.capabilitiesTask = nil
+            self.capabilitiesFetchedAt = Date()
+            if self.relayCapabilities != result { self.relayCapabilities = result }
+        }
+    }
+
+    /// Runs one signed request for the selected relay. Every relay
+    /// administration call goes through here:
+    /// - ensures an access session (sharing an in-flight refresh);
+    /// - on 401 forces one token refresh and retries once;
+    /// - drops results that finish after the selected relay changed
+    ///   (`CancellationError`);
+    /// - on `403 insufficient_scope` re-reads `/me`, so a removed
+    ///   `relay.admin` hides administration right away, then rethrows.
+    func authorizedRequest<Value: Sendable>(
+        _ operation: @escaping @Sendable (ControllerRequestCredentials) async throws -> Value
+    ) async throws -> Value {
+        guard profile != nil else { throw CancellationError() }
+        let revision = profileRevision
+        let session = try await ensureAccessSession(forceRefresh: accessToken == nil)
+        try requireCurrentProfile(revision)
+        do {
+            return try await attemptAuthorized(operation, session: session, revision: revision)
+        } catch ControllerClientError.http(status: 401, code: _) {
+            try requireCurrentProfile(revision)
+            let refreshed = try await ensureAccessSession(forceRefresh: true)
+            try requireCurrentProfile(revision)
+            return try await attemptAuthorized(operation, session: refreshed, revision: revision)
+        }
+    }
+
+    /// `authorizedRequest` with a relay administration client.
+    func withRelayAdmin<Value: Sendable>(
+        _ operation: @escaping @Sendable (RelayAdminClient) async throws -> Value
+    ) async throws -> Value {
+        try await authorizedRequest { [api] credentials in
+            try await operation(RelayAdminClient(api: api, credentials: credentials))
+        }
+    }
+
+    private func attemptAuthorized<Value: Sendable>(
+        _ operation: @Sendable (ControllerRequestCredentials) async throws -> Value,
+        session: AccessSession, revision: UInt64
+    ) async throws -> Value {
+        let credentials = ControllerRequestCredentials(origin: session.profile.origin, accessToken: session.token,
+                                                       signingKey: session.key, allowInsecureLoopback: allowInsecureLoopback)
+        do {
+            let value = try await operation(credentials)
+            try requireCurrentProfile(revision)
+            return value
+        } catch let error as ControllerClientError {
+            try requireCurrentProfile(revision)
+            if case .http(status: 403, code: "insufficient_scope") = error {
+                // The relay re-reads scopes on every request; follow it now
+                // instead of waiting for the next heartbeat.
+                try? await synchronizeController(session: session, revision: revision)
+                try requireCurrentProfile(revision)
+            }
+            throw error
+        }
     }
 
     // MARK: - Device profile
@@ -489,6 +594,10 @@ final class ControllerAppModel: ObservableObject {
         refreshOperation = nil
         profileSyncTask?.cancel()
         profileSyncTask = nil
+        capabilitiesTask?.cancel()
+        capabilitiesTask = nil
+        capabilitiesFetchedAt = nil
+        relayCapabilities = nil
         relayDeletionFailure = nil
         isBusy = false
         presentedError = nil
@@ -503,13 +612,13 @@ final class ControllerAppModel: ObservableObject {
 #endif
     }
 
-    static let invalidPairingCodeMessage = "This isn't a valid pairing code. Create a new one in relay admin."
-    static let relayUnreachableMessage = "Can't reach the relay. Check your connection and try again."
-    static let relayTimeoutMessage = "The relay didn't respond in time. Try again."
+    nonisolated static let invalidPairingCodeMessage = "This isn't a valid pairing code. Create a new one in relay admin."
+    nonisolated static let relayUnreachableMessage = "Can't reach the relay. Check your connection and try again."
+    nonisolated static let relayTimeoutMessage = "The relay didn't respond in time. Try again."
 
     /// User-facing copy for relay, pairing and session errors: what happened
     /// and what to do next. Never includes secrets or raw payloads.
-    static func message(for error: Error) -> String {
+    nonisolated static func message(for error: Error) -> String {
         switch error {
         case ControllerProfileStoreError.duplicateIdentity:
             "This relay identity conflicts with a saved profile. Existing credentials were not replaced."
@@ -541,7 +650,7 @@ final class ControllerAppModel: ObservableObject {
         }
     }
 
-    private static func transportMessage(for error: URLError) -> String {
+    private nonisolated static func transportMessage(for error: URLError) -> String {
         switch error.code {
         case .timedOut:
             relayTimeoutMessage

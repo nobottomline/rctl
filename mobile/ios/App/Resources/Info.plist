@@ -22,6 +22,8 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Confirm it is you before pairing controllers, approving devices or changing relay access.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Scan a one-time controller pairing code from your relay.</string>
 	<key>NSLocalNetworkUsageDescription</key>
