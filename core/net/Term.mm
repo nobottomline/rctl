@@ -1,4 +1,4 @@
-// Term.mm — WebSocket-backed root PTY terminal.
+// Term.mm — WebSocket-backed root PTY terminal & local WebRTC signaling WS.
 //
 // Browser -> daemon binary frames:
 //   [1][UTF-8 input bytes]                     write to PTY
@@ -10,26 +10,42 @@
 #import "platform/Paths.h"
 #import "net/WebRTCBridge.h"
 #import <CommonCrypto/CommonDigest.h>
+#import <errno.h>
+#import <fcntl.h>
+#import <poll.h>
 #import <pthread.h>
+#import <signal.h>
+#import <stdio.h>
+#import <stdlib.h>
+#import <string.h>
 #import <sys/ioctl.h>
 #import <sys/socket.h>
+#import <sys/uio.h>
 #import <sys/wait.h>
 #import <termios.h>
-#import <util.h>
 #import <unistd.h>
-#import <errno.h>
-#import <signal.h>
-#import <stdlib.h>
-#import <stdio.h>
-#import <string.h>
+#import <util.h>
 
 struct term_session {
     int ws_fd;
     int pty_fd;
+    int wake_pipe[2];
     pid_t child;
-    volatile bool running;
+    int running; // atomic bool (0 or 1)
     pthread_mutex_t send_mtx;
 };
+
+static void set_fd_cloexec(int fd) {
+    if (fd < 0) return;
+    int fl = fcntl(fd, F_GETFD, 0);
+    if (fl >= 0) (void)fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+}
+
+static void set_fd_nonblock(int fd) {
+    if (fd < 0) return;
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+}
 
 static bool send_full(int fd, const void *buf, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
@@ -42,14 +58,155 @@ static bool send_full(int fd, const void *buf, size_t len) {
     return true;
 }
 
-static bool recv_full_plain(int fd, void *buf, size_t len) {
-    uint8_t *p = (uint8_t *)buf;
+static bool writev_full_sock(int fd, struct iovec *iov, int iovcnt) {
+    int idx = 0;
+    while (idx < iovcnt) {
+        while (idx < iovcnt && iov[idx].iov_len == 0) idx++;
+        if (idx >= iovcnt) break;
+        ssize_t w = writev(fd, iov + idx, iovcnt - idx);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            return false;
+        }
+        size_t rem = (size_t)w;
+        while (idx < iovcnt && rem >= iov[idx].iov_len) {
+            rem -= iov[idx].iov_len;
+            idx++;
+        }
+        if (idx < iovcnt && rem > 0) {
+            iov[idx].iov_base = (uint8_t *)iov[idx].iov_base + rem;
+            iov[idx].iov_len -= rem;
+        }
+    }
+    return true;
+}
+
+static bool write_pty_full(int fd, const uint8_t *buf, size_t len) {
     size_t off = 0;
     while (off < len) {
-        ssize_t r = recv(fd, p + off, len - off, 0);
-        if (r <= 0) { if (r < 0 && errno == EINTR) continue; return false; }
-        off += (size_t)r;
+        ssize_t w = write(fd, buf + off, len - off);
+        if (w > 0) {
+            off += (size_t)w;
+            continue;
+        }
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pfd = { fd, POLLOUT, 0 };
+            int prc = poll(&pfd, 1, 2000);
+            if (prc <= 0) return false;
+            continue;
+        }
+        return false;
     }
+    return true;
+}
+
+// Buffered WebSocket reader: eliminates 3-4 tiny recv() syscalls per WS frame
+// and reuses its frame payload buffer across messages.
+struct ws_reader {
+    int fd;
+    uint8_t rbuf[16384];
+    size_t rpos;
+    size_t rlen;
+    uint8_t *payload;
+    size_t payload_cap;
+};
+
+static void ws_reader_init(struct ws_reader *r, int fd) {
+    r->fd = fd;
+    r->rpos = 0;
+    r->rlen = 0;
+    r->payload = NULL;
+    r->payload_cap = 0;
+}
+
+static void ws_reader_destroy(struct ws_reader *r) {
+    free(r->payload);
+    r->payload = NULL;
+    r->payload_cap = 0;
+}
+
+static bool ws_read_exact(struct ws_reader *r, void *dst, size_t n) {
+    uint8_t *out = (uint8_t *)dst;
+    while (n > 0) {
+        size_t avail = r->rlen - r->rpos;
+        if (avail > 0) {
+            size_t take = avail < n ? avail : n;
+            memcpy(out, r->rbuf + r->rpos, take);
+            r->rpos += take;
+            if (r->rpos == r->rlen) r->rpos = r->rlen = 0;
+            out += take;
+            n -= take;
+            continue;
+        }
+        if (n >= sizeof(r->rbuf)) {
+            ssize_t k = recv(r->fd, out, n, 0);
+            if (k < 0 && errno == EINTR) continue;
+            if (k <= 0) return false;
+            out += (size_t)k;
+            n -= (size_t)k;
+            continue;
+        }
+        ssize_t k = recv(r->fd, r->rbuf, sizeof(r->rbuf), 0);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) return false;
+        r->rpos = 0;
+        r->rlen = (size_t)k;
+    }
+    return true;
+}
+
+static void ws_unmask(uint8_t *p, size_t len, const uint8_t mask[4]) {
+    uint32_t m32;
+    memcpy(&m32, mask, 4);
+    uint64_t m64 = ((uint64_t)m32 << 32) | (uint64_t)m32;
+    size_t i = 0;
+    while (i + 8 <= len) {
+        uint64_t v;
+        memcpy(&v, p + i, 8);
+        v ^= m64;
+        memcpy(p + i, &v, 8);
+        i += 8;
+    }
+    while (i < len) {
+        p[i] ^= mask[i & 3];
+        i++;
+    }
+}
+
+static bool ws_recv_frame(struct ws_reader *r, uint8_t *opcode, uint8_t **payload, size_t *payload_len) {
+    uint8_t h[2];
+    if (!ws_read_exact(r, h, 2)) return false;
+    *opcode = h[0] & 0x0f;
+    bool masked = (h[1] & 0x80) != 0;
+    uint64_t len = h[1] & 0x7f;
+    if (len == 126) {
+        uint8_t x[2];
+        if (!ws_read_exact(r, x, 2)) return false;
+        len = ((uint64_t)x[0] << 8) | x[1];
+    } else if (len == 127) {
+        uint8_t x[8];
+        if (!ws_read_exact(r, x, 8)) return false;
+        len = 0;
+        for (int i = 0; i < 8; i++) len = (len << 8) | x[i];
+    }
+    if (len > (1u << 20)) return false;
+    uint8_t mask[4] = {0, 0, 0, 0};
+    if (masked && !ws_read_exact(r, mask, 4)) return false;
+    size_t need = (size_t)len + 1;
+    if (need > r->payload_cap) {
+        size_t next_cap = r->payload_cap ? r->payload_cap : 4096;
+        while (next_cap < need) next_cap *= 2;
+        uint8_t *grown = (uint8_t *)realloc(r->payload, next_cap);
+        if (!grown) return false;
+        r->payload = grown;
+        r->payload_cap = next_cap;
+    }
+    if (len && !ws_read_exact(r, r->payload, (size_t)len)) return false;
+    if (masked && len) ws_unmask(r->payload, (size_t)len, mask);
+    r->payload[len] = 0;
+    *payload = r->payload;
+    *payload_len = (size_t)len;
     return true;
 }
 
@@ -122,36 +279,12 @@ static bool ws_send_frame(int fd, uint8_t opcode, const void *data, size_t len) 
         hdr[hn++] = 127;
         for (int i = 7; i >= 0; i--) hdr[hn++] = (uint8_t)((uint64_t)len >> (i * 8));
     }
-    return send_full(fd, hdr, hn) && (len == 0 || send_full(fd, data, len));
-}
-
-static bool ws_recv_frame(int fd, uint8_t *opcode, uint8_t **payload, size_t *payload_len) {
-    uint8_t h[2];
-    if (!recv_full_plain(fd, h, 2)) return false;
-    *opcode = h[0] & 0x0f;
-    bool masked = (h[1] & 0x80) != 0;
-    uint64_t len = h[1] & 0x7f;
-    if (len == 126) {
-        uint8_t x[2];
-        if (!recv_full_plain(fd, x, 2)) return false;
-        len = ((uint64_t)x[0] << 8) | x[1];
-    } else if (len == 127) {
-        uint8_t x[8];
-        if (!recv_full_plain(fd, x, 8)) return false;
-        len = 0;
-        for (int i = 0; i < 8; i++) len = (len << 8) | x[i];
-    }
-    if (len > (1 << 20)) return false;
-    uint8_t mask[4] = {0, 0, 0, 0};
-    if (masked && !recv_full_plain(fd, mask, 4)) return false;
-    uint8_t *p = (uint8_t *)malloc((size_t)len + 1);
-    if (!p) return false;
-    if (len && !recv_full_plain(fd, p, (size_t)len)) { free(p); return false; }
-    if (masked) for (uint64_t i = 0; i < len; i++) p[i] ^= mask[i & 3];
-    p[len] = 0;
-    *payload = p;
-    *payload_len = (size_t)len;
-    return true;
+    if (len == 0) return send_full(fd, hdr, hn);
+    struct iovec iov[2] = {
+        { hdr, hn },
+        { (void *)data, len },
+    };
+    return writev_full_sock(fd, iov, 2);
 }
 
 static bool term_send(struct term_session *t, const void *data, size_t len) {
@@ -173,13 +306,41 @@ static void term_resize(struct term_session *t, uint16_t cols, uint16_t rows) {
 
 static void *term_pty_loop(void *arg) {
     struct term_session *t = (struct term_session *)arg;
-    uint8_t buf[4096];
-    while (t->running) {
-        ssize_t n = read(t->pty_fd, buf, sizeof(buf));
-        if (n <= 0) { if (n < 0 && errno == EINTR) continue; break; }
-        if (!term_send(t, buf, (size_t)n)) break;
+    uint8_t buf[16384];
+    while (__atomic_load_n(&t->running, __ATOMIC_ACQUIRE)) {
+        struct pollfd pfds[2] = {
+            { t->pty_fd, POLLIN, 0 },
+            { t->wake_pipe[0], POLLIN, 0 },
+        };
+        int prc = poll(pfds, 2, -1);
+        if (prc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if ((pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) ||
+            !__atomic_load_n(&t->running, __ATOMIC_ACQUIRE)) {
+            break;
+        }
+        if (!(pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+
+        // Batch immediately available PTY bytes up to 16 KiB per WS frame.
+        size_t total = 0;
+        bool eof = false;
+        while (total < sizeof(buf)) {
+            ssize_t n = read(t->pty_fd, buf + total, sizeof(buf) - total);
+            if (n > 0) {
+                total += (size_t)n;
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+            eof = true;
+            break;
+        }
+        if (total > 0 && !term_send(t, buf, total)) break;
+        if (eof) break;
     }
-    t->running = false;
+    __atomic_store_n(&t->running, 0, __ATOMIC_RELEASE);
     shutdown(t->ws_fd, SHUT_RDWR);
     return NULL;
 }
@@ -190,11 +351,6 @@ static bool spawn_term(struct term_session *t, uint16_t cols, uint16_t rows) {
     // async-signal-safe calls may run here (a malloc in the child can deadlock
     // on the heap lock held by another daemon thread and leave a forked daemon
     // twin behind), so the child only closes fds, chdirs, and execve's.
-    // Mirrors the guest terminal.open path in GuestDispatcher. The PATH
-    // replicates the one rctld sets at startup (including /usr/local/bin
-    // first); the explicit environment also drops the inherited daemon
-    // variables that the old unsetenv("ENV") guarded against (no login
-    // profiles, no inherited shell startup hooks).
     const char *shell = RCTL_ROOT_PATH("/bin/sh");
     if (!shell || access(shell, X_OK) != 0) return false;
     struct winsize ws;
@@ -208,7 +364,7 @@ static bool spawn_term(struct term_session *t, uint16_t cols, uint16_t rows) {
     };
     size_t path_len = sizeof("PATH=");
     for (size_t i = 0; i < sizeof(bins) / sizeof(bins[0]); i++) {
-        path_len += strlen(bins[i]) + 1; // entry + ':' (or NUL for the last)
+        path_len += strlen(bins[i]) + 1;
     }
     char *path_kv = (char *)malloc(path_len);
     size_t shell_kv_len = strlen(shell) + sizeof("SHELL=");
@@ -240,17 +396,40 @@ static bool spawn_term(struct term_session *t, uint16_t cols, uint16_t rows) {
     if (pid == 0) {
         // Only async-signal-safe calls after fork in this multithreaded daemon.
         for (int i = 3; i < maxFD; i++) close(i);
-        chdir("/var/root");
+        (void)chdir("/var/root");
         execve(shell, argv, (char *const *)env_kv);
         _exit(127);
     }
     free(path_kv);
     free(shell_kv);
+    set_fd_cloexec(t->pty_fd);
+    set_fd_nonblock(t->pty_fd);
     t->child = pid;
     return true;
 }
 
+static void reap_term_child(pid_t child) {
+    if (child <= 0) return;
+    // The PTY child started its own session via forkpty/login_tty; signal its
+    // process group and direct PID, then reliably reap so no zombie lingers.
+    kill(-child, SIGHUP);
+    kill(child, SIGHUP);
+    int st = 0;
+    for (int i = 0; i < 15; i++) {
+        pid_t rc = waitpid(child, &st, WNOHANG);
+        if (rc == child || (rc < 0 && errno == ECHILD)) return;
+        usleep(10000);
+    }
+    kill(-child, SIGKILL);
+    kill(child, SIGKILL);
+    while (waitpid(child, &st, 0) < 0 && errno == EINTR) {}
+}
+
 void rctl_term_handle_ws(int fd, const char *req) {
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
     char key[160];
     if (!header_value(req, "Sec-WebSocket-Key", key, sizeof(key))) {
         const char *body = "missing websocket key";
@@ -258,8 +437,8 @@ void rctl_term_handle_ws(int fd, const char *req) {
         int n = snprintf(h, sizeof(h),
             "HTTP/1.1 400 Bad Request\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
             strlen(body));
-        send_full(fd, h, (size_t)n);
-        send_full(fd, body, strlen(body));
+        struct iovec iov[2] = { { h, (size_t)n }, { (void *)body, strlen(body) } };
+        writev_full_sock(fd, iov, 2);
         close(fd);
         return;
     }
@@ -274,7 +453,7 @@ void rctl_term_handle_ws(int fd, const char *req) {
         "Sec-WebSocket-Accept: %s\r\n"
         "Cache-Control: no-cache\r\n\r\n", accept);
     free(accept);
-    if (!send_full(fd, resp, (size_t)rn)) { close(fd); return; }
+    if (rn <= 0 || !send_full(fd, resp, (size_t)rn)) { close(fd); return; }
 
     uint16_t cols = 100, rows = 30;
     const char *p;
@@ -285,12 +464,27 @@ void rctl_term_handle_ws(int fd, const char *req) {
     memset(&t, 0, sizeof(t));
     t.ws_fd = fd;
     t.pty_fd = -1;
+    t.wake_pipe[0] = -1;
+    t.wake_pipe[1] = -1;
     t.child = -1;
-    t.running = true;
+    __atomic_store_n(&t.running, 1, __ATOMIC_RELEASE);
     pthread_mutex_init(&t.send_mtx, NULL);
+
+    if (pipe(t.wake_pipe) != 0) {
+        close(fd);
+        pthread_mutex_destroy(&t.send_mtx);
+        return;
+    }
+    set_fd_cloexec(t.wake_pipe[0]);
+    set_fd_cloexec(t.wake_pipe[1]);
+    set_fd_nonblock(t.wake_pipe[0]);
+    set_fd_nonblock(t.wake_pipe[1]);
+
     if (!spawn_term(&t, cols, rows)) {
         const char *msg = "failed to start shell\r\n";
         ws_send_frame(fd, 2, msg, strlen(msg));
+        close(t.wake_pipe[0]);
+        close(t.wake_pipe[1]);
         close(fd);
         pthread_mutex_destroy(&t.send_mtx);
         return;
@@ -298,59 +492,61 @@ void rctl_term_handle_ws(int fd, const char *req) {
 
     const char *hello = "\033[32mrctl root terminal\033[0m\r\n";
     term_send(&t, hello, strlen(hello));
-    pthread_t out_thread;
-    if (pthread_create(&out_thread, NULL, term_pty_loop, &t) == 0) pthread_detach(out_thread);
-    else t.running = false;
 
-    while (t.running) {
+    pthread_t out_thread;
+    bool out_started = (pthread_create(&out_thread, NULL, term_pty_loop, &t) == 0);
+    if (!out_started) __atomic_store_n(&t.running, 0, __ATOMIC_RELEASE);
+
+    struct ws_reader reader;
+    ws_reader_init(&reader, fd);
+    while (__atomic_load_n(&t.running, __ATOMIC_ACQUIRE)) {
         uint8_t op = 0;
         uint8_t *payload = NULL;
         size_t len = 0;
-        if (!ws_recv_frame(fd, &op, &payload, &len)) break;
-        if (op == 0x8) { free(payload); break; }
+        if (!ws_recv_frame(&reader, &op, &payload, &len)) break;
+        if (op == 0x8) break;
         if (op == 0x9) {
             pthread_mutex_lock(&t.send_mtx);
             ws_send_frame(fd, 0xA, payload, len);
             pthread_mutex_unlock(&t.send_mtx);
-            free(payload);
             continue;
         }
         if ((op == 0x2 || op == 0x1) && len > 0) {
             if (payload[0] == 1 && len > 1) {
-                (void)write(t.pty_fd, payload + 1, len - 1);
+                (void)write_pty_full(t.pty_fd, payload + 1, len - 1);
             } else if (payload[0] == 2 && len >= 5) {
                 uint16_t c = (uint16_t)((payload[1] << 8) | payload[2]);
                 uint16_t r = (uint16_t)((payload[3] << 8) | payload[4]);
                 term_resize(&t, c, r);
             }
         }
-        free(payload);
     }
+    ws_reader_destroy(&reader);
 
-    t.running = false;
-    if (t.child > 0) {
-        kill(t.child, SIGHUP);
-        int st = 0;
-        waitpid(t.child, &st, WNOHANG);
+    // Signal out_thread to stop and join it BEFORE closing fds or destroying
+    // stack-allocated term_session/send_mtx (fixes use-after-free on teardown).
+    __atomic_store_n(&t.running, 0, __ATOMIC_RELEASE);
+    {
+        uint8_t b = 1;
+        (void)write(t.wake_pipe[1], &b, 1);
     }
+    shutdown(fd, SHUT_RDWR);
+    if (out_started) pthread_join(out_thread, NULL);
+
     if (t.pty_fd >= 0) close(t.pty_fd);
+    reap_term_child(t.child);
+    close(t.wake_pipe[0]);
+    close(t.wake_pipe[1]);
     close(fd);
     pthread_mutex_destroy(&t.send_mtx);
 }
 
 // ---- WebRTC local signaling over WebSocket (/ws/signal) --------------------
-// A LAN browser drives the device's WebRTC bridge directly (no relay). The
-// device is the offerer with an empty ICE list (host-only candidates), so media
-// flows P2P-direct over the LAN -- relay-grade video without the relay. Mirrors
-// the relay's signaling envelopes, routed over this socket instead.
-
 struct signal_session {
     int ws_fd;
     pthread_mutex_t send_mtx;
 };
 
-// Bridge -> browser: ship an outbound envelope as a WS text frame. Invoked from a
-// libdatachannel worker thread, so it serializes writes against this socket.
 static void signal_ws_send(void *ctx, const char *json) {
     struct signal_session *s = (struct signal_session *)ctx;
     if (!s || !json) return;
@@ -360,6 +556,10 @@ static void signal_ws_send(void *ctx, const char *json) {
 }
 
 void rctl_signal_handle_ws(int fd, const char *req) {
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
     char key[160];
     if (!header_value(req, "Sec-WebSocket-Key", key, sizeof(key))) {
         const char *body = "missing websocket key";
@@ -367,8 +567,8 @@ void rctl_signal_handle_ws(int fd, const char *req) {
         int n = snprintf(h, sizeof(h),
             "HTTP/1.1 400 Bad Request\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
             strlen(body));
-        send_full(fd, h, (size_t)n);
-        send_full(fd, body, strlen(body));
+        struct iovec iov[2] = { { h, (size_t)n }, { (void *)body, strlen(body) } };
+        writev_full_sock(fd, iov, 2);
         close(fd);
         return;
     }
@@ -382,13 +582,10 @@ void rctl_signal_handle_ws(int fd, const char *req) {
         "Sec-WebSocket-Accept: %s\r\n"
         "Cache-Control: no-cache\r\n\r\n", accept);
     free(accept);
-    if (!send_full(fd, resp, (size_t)rn)) { close(fd); return; }
+    if (rn <= 0 || !send_full(fd, resp, (size_t)rn)) { close(fd); return; }
 
     static unsigned long s_counter = 0;
-    static pthread_mutex_t s_counter_mtx = PTHREAD_MUTEX_INITIALIZER;
-    pthread_mutex_lock(&s_counter_mtx);
-    unsigned long seq = ++s_counter;
-    pthread_mutex_unlock(&s_counter_mtx);
+    unsigned long seq = __atomic_add_fetch(&s_counter, 1, __ATOMIC_RELAXED);
     bool camera = strstr(req, "GET /ws/signal?media=camera ") != NULL;
     char id[48];
     snprintf(id, sizeof(id), camera ? "lcam_%d_%lu" : "lws_%d_%lu", fd, seq);
@@ -397,8 +594,6 @@ void rctl_signal_handle_ws(int fd, const char *req) {
     s.ws_fd = fd;
     pthread_mutex_init(&s.send_mtx, NULL);
 
-    // Route this session's outbound envelopes to our socket, THEN trigger the
-    // device offer with an empty ICE list (host-only -> direct LAN).
     rctl_webrtc_route_session(id, signal_ws_send, &s);
     char openmsg[192];
     snprintf(openmsg, sizeof(openmsg),
@@ -406,28 +601,26 @@ void rctl_signal_handle_ws(int fd, const char *req) {
              id, camera ? "camera" : "screen");
     rctl_webrtc_handle_signal(openmsg);
 
+    struct ws_reader reader;
+    ws_reader_init(&reader, fd);
     for (;;) {
         uint8_t op = 0;
         uint8_t *payload = NULL;
         size_t len = 0;
-        if (!ws_recv_frame(fd, &op, &payload, &len)) break;
-        if (op == 0x8) { free(payload); break; }
+        if (!ws_recv_frame(&reader, &op, &payload, &len)) break;
+        if (op == 0x8) break;
         if (op == 0x9) {
             pthread_mutex_lock(&s.send_mtx);
             ws_send_frame(fd, 0xA, payload, len);
             pthread_mutex_unlock(&s.send_mtx);
-            free(payload);
             continue;
         }
         if ((op == 0x1 || op == 0x2) && len > 0) {
             rctl_webrtc_handle_local_signal(id, (const char *)payload);
         }
-        free(payload);
     }
+    ws_reader_destroy(&reader);
 
-    // Tear down in an order that can't race the bridge's worker threads: closing
-    // the session detaches all its callbacks (and blocks until none are in
-    // flight), so afterwards no thread can call signal_ws_send on this fd/ctx.
     char closemsg[128];
     snprintf(closemsg, sizeof(closemsg),
              "{\"type\":\"webrtc_signal\",\"id\":\"%s\",\"kind\":\"close\"}", id);

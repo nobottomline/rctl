@@ -2,7 +2,9 @@
 
 #include <stdint.h>
 
+#ifndef RCTL_CAMERA_INGEST_PORT
 #define RCTL_CAMERA_INGEST_PORT 8081
+#endif
 #define RCTL_CAMERA_MAGIC 0x5243414dU /* RCAM */
 #define RCTL_CAMERA_VERSION 1
 #define RCTL_CAMERA_MAX_PAYLOAD (2U * 1024U * 1024U)

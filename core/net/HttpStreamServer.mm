@@ -12,6 +12,7 @@
 #import "net/Term.h"
 #import <pthread.h>
 #import <sys/socket.h>
+#import <sys/uio.h>
 #import <netinet/in.h>
 #import <netinet/tcp.h>
 #import <arpa/inet.h>
@@ -27,28 +28,45 @@
 #import <time.h>
 
 #define RCTL_MAX_CLIENTS 8
-#define RCTL_MAX_CONNS 32        // concurrent remote connection threads (each ~0.5-1 MB stack)
+#define RCTL_MAX_CONNS 32        // concurrent remote connections (each worker ~0.5-1 MB stack)
 #define RCTL_MAX_CONNS_TOTAL 64  // including loopback, so Relay-only mode stays bounded too
-#define RCTL_SUB_QUEUE_MAX 24      // per-subscriber queued frames before drop-to-latest
+#define RCTL_SUB_QUEUE_MAX 24    // per-subscriber queued frames before drop-to-latest
 #define RCTL_AUDIO_TEST_RATE 48000
 #define RCTL_AUDIO_TEST_FRAMES 960
 #define RCTL_AUDIO_MAX_CHANNELS 2
 #define RCTL_AUDIO_MAX_FRAMES 4096
+#define RCTL_WORKER_IDLE_SECS 5
+
+// Reference-counted HTTP-chunk-framed buffer shared across all /stream
+// subscribers without per-subscriber malloc/memcpy.
+typedef struct {
+    int refs;        // atomic refcount
+    size_t len;
+    uint8_t data[];
+} rctl_chunk;
+
+static inline rctl_chunk *chunk_retain(rctl_chunk *c) {
+    if (c) __atomic_add_fetch(&c->refs, 1, __ATOMIC_RELAXED);
+    return c;
+}
+
+static inline void chunk_release(rctl_chunk *c) {
+    if (c && __atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL) == 0) free(c);
+}
 
 // One queued, already-framed message for a subscriber.
 typedef struct {
-    uint8_t *buf;   // HTTP-chunk-framed bytes ready to send (owned)
-    size_t   len;
-    bool     is_video;
-    bool     is_key;
+    rctl_chunk *chunk;   // shared refcounted chunk bytes ready to send
+    bool        is_video;
+    bool        is_key;
 } rctl_frame;
 
-// A /stream subscriber. Sends are non-blocking: the producer enqueues frames
-// and opportunistically flushes, so a slow socket only backs up this
-// subscriber's bounded queue. On overflow we drop queued video and wait for
-// the next keyframe (drop-to-latest) instead of blocking the encoder.
+// A /stream subscriber. Each slot has its own lock so flushing one subscriber
+// never holds the global server mutex or stalls fast subscribers / REST handlers.
 typedef struct {
+    pthread_mutex_t lock;
     int fd;                          // -1 = empty slot
+    int has_fd;                      // atomic fast-path check (0 or 1)
     rctl_frame q[RCTL_SUB_QUEUE_MAX];
     int head, count;
     size_t cur_off;                  // bytes of q[head] already sent
@@ -56,16 +74,26 @@ typedef struct {
     bool lagging;                    // overflowed at least once (adaptation hint)
 } rctl_sub;
 
+typedef struct {
+    int fd;
+    bool loopback;
+} rctl_work_item;
+
 struct rctl_http_server {
     int listen_fd;
     int port;
     pthread_t thread;
-    pthread_mutex_t mtx;
-    rctl_sub subs[RCTL_MAX_CLIENTS]; // stream subscribers (fd < 0 = empty)
+    pthread_mutex_t mtx;             // protects callbacks, keyframe, orientation, slot claims, audio_test
+    pthread_mutex_t session_cb_mtx;  // serializes 0<->1 session_cb notifications off s->mtx
+    pthread_cond_t audio_cond;       // wakes audio_test_loop only when enabled or stopping
+    rctl_sub subs[RCTL_MAX_CLIENTS];
+    bool sub_claimed[RCTL_MAX_CLIENTS]; // guarded by s->mtx
+    int active_subs;                 // atomic live /stream subscriber count
     uint8_t *keyframe;
     size_t keyframe_len;
+    size_t keyframe_cap;
     uint64_t keyframe_pts_us;
-    int orientation;
+    int orientation;                 // written under s->mtx with release store; read atomically
     rctl_reconfigure_cb recfg;
     void *recfg_ctx;
     rctl_input_cb input_cb;
@@ -82,13 +110,27 @@ struct rctl_http_server {
     int audio_test_hz;
     uint64_t audio_test_pts_us;
     double audio_test_phase;
-    bool was_active;               // last-notified state (a /stream client present)
-    time_t control_client_log_at;  // rate-limit missing-package diagnostics
-    volatile bool running;
-    int live_conns;    // concurrent connection threads, total (atomic)
-    int live_remote;   // non-loopback connection threads (atomic)
-    int live_loopback; // loopback connection threads (atomic)
-    bool loopback_only; // Relay-only binding: loopback owns the whole budget
+    bool was_active;                 // last-notified state (a /stream client present)
+    time_t control_client_log_at;    // rate-limit missing-package diagnostics
+    int running;                     // atomic bool (0 or 1)
+    int live_conns;                  // concurrent active connections, total (atomic)
+    int live_remote;                 // non-loopback active connections (atomic)
+    int live_loopback;               // loopback active connections (atomic)
+    bool loopback_only;              // Relay-only binding: loopback owns the whole budget
+
+    // Demand-driven bounded worker pool: reuses warm threads & their 16KB
+    // header buffers on burst traffic, scales up to RCTL_MAX_CONNS_TOTAL for
+    // concurrent blocking requests (/v1/camera + /v1/cam_upload, WS, downloads),
+    // and reaps idle workers after RCTL_WORKER_IDLE_SECS so idle = 0 threads.
+    pthread_mutex_t pool_mtx;
+    pthread_cond_t pool_cond;
+    pthread_cond_t pool_drain_cond;
+    rctl_work_item work_q[RCTL_MAX_CONNS_TOTAL];
+    int work_head;
+    int work_count;
+    int total_workers;               // guarded by pool_mtx
+    int idle_workers;                // guarded by pool_mtx
+    bool pool_stopping;              // guarded by pool_mtx
 };
 
 // Monotonic seconds for phase deadlines: wall-clock jumps (NTP, manual) must
@@ -99,26 +141,33 @@ static double monotonic_seconds(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
-// Number of live /stream subscribers (caller holds the mutex).
-static int count_clients_locked(rctl_http_server *s) {
-    int n = 0;
-    for (int i = 0; i < RCTL_MAX_CLIENTS; i++) if (s->subs[i].fd >= 0) n++;
-    return n;
+static void set_cloexec(int fd) {
+    int fl = fcntl(fd, F_GETFD, 0);
+    if (fl >= 0) (void)fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
 }
 
 static char *read_file(const char *path, size_t *outLen) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (n <= 0) { fclose(f); return NULL; }
-    char *b = (char *)malloc((size_t)n + 1);
-    if (!b) { fclose(f); return NULL; }
-    size_t rd = fread(b, 1, (size_t)n, f);
-    fclose(f);
-    b[rd] = 0;
-    if (outLen) *outLen = rd;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        close(fd);
+        return NULL;
+    }
+    size_t n = (size_t)st.st_size;
+    char *b = (char *)malloc(n + 1);
+    if (!b) { close(fd); return NULL; }
+    size_t off = 0;
+    while (off < n) {
+        ssize_t k = read(fd, b + off, n - off);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) break;
+        off += (size_t)k;
+    }
+    close(fd);
+    if (off == 0) { free(b); return NULL; }
+    b[off] = 0;
+    if (outLen) *outLen = off;
     return b;
 }
 
@@ -126,6 +175,95 @@ static void send_data(int fd, const char *status, const char *ctype,
                       const void *body, size_t len);
 static void send_text(int fd, const char *status, const char *ctype, const char *body);
 static bool send_full(int fd, const void *buf, size_t len);
+
+static bool writev_full(int fd, struct iovec *iov, int iovcnt) {
+    int idx = 0;
+    while (idx < iovcnt) {
+        while (idx < iovcnt && iov[idx].iov_len == 0) idx++;
+        if (idx >= iovcnt) break;
+        ssize_t w = writev(fd, iov + idx, iovcnt - idx);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            return false;
+        }
+        size_t rem = (size_t)w;
+        while (idx < iovcnt && rem >= iov[idx].iov_len) {
+            rem -= iov[idx].iov_len;
+            idx++;
+        }
+        if (idx < iovcnt && rem > 0) {
+            iov[idx].iov_base = (uint8_t *)iov[idx].iov_base + rem;
+            iov[idx].iov_len -= rem;
+        }
+    }
+    return true;
+}
+
+static bool send_full(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = send(fd, p + off, len - off, MSG_NOSIGNAL);
+        if (w <= 0) { if (w < 0 && errno == EINTR) continue; return false; }
+        off += (size_t)w;
+    }
+    return true;
+}
+
+// Zero-copy Darwin sendfile with HTTP response headers in the same syscall;
+// falls back cleanly to buffered read+send if sendfile reports ENOTSUP/EINVAL.
+static bool sendfile_with_header(int sock_fd, int file_fd, off_t file_size,
+                                 const char *header, size_t header_len) {
+    if (file_size <= 0) return send_full(sock_fd, header, header_len);
+    struct iovec hdr_iov = { (void *)header, header_len };
+    struct sf_hdtr hdtr = { &hdr_iov, 1, NULL, 0 };
+    off_t offset = 0;
+    bool hdr_sent = false;
+    while (offset < file_size || !hdr_sent) {
+        off_t want = (file_size - offset) + (hdr_sent ? 0 : (off_t)hdr_iov.iov_len);
+        off_t len = want;
+        int rc = sendfile(file_fd, sock_fd, offset, &len,
+                          hdr_sent ? NULL : &hdtr, 0);
+        if (len > 0) {
+            if (!hdr_sent) {
+                if ((size_t)len >= hdr_iov.iov_len) {
+                    offset += len - (off_t)hdr_iov.iov_len;
+                    hdr_sent = true;
+                } else {
+                    hdr_iov.iov_base = (uint8_t *)hdr_iov.iov_base + (size_t)len;
+                    hdr_iov.iov_len -= (size_t)len;
+                }
+            } else {
+                offset += len;
+            }
+        }
+        if (rc == 0) {
+            if (len == 0) break; // EOF reached (file truncated)
+            continue;
+        }
+        if (errno == EINTR) continue;
+        if ((errno == ENOTSUP || errno == EINVAL) && !hdr_sent && offset == 0) {
+            // Fallback for non-sendfile-capable filesystems.
+            if (!send_full(sock_fd, header, header_len)) return false;
+            uint8_t *buffer = (uint8_t *)malloc(256 * 1024);
+            if (!buffer) return false;
+            off_t rem = file_size;
+            bool ok = true;
+            while (rem > 0) {
+                size_t to_read = rem > 256 * 1024 ? 256 * 1024 : (size_t)rem;
+                ssize_t count = read(file_fd, buffer, to_read);
+                if (count == 0) break;
+                if (count < 0) { if (errno == EINTR) continue; ok = false; break; }
+                if (!send_full(sock_fd, buffer, (size_t)count)) { ok = false; break; }
+                rem -= count;
+            }
+            free(buffer);
+            return ok;
+        }
+        return false;
+    }
+    return true;
+}
 
 static bool decode_query_value(const char *source, size_t source_len, char *out, size_t out_cap) {
     if (!out_cap) return false;
@@ -204,12 +342,6 @@ static void stream_file_download(int fd, const char *request) {
 
     char name[192];
     download_name(path, name, sizeof(name));
-    uint8_t *buffer = (uint8_t *)malloc(64 * 1024);
-    if (!buffer) {
-        close(file_fd);
-        send_text(fd, "500 Internal Server Error", "application/json", "{\"error\":\"out of memory\"}");
-        return;
-    }
     struct timeval timeout = { 30, 0 };
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
 
@@ -220,34 +352,10 @@ static void stream_file_download(int fd, const char *request) {
         "Content-Length: %lld\r\nCache-Control: no-store\r\n"
         "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
         "Connection: close\r\n\r\n", name, (long long)st.st_size);
-    if (header_len <= 0 || header_len >= (int)sizeof(header) ||
-        !send_full(fd, header, (size_t)header_len)) {
-        free(buffer);
-        close(file_fd);
-        return;
+    if (header_len > 0 && header_len < (int)sizeof(header)) {
+        (void)sendfile_with_header(fd, file_fd, st.st_size, header, (size_t)header_len);
     }
-    for (;;) {
-        ssize_t count = read(file_fd, buffer, 64 * 1024);
-        if (count == 0) break;
-        if (count < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (!send_full(fd, buffer, (size_t)count)) break;
-    }
-    free(buffer);
     close(file_fd);
-}
-
-static bool send_full(int fd, const void *buf, size_t len) {
-    const uint8_t *p = (const uint8_t *)buf;
-    size_t off = 0;
-    while (off < len) {
-        ssize_t w = send(fd, p + off, len - off, MSG_NOSIGNAL);
-        if (w <= 0) { if (w < 0 && errno == EINTR) continue; return false; }
-        off += (size_t)w;
-    }
-    return true;
 }
 
 static const char *ctype_for_path(const char *path) {
@@ -272,39 +380,54 @@ static void put_be32(uint8_t *p, uint32_t v) {
     p[2] = (v >> 8) & 0xff;  p[3] = v & 0xff;
 }
 
-static void put_le16(uint8_t *p, int16_t v) {
-    p[0] = (uint8_t)(v & 0xff);
-    p[1] = (uint8_t)(((uint16_t)v >> 8) & 0xff);
+static int format_chunk_hex(char hdr[32], size_t val) {
+    static const char kHex[] = "0123456789abcdef";
+    char rev[20];
+    int n = 0;
+    do {
+        rev[n++] = kHex[val & 0xf];
+        val >>= 4;
+    } while (val);
+    for (int i = 0; i < n; i++) hdr[i] = rev[n - 1 - i];
+    hdr[n++] = '\r';
+    hdr[n++] = '\n';
+    return n;
 }
 
-// Build one HTTP chunk ("<hex>\r\n" + appframe + "\r\n") into a malloc'd buffer.
-static uint8_t *build_frame_chunk(uint8_t type, const uint8_t *data, size_t len, size_t *out_total) {
+// Build one HTTP chunk ("<hex>\r\n" + appframe + "\r\n") into a refcounted buffer.
+static rctl_chunk *build_frame_chunk(uint8_t type, const uint8_t *data, size_t len) {
+    if (len > UINT32_MAX || len > SIZE_MAX - 64) return NULL;
     char hdr[32];
     size_t af_len = 5 + len;
-    int hl = snprintf(hdr, sizeof(hdr), "%zx\r\n", af_len);
+    int hl = format_chunk_hex(hdr, af_len);
     size_t total = (size_t)hl + af_len + 2;
-    uint8_t *b = (uint8_t *)malloc(total);
-    if (!b) return NULL;
-    memcpy(b, hdr, hl);
+    rctl_chunk *c = (rctl_chunk *)malloc(sizeof(rctl_chunk) + total);
+    if (!c) return NULL;
+    c->refs = 1;
+    c->len = total;
+    uint8_t *b = c->data;
+    memcpy(b, hdr, (size_t)hl);
     uint8_t *af = b + hl;
     af[0] = type;
     af[1] = (len >> 24) & 0xff; af[2] = (len >> 16) & 0xff;
     af[3] = (len >> 8) & 0xff;  af[4] = len & 0xff;
     if (len) memcpy(af + 5, data, len);
     b[total - 2] = '\r'; b[total - 1] = '\n';
-    *out_total = total;
-    return b;
+    return c;
 }
 
-static uint8_t *build_video_chunk(uint8_t type, uint64_t pts_us, const uint8_t *data, size_t len, size_t *out_total) {
-    if (len > UINT32_MAX - 8 || len > SIZE_MAX - 13) return NULL;
+static rctl_chunk *build_video_chunk(uint8_t type, uint64_t pts_us, const uint8_t *data, size_t len) {
+    if (len > UINT32_MAX - 8 || len > SIZE_MAX - 64) return NULL;
     char hdr[32];
     size_t af_len = 5 + 8 + len;
-    int hl = snprintf(hdr, sizeof(hdr), "%zx\r\n", af_len);
+    int hl = format_chunk_hex(hdr, af_len);
     size_t total = (size_t)hl + af_len + 2;
-    uint8_t *b = (uint8_t *)malloc(total);
-    if (!b) return NULL;
-    memcpy(b, hdr, hl);
+    rctl_chunk *c = (rctl_chunk *)malloc(sizeof(rctl_chunk) + total);
+    if (!c) return NULL;
+    c->refs = 1;
+    c->len = total;
+    uint8_t *b = c->data;
+    memcpy(b, hdr, (size_t)hl);
     uint8_t *af = b + hl;
     af[0] = type;
     size_t payload_len = 8 + len;
@@ -313,8 +436,46 @@ static uint8_t *build_video_chunk(uint8_t type, uint64_t pts_us, const uint8_t *
     put_be64(af + 5, pts_us);
     if (len) memcpy(af + 13, data, len);
     b[total - 2] = '\r'; b[total - 1] = '\n';
-    *out_total = total;
-    return b;
+    return c;
+}
+
+static rctl_chunk *build_pcm_chunk(const int16_t *samples, uint16_t frames,
+                                   uint8_t channels, uint32_t sample_rate, uint64_t pts_us) {
+    size_t sample_count = (size_t)frames * (size_t)channels;
+    size_t pcm_len = sample_count * 2;
+    size_t payload_len = 16 + pcm_len;
+    char hdr[32];
+    size_t af_len = 5 + payload_len;
+    int hl = format_chunk_hex(hdr, af_len);
+    size_t total = (size_t)hl + af_len + 2;
+    rctl_chunk *c = (rctl_chunk *)malloc(sizeof(rctl_chunk) + total);
+    if (!c) return NULL;
+    c->refs = 1;
+    c->len = total;
+    uint8_t *b = c->data;
+    memcpy(b, hdr, (size_t)hl);
+    uint8_t *af = b + hl;
+    af[0] = 4;
+    af[1] = (payload_len >> 24) & 0xff; af[2] = (payload_len >> 16) & 0xff;
+    af[3] = (payload_len >> 8) & 0xff;  af[4] = payload_len & 0xff;
+    uint8_t *p = af + 5;
+    put_be64(p, pts_us);
+    put_be32(p + 8, sample_rate);
+    p[12] = channels;
+    p[13] = 2;
+    p[14] = (frames >> 8) & 0xff;
+    p[15] = frames & 0xff;
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    memcpy(p + 16, samples, pcm_len);
+#else
+    for (size_t i = 0; i < sample_count; i++) {
+        uint16_t u = (uint16_t)samples[i];
+        p[16 + i * 2] = (uint8_t)(u & 0xff);
+        p[16 + i * 2 + 1] = (uint8_t)(u >> 8);
+    }
+#endif
+    b[total - 2] = '\r'; b[total - 1] = '\n';
+    return c;
 }
 
 static void sub_set_nonblock(int fd) {
@@ -322,22 +483,24 @@ static void sub_set_nonblock(int fd) {
     if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 }
 
-// Free every queued frame and reset the queue (caller holds the server mutex).
-static void sub_clear(rctl_sub *sub) {
-    for (int i = 0; i < sub->count; i++) free(sub->q[(sub->head + i) % RCTL_SUB_QUEUE_MAX].buf);
+// Free every queued frame and reset the queue (caller holds sub->lock).
+static void sub_clear_locked(rctl_sub *sub) {
+    for (int i = 0; i < sub->count; i++) {
+        chunk_release(sub->q[(sub->head + i) % RCTL_SUB_QUEUE_MAX].chunk);
+    }
     sub->head = sub->count = 0;
     sub->cur_off = 0;
 }
 
 // Drop queued video frames after backpressure, keeping control/audio so the
 // stream resyncs cleanly at the next keyframe instead of showing a gap.
-static void sub_drop_video(rctl_sub *sub) {
+static void sub_drop_video_locked(rctl_sub *sub) {
     rctl_frame keep[RCTL_SUB_QUEUE_MAX];
     int kn = 0;
     bool head_kept = false;
     for (int i = 0; i < sub->count; i++) {
         rctl_frame f = sub->q[(sub->head + i) % RCTL_SUB_QUEUE_MAX];
-        if (f.is_video) { free(f.buf); continue; }
+        if (f.is_video) { chunk_release(f.chunk); continue; }
         if (i == 0) head_kept = true;     // the partially-sent head survived
         keep[kn++] = f;
     }
@@ -347,72 +510,140 @@ static void sub_drop_video(rctl_sub *sub) {
     sub->count = kn;
 }
 
-// Enqueue an owned, framed buffer, applying drop-to-latest on overflow.
-static void sub_enqueue(rctl_sub *sub, uint8_t *buf, size_t len, bool is_video, bool is_key) {
-    if (!buf) return;
-    if (is_video && !is_key && sub->needs_keyframe) { free(buf); return; } // awaiting resync
+// Enqueue a refcounted chunk (transfers one reference from caller), applying
+// drop-to-latest on overflow. Caller holds sub->lock.
+static void sub_enqueue_locked(rctl_sub *sub, rctl_chunk *chunk, bool is_video, bool is_key) {
+    if (!chunk) return;
+    if (is_video && !is_key && sub->needs_keyframe) { chunk_release(chunk); return; }
     if (sub->count >= RCTL_SUB_QUEUE_MAX) {
-        sub_drop_video(sub);
+        sub_drop_video_locked(sub);
         sub->needs_keyframe = true;
         sub->lagging = true;
-        if (is_video && !is_key) { free(buf); return; }   // don't queue the stale delta
-        if (sub->count >= RCTL_SUB_QUEUE_MAX) {            // still full (control only): drop oldest
-            free(sub->q[sub->head].buf);
+        if (is_video && !is_key) { chunk_release(chunk); return; }
+        if (sub->count >= RCTL_SUB_QUEUE_MAX) { // still full (control only): drop oldest
+            chunk_release(sub->q[sub->head].chunk);
             sub->head = (sub->head + 1) % RCTL_SUB_QUEUE_MAX;
             sub->count--;
             sub->cur_off = 0;
         }
     }
     rctl_frame *slot = &sub->q[(sub->head + sub->count) % RCTL_SUB_QUEUE_MAX];
-    slot->buf = buf; slot->len = len; slot->is_video = is_video; slot->is_key = is_key;
+    slot->chunk = chunk; slot->is_video = is_video; slot->is_key = is_key;
     sub->count++;
     if (is_video && is_key) sub->needs_keyframe = false;
 }
 
-// Flush as much of the queue as the socket accepts without blocking.
-// Returns false if the socket errored (subscriber is dead).
-static bool sub_flush(rctl_sub *sub) {
+// Flush as much of the queue as the non-blocking socket accepts using writev().
+// Returns false if the socket errored (subscriber is dead). Caller holds sub->lock.
+static bool sub_flush_locked(rctl_sub *sub) {
     while (sub->count > 0) {
-        rctl_frame *f = &sub->q[sub->head];
-        ssize_t w = send(sub->fd, f->buf + sub->cur_off, f->len - sub->cur_off, MSG_NOSIGNAL);
+        struct iovec iov[RCTL_SUB_QUEUE_MAX];
+        int iovcnt = sub->count;
+        for (int i = 0; i < iovcnt; i++) {
+            rctl_frame *f = &sub->q[(sub->head + i) % RCTL_SUB_QUEUE_MAX];
+            size_t off = (i == 0) ? sub->cur_off : 0;
+            iov[i].iov_base = f->chunk->data + off;
+            iov[i].iov_len = f->chunk->len - off;
+        }
+        ssize_t w = writev(sub->fd, iov, iovcnt);
         if (w > 0) {
-            sub->cur_off += (size_t)w;
-            if (sub->cur_off >= f->len) {
-                free(f->buf);
-                sub->head = (sub->head + 1) % RCTL_SUB_QUEUE_MAX;
-                sub->count--;
-                sub->cur_off = 0;
+            size_t rem = (size_t)w;
+            while (sub->count > 0 && rem > 0) {
+                rctl_frame *f = &sub->q[sub->head];
+                size_t avail = f->chunk->len - sub->cur_off;
+                if (rem >= avail) {
+                    rem -= avail;
+                    chunk_release(f->chunk);
+                    sub->head = (sub->head + 1) % RCTL_SUB_QUEUE_MAX;
+                    sub->count--;
+                    sub->cur_off = 0;
+                } else {
+                    sub->cur_off += rem;
+                    rem = 0;
+                }
             }
             continue;
         }
-        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return true; // socket full; later
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return true;
         if (w < 0 && errno == EINTR) continue;
         return false; // EPIPE / ECONNRESET / etc — dead
     }
     return true;
 }
 
-// Close and reset a subscriber slot (caller holds the server mutex).
-static void sub_close(rctl_sub *sub) {
+// Close and reset a subscriber slot (caller holds sub->lock).
+static void sub_close_locked(rctl_sub *sub) {
     if (sub->fd >= 0) close(sub->fd);
-    sub_clear(sub);
+    sub_clear_locked(sub);
     sub->fd = -1;
+    __atomic_store_n(&sub->has_fd, 0, __ATOMIC_RELEASE);
     sub->needs_keyframe = false;
     sub->lagging = false;
 }
 
-static void broadcast_locked(rctl_http_server *s, uint8_t type, const uint8_t *data, size_t len);
+static void sync_session_state(rctl_http_server *s) {
+    pthread_mutex_lock(&s->session_cb_mtx);
+    bool fire = false, active = false;
+    rctl_session_cb scb = NULL;
+    void *sctx = NULL;
+    pthread_mutex_lock(&s->mtx);
+    bool now_active = (__atomic_load_n(&s->active_subs, __ATOMIC_ACQUIRE) > 0);
+    if (now_active != s->was_active) {
+        s->was_active = now_active;
+        active = now_active;
+        scb = s->session_cb;
+        sctx = s->session_ctx;
+        fire = (scb != NULL);
+    }
+    pthread_mutex_unlock(&s->mtx);
+    if (fire) scb(sctx, active);
+    pthread_mutex_unlock(&s->session_cb_mtx);
+}
+
+// Fan out a single refcounted chunk to every active subscriber without holding
+// the global server mutex across socket I/O. Consumes one ref on `chunk`.
+static void broadcast_chunk(rctl_http_server *s, rctl_chunk *chunk, bool is_video, bool is_key) {
+    if (!chunk) return;
+    uint32_t closed_mask = 0;
+    for (int i = 0; i < RCTL_MAX_CLIENTS; i++) {
+        rctl_sub *sub = &s->subs[i];
+        if (!__atomic_load_n(&sub->has_fd, __ATOMIC_ACQUIRE)) continue;
+        pthread_mutex_lock(&sub->lock);
+        if (sub->fd >= 0) {
+            sub_enqueue_locked(sub, chunk_retain(chunk), is_video, is_key);
+            if (!sub_flush_locked(sub)) {
+                sub_close_locked(sub);
+                __atomic_sub_fetch(&s->active_subs, 1, __ATOMIC_RELEASE);
+                closed_mask |= (1u << i);
+            }
+        }
+        pthread_mutex_unlock(&sub->lock);
+    }
+    chunk_release(chunk);
+    if (closed_mask) {
+        pthread_mutex_lock(&s->mtx);
+        for (int i = 0; i < RCTL_MAX_CLIENTS; i++) {
+            if (closed_mask & (1u << i)) s->sub_claimed[i] = false;
+        }
+        pthread_mutex_unlock(&s->mtx);
+        sync_session_state(s);
+    }
+}
 
 static void *audio_test_loop(void *arg) {
     rctl_http_server *s = (rctl_http_server *)arg;
     int16_t samples[RCTL_AUDIO_TEST_FRAMES];
-    while (s->running) {
+    while (__atomic_load_n(&s->running, __ATOMIC_ACQUIRE)) {
         bool on = false;
         int hz = 440;
         uint64_t pts_us = 0;
         double phase = 0;
         pthread_mutex_lock(&s->mtx);
-        if (s->audio_test_on && count_clients_locked(s) > 0) {
+        while (__atomic_load_n(&s->running, __ATOMIC_ACQUIRE) && !s->audio_test_on) {
+            pthread_cond_wait(&s->audio_cond, &s->mtx);
+        }
+        if (__atomic_load_n(&s->running, __ATOMIC_ACQUIRE) &&
+            s->audio_test_on && __atomic_load_n(&s->active_subs, __ATOMIC_ACQUIRE) > 0) {
             on = true;
             hz = s->audio_test_hz;
             pts_us = s->audio_test_pts_us;
@@ -420,6 +651,7 @@ static void *audio_test_loop(void *arg) {
         }
         pthread_mutex_unlock(&s->mtx);
 
+        if (!__atomic_load_n(&s->running, __ATOMIC_ACQUIRE)) break;
         if (on) {
             double inc = (double)hz / (double)RCTL_AUDIO_TEST_RATE;
             for (int i = 0; i < RCTL_AUDIO_TEST_FRAMES; i++) {
@@ -441,26 +673,34 @@ static void *audio_test_loop(void *arg) {
     return NULL;
 }
 
+static const char kSecurityHeadersFmt[] =
+    "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
+    "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
+    "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; "
+    "style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ws: wss: stun: turn: turns:; "
+    "img-src 'self' data: blob: https:; media-src 'self' blob:; frame-ancestors 'none'; "
+    "base-uri 'none'; form-action 'self'\r\n"
+    "Connection: close\r\n\r\n";
+
 static void send_data(int fd, const char *status, const char *ctype,
                       const void *body, size_t len) {
     // Ship the same security headers the relay sets on the control page, so the
-    // device-served (LAN) page isn't a weaker origin: a strict CSP (frame-ancestors
-    // none, no eval, https-only images), nosniff, and no referrer leakage. The CSP
-    // is ignored on non-document responses (the /v1 JSON) but nosniff still helps.
+    // device-served (LAN) page isn't a weaker origin. Use writev to send header
+    // and body in a single syscall.
     char hdr[640];
-    int n = snprintf(hdr, sizeof(hdr),
-        "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
-        "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
-        "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; "
-        "style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ws: wss: stun: turn: turns:; "
-        "img-src 'self' data: blob: https:; media-src 'self' blob:; frame-ancestors 'none'; "
-        "base-uri 'none'; form-action 'self'\r\n"
-        "Connection: close\r\n\r\n",
-        status, ctype, len);
-    if (n < 0 || n >= (int)sizeof(hdr)) return;   // header overflow: drop, don't send garbage
-    send_full(fd, hdr, n);
-    send_full(fd, body, len);
+    int n = snprintf(hdr, sizeof(hdr), kSecurityHeadersFmt, status, ctype, len);
+    if (n < 0 || n >= (int)sizeof(hdr)) return;
+    if (len == 0) {
+        (void)send_full(fd, hdr, (size_t)n);
+        return;
+    }
+    struct iovec iov[2] = {
+        { hdr, (size_t)n },
+        { (void *)body, len },
+    };
+    (void)writev_full(fd, iov, 2);
 }
+
 static void send_text(int fd, const char *status, const char *ctype, const char *body) {
     send_data(fd, status, ctype, body, strlen(body));
 }
@@ -481,34 +721,18 @@ static void log_control_client_unavailable(rctl_http_server *s) {
     }
 }
 
-// One connection per thread so a slow request (e.g. /v1/camera waiting for the
-// in-app capturer to POST its photo back) can't block other requests.
 static void route_request(rctl_http_server *s, int fd, char *req, ssize_t n, char *hdr_end);
 
 // Total buffered POST body bytes across all connection threads. rctld runs
 // under a 128 MB jetsam limit (kRctldMemoryLimitMB) and /v1/pull can hold a
 // 64 MB file in memory at the same time, so buffered uploads share 32 MiB.
-// This is also the largest single body: a request that can never fit the
-// budget is rejected as too large rather than as busy.
 static long g_body_buffered;
 #define RCTL_MAX_BODY_BUFFERED (32 << 20)
+#define RCTL_MAX_HEADER_BYTES (16 * 1024)
 
-static void handle_client(rctl_http_server *s, int fd) {
-    // Accumulate the request until the header block terminates (\r\n\r\n):
-    // TCP may deliver headers across segments, and the previous single-recv
-    // read broke segmented requests and dropped long POST bodies. A monotonic
-    // phase deadline bounds how long one connection can hold its thread no
-    // matter how slowly the client drips bytes; the receive timeout is
-    // cleared after the headers because the terminal and signaling handlers
-    // recv() on this fd for their session lifetime.
-    static const size_t kMaxHeader = 16 * 1024;
-    char *req = (char *)malloc(kMaxHeader + 1);
-    if (!req) { close(fd); return; }
+static void handle_client(rctl_http_server *s, int fd, char *req) {
     struct timeval tv = { 1, 0 };
     if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0) {
-        // The phase deadline relies on short receive windows; without them a
-        // stalled header could block a recv indefinitely.
-        free(req);
         close(fd);
         return;
     }
@@ -516,50 +740,42 @@ static void handle_client(rctl_http_server *s, int fd) {
     ssize_t n = 0;
     char *hdr_end = NULL;
     bool complete = false;
-    while (n < (ssize_t)kMaxHeader) {
+    while (n < (ssize_t)RCTL_MAX_HEADER_BYTES) {
         if (monotonic_seconds() > deadline) break;
-        ssize_t k = recv(fd, req + n, kMaxHeader - n, 0);
+        ssize_t k = recv(fd, req + n, RCTL_MAX_HEADER_BYTES - (size_t)n, 0);
         if (k < 0 && errno == EINTR) continue;
         if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            // Receive timeout: keep waiting unless the phase deadline passed.
             if (monotonic_seconds() > deadline) break;
             continue;
         }
-        if (k <= 0) break;   // EOF or error with a partial request
+        if (k <= 0) break;
+        ssize_t prev_n = n;
         n += k;
         req[n] = 0;
-        hdr_end = strstr(req, "\r\n\r\n");
+        // Incremental scan: only examine bytes that could form a new \r\n\r\n.
+        ssize_t scan_from = prev_n >= 3 ? prev_n - 3 : 0;
+        hdr_end = strstr(req + scan_from, "\r\n\r\n");
         if (hdr_end) { complete = true; break; }
     }
     if (!complete || monotonic_seconds() > deadline) {
-        // A stalled or oversized header phase: a partial request gets no
-        // response (it never became a request); a full 16 KB block without a
-        // terminator answers 431. Either way the thread is freed for the
-        // next connection. A request whose final read arrived after the
-        // deadline is treated as stalled too.
-        if (!complete && n >= (ssize_t)kMaxHeader)
+        if (!complete && n >= (ssize_t)RCTL_MAX_HEADER_BYTES)
             send_text(fd, "431 Request Header Fields Too Large", "text/plain", "headers too large");
-        free(req);
         close(fd);
         return;
     }
-    // Terminate the header block inside the buffer so strstr-based parameter
-    // parsing cannot cross into the body or a pipelined follow-up request;
-    // hdr_end + 4 still points at the first body byte.
     hdr_end[2] = 0;
     hdr_end[3] = 0;
-    // The timeout bounds only the header phase: the terminal and signaling
-    // handlers recv() on this fd for the lifetime of the session and must
-    // not inherit a per-second ceiling. A failed reset would strand the
-    // session with it, so the upgrade is refused instead.
-    memset(&tv, 0, sizeof(tv));
-    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0) {
-        free(req);
-        close(fd);
-        return;
+    // Clear the 1s header receive timeout only for long-lived upgraded sessions
+    // (/ws/term, /ws/signal); short-lived HTTP handlers keep it (which also
+    // saves an extra setsockopt syscall on every request and on POST body reads).
+    if (strncmp(req, "GET /ws/term", 12) == 0 || strncmp(req, "GET /ws/signal", 14) == 0) {
+        memset(&tv, 0, sizeof(tv));
+        if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0) {
+            close(fd);
+            return;
+        }
     }
     route_request(s, fd, req, n, hdr_end);
-    free(req);
 }
 
 static void route_request(rctl_http_server *s, int fd, char *req, ssize_t n, char *hdr_end) {
@@ -568,9 +784,6 @@ static void route_request(rctl_http_server *s, int fd, char *req, ssize_t n, cha
         close(fd);
     } else if ((strncmp(req, "GET /ws/term", 12) == 0 || strncmp(req, "GET /ws/signal", 14) == 0) &&
                !rctl_http_ws_origin_allowed(req, hdr_end)) {
-        // A WebSocket handshake is not subject to CORS: without this check any
-        // web page could open the root terminal or WebRTC signaling on a LAN
-        // device. Origin-less native and CLI clients are not browser-borne.
         send_text(fd, "403 Forbidden", "text/plain", "origin rejected");
         close(fd);
     } else if (strncmp(req, "GET /ws/term", 12) == 0) {
@@ -580,37 +793,64 @@ static void route_request(rctl_http_server *s, int fd, char *req, ssize_t n, cha
     } else if (strncmp(req, "GET /stream", 11) == 0) {
         // No CORS header: the control page reads /stream from its own origin,
         // and other sites must not read the screen through a visitor's browser.
-        const char *h =
+        static const char h[] =
             "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
             "Transfer-Encoding: chunked\r\nCache-Control: no-cache\r\n"
             "Connection: close\r\n\r\n";
-        if (!send_full(fd, h, strlen(h))) { close(fd); return; }
-        struct timeval tv = { 1, 0 }; // drop a stalled (e.g. dropped-Wi-Fi) client fast
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        if (!send_full(fd, h, sizeof(h) - 1)) { close(fd); return; }
         sub_set_nonblock(fd);
-        pthread_mutex_lock(&s->mtx);
+
         int slot = -1;
-        for (int i = 0; i < RCTL_MAX_CLIENTS; i++) if (s->subs[i].fd < 0) { slot = i; break; }
-        bool became_active = false;
-        rctl_session_cb scb = s->session_cb; void *sctx = s->session_ctx;
-        if (slot >= 0) {
-            rctl_sub *sub = &s->subs[slot];
-            sub->fd = fd; sub->head = sub->count = 0; sub->cur_off = 0;
-            sub->needs_keyframe = false; sub->lagging = false;
-            // Prime the subscriber: cached keyframe (so it can decode immediately)
-            // then the current orientation.
-            if (s->keyframe) {
-                size_t kt = 0;
-                uint8_t *kb = build_video_chunk(1, s->keyframe_pts_us, s->keyframe, s->keyframe_len, &kt);
-                sub_enqueue(sub, kb, kt, true, true);
+        rctl_chunk *kf_chunk = NULL;
+        uint8_t orient_byte = 1;
+        pthread_mutex_lock(&s->mtx);
+        for (int i = 0; i < RCTL_MAX_CLIENTS; i++) {
+            if (!s->sub_claimed[i]) {
+                s->sub_claimed[i] = true;
+                slot = i;
+                break;
             }
-            { uint8_t ob = (uint8_t)s->orientation; size_t ot = 0;
-              uint8_t *obf = build_frame_chunk(2, &ob, 1, &ot); sub_enqueue(sub, obf, ot, false, false); }
-            if (!sub_flush(sub)) sub_close(sub);
-            else if (!s->was_active) { s->was_active = true; became_active = true; }  // 0 -> 1: wake
-        } else close(fd);
+        }
+        if (slot >= 0) {
+            if (s->keyframe && s->keyframe_len > 0) {
+                kf_chunk = build_video_chunk(1, s->keyframe_pts_us, s->keyframe, s->keyframe_len);
+            }
+            orient_byte = (uint8_t)s->orientation;
+        }
         pthread_mutex_unlock(&s->mtx);
-        if (became_active && scb) scb(sctx, true);
+
+        if (slot < 0) {
+            close(fd);
+            return;
+        }
+
+        rctl_chunk *orient_chunk = build_frame_chunk(2, &orient_byte, 1);
+        rctl_sub *sub = &s->subs[slot];
+        bool ok = false;
+        pthread_mutex_lock(&sub->lock);
+        sub->fd = fd;
+        sub->head = sub->count = 0;
+        sub->cur_off = 0;
+        sub->needs_keyframe = false;
+        sub->lagging = false;
+        if (kf_chunk) sub_enqueue_locked(sub, kf_chunk, true, true);
+        if (orient_chunk) sub_enqueue_locked(sub, orient_chunk, false, false);
+        if (sub_flush_locked(sub)) {
+            __atomic_store_n(&sub->has_fd, 1, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&s->active_subs, 1, __ATOMIC_RELEASE);
+            ok = true;
+        } else {
+            sub_close_locked(sub);
+        }
+        pthread_mutex_unlock(&sub->lock);
+
+        if (!ok) {
+            pthread_mutex_lock(&s->mtx);
+            s->sub_claimed[slot] = false;
+            pthread_mutex_unlock(&s->mtx);
+            return;
+        }
+        sync_session_state(s);
         // keep fd open for streaming (pushed from rctl_http_push_au)
     } else if (strncmp(req, "GET /input", 10) == 0) {
         int phase = 0, id = 0; double x = 0, y = 0;
@@ -663,81 +903,63 @@ static void route_request(rctl_http_server *s, int fd, char *req, ssize_t n, cha
         if (on) {
             s->audio_test_pts_us = 0;
             s->audio_test_phase = 0;
+            if (!s->audio_thread_started && __atomic_load_n(&s->running, __ATOMIC_ACQUIRE)) {
+                s->audio_thread_started = pthread_create(&s->audio_thread, NULL, audio_test_loop, s) == 0;
+            }
+            pthread_cond_signal(&s->audio_cond);
         }
         pthread_mutex_unlock(&s->mtx);
         send_text(fd, "200 OK", "text/plain", on ? "on" : "off");
         close(fd);
     } else if (strncmp(req, "GET /orient", 11) == 0) {
         char body[16];
-        snprintf(body, sizeof(body), "%d", s->orientation);
+        int orient = __atomic_load_n(&s->orientation, __ATOMIC_ACQUIRE);
+        snprintf(body, sizeof(body), "%d", orient);
         send_text(fd, "200 OK", "text/plain", body);
         close(fd);
     } else if (strncmp(req, "GET /v1/", 8) == 0 || strncmp(req, "POST /v1/", 9) == 0) {
-        // REST automation plane: route "/v1/..." to the registered handler, which
-        // does the action and returns a JSON body. Parse path + query without
-        // clobbering the buffer (we still need it to find the POST body).
         bool isPost = (req[0] == 'P');
         const char *method = isPost ? "POST" : "GET";
-        const char *target = req + (isPost ? 5 : 4);   // skip "POST " / "GET "
+        const char *target = req + (isPost ? 5 : 4);
         char tbuf[1024]; size_t ti = 0;
         while (target[ti] && target[ti] != ' ' && ti < sizeof(tbuf) - 1) { tbuf[ti] = target[ti]; ti++; }
         tbuf[ti] = 0;
         char *path = tbuf, *query = strchr(tbuf, '?');
         if (query) { *query = 0; query++; } else query = (char *)"";
 
-        // Read the complete POST body up to Content-Length, capped by the
-        // shared upload budget (RCTL_MAX_BODY_BUFFERED).
         char *bodybuf = NULL; const char *body = ""; int body_len = 0;
-        long body_charge = 0;  // buffered-body bytes charged against g_body_buffered
+        long body_charge = 0;
         char content_type[96] = {0};
-        const char *ct = rctl_http_header(req, hdr_end, "Content-Type");
-        if (ct) {
-            size_t ci = 0;
-            while (ct[ci] && ct[ci] != '\r' && ct[ci] != ';' && ci < sizeof(content_type) - 1) {
-                content_type[ci] = ct[ci];
-                ci++;
-            }
-            content_type[ci] = 0;
-        }
+
         if (isPost && hdr_end) {
-            // Reject obsolete/malformed field syntax before trusting any
-            // framing field: whitespace before the colon or a line without a
-            // colon makes the request invalid (RFC 9112 §5.1) and could
-            // otherwise smuggle an unrecognized Content-Length past the
-            // checks below, reaching /v1/push as an empty body. The scan
-            // shares the CRLF line boundaries of the field lookup, so it can
-            // never accept a field the lookup would miss; the last field
-            // line is terminated by the block terminator's own first CRLF.
-            if (!rctl_http_fields_valid(req, hdr_end)) {
+            // Single-pass RFC 9112 field syntax validation + framing header extraction.
+            rctl_http_post_headers ph;
+            if (!rctl_http_parse_post_headers(req, hdr_end, &ph)) {
                 send_text(fd, "400 Bad Request", "text/plain", "malformed header field");
                 close(fd);
                 return;
             }
-            const char *cl = rctl_http_header(req, hdr_end, "Content-Length");
-            const int cl_count = rctl_http_header_count(req, hdr_end, "Content-Length");
-            // Chunked bodies are not supported: without Content-Length they
-            // would reach /v1/push as an empty body and truncate the target
-            // file with a success response (RFC 9112 §6.3).
-            if (rctl_http_header_count(req, hdr_end, "Transfer-Encoding") > 0) {
+            if (ph.content_type) {
+                size_t ci = 0;
+                while (ci < ph.content_type_len && ph.content_type[ci] != ';' && ci < sizeof(content_type) - 1) {
+                    content_type[ci] = ph.content_type[ci];
+                    ci++;
+                }
+                content_type[ci] = 0;
+            }
+            if (ph.transfer_encoding_count > 0) {
                 send_text(fd, "400 Bad Request", "text/plain", "transfer-encoding unsupported");
                 close(fd);
                 return;
             }
-            // A POST without Content-Length carries no body. A duplicated
-            // field, a malformed value, or a length beyond the upload cap must
-            // be rejected before the REST layer: /v1/push opens its target
-            // with "wb" and would report success after truncating the file
-            // with an empty or truncated body.
-            if (cl_count > 1) {
+            if (ph.content_length_count > 1) {
                 send_text(fd, "400 Bad Request", "text/plain", "duplicate content-length");
                 close(fd);
                 return;
             }
             long clen_l = 0;
-            if (cl_count == 1) {
-                // Strict parse: digits only (strtol would accept "+0" and
-                // numeric prefixes), and the value must end at the header
-                // line's CRLF, not any stray CR.
+            if (ph.content_length_count == 1) {
+                const char *cl = ph.content_length;
                 char *endp = NULL;
                 errno = 0;
                 if (!cl || cl[0] < '0' || cl[0] > '9') {
@@ -774,60 +996,57 @@ static void route_request(rctl_http_server *s, int fd, char *req, ssize_t n, cha
                 }
                 char *bstart = hdr_end + 4;
                 int have = (int)(n - (bstart - req)), got = have > clen ? clen : have;
-                bodybuf = (char *)malloc(clen + 1);
+                bodybuf = (char *)malloc((size_t)clen + 1);
                 if (!bodybuf) {
                     __atomic_sub_fetch(&g_body_buffered, clen, __ATOMIC_RELAXED);
                     send_text(fd, "500 Internal Server Error", "text/plain", "out of memory");
                     close(fd);
                     return;
                 }
-                if (have > 0) memcpy(bodybuf, bstart, got);
-                // Bound the upload read like the header phase: a stalled
-                // upload cannot hold its connection thread forever. A short
-                // receive timeout alone would abort a healthy but paused
-                // upload, so a timeout only ends the read once the phase
-                // deadline passed.
-                struct timeval btv = { 1, 0 };
-                if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &btv, sizeof(btv)) != 0) {
-                    // Without bounded receives the held upload budget could
-                    // block a recv indefinitely; fail this request closed.
-                    __atomic_sub_fetch(&g_body_buffered, clen, __ATOMIC_RELAXED);
-                    free(bodybuf);
-                    send_text(fd, "500 Internal Server Error", "text/plain", "unbounded receive");
-                    close(fd);
-                    return;
-                }
-                const double body_deadline = monotonic_seconds() + 60;
-                while (got < clen) {
-                    if (monotonic_seconds() > body_deadline) break;
-                    ssize_t k = recv(fd, bodybuf + got, clen - got, 0);
-                    if (k < 0 && errno == EINTR) continue;
-                    if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                        if (monotonic_seconds() > body_deadline) break;
-                        continue;
+                if (have > 0) memcpy(bodybuf, bstart, (size_t)got);
+                if (got < clen) {
+                    struct timeval btv = { 1, 0 };
+                    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &btv, sizeof(btv)) != 0) {
+                        __atomic_sub_fetch(&g_body_buffered, clen, __ATOMIC_RELAXED);
+                        free(bodybuf);
+                        send_text(fd, "500 Internal Server Error", "text/plain", "unbounded receive");
+                        close(fd);
+                        return;
                     }
-                    if (k <= 0) break;
-                    got += (int)k;
-                }
-                memset(&btv, 0, sizeof(btv));
-                setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &btv, sizeof(btv));
-                if (got < clen || monotonic_seconds() > body_deadline) {
-                    // A stalled, truncated, or over-deadline upload must not
-                    // reach the REST layer: /v1/push would happily write a
-                    // partial file and report success. Release the buffer and
-                    // its budget charge together before answering.
-                    free(bodybuf);
-                    __atomic_sub_fetch(&g_body_buffered, clen, __ATOMIC_RELAXED);
-                    send_text(fd, "400 Bad Request", "text/plain", "incomplete body");
-                    close(fd);
-                    return;
+                    const double body_deadline = monotonic_seconds() + 60;
+                    while (got < clen) {
+                        if (monotonic_seconds() > body_deadline) break;
+                        ssize_t k = recv(fd, bodybuf + got, (size_t)(clen - got), 0);
+                        if (k < 0 && errno == EINTR) continue;
+                        if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                            if (monotonic_seconds() > body_deadline) break;
+                            continue;
+                        }
+                        if (k <= 0) break;
+                        got += (int)k;
+                    }
+                    memset(&btv, 0, sizeof(btv));
+                    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &btv, sizeof(btv));
+                    if (got < clen || monotonic_seconds() > body_deadline) {
+                        free(bodybuf);
+                        __atomic_sub_fetch(&g_body_buffered, clen, __ATOMIC_RELAXED);
+                        send_text(fd, "400 Bad Request", "text/plain", "incomplete body");
+                        close(fd);
+                        return;
+                    }
                 }
                 bodybuf[got] = 0; body = bodybuf; body_len = got;
-                // The charge stays held while the REST handler owns the
-                // buffer and is released right after the handler returns,
-                // before the response is written — a concurrent upload can
-                // only claim the budget for memory that is actually live.
                 body_charge = clen;
+            }
+        } else {
+            const char *ct = rctl_http_header(req, hdr_end, "Content-Type");
+            if (ct) {
+                size_t ci = 0;
+                while (ct[ci] && ct[ci] != '\r' && ct[ci] != ';' && ci < sizeof(content_type) - 1) {
+                    content_type[ci] = ct[ci];
+                    ci++;
+                }
+                content_type[ci] = 0;
             }
         }
 
@@ -837,17 +1056,10 @@ static void route_request(rctl_http_server *s, int fd, char *req, ssize_t n, cha
         int status = 200, out_len = 0; const char *out_ctype = NULL;
         char *resp = cb ? cb(cx, method, content_type, path, query, body, body_len,
                              &status, &out_len, &out_ctype) : NULL;
-        // The request body and its budget charge end with the handler; the
-        // response stays live until it has been written. A stalled client
-        // must not hold its connection slot forever, so the reply write runs
-        // under a send timeout (cleared afterwards; WS handlers rely on
-        // unbounded sends on the same fd only in their own sessions).
         free(bodybuf);
         if (body_charge) __atomic_sub_fetch(&g_body_buffered, body_charge, __ATOMIC_RELAXED);
         struct timeval stv = { 10, 0 };
         if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv)) != 0) {
-            // An unbounded reply write could hold the connection slot (and a
-            // possibly large response buffer) forever; refuse this request.
             free(resp);
             close(fd);
             return;
@@ -863,9 +1075,9 @@ static void route_request(rctl_http_server *s, int fd, char *req, ssize_t n, cha
                            status == 503 ? "503 Service Unavailable" :
                            status == 504 ? "504 Gateway Timeout" :
                            status == 500 ? "500 Internal Server Error" : "200 OK";
-        if (out_ctype)   // explicit content-type => send exactly out_len raw bytes (may be 0)
-            send_data(fd, line, out_ctype, resp ? resp : "", out_len);
-        else             // default: treat resp as a NUL-terminated JSON string
+        if (out_ctype)
+            send_data(fd, line, out_ctype, resp ? resp : "", (size_t)(out_len > 0 ? out_len : 0));
+        else
             send_data(fd, line, "application/json", resp ? resp : "{}", resp ? strlen(resp) : 2);
         free(resp);
         memset(&stv, 0, sizeof(stv));
@@ -889,18 +1101,26 @@ static void route_request(rctl_http_server *s, int fd, char *req, ssize_t n, cha
         }
         close(fd);
     } else if (strncmp(req, "GET / ", 6) == 0 || strncmp(req, "GET /index", 10) == 0) {
-        size_t hlen = 0;
-        char *html = read_file(RCTL_WEB_CLIENT, &hlen);
-        // send_data with the real length, not strlen: the inlined web bundle can
-        // contain NUL bytes (embedded WASM) that would truncate a strlen() send.
-        if (html) {
-            send_data(fd, "200 OK", "text/html; charset=utf-8", html, hlen);
+        int file_fd = open(RCTL_WEB_CLIENT, O_RDONLY | O_CLOEXEC);
+        struct stat st = {};
+        if (file_fd >= 0 && fstat(file_fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+            // Stream the single-file control app with zero-copy sendfile so large
+            // inlined bundles never spike rctld's 128 MiB jetsam heap.
+            char hdr[640];
+            int hn = snprintf(hdr, sizeof(hdr), kSecurityHeadersFmt,
+                              "200 OK", "text/html; charset=utf-8", (size_t)st.st_size);
+            if (hn > 0 && hn < (int)sizeof(hdr)) {
+                struct timeval stv = { 30, 0 };
+                setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+                (void)sendfile_with_header(fd, file_fd, st.st_size, hdr, (size_t)hn);
+            }
+            close(file_fd);
         } else {
+            if (file_fd >= 0) close(file_fd);
             log_control_client_unavailable(s);
             send_text(fd, "503 Service Unavailable", "text/plain; charset=utf-8",
                       "Control client unavailable\n");
         }
-        free(html);
         close(fd);
     } else {
         send_text(fd, "404 Not Found", "text/plain", "not found");
@@ -908,53 +1128,123 @@ static void route_request(rctl_http_server *s, int fd, char *req, ssize_t n, cha
     }
 }
 
-// One connection per thread so a slow request (e.g. /v1/camera waiting for the
-// in-app capturer to POST its photo back) can't block other requests.
-struct rctl_conn { rctl_http_server *s; int fd; bool loopback; };
 static void release_conn_slot(rctl_http_server *s, bool loopback) {
-    // The peer-kind counter is released first: the total decrement is the
-    // worker's final access to the server, so a stop() that observes zero
-    // can free it without a worker touching freed memory afterwards. The
-    // release ordering pairs with the acquire load in stop().
     if (loopback) __atomic_sub_fetch(&s->live_loopback, 1, __ATOMIC_RELAXED);
     else __atomic_sub_fetch(&s->live_remote, 1, __ATOMIC_RELAXED);
     __atomic_sub_fetch(&s->live_conns, 1, __ATOMIC_RELEASE);
 }
-static void *conn_thread(void *arg) {
-    struct rctl_conn *c = (struct rctl_conn *)arg;
-    rctl_http_server *s = c->s;
-    const bool loopback = c->loopback;
-    @autoreleasepool {
-        handle_client(s, c->fd);
+
+static void *worker_main(void *arg) {
+    rctl_http_server *s = (rctl_http_server *)arg;
+    char *req_buf = (char *)malloc(RCTL_MAX_HEADER_BYTES + 1);
+    for (;;) {
+        rctl_work_item item = { -1, false };
+        bool have_item = false;
+        pthread_mutex_lock(&s->pool_mtx);
+        while (s->work_count == 0 && !s->pool_stopping) {
+            s->idle_workers++;
+            struct timespec rel = { RCTL_WORKER_IDLE_SECS, 0 };
+            int rc = pthread_cond_timedwait_relative_np(&s->pool_cond, &s->pool_mtx, &rel);
+            s->idle_workers--;
+            if (rc == ETIMEDOUT && s->work_count == 0) break;
+        }
+        if (s->work_count > 0) {
+            item = s->work_q[s->work_head];
+            s->work_head = (s->work_head + 1) % RCTL_MAX_CONNS_TOTAL;
+            s->work_count--;
+            have_item = true;
+        }
+        if (!have_item) {
+            s->total_workers--;
+            if (s->total_workers == 0) pthread_cond_broadcast(&s->pool_drain_cond);
+            pthread_mutex_unlock(&s->pool_mtx);
+            break;
+        }
+        pthread_mutex_unlock(&s->pool_mtx);
+
+        @autoreleasepool {
+            if (req_buf) {
+                handle_client(s, item.fd, req_buf);
+            } else {
+                close(item.fd);
+            }
+        }
+        release_conn_slot(s, item.loopback);
     }
-    free(c);
-    release_conn_slot(s, loopback);
+    free(req_buf);
     return NULL;
 }
+
+static bool dispatch_to_pool(rctl_http_server *s, int fd, bool loopback) {
+    pthread_mutex_lock(&s->pool_mtx);
+    if (s->pool_stopping || s->work_count >= RCTL_MAX_CONNS_TOTAL) {
+        pthread_mutex_unlock(&s->pool_mtx);
+        return false;
+    }
+    int tail = (s->work_head + s->work_count) % RCTL_MAX_CONNS_TOTAL;
+    s->work_q[tail].fd = fd;
+    s->work_q[tail].loopback = loopback;
+    s->work_count++;
+
+    if (s->idle_workers > 0) {
+        pthread_cond_signal(&s->pool_cond);
+        pthread_mutex_unlock(&s->pool_mtx);
+        return true;
+    }
+    if (s->total_workers < RCTL_MAX_CONNS_TOTAL) {
+        s->total_workers++;
+        pthread_mutex_unlock(&s->pool_mtx);
+        pthread_t t;
+        if (pthread_create(&t, NULL, worker_main, s) == 0) {
+            pthread_detach(t);
+            return true;
+        }
+        // Thread creation failed: undo worker count and remove the queued item if
+        // still unconsumed (otherwise an existing worker already claimed it).
+        pthread_mutex_lock(&s->pool_mtx);
+        s->total_workers--;
+        if (s->total_workers == 0) pthread_cond_broadcast(&s->pool_drain_cond);
+        if (s->total_workers > 0) {
+            // Another worker exists and can pick up the queued work item.
+            pthread_cond_signal(&s->pool_cond);
+            pthread_mutex_unlock(&s->pool_mtx);
+            return true;
+        }
+        // No workers exist to drain the item: pop it back and refuse.
+        if (s->work_count > 0) {
+            int last = (s->work_head + s->work_count - 1) % RCTL_MAX_CONNS_TOTAL;
+            if (s->work_q[last].fd == fd) s->work_count--;
+        }
+        pthread_mutex_unlock(&s->pool_mtx);
+        return false;
+    }
+    pthread_cond_signal(&s->pool_cond);
+    pthread_mutex_unlock(&s->pool_mtx);
+    return true;
+}
+
 static void *accept_loop(void *arg) {
     rctl_http_server *s = (rctl_http_server *)arg;
-    while (s->running) {
+    while (__atomic_load_n(&s->running, __ATOMIC_ACQUIRE)) {
         struct sockaddr_in ca; socklen_t cl = sizeof(ca);
         int fd = accept(s->listen_fd, (struct sockaddr *)&ca, &cl);
-        if (fd < 0) { if (!s->running) break; continue; }
-        int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-        // Bound concurrent connection threads: each holds a ~0.5-1 MB stack
-        // under the daemon's jetsam ceiling, so an unbounded connection flood
-        // could OOM rctld and disconnect every real client. Refuse the excess
-        // instead of falling over. Loopback connections (the relay's local
-        // tunnel and the daemon's own round-trips) get a higher total cap so
-        // long-lived LAN terminal and signaling sessions cannot starve them,
-        // but never an unbounded one.
+        if (fd < 0) {
+            if (!__atomic_load_n(&s->running, __ATOMIC_ACQUIRE)) break;
+            if (errno == EINTR) continue;
+            if (errno == EMFILE || errno == ENFILE) usleep(10000);
+            continue;
+        }
+        set_cloexec(fd);
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef SO_NOSIGPIPE
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
         const bool loopback = ca.sin_addr.s_addr == htonl(INADDR_LOOPBACK);
         const int live = __atomic_add_fetch(&s->live_conns, 1, __ATOMIC_RELAXED);
         const int peer = loopback
             ? __atomic_add_fetch(&s->live_loopback, 1, __ATOMIC_RELAXED)
             : __atomic_add_fetch(&s->live_remote, 1, __ATOMIC_RELAXED);
-        // LAN mode reserves the remote cap for LAN peers: loopback may grow
-        // only into the unreserved remainder, so local sessions can never
-        // shut LAN peers out. In Relay-only mode loopback owns the whole
-        // budget. Each cap reads its own counter, so a slot freed by one
-        // peer kind is never miscounted against the other.
         const int peer_cap = s->loopback_only ? RCTL_MAX_CONNS_TOTAL
                                               : RCTL_MAX_CONNS_TOTAL - RCTL_MAX_CONNS;
         if (live > RCTL_MAX_CONNS_TOTAL || peer > (loopback ? peer_cap : RCTL_MAX_CONNS)) {
@@ -963,20 +1253,8 @@ static void *accept_loop(void *arg) {
             close(fd);
             continue;
         }
-        struct rctl_conn *c = (struct rctl_conn *)malloc(sizeof *c);
-        if (!c) {
-            release_conn_slot(s, loopback);
-            close(fd);
-            continue;
-        }
-        c->s = s; c->fd = fd; c->loopback = loopback;
-        pthread_t t;
-        if (pthread_create(&t, NULL, conn_thread, c) == 0) pthread_detach(t);
-        else {
-            // Handling inline could occupy the single accept loop for the
-            // lifetime of a WebSocket session; refuse the connection instead.
+        if (!dispatch_to_pool(s, fd, loopback)) {
             send_text(fd, "503 Service Unavailable", "text/plain", "thread unavailable");
-            free(c);
             release_conn_slot(s, loopback);
             close(fd);
         }
@@ -988,6 +1266,7 @@ rctl_http_server *rctl_http_start(int port, bool loopback_only) {
     signal(SIGPIPE, SIG_IGN);
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
     if (lfd < 0) { fprintf(stderr, "[http] socket failed\n"); return NULL; }
+    set_cloexec(lfd);
     int one = 1;
     setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in addr; memset(&addr, 0, sizeof(addr));
@@ -998,71 +1277,69 @@ rctl_http_server *rctl_http_start(int port, bool loopback_only) {
         fprintf(stderr, "[http] bind %d failed: %s\n", port, strerror(errno));
         close(lfd); return NULL;
     }
-    if (listen(lfd, 8) < 0) { fprintf(stderr, "[http] listen failed\n"); close(lfd); return NULL; }
+    if (listen(lfd, 64) < 0) { fprintf(stderr, "[http] listen failed\n"); close(lfd); return NULL; }
 
     rctl_http_server *s = (rctl_http_server *)calloc(1, sizeof(rctl_http_server));
-    s->listen_fd = lfd; s->port = port; s->running = true; s->orientation = 1;
+    if (!s) { close(lfd); return NULL; }
+    s->listen_fd = lfd;
+    s->port = port;
+    __atomic_store_n(&s->running, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->orientation, 1, __ATOMIC_RELEASE);
     s->loopback_only = loopback_only;
     s->audio_test_hz = 440;
-    for (int i = 0; i < RCTL_MAX_CLIENTS; i++) s->subs[i].fd = -1;
     pthread_mutex_init(&s->mtx, NULL);
-    s->audio_thread_started = pthread_create(&s->audio_thread, NULL, audio_test_loop, s) == 0;
-    pthread_create(&s->thread, NULL, accept_loop, s);
+    pthread_mutex_init(&s->session_cb_mtx, NULL);
+    pthread_cond_init(&s->audio_cond, NULL);
+    pthread_mutex_init(&s->pool_mtx, NULL);
+    pthread_cond_init(&s->pool_cond, NULL);
+    pthread_cond_init(&s->pool_drain_cond, NULL);
+    for (int i = 0; i < RCTL_MAX_CLIENTS; i++) {
+        pthread_mutex_init(&s->subs[i].lock, NULL);
+        s->subs[i].fd = -1;
+    }
+    if (pthread_create(&s->thread, NULL, accept_loop, s) != 0) {
+        close(lfd);
+        for (int i = 0; i < RCTL_MAX_CLIENTS; i++) pthread_mutex_destroy(&s->subs[i].lock);
+        pthread_cond_destroy(&s->pool_drain_cond);
+        pthread_cond_destroy(&s->pool_cond);
+        pthread_mutex_destroy(&s->pool_mtx);
+        pthread_cond_destroy(&s->audio_cond);
+        pthread_mutex_destroy(&s->session_cb_mtx);
+        pthread_mutex_destroy(&s->mtx);
+        free(s);
+        return NULL;
+    }
     fprintf(stderr, "[http] serving on %s:%d\n", loopback_only ? "127.0.0.1" : "0.0.0.0", port);
     return s;
 }
 
-// Enqueue a framed message to every subscriber (own copy each) and flush what
-// the sockets accept without blocking; reap subscribers whose socket errored.
-static void broadcast_frame_locked(rctl_http_server *s, const uint8_t *buf, size_t len,
-                                   bool is_video, bool is_key) {
-    for (int i = 0; i < RCTL_MAX_CLIENTS; i++) {
-        rctl_sub *sub = &s->subs[i];
-        if (sub->fd < 0) continue;
-        uint8_t *copy = (uint8_t *)malloc(len);
-        if (copy) { memcpy(copy, buf, len); sub_enqueue(sub, copy, len, is_video, is_key); }
-        if (!sub_flush(sub)) sub_close(sub);
-    }
-}
-
-// Broadcast a typed control frame to all subscribers (caller holds the mutex).
-static void broadcast_locked(rctl_http_server *s, uint8_t type, const uint8_t *data, size_t len) {
-    size_t total = 0;
-    uint8_t *buf = build_frame_chunk(type, data, len, &total);
-    if (!buf) return;
-    broadcast_frame_locked(s, buf, total, false, false);
-    free(buf);
-}
-
-static void broadcast_video_locked(rctl_http_server *s, uint8_t type, uint64_t pts_us,
-                                   const uint8_t *data, size_t len) {
-    size_t total = 0;
-    uint8_t *buf = build_video_chunk(type, pts_us, data, len, &total);
-    if (!buf) return;
-    broadcast_frame_locked(s, buf, total, true, type == 1);
-    free(buf);
-}
-
 void rctl_http_push_au(rctl_http_server *s, const uint8_t *data, size_t len,
                        bool keyframe, uint64_t pts_us) {
-    if (!s) return;
-    pthread_mutex_lock(&s->mtx);
+    if (!s || !data || len == 0) return;
+    const bool has_subs = __atomic_load_n(&s->active_subs, __ATOMIC_ACQUIRE) > 0;
+    if (!keyframe && !has_subs) return;
+
     if (keyframe) {
-        uint8_t *k = (uint8_t *)malloc(len);
-        if (k) {
-            memcpy(k, data, len);
-            free(s->keyframe);
-            s->keyframe = k;
+        pthread_mutex_lock(&s->mtx);
+        if (len > s->keyframe_cap) {
+            uint8_t *k = (uint8_t *)malloc(len);
+            if (k) {
+                free(s->keyframe);
+                s->keyframe = k;
+                s->keyframe_cap = len;
+            }
+        }
+        if (s->keyframe && len <= s->keyframe_cap) {
+            memcpy(s->keyframe, data, len);
             s->keyframe_len = len;
             s->keyframe_pts_us = pts_us;
         }
+        pthread_mutex_unlock(&s->mtx);
+        if (!has_subs && __atomic_load_n(&s->active_subs, __ATOMIC_ACQUIRE) == 0) return;
     }
-    broadcast_video_locked(s, keyframe ? 1 : 0, pts_us, data, len);   // may prune dead subscribers
-    bool became_idle = false;
-    rctl_session_cb scb = s->session_cb; void *sctx = s->session_ctx;
-    if (s->was_active && count_clients_locked(s) == 0) { s->was_active = false; became_idle = true; }  // 1 -> 0: sleep
-    pthread_mutex_unlock(&s->mtx);
-    if (became_idle && scb) scb(sctx, false);
+
+    rctl_chunk *chunk = build_video_chunk(keyframe ? 1 : 0, pts_us, data, len);
+    broadcast_chunk(s, chunk, true, keyframe);
 }
 
 void rctl_http_push_pcm_s16le(rctl_http_server *s, const int16_t *samples,
@@ -1071,48 +1348,37 @@ void rctl_http_push_pcm_s16le(rctl_http_server *s, const int16_t *samples,
     if (!s || !samples || frames == 0 || channels == 0 ||
         channels > RCTL_AUDIO_MAX_CHANNELS || frames > RCTL_AUDIO_MAX_FRAMES ||
         sample_rate == 0) return;
+    if (__atomic_load_n(&s->active_subs, __ATOMIC_ACQUIRE) == 0) return;
 
-    size_t sample_count = (size_t)frames * (size_t)channels;
-    size_t pcm_len = sample_count * 2;
-    size_t payload_len = 16 + pcm_len;
-    uint8_t payload[16 + RCTL_AUDIO_MAX_FRAMES * RCTL_AUDIO_MAX_CHANNELS * 2];
-    put_be64(payload, pts_us);
-    put_be32(payload + 8, sample_rate);
-    payload[12] = channels;
-    payload[13] = 2;
-    payload[14] = (frames >> 8) & 0xff;
-    payload[15] = frames & 0xff;
-    for (size_t i = 0; i < sample_count; i++) put_le16(payload + 16 + i * 2, samples[i]);
-
-    pthread_mutex_lock(&s->mtx);
-    broadcast_locked(s, 4, payload, payload_len);
-    bool became_idle = false;
-    rctl_session_cb scb = s->session_cb; void *sctx = s->session_ctx;
-    if (s->was_active && count_clients_locked(s) == 0) {
-        s->was_active = false;
-        became_idle = true;
-    }
-    pthread_mutex_unlock(&s->mtx);
-    if (became_idle && scb) scb(sctx, false);
+    rctl_chunk *chunk = build_pcm_chunk(samples, frames, channels, sample_rate, pts_us);
+    broadcast_chunk(s, chunk, false, false);
 }
 
 void rctl_http_set_orientation(rctl_http_server *s, int orientation) {
     if (!s) return;
+    bool changed = false;
     pthread_mutex_lock(&s->mtx);
     if (orientation != s->orientation) {
-        s->orientation = orientation;
-        uint8_t b = (uint8_t)orientation;
-        broadcast_locked(s, 2, &b, 1);
+        __atomic_store_n(&s->orientation, orientation, __ATOMIC_RELEASE);
+        changed = true;
     }
     pthread_mutex_unlock(&s->mtx);
+    if (changed && __atomic_load_n(&s->active_subs, __ATOMIC_ACQUIRE) > 0) {
+        uint8_t b = (uint8_t)orientation;
+        rctl_chunk *chunk = build_frame_chunk(2, &b, 1);
+        broadcast_chunk(s, chunk, false, false);
+    }
 }
 
 void rctl_http_signal_reset(rctl_http_server *s) {
     if (!s) return;
     pthread_mutex_lock(&s->mtx);
-    free(s->keyframe); s->keyframe = NULL; s->keyframe_len = 0;
-    broadcast_locked(s, 3, NULL, 0);
+    s->keyframe_len = 0;
     pthread_mutex_unlock(&s->mtx);
+    if (__atomic_load_n(&s->active_subs, __ATOMIC_ACQUIRE) > 0) {
+        rctl_chunk *chunk = build_frame_chunk(3, NULL, 0);
+        broadcast_chunk(s, chunk, false, false);
+    }
 }
 
 void rctl_http_set_reconfigure(rctl_http_server *s, rctl_reconfigure_cb cb, void *ctx) {
@@ -1152,23 +1418,22 @@ void rctl_http_set_session(rctl_http_server *s, rctl_session_cb cb, void *ctx) {
 
 bool rctl_http_has_clients(rctl_http_server *s) {
     if (!s) return false;
-    pthread_mutex_lock(&s->mtx);
-    bool any = count_clients_locked(s) > 0;
-    pthread_mutex_unlock(&s->mtx);
-    return any;
+    return __atomic_load_n(&s->active_subs, __ATOMIC_ACQUIRE) > 0;
 }
 
 void rctl_http_egress_sample(rctl_http_server *s, int *out_max_queue, int *out_lagged) {
     int maxq = 0, lagged = 0;
     if (s) {
-        pthread_mutex_lock(&s->mtx);
         for (int i = 0; i < RCTL_MAX_CLIENTS; i++) {
             rctl_sub *sub = &s->subs[i];
-            if (sub->fd < 0) continue;
-            if (sub->count > maxq) maxq = sub->count;
-            if (sub->lagging) { lagged++; sub->lagging = false; }
+            if (!__atomic_load_n(&sub->has_fd, __ATOMIC_ACQUIRE)) continue;
+            pthread_mutex_lock(&sub->lock);
+            if (sub->fd >= 0) {
+                if (sub->count > maxq) maxq = sub->count;
+                if (sub->lagging) { lagged++; sub->lagging = false; }
+            }
+            pthread_mutex_unlock(&sub->lock);
         }
-        pthread_mutex_unlock(&s->mtx);
     }
     if (out_max_queue) *out_max_queue = maxq;
     if (out_lagged) *out_lagged = lagged;
@@ -1176,30 +1441,63 @@ void rctl_http_egress_sample(rctl_http_server *s, int *out_max_queue, int *out_l
 
 void rctl_http_stop(rctl_http_server *s) {
     if (!s) return;
-    s->running = false;
+    __atomic_store_n(&s->running, 0, __ATOMIC_RELEASE);
     // close() alone does not reliably wake a thread blocked in accept() on
     // Darwin; shutdown() does, so the pthread_join below cannot hang.
     shutdown(s->listen_fd, SHUT_RDWR);
     close(s->listen_fd);
-    if (s->audio_thread_started) pthread_join(s->audio_thread, NULL);
-    // Join the accept loop first: a thread that just returned from accept()
-    // increments the counters below, so draining before it exits would free
-    // the server under it.
+
+    // Join accept_loop first so no further connections can be accepted or
+    // audio_thread lazily started after this point.
     pthread_join(s->thread, NULL);
-    // Detached connection threads touch the server (live_conns, keyframe,
-    // subscriber slots) until their handler returns; wait for them to drain
-    // before freeing anything. If a handler does not drain in time, leave the
-    // struct allocated rather than hand freed memory to a live thread.
-    const double give_up = monotonic_seconds() + 10;
-    // Acquire pairs with the workers' release decrement: once zero is
-    // observed, no worker will touch the server again.
-    while (__atomic_load_n(&s->live_conns, __ATOMIC_ACQUIRE) > 0) {
-        if (monotonic_seconds() > give_up) return;  // leak instead of a use-after-free
-        usleep(20000);
+
+    // Stop the worker pool and wait for all workers (and in-flight handlers) to exit.
+    pthread_mutex_lock(&s->pool_mtx);
+    s->pool_stopping = true;
+    pthread_cond_broadcast(&s->pool_cond);
+    const double give_up = monotonic_seconds() + 10.0;
+    while (s->total_workers > 0) {
+        double rem = give_up - monotonic_seconds();
+        if (rem <= 0) {
+            pthread_mutex_unlock(&s->pool_mtx);
+            return; // leak instead of use-after-free
+        }
+        time_t sec = (time_t)rem;
+        long nsec = (long)((rem - (double)sec) * 1e9);
+        if (nsec < 0) nsec = 0;
+        if (nsec >= 1000000000L) { sec++; nsec -= 1000000000L; }
+        struct timespec rel = { sec, nsec };
+        pthread_cond_timedwait_relative_np(&s->pool_drain_cond, &s->pool_mtx, &rel);
     }
+    // Close any queued unconsumed work items (should be empty after drain).
+    while (s->work_count > 0) {
+        rctl_work_item item = s->work_q[s->work_head];
+        s->work_head = (s->work_head + 1) % RCTL_MAX_CONNS_TOTAL;
+        s->work_count--;
+        close(item.fd);
+        release_conn_slot(s, item.loopback);
+    }
+    pthread_mutex_unlock(&s->pool_mtx);
+
+    // Wake and join audio_test_loop if it was lazily started.
     pthread_mutex_lock(&s->mtx);
-    for (int i = 0; i < RCTL_MAX_CLIENTS; i++) if (s->subs[i].fd >= 0) sub_close(&s->subs[i]);
-    free(s->keyframe);
+    bool join_audio = s->audio_thread_started;
+    pthread_cond_broadcast(&s->audio_cond);
     pthread_mutex_unlock(&s->mtx);
+    if (join_audio) pthread_join(s->audio_thread, NULL);
+
+    for (int i = 0; i < RCTL_MAX_CLIENTS; i++) {
+        pthread_mutex_lock(&s->subs[i].lock);
+        if (s->subs[i].fd >= 0) sub_close_locked(&s->subs[i]);
+        pthread_mutex_unlock(&s->subs[i].lock);
+        pthread_mutex_destroy(&s->subs[i].lock);
+    }
+    free(s->keyframe);
+    pthread_cond_destroy(&s->pool_drain_cond);
+    pthread_cond_destroy(&s->pool_cond);
+    pthread_mutex_destroy(&s->pool_mtx);
+    pthread_cond_destroy(&s->audio_cond);
+    pthread_mutex_destroy(&s->session_cb_mtx);
+    pthread_mutex_destroy(&s->mtx);
     free(s);
 }

@@ -1,14 +1,18 @@
 #include "net/MpegTsRecorder.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <vector>
 
 static const uint16_t kPmtPid = 0x100;
 static const uint16_t kVideoPid = 0x101;
+static const size_t kTsPacketSize = 188;
 
 struct rctl_ts_recorder {
     FILE *file = nullptr;
@@ -19,6 +23,7 @@ struct rctl_ts_recorder {
     uint64_t last_pts_90k = 0;
     uint64_t bytes = 0;
     bool started = false;
+    std::vector<uint8_t> out_buf;
 };
 
 static uint32_t mpeg_crc32(const uint8_t *data, size_t length) {
@@ -31,48 +36,70 @@ static uint32_t mpeg_crc32(const uint8_t *data, size_t length) {
     return crc;
 }
 
-static bool write_packet(rctl_ts_recorder *recorder, const uint8_t packet[188]) {
-    if (!recorder || !recorder->file || fwrite(packet, 1, 188, recorder->file) != 188) return false;
-    recorder->bytes += 188;
+struct PsiTemplates {
+    uint8_t pat_packet[kTsPacketSize];
+    uint8_t pmt_packet[kTsPacketSize];
+
+    PsiTemplates() {
+        uint8_t pat[16] = {
+            0x00, 0xb0, 0x0d, 0x00, 0x01, 0xc1, 0x00, 0x00,
+            0x00, 0x01, (uint8_t)(0xe0 | (kPmtPid >> 8)), (uint8_t)kPmtPid,
+            0, 0, 0, 0
+        };
+        uint32_t pat_crc = mpeg_crc32(pat, 12);
+        pat[12] = (uint8_t)(pat_crc >> 24);
+        pat[13] = (uint8_t)(pat_crc >> 16);
+        pat[14] = (uint8_t)(pat_crc >> 8);
+        pat[15] = (uint8_t)pat_crc;
+
+        memset(pat_packet, 0xff, sizeof(pat_packet));
+        pat_packet[0] = 0x47;
+        pat_packet[1] = 0x40;
+        pat_packet[2] = 0x00;
+        pat_packet[3] = 0x10;
+        pat_packet[4] = 0x00;
+        memcpy(pat_packet + 5, pat, sizeof(pat));
+
+        uint8_t pmt[21] = {
+            0x02, 0xb0, 0x12, 0x00, 0x01, 0xc1, 0x00, 0x00,
+            (uint8_t)(0xe0 | (kVideoPid >> 8)), (uint8_t)kVideoPid,
+            0xf0, 0x00,
+            0x1b, (uint8_t)(0xe0 | (kVideoPid >> 8)), (uint8_t)kVideoPid, 0xf0, 0x00,
+            0, 0, 0, 0
+        };
+        uint32_t pmt_crc = mpeg_crc32(pmt, 17);
+        pmt[17] = (uint8_t)(pmt_crc >> 24);
+        pmt[18] = (uint8_t)(pmt_crc >> 16);
+        pmt[19] = (uint8_t)(pmt_crc >> 8);
+        pmt[20] = (uint8_t)pmt_crc;
+
+        memset(pmt_packet, 0xff, sizeof(pmt_packet));
+        pmt_packet[0] = 0x47;
+        pmt_packet[1] = 0x40 | (uint8_t)(kPmtPid >> 8);
+        pmt_packet[2] = (uint8_t)kPmtPid;
+        pmt_packet[3] = 0x10;
+        pmt_packet[4] = 0x00;
+        memcpy(pmt_packet + 5, pmt, sizeof(pmt));
+    }
+};
+
+static const PsiTemplates &psi_templates() {
+    static const PsiTemplates templates;
+    return templates;
+}
+
+static void append_tables(rctl_ts_recorder *recorder, uint8_t *dst) {
+    const PsiTemplates &tpl = psi_templates();
+    memcpy(dst, tpl.pat_packet, kTsPacketSize);
+    dst[3] = 0x10 | (recorder->pat_cc++ & 0x0f);
+    memcpy(dst + kTsPacketSize, tpl.pmt_packet, kTsPacketSize);
+    dst[kTsPacketSize + 3] = 0x10 | (recorder->pmt_cc++ & 0x0f);
+}
+
+static bool flush_buffer(rctl_ts_recorder *recorder, const uint8_t *data, size_t len) {
+    if (!recorder || !recorder->file || fwrite(data, 1, len, recorder->file) != len) return false;
+    recorder->bytes += len;
     return true;
-}
-
-static bool write_psi(rctl_ts_recorder *recorder, uint16_t pid, uint8_t *cc,
-                      const uint8_t *section, size_t section_length) {
-    if (section_length + 5 > 188) return false;
-    uint8_t packet[188];
-    memset(packet, 0xff, sizeof(packet));
-    packet[0] = 0x47;
-    packet[1] = 0x40 | (uint8_t)(pid >> 8);
-    packet[2] = (uint8_t)pid;
-    packet[3] = 0x10 | ((*cc)++ & 0x0f);
-    packet[4] = 0;
-    memcpy(packet + 5, section, section_length);
-    return write_packet(recorder, packet);
-}
-
-static bool write_tables(rctl_ts_recorder *recorder) {
-    uint8_t pat[16] = {
-        0x00, 0xb0, 0x0d, 0x00, 0x01, 0xc1, 0x00, 0x00,
-        0x00, 0x01, (uint8_t)(0xe0 | (kPmtPid >> 8)), (uint8_t)kPmtPid,
-        0, 0, 0, 0
-    };
-    uint32_t pat_crc = mpeg_crc32(pat, 12);
-    pat[12] = (uint8_t)(pat_crc >> 24); pat[13] = (uint8_t)(pat_crc >> 16);
-    pat[14] = (uint8_t)(pat_crc >> 8);  pat[15] = (uint8_t)pat_crc;
-
-    uint8_t pmt[21] = {
-        0x02, 0xb0, 0x12, 0x00, 0x01, 0xc1, 0x00, 0x00,
-        (uint8_t)(0xe0 | (kVideoPid >> 8)), (uint8_t)kVideoPid,
-        0xf0, 0x00,
-        0x1b, (uint8_t)(0xe0 | (kVideoPid >> 8)), (uint8_t)kVideoPid, 0xf0, 0x00,
-        0, 0, 0, 0
-    };
-    uint32_t pmt_crc = mpeg_crc32(pmt, 17);
-    pmt[17] = (uint8_t)(pmt_crc >> 24); pmt[18] = (uint8_t)(pmt_crc >> 16);
-    pmt[19] = (uint8_t)(pmt_crc >> 8);  pmt[20] = (uint8_t)pmt_crc;
-    return write_psi(recorder, 0, &recorder->pat_cc, pat, sizeof(pat)) &&
-           write_psi(recorder, kPmtPid, &recorder->pmt_cc, pmt, sizeof(pmt));
 }
 
 static void encode_pts(uint8_t out[5], uint64_t pts) {
@@ -94,61 +121,105 @@ static void encode_pcr(uint8_t out[6], uint64_t base) {
     out[5] = 0;
 }
 
-static bool write_pes(rctl_ts_recorder *recorder, const uint8_t *payload,
-                      size_t payload_length, bool keyframe, uint64_t pts_90k) {
+static bool write_frame_packets(rctl_ts_recorder *recorder, const uint8_t *payload,
+                                size_t payload_length, bool keyframe, uint64_t pts_90k) {
     // VideoToolbox's Annex-B output has no access-unit delimiters. Add one so
     // standards-compliant TS consumers can recover frame boundaries and the
     // durable recording can be losslessly transmuxed to MP4 in the browser.
-    static const uint8_t kAccessUnitDelimiter[] = {0, 0, 0, 1, 0x09, 0xf0};
-    std::vector<uint8_t> pes(14 + sizeof(kAccessUnitDelimiter) + payload_length);
-    uint8_t header[14] = {0x00, 0x00, 0x01, 0xe0, 0x00, 0x00, 0x80, 0x80, 0x05};
-    encode_pts(header + 9, pts_90k);
-    memcpy(pes.data(), header, sizeof(header));
-    memcpy(pes.data() + sizeof(header), kAccessUnitDelimiter,
-           sizeof(kAccessUnitDelimiter));
-    memcpy(pes.data() + sizeof(header) + sizeof(kAccessUnitDelimiter), payload,
-           payload_length);
+    uint8_t prefix[20] = {
+        0x00, 0x00, 0x01, 0xe0, 0x00, 0x00, 0x80, 0x80, 0x05,
+        0, 0, 0, 0, 0,
+        0x00, 0x00, 0x00, 0x01, 0x09, 0xf0
+    };
+    encode_pts(prefix + 9, pts_90k);
 
-    size_t offset = 0;
-    bool first = true;
-    while (offset < pes.size()) {
-        uint8_t packet[188];
-        memset(packet, 0xff, sizeof(packet));
-        packet[0] = 0x47;
-        packet[1] = (first ? 0x40 : 0x00) | (uint8_t)(kVideoPid >> 8);
-        packet[2] = (uint8_t)kVideoPid;
+    const size_t total_pes = sizeof(prefix) + payload_length;
+    const size_t first_payload = std::min<size_t>(total_pes, 176);
+    const size_t tail_bytes = total_pes - first_payload;
+    const size_t video_packets = 1 + (tail_bytes + 183) / 184;
+    const size_t table_packets = keyframe ? 2 : 0;
+    const size_t total_bytes = (table_packets + video_packets) * kTsPacketSize;
 
-        size_t remaining = pes.size() - offset;
-        bool include_pcr = first;
-        size_t max_payload = include_pcr ? 176 : 184;
-        size_t count = std::min(remaining, max_payload);
-        bool adaptation = include_pcr || count < 184;
-        packet[3] = (adaptation ? 0x30 : 0x10) | (recorder->video_cc++ & 0x0f);
-        size_t payload_offset = 4;
-        if (adaptation) {
-            size_t adaptation_total = 188 - 4 - count;
-            packet[4] = (uint8_t)(adaptation_total - 1);
-            payload_offset = 4 + adaptation_total;
-            if (adaptation_total > 1) {
-                packet[5] = include_pcr ? (uint8_t)(0x10 | (keyframe ? 0x40 : 0)) : 0;
-                if (include_pcr) encode_pcr(packet + 6, pts_90k);
-            }
-        }
-        memcpy(packet + payload_offset, pes.data() + offset, count);
-        if (!write_packet(recorder, packet)) return false;
-        offset += count;
-        first = false;
+    recorder->out_buf.resize(total_bytes);
+    uint8_t *dst = recorder->out_buf.data();
+
+    if (keyframe) {
+        append_tables(recorder, dst);
+        dst += 2 * kTsPacketSize;
     }
-    return true;
+
+    // Packet 0: PUSI + PCR + optional RAI (keyframe), consumes all 20 prefix bytes
+    // (since payload_length >= 1 => total_pes >= 21, and first_payload >= 21).
+    {
+        const size_t adaptation_total = 184 - first_payload; // >= 8
+        dst[0] = 0x47;
+        dst[1] = 0x40 | (uint8_t)(kVideoPid >> 8);
+        dst[2] = (uint8_t)kVideoPid;
+        dst[3] = 0x30 | (recorder->video_cc++ & 0x0f);
+        dst[4] = (uint8_t)(adaptation_total - 1);
+        dst[5] = (uint8_t)(0x10 | (keyframe ? 0x40 : 0));
+        encode_pcr(dst + 6, pts_90k);
+        if (adaptation_total > 8) memset(dst + 12, 0xff, adaptation_total - 8);
+        uint8_t *pout = dst + 4 + adaptation_total;
+        memcpy(pout, prefix, sizeof(prefix));
+        const size_t from_payload = first_payload - sizeof(prefix);
+        if (from_payload) memcpy(pout + sizeof(prefix), payload, from_payload);
+        dst += kTsPacketSize;
+    }
+
+    size_t offset = first_payload - sizeof(prefix);
+    size_t remaining = payload_length - offset;
+    const uint8_t pid_hi = (uint8_t)(kVideoPid >> 8);
+    const uint8_t pid_lo = (uint8_t)kVideoPid;
+    uint8_t cc = recorder->video_cc;
+
+    // Fast path: full 184-byte payload packets with zero adaptation stuffing.
+    while (remaining >= 184) {
+        dst[0] = 0x47;
+        dst[1] = pid_hi;
+        dst[2] = pid_lo;
+        dst[3] = 0x10 | (cc++ & 0x0f);
+        memcpy(dst + 4, payload + offset, 184);
+        dst += kTsPacketSize;
+        offset += 184;
+        remaining -= 184;
+    }
+
+    // Final partial packet (if any) with adaptation stuffing.
+    if (remaining > 0) {
+        const size_t adaptation_total = 184 - remaining;
+        dst[0] = 0x47;
+        dst[1] = pid_hi;
+        dst[2] = pid_lo;
+        dst[3] = 0x30 | (cc++ & 0x0f);
+        dst[4] = (uint8_t)(adaptation_total - 1);
+        if (adaptation_total > 1) {
+            dst[5] = 0;
+            if (adaptation_total > 2) memset(dst + 6, 0xff, adaptation_total - 2);
+        }
+        memcpy(dst + 4 + adaptation_total, payload + offset, remaining);
+    }
+    recorder->video_cc = cc;
+
+    return flush_buffer(recorder, recorder->out_buf.data(), total_bytes);
 }
 
 rctl_ts_recorder *rctl_ts_recorder_open(const char *path) {
     if (!path || !path[0]) return nullptr;
-    FILE *file = fopen(path, "wb");
-    if (!file) return nullptr;
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return nullptr;
+    FILE *file = fdopen(fd, "wb");
+    if (!file) {
+        close(fd);
+        return nullptr;
+    }
+    setvbuf(file, nullptr, _IOFBF, 64 * 1024);
     rctl_ts_recorder *recorder = new rctl_ts_recorder();
     recorder->file = file;
-    if (!write_tables(recorder)) {
+    recorder->out_buf.reserve(128 * 1024);
+    uint8_t tables[2 * kTsPacketSize];
+    append_tables(recorder, tables);
+    if (!flush_buffer(recorder, tables, sizeof(tables))) {
         rctl_ts_recorder_close(recorder);
         return nullptr;
     }
@@ -164,12 +235,11 @@ bool rctl_ts_recorder_write(rctl_ts_recorder *recorder, const uint8_t *annex_b,
     recorder->started = true;
     if (!recorder->first_pts_us) recorder->first_pts_us = pts_us ? pts_us : 1;
     uint64_t relative_us = pts_us >= recorder->first_pts_us ? pts_us - recorder->first_pts_us : 0;
-    uint64_t pts_90k = relative_us * 90ULL / 1000ULL;
+    uint64_t pts_90k = (relative_us / 1000ULL) * 90ULL + ((relative_us % 1000ULL) * 90ULL) / 1000ULL;
     if (pts_90k <= recorder->last_pts_90k && recorder->last_pts_90k)
         pts_90k = recorder->last_pts_90k + 1;
     recorder->last_pts_90k = pts_90k;
-    if (keyframe && !write_tables(recorder)) return false;
-    return write_pes(recorder, annex_b, length, keyframe, pts_90k);
+    return write_frame_packets(recorder, annex_b, length, keyframe, pts_90k);
 }
 
 void rctl_ts_recorder_close(rctl_ts_recorder *recorder) {
