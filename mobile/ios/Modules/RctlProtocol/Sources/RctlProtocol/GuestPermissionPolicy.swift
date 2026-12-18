@@ -14,8 +14,11 @@ public extension GuestPermissionCatalog {
     static func requiresOperations<Permissions: Sequence>(_ permissions: Permissions) -> Bool where Permissions.Element == String {
         var viewsScreen = false
         for permission in permissions {
-            if permission == "screen.view" { viewsScreen = true }
-            if !basic.contains(permission) { return true }
+            if permission == "screen.view" {
+                viewsScreen = true
+            } else if !basic.contains(permission) {
+                return true
+            }
         }
         return !viewsScreen
     }

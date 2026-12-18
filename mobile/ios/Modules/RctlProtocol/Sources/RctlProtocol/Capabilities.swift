@@ -73,8 +73,13 @@ public struct Capabilities: Decodable, Equatable, Sendable {
         default:
             throw CapabilitiesValidationError.unsupportedComponent
         }
-        let builds = [daemon, browser, relay].compactMap { $0 }
-        guard builds.allSatisfy({ !$0.version.isEmpty && $0.version.utf8.count <= 64 }) else {
+        if let daemon, daemon.version.isEmpty || daemon.version.utf8.count > 64 {
+            throw CapabilitiesValidationError.invalidComponentVersion
+        }
+        if let browser, browser.version.isEmpty || browser.version.utf8.count > 64 {
+            throw CapabilitiesValidationError.invalidComponentVersion
+        }
+        if let relay, relay.version.isEmpty || relay.version.utf8.count > 64 {
             throw CapabilitiesValidationError.invalidComponentVersion
         }
         guard protocolVersion.major >= 1, protocolVersion.minor >= 0 else {

@@ -95,4 +95,141 @@ public enum ControlMessage: ValidatedWireMessage, Encodable {
         }
         return self
     }
+
+    func encodeFast() throws -> Data {
+        _ = try validated()
+        var storage: (
+            UInt64, UInt64, UInt64, UInt64,
+            UInt64, UInt64, UInt64, UInt64,
+            UInt64, UInt64, UInt64, UInt64
+        ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) // 96 bytes on stack
+        return withUnsafeMutableBytes(of: &storage) { raw in
+            let out = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            var count = 0
+            switch self {
+            case let .touch(phase, finger, x, y):
+                FastWireJSON.appendBytes(#"{"t":"t","p":"#, to: out, count: &count)
+                FastWireJSON.appendUnsignedInt(phase, to: out, count: &count)
+                FastWireJSON.appendBytes(#","i":"#, to: out, count: &count)
+                FastWireJSON.appendUnsignedInt(finger, to: out, count: &count)
+                FastWireJSON.appendBytes(#","x":"#, to: out, count: &count)
+                FastWireJSON.appendUnitDouble(x, to: out, capacity: raw.count - 8, count: &count)
+                FastWireJSON.appendBytes(#","y":"#, to: out, count: &count)
+                FastWireJSON.appendUnitDouble(y, to: out, capacity: raw.count - 1, count: &count)
+                out[count] = 0x7D // '}'
+                count &+= 1
+            case let .key(page, usage, down):
+                FastWireJSON.appendBytes(#"{"t":"k","pg":"#, to: out, count: &count)
+                FastWireJSON.appendUnsignedInt(page, to: out, count: &count)
+                FastWireJSON.appendBytes(#","u":"#, to: out, count: &count)
+                FastWireJSON.appendUnsignedInt(usage, to: out, count: &count)
+                FastWireJSON.appendBytes(#","d":"#, to: out, count: &count)
+                out[count] = down ? 0x31 : 0x30
+                count &+= 1
+                out[count] = 0x7D // '}'
+                count &+= 1
+            case let .keyTap(page, usage):
+                FastWireJSON.appendBytes(#"{"t":"k","pg":"#, to: out, count: &count)
+                FastWireJSON.appendUnsignedInt(page, to: out, count: &count)
+                FastWireJSON.appendBytes(#","u":"#, to: out, count: &count)
+                FastWireJSON.appendUnsignedInt(usage, to: out, count: &count)
+                FastWireJSON.appendBytes(#","d":2}"#, to: out, count: &count)
+            }
+            return Data(bytes: out, count: count)
+        }
+    }
+
+    static func decodeFast(from data: Data) throws -> ControlMessage? {
+        data.withUnsafeBytes { buf in
+            var i = 0
+            FastWireJSON.skipWhitespace(buf, &i)
+            guard i < buf.count, buf[i] == 0x7B else { return nil } // '{'
+            i &+= 1
+            FastWireJSON.skipWhitespace(buf, &i)
+            if i < buf.count, buf[i] == 0x7D { return nil }
+
+            var kind: UInt8 = 0 // 1 = 't', 2 = 'k'
+            var phase: Int?
+            var finger: Int?
+            var x: Double?
+            var y: Double?
+            var page: Int?
+            var usage: Int?
+            var down: Int?
+
+            while true {
+                guard let keyRange = FastWireJSON.readPlainStringRange(buf, &i) else { return nil }
+                FastWireJSON.skipWhitespace(buf, &i)
+                guard i < buf.count, buf[i] == 0x3A else { return nil } // ':'
+                i &+= 1
+                FastWireJSON.skipWhitespace(buf, &i)
+
+                let keyLen = keyRange.count
+                let k0 = keyLen > 0 ? buf[keyRange.lowerBound] : 0
+                if keyLen == 1 {
+                    switch k0 {
+                    case 0x74: // "t"
+                        guard let val = FastWireJSON.readPlainStringRange(buf, &i), val.count == 1 else { return nil }
+                        let c = buf[val.lowerBound]
+                        if c == 0x74 { kind = 1 }
+                        else if c == 0x6B { kind = 2 }
+                        else { return nil }
+                    case 0x70: // "p"
+                        guard let v = FastWireJSON.readInt(buf, &i) else { return nil }
+                        phase = v
+                    case 0x69: // "i"
+                        guard let v = FastWireJSON.readInt(buf, &i) else { return nil }
+                        finger = v
+                    case 0x78: // "x"
+                        guard let v = FastWireJSON.readUnitDouble(buf, &i) else { return nil }
+                        x = v
+                    case 0x79: // "y"
+                        guard let v = FastWireJSON.readUnitDouble(buf, &i) else { return nil }
+                        y = v
+                    case 0x75: // "u"
+                        guard let v = FastWireJSON.readInt(buf, &i) else { return nil }
+                        usage = v
+                    case 0x64: // "d"
+                        guard let v = FastWireJSON.readInt(buf, &i) else { return nil }
+                        down = v
+                    default:
+                        guard FastWireJSON.skipSimpleValue(buf, &i) else { return nil }
+                    }
+                } else if keyLen == 2, k0 == 0x70, buf[keyRange.lowerBound &+ 1] == 0x67 { // "pg"
+                    guard let v = FastWireJSON.readInt(buf, &i) else { return nil }
+                    page = v
+                } else {
+                    guard FastWireJSON.skipSimpleValue(buf, &i) else { return nil }
+                }
+
+                FastWireJSON.skipWhitespace(buf, &i)
+                guard i < buf.count else { return nil }
+                let sep = buf[i]
+                if sep == 0x2C { // ','
+                    i &+= 1
+                    FastWireJSON.skipWhitespace(buf, &i)
+                    continue
+                }
+                if sep == 0x7D { // '}'
+                    i &+= 1
+                    break
+                }
+                return nil
+            }
+
+            FastWireJSON.skipWhitespace(buf, &i)
+            guard i == buf.count else { return nil }
+
+            switch kind {
+            case 1:
+                guard let phase, let finger, let x, let y else { return nil }
+                return .touch(phase: phase, finger: finger, x: x, y: y)
+            case 2:
+                guard let page, let usage, let down, (0...2).contains(down) else { return nil }
+                return down == 2 ? .keyTap(page: page, usage: usage) : .key(page: page, usage: usage, down: down == 1)
+            default:
+                return nil
+            }
+        }
+    }
 }
