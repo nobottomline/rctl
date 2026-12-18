@@ -1,6 +1,15 @@
 import UIKit
 
 extension RemoteToolCoordinator {
+    /// One store per session: its cleanup is registered once, not per screenshot.
+    func makeScreenshotShareFiles() -> TemporaryShareFiles {
+        let shareFiles = TemporaryShareFiles(root: RemoteTemporaryRoots.screenshotShare)
+        services.onInvalidate { [weak shareFiles] in
+            shareFiles?.removeAll()
+        }
+        return shareFiles
+    }
+
     func takeScreenshot() {
         let sessionHost = host as? RemoteSessionViewController
         let screenshotService = serviceFactory.screenshot()
@@ -23,12 +32,7 @@ extension RemoteToolCoordinator {
         photoSaver = SystemRemotePhotoLibrarySaver.shared
 #endif
 
-        let shareFiles = TemporaryShareFiles(
-            root: FileManager.default.temporaryDirectory.appendingPathComponent("rctl-screenshot-share", isDirectory: true)
-        )
-        services.onInvalidate { [weak shareFiles] in
-            shareFiles?.removeAll()
-        }
+        let shareFiles = screenshotShareFiles
 
         let preview = CapturedImagePreviewViewController(
             initialState: .loading(title: "Screenshot", message: "Capturing screen…"),

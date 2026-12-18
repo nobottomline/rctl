@@ -15,6 +15,8 @@ final class RemoteToolCoordinator {
     let services: RemoteDeviceServices
     private(set) weak var model: RemoteSessionModel?
     private(set) weak var host: UIViewController?
+    /// Screenshot share files of this session, cleaned up once when it ends.
+    lazy var screenshotShareFiles: TemporaryShareFiles = makeScreenshotShareFiles()
 
     init(services: RemoteDeviceServices, model: RemoteSessionModel?, host: UIViewController) {
         self.services = services
