@@ -247,10 +247,13 @@ enum RemoteTool: String, CaseIterable, Sendable {
 }
 
 extension RemoteFeatureContext {
-    /// Available when any capability is; otherwise the first capability's block.
+    /// Available when any capability is. Otherwise the most actionable
+    /// block: a capability that exists on this path (missing scope, not
+    /// connected, unsupported) explains more than "Local network only" from a
+    /// sibling that never works here.
     func availability(of tool: RemoteTool) -> RemoteFeatureAvailability {
         let states = tool.capabilities.map(availability(of:))
         if states.contains(.available) { return .available }
-        return states.first ?? .unavailable(.notConnected)
+        return states.first { $0.block != .localNetworkOnly } ?? states.first ?? .unavailable(.notConnected)
     }
 }

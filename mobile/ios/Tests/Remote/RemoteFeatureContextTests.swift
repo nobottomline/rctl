@@ -245,6 +245,15 @@ final class RemoteFeatureContextTests: XCTestCase {
             }
         }
 
+        // A relay tool whose relay-capable capability is blocked reports that
+        // actionable reason, not "Local network only" from a LAN-only sibling.
+        var relayWithoutTalk = fullRelay
+        relayWithoutTalk.scopes = Self.allScopes.subtracting(["microphone.talk"])
+        XCTAssertEqual(relayWithoutTalk.availability(of: RemoteTool.audio), .unavailable(.missingScope("microphone.talk")))
+        var relayDisconnected = fullRelay
+        relayDisconnected.connected = false
+        XCTAssertEqual(relayDisconnected.availability(of: RemoteTool.screenshot), .unavailable(.notConnected))
+
         // Console and System stay available on LAN even if destructive.confirmation is absent,
         // because non-destructive capabilities (.console / .system) remain available.
         let lanWithoutDestructive = RemoteFeatureContext(
