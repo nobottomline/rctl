@@ -106,7 +106,11 @@ public final class LocalDeviceHTTP: @unchecked Sendable {
 
     /// Cancels every in-flight request and refuses new ones.
     public func invalidate() {
+        let active = router.invalidateAll()
         session.invalidateAndCancel()
+        for operation in active {
+            operation.fail(CancellationError())
+        }
     }
 
     // MARK: Requests
@@ -201,7 +205,7 @@ public final class LocalDeviceHTTP: @unchecked Sendable {
 
     private func url(scheme: String, path: String, query: [(String, String)]) throws -> URL {
         guard path.hasPrefix("/"), !path.contains("?"), !path.contains("#"), !path.contains(".."),
-              path.unicodeScalars.allSatisfy({ $0.isASCII && $0.value > 0x20 }) else {
+              path.unicodeScalars.allSatisfy({ $0.isASCII && $0.value > 0x20 && $0.value < 0x7f }) else {
             throw LocalDeviceAPIError.pathNotAllowed
         }
         if scheme == "http" {
@@ -233,7 +237,9 @@ public final class LocalDeviceHTTP: @unchecked Sendable {
     private func run(_ sink: TaskSink, urlRequest: URLRequest, timeout: TimeInterval,
                      uploadFile: URL? = nil,
                      uploadProgress: (@Sendable (Int64, Int64?) -> Void)? = nil) async throws -> TaskResult {
-        let operation = TaskOperation(sink: sink, expectedURL: urlRequest.url, uploadProgress: uploadProgress)
+        if router.isInvalidated { throw CancellationError() }
+        let operation = TaskOperation(sink: sink, expectedURL: urlRequest.url, isUpload: uploadFile != nil,
+                                      uploadProgress: uploadProgress)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<TaskResult, Error>) in
                 guard operation.install(continuation) else { return }
@@ -243,8 +249,11 @@ public final class LocalDeviceHTTP: @unchecked Sendable {
                 } else {
                     task = session.dataTask(with: urlRequest)
                 }
-                operation.isUpload = uploadFile != nil
-                router.register(operation, for: task)
+                guard router.register(operation, for: task) else {
+                    task.cancel()
+                    operation.fail(CancellationError())
+                    return
+                }
                 operation.attach(task, deadline: timeout)
                 task.resume()
             }
@@ -270,6 +279,7 @@ final class TaskOperation: @unchecked Sendable {
     private let lock = NSLock()
     private let sink: TaskSink
     private let expectedURL: URL?
+    private let isUpload: Bool
     private let uploadProgress: (@Sendable (Int64, Int64?) -> Void)?
     private var continuation: CheckedContinuation<TaskResult, Error>?
     private var task: URLSessionTask?
@@ -282,9 +292,10 @@ final class TaskOperation: @unchecked Sendable {
     private var handle: FileHandle?
     private var errorBody = Data()
 
-    init(sink: TaskSink, expectedURL: URL?, uploadProgress: (@Sendable (Int64, Int64?) -> Void)?) {
+    init(sink: TaskSink, expectedURL: URL?, isUpload: Bool, uploadProgress: (@Sendable (Int64, Int64?) -> Void)?) {
         self.sink = sink
         self.expectedURL = expectedURL
+        self.isUpload = isUpload
         self.uploadProgress = uploadProgress
     }
 
@@ -307,7 +318,6 @@ final class TaskOperation: @unchecked Sendable {
         if case .file = sink { return true }
         return uploadProgress != nil || isUpload
     }
-    var isUpload = false
 
     func attach(_ task: URLSessionTask, deadline seconds: TimeInterval) {
         lock.lock()
@@ -351,10 +361,13 @@ final class TaskOperation: @unchecked Sendable {
             return .cancel
         }
         lock.lock()
+        guard !finished else { lock.unlock(); return .cancel }
         status = http.statusCode
         expected = response.expectedContentLength >= 0 ? response.expectedContentLength : nil
         let ok = (200..<300).contains(status)
         var failure: Error?
+        var initialProgress: ((Int64, Int64?) -> Void)?
+        let expectedBytes = expected
         if ok {
             switch sink {
             case let .memory(limit):
@@ -368,7 +381,7 @@ final class TaskOperation: @unchecked Sendable {
                                       attributes: [.posixPermissions: 0o600]),
                    let handle = try? FileHandle(forWritingTo: url) {
                     self.handle = handle
-                    progress?(0, expected)
+                    initialProgress = progress
                 } else {
                     failure = CocoaError(.fileWriteUnknown)
                 }
@@ -379,6 +392,7 @@ final class TaskOperation: @unchecked Sendable {
             fail(failure)
             return .cancel
         }
+        initialProgress?(0, expectedBytes)
         return .allow
     }
 
@@ -490,10 +504,26 @@ final class TaskOperation: @unchecked Sendable {
 final class TaskRouter: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private var operations: [Int: TaskOperation] = [:]
+    private var invalidated = false
 
-    func register(_ operation: TaskOperation, for task: URLSessionTask) {
+    var isInvalidated: Bool {
         lock.lock(); defer { lock.unlock() }
+        return invalidated
+    }
+
+    func register(_ operation: TaskOperation, for task: URLSessionTask) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard !invalidated else { return false }
         operations[task.taskIdentifier] = operation
+        return true
+    }
+
+    func invalidateAll() -> [TaskOperation] {
+        lock.lock(); defer { lock.unlock() }
+        invalidated = true
+        let active = Array(operations.values)
+        operations.removeAll()
+        return active
     }
 
     private func operation(for task: URLSessionTask, remove: Bool = false) -> TaskOperation? {
