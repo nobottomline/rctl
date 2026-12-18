@@ -166,6 +166,9 @@ static std::set<std::string> g_closedOwed;
 // The relay unrouted these ids while their `closed` was still owed. Their
 // route stays until it is sent (or the relay transport goes away).
 static std::set<std::string> g_unrouteAfterClosed;
+// Bytes a controller-transfer/-terminal send may find queued above the
+// transport's own buffer; beyond it the message is dropped, never queued.
+static constexpr size_t kControllerChannelQueueBytes = 1u << 20;
 extern "C" bool rctl_webrtc_guest_operations_current(const char *owner) {
     std::lock_guard<std::mutex> lock(g_mtx);
     auto it=g_sessions.find(owner?owner:"");
@@ -854,7 +857,9 @@ extern "C" bool rctl_webrtc_controller_channel_send(const char *owner, int which
     auto channel = controller_channel(*session, which);
     if (!channel) return false;
     try {
-        if (!channel->isOpen()) return false;
+        // Data frames wait for an empty queue; this bounds everything else a
+        // peer can provoke (acks, error frames) when it stops reading.
+        if (!channel->isOpen() || channel->bufferedAmount() > kControllerChannelQueueBytes) return false;
         if (binary) channel->send(reinterpret_cast<const rtc::byte *>(data), len);
         else channel->send(std::string(static_cast<const char *>(data), len));
         return true;

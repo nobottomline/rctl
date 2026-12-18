@@ -35,7 +35,8 @@ typedef void (*rctl_controller_channel_writable)(const char *owner, int channel)
 void rctl_webrtc_set_controller_channels(rctl_controller_channel_message message,
     rctl_controller_channel_writable writable, size_t low_water);
 // Fenced like replies: false once the session is retired or expired, or the
-// channel is not open. Never blocks on the peer.
+// channel is not open. Never blocks on the peer, and refuses to queue once the
+// peer stops reading (more than 1 MiB above the transport's own buffer).
 bool rctl_webrtc_controller_channel_send(const char *owner, int channel,
     const void *data, size_t len, bool binary);
 // Bytes queued in the channel; SIZE_MAX while it cannot send.

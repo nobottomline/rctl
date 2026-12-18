@@ -732,6 +732,92 @@ void testTerminal() {
     std::cout << "terminal: open, frames, resize, backpressure, group hangup, natural exit and the shared cap passed\n";
 }
 
+
+// --- Review round 1 -------------------------------------------------------------
+
+// A peer that floods frames and stops reading: acks and error frames stop at
+// the control bound instead of growing the send queue.
+void testControlFrameBound() {
+    const std::string directory = sandbox + "/flood";
+    mkdir(directory.c_str(), 0700);
+    transfer::Engine engine;
+    transfer::UploadTarget target;
+    target.directory = open(directory.c_str(), O_RDONLY | O_DIRECTORY);
+    target.name = "object";
+    target.path = directory + "/object";
+    auto opened = engine.openWrite(target, 8, "files.write");
+    RecordingSink sink;   // accumulates: nothing is ever read
+    const auto bogus = transfer::encode(0, 999, 0, "x", 1);
+    for (int i = 0; i < 20000; ++i) engine.receive(reinterpret_cast<const uint8_t *>(bogus.data()), bogus.size(), sink);
+    assert(sink.queued <= transfer::controlQueueLimit + transfer::headerBytes + 64);
+    assert(sink.frames.size() < 20000 / 4);
+    // The upload itself is unaffected; with room again its ack goes out.
+    sink.queued = 0;
+    sink.frames.clear();
+    const auto data = transfer::encode(transfer::FlagEof, opened["transfer_num"], 0, "12345678", 8);
+    engine.receive(reinterpret_cast<const uint8_t *>(data.data()), data.size(), sink);
+    assert(sink.frames.size() == 1 && decode(sink.frames[0]).flags == transfer::FlagAck);
+    // A repeated eof is refused once and ends the upload; later frames name an
+    // ended transfer and stop at the bound as well.
+    sink.frames.clear();
+    const auto again = transfer::encode(transfer::FlagEof, opened["transfer_num"], 8, nullptr, 0);
+    engine.receive(reinterpret_cast<const uint8_t *>(again.data()), again.size(), sink);
+    assert(sink.frames.size() == 1 && errorCode(sink.frames[0]) == "size_mismatch");
+    assert(engine.status(opened["transfer"])["state"] == "failed" && temporaries(directory) == 0);
+    sink.queued = transfer::controlQueueLimit + 1;
+    sink.frames.clear();
+    for (int i = 0; i < 100; ++i) engine.receive(reinterpret_cast<const uint8_t *>(again.data()), again.size(), sink);
+    assert(sink.frames.empty());
+    assert(engine.closeAll());
+    std::cout << "control frames: flood bounded, acks resume with room, repeated eof refused once\n";
+}
+
+// finish() rehashes a resumed download from byte 0; it stops when asked.
+void testFinishCancellation() {
+    const std::string path = sandbox + "/rehash.bin";
+    writeFile(path, randomBytes(3 * 1024 * 1024 + 7));
+    transfer::Engine engine;
+    RecordingSink sink;
+    auto opened = engine.openRead(open(path.c_str(), O_RDONLY), "rehash.bin", "files.read", 2 * 1024 * 1024, "");
+    download(engine, sink, opened["transfer_num"], 3 * 1024 * 1024 + 7, 2 * 1024 * 1024);
+    unsigned polls = 0;
+    try { engine.finish(opened["transfer"], [&] { return ++polls > 1; }); assert(false); }
+    catch (const transfer::Failure &e) { assert(std::string(e.what()) == "access_ended"); }
+    assert(polls == 2);   // stopped at the second 1 MiB boundary, not after 3 MiB
+    // The transfer stays; an uncancelled finish completes it.
+    assert(engine.finish(opened["transfer"], [] { return false; })["size"] == 3 * 1024 * 1024 + 7);
+    std::cout << "finish: a resumed download's rehash stops promptly when cancelled\n";
+}
+
+// The lease check precedes loosening the temporary file's permissions.
+void testCommitChecksBeforeEffect() {
+    const std::string directory = sandbox + "/commit-order";
+    mkdir(directory.c_str(), 0700);
+    transfer::Engine engine;
+    transfer::UploadTarget target;
+    target.directory = open(directory.c_str(), O_RDONLY | O_DIRECTORY);
+    target.name = "object";
+    target.path = directory + "/object";
+    auto opened = engine.openWrite(target, 3, "files.write");
+    RecordingSink sink;
+    const auto data = transfer::encode(transfer::FlagEof, opened["transfer_num"], 0, "abc", 3);
+    engine.receive(reinterpret_cast<const uint8_t *>(data.data()), data.size(), sink);
+    struct Retired {};
+    try { engine.commit(opened["transfer"], sha256("abc"), [] { throw Retired(); }); assert(false); } catch (const Retired &) {}
+    std::unique_ptr<DIR, decltype(&closedir)> dir(opendir(directory.c_str()), closedir);
+    unsigned checked = 0;
+    while (auto *entry = readdir(dir.get())) {
+        if (strncmp(entry->d_name, ".rctl-upload-", 13)) continue;
+        struct stat st {};
+        assert(stat((directory + "/" + entry->d_name).c_str(), &st) == 0 && (st.st_mode & 07777) == 0600);
+        ++checked;
+    }
+    assert(checked == 1 && !exists(directory + "/object"));
+    assert(engine.closeAll() && temporaries(directory) == 0);
+    std::cout << "commit: a retired lease leaves the private temporary file untouched\n";
+}
+
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -748,6 +834,9 @@ int main(int argc, char **argv) {
     testDownloads();
     testUploads();
     testFilePolicy();
+    testControlFrameBound();
+    testFinishCancellation();
+    testCommitChecksBeforeEffect();
     testTerminal();
     std::string command = "rm -rf '" + sandbox + "'";
     (void)system(command.c_str());

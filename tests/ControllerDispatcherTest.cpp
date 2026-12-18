@@ -855,6 +855,22 @@ void testTerminalSessions() {
     std::cout << "terminal sessions: token-gated open, frames, resize, close, scope and revocation mid-PTY passed\n";
 }
 
+
+// --- Review round 1 -------------------------------------------------------------
+
+// Frames for a session without transfers are answered only while the peer reads.
+void testStrangerFloodBound() {
+    const std::string stranger = "flood-stranger";
+    setCurrent(stranger, true);
+    configureChannel(stranger, RCTL_CONTROLLER_TRANSFER, true);
+    const auto frame = rctl::transfer::encode(0, 3, 0, "xy", 2);
+    for (int i = 0; i < 20000; ++i) sendFrame(stranger, RCTL_CONTROLLER_TRANSFER, frame);
+    const auto sent = channelFrames(stranger, RCTL_CONTROLLER_TRANSFER).size();
+    assert(sent > 0 && sent * (16 + 16) <= rctl::transfer::controlQueueLimit + 64);
+    setCurrent(stranger, false);
+    std::cout << "unknown-transfer replies stop at the control bound: " << sent << " of 20000\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -878,6 +894,7 @@ int main(int argc, char **argv) {
     testTransferSessions();
     testRevocationMidTransfer();
     testTerminalSessions();
+    testStrangerFloodBound();
     (void)system(("rm -rf '" + sandbox + "'").c_str());
     std::cout << "controller dispatcher tests passed\n";
     return 0;

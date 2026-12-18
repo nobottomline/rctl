@@ -152,6 +152,8 @@ function replayTransfer(testCase) {
     }
     const sender = transfer.kind === 'read' ? 'device' : 'controller'
     if (from !== sender) return reject('invalid_frame')
+    // An upload's eof frame is its last; any later data frame is beyond its size.
+    if (transfer.eof) return reject('size_mismatch')
     if (offset !== transfer.next) return reject('offset_mismatch')
     if (transfer.next + payload.length > transfer.size) return reject('size_mismatch')
     transfer.next += payload.length

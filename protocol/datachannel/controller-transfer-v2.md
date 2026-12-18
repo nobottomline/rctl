@@ -32,7 +32,9 @@ cannot be combined with `eof` or `ack`; `ack` cannot be combined with `eof`.
 
 - **Data**: no `error`/`ack`. `offset` equals the transfer's next expected
   offset; the payload advances it. `eof` marks the last frame, whose end must
-  equal the declared size; a zero-length `eof` frame is valid.
+  equal the declared size; a zero-length `eof` frame is valid. Nothing follows
+  an upload's `eof` frame: a later data frame, even an empty one, is
+  `size_mismatch`.
 - **Ack** (device to controller, uploads only): no payload; `offset` is the
   number of bytes written to the temporary file (they become durable at
   commit, which syncs the file before linking it). Sent at least every
@@ -50,6 +52,13 @@ A transfer that ends this way frees its descriptor, temporary file and slot at
 once; `transfer.status` reports it as `failed` with the code until the session
 cancels it. A frame naming a transfer that already ended normally (a download
 after its `eof`) is answered but does not change it.
+
+Acks and error frames answer the controller's own frames, so a controller that
+keeps sending while it stops reading must not grow the device's queue: the
+device drops them while more than 64 KiB is queued on the channel above the
+transport's own buffer, and drops any message on `controller-transfer` or
+`controller-terminal` above 1 MiB. Data frames are sent only while nothing is
+queued and never reach either bound.
 
 ## Downloads
 

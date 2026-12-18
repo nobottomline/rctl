@@ -404,7 +404,12 @@ json issueConfirmation(Session &session, const json &args) {
 
 json transferOperation(Session &session, const std::string &op, const std::string &handle) {
     if (op == "transfer.status") return session.transfers.status(handle);
-    if (op == "transfer.finish") return session.transfers.finish(handle);
+    // Rehashing a resumed download reads the whole object; it stops as soon
+    // as the session retires instead of holding up its drain.
+    if (op == "transfer.finish")
+        return session.transfers.finish(handle, [&] {
+            return session.ended.load() || !rctl_webrtc_controller_operations_current(session.owner.c_str());
+        });
     return session.transfers.cancel(handle, op == "files.upload.cancel");
 }
 
@@ -628,7 +633,10 @@ void channelMessage(const char *owner, int channel, const uint8_t *data, size_t 
     rctl::transfer::Frame frame;
     bool headerRead = false;
     const char *error = none.accept(data, length, rctl::transfer::Side::Controller, &frame, &headerRead);
-    if (error && headerRead && frame.number) {
+    // Like the engine's own error frames, dropped rather than queued once the
+    // peer stops reading.
+    if (error && headerRead && frame.number &&
+        rctl_webrtc_controller_channel_buffered(owner, RCTL_CONTROLLER_TRANSFER) <= rctl::transfer::controlQueueLimit) {
         auto reply = rctl::transfer::encode(rctl::transfer::FlagError, frame.number, 0, error, strlen(error));
         rctl_webrtc_controller_channel_send(owner, RCTL_CONTROLLER_TRANSFER, reply.data(), reply.size(), true);
     }

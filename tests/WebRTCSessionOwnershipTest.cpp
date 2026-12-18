@@ -351,6 +351,7 @@ struct LoopbackController {
     std::map<std::string, std::shared_ptr<rtc::DataChannel>> channels;
     std::set<std::string> open;
     std::vector<std::string> transferBytes;
+    bool stopReading = false;   // a controller that no longer reads controller-transfer
     std::string id, nonce;
 };
 static LoopbackController *loopback = nullptr;
@@ -425,7 +426,8 @@ static void testControllerChannels() {
         channel->onOpen([&, label] { std::lock_guard<std::mutex> lock(peer.mutex); peer.open.insert(label); peer.changed.notify_all(); });
         channel->onMessage([&, label](rtc::message_variant message) {
             if (label != "controller-transfer" && label != "controller-terminal") return;
-            std::lock_guard<std::mutex> lock(peer.mutex);
+            std::unique_lock<std::mutex> lock(peer.mutex);
+            if (label == "controller-transfer") peer.changed.wait_for(lock, std::chrono::seconds(20), [&] { return !peer.stopReading; });
             if (auto *bytes = std::get_if<rtc::binary>(&message)) peer.transferBytes.emplace_back(reinterpret_cast<const char *>(bytes->data()), bytes->size());
             else peer.transferBytes.push_back(std::get<std::string>(message));
             peer.changed.notify_all();
@@ -484,19 +486,35 @@ static void testControllerChannels() {
     // bytes above it, and the low-water callback fires once they drain.
     unsigned writableBefore;
     { std::lock_guard<std::mutex> lock(channelEventsMutex); writableBefore = channelWritable[{peer.id, RCTL_CONTROLLER_TRANSFER}]; }
+    // The burst may meet the queue bound; refused sends are not queued.
     const std::string chunk(16 * 1024 + 16, 'x');
-    size_t peak = 0;
+    size_t peak = 0, burst = 0;
     for (int i = 0; i < 512; ++i) {
-        assert(rctl_webrtc_controller_channel_send(id, RCTL_CONTROLLER_TRANSFER, chunk.data(), chunk.size(), true));
+        burst += rctl_webrtc_controller_channel_send(id, RCTL_CONTROLLER_TRANSFER, chunk.data(), chunk.size(), true);
         peak = std::max(peak, rctl_webrtc_controller_channel_buffered(id, RCTL_CONTROLLER_TRANSFER));
     }
-    assert(peak > 0);
-    assert(waitLoopback([&] { return peer.transferBytes.size() == 514; }, 30));
+    assert(peak > 0 && peak <= kControllerChannelQueueBytes + chunk.size() && burst > 64);
+    assert(waitLoopback([&] { return peer.transferBytes.size() == 2 + burst; }, 30));
     for (int i = 0; i < 500; ++i) {
         { std::lock_guard<std::mutex> lock(channelEventsMutex); if (channelWritable[{peer.id, RCTL_CONTROLLER_TRANSFER}] > writableBefore) break; }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     { std::lock_guard<std::mutex> lock(channelEventsMutex); assert((channelWritable[{peer.id, RCTL_CONTROLLER_TRANSFER}] > writableBefore)); }
+
+    // A controller that stops reading: once the transport's buffers are full,
+    // sends are refused at the queue bound instead of growing the queue that
+    // every channel of the association shares (review finding: unbounded).
+    { std::lock_guard<std::mutex> lock(peer.mutex); peer.stopReading = true; }
+    size_t accepted = 0, bound = 0;
+    bool refused = false;
+    for (int i = 0; i < 6000 && !refused; ++i) {
+        if (rctl_webrtc_controller_channel_send(id, RCTL_CONTROLLER_TRANSFER, chunk.data(), chunk.size(), true)) ++accepted;
+        else refused = true;
+        bound = std::max(bound, rctl_webrtc_controller_channel_buffered(id, RCTL_CONTROLLER_TRANSFER));
+    }
+    assert(refused && bound > 0 && bound <= kControllerChannelQueueBytes + chunk.size());
+    { std::lock_guard<std::mutex> lock(peer.mutex); peer.stopReading = false; peer.changed.notify_all(); }
+    assert(waitLoopback([&] { return peer.transferBytes.size() == 2 + burst + accepted; }, 60));
 
     // An expired lease fences both directions before any teardown runs.
     auto session = g_sessions.at(peer.id);
