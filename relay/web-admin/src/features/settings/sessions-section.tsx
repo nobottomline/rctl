@@ -1,12 +1,13 @@
 import { useState } from "react"
 import { GlobeIcon, LogOutIcon } from "lucide-react"
 import { ConfirmDialog } from "@/components/app/confirm-dialog"
-import { ItemList, ItemListEntry, ItemRow, MetaDot, rowColumns } from "@/components/app/item-row"
+import { ItemList, ItemListEntry, ItemRow, rowColumns } from "@/components/app/item-row"
 import { StatusPill } from "@/components/app/status"
-import { Ago } from "@/components/app/time"
+import { Ago, compactAgo, useNow } from "@/components/app/time"
 import { Button } from "@/components/ui/button"
 import { useAdminData } from "@/lib/admin-data"
 import { describeClient, fmtUntil } from "@/lib/format"
+import { cn } from "@/lib/utils"
 import type { Session } from "@/types"
 
 /** Browsers signed in to this console, each of which can be signed out. */
@@ -44,7 +45,7 @@ export function SessionsSection() {
         )}
       </div>
 
-      <ItemList label="Admin sessions" style={rowColumns({ status: "3.25rem", action: "5.5rem" })}>
+      <ItemList label="Admin sessions" style={rowColumns({ status: "3.25rem", action: "5rem" })}>
         {ordered.map((s) => {
           const client = describeClient(s.user_agent, s.client_hints, s.touch_points)
           return (
@@ -58,13 +59,25 @@ export function SessionsSection() {
                 }
                 title={client}
                 badges={s.current ? <StatusPill tone="positive">This browser</StatusPill> : undefined}
+                badgesWrap
+                statusCollapses
                 meta={
-                  <>
-                    <span className="font-mono text-[11.5px]">{s.ip}</span>
-                    <MetaDot />
-                    <span>expires {fmtUntil(s.expires_at)}</span>
-                    <span className="sr-only">, active</span>
-                  </>
+                  /* On a narrow list the status column folds away and the
+                     line splits in two: the address, then when it was
+                     active and when it expires. */
+                  <span className="flex min-w-0 flex-col @[34rem]/list:flex-row @[34rem]/list:items-center @[34rem]/list:gap-x-1.5">
+                    <span className="truncate font-mono text-[11.5px]" title={s.ip}>
+                      {s.ip}
+                    </span>
+                    <span className="truncate">
+                      <ActiveAgo ts={s.last_seen_at} className="@[34rem]/list:hidden" />
+                      <span aria-hidden className="text-muted-foreground/60">
+                        {" · "}
+                      </span>
+                      expires {fmtUntil(s.expires_at)}
+                      <span className="sr-only">, active</span>
+                    </span>
+                  </span>
                 }
                 status={<Ago ts={s.last_seen_at} prefix="Active" />}
                 action={
@@ -104,5 +117,15 @@ export function SessionsSection() {
         onConfirm={confirm}
       />
     </div>
+  )
+}
+
+/** "active now", "active 9h ago": the status column's time, said in the meta line. */
+function ActiveAgo({ ts, className }: { ts: number; className?: string }) {
+  const ago = compactAgo(ts, useNow())
+  return (
+    <span aria-hidden className={cn("tabular-nums", className)}>
+      active {ago === "now" || ago === "—" ? ago : `${ago} ago`}
+    </span>
   )
 }

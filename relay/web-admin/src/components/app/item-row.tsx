@@ -128,6 +128,7 @@ export function ItemRow({
   muted = false,
   onHover,
   statusCollapses = false,
+  badgesWrap = false,
   className,
 }: {
   id: string
@@ -153,6 +154,12 @@ export function ItemRow({
    * shown with `@[34rem]/list:hidden`.
    */
   statusCollapses?: boolean
+  /**
+   * Badges move under the title when both do not fit on one line, rather
+   * than squeezing the title away: for a badge that every narrow width must
+   * still show (This browser).
+   */
+  badgesWrap?: boolean
   className?: string
 }) {
   const menus = useRowMenus(!!menu?.length)
@@ -160,7 +167,7 @@ export function ItemRow({
     <>
       {glyph}
       <div className="min-w-0">
-        <div className="flex min-w-0 items-center gap-2">
+        <div className={cn("flex min-w-0 items-center gap-2", badgesWrap && "flex-wrap gap-y-1")}>
           <button
             type="button"
             data-row-focus
