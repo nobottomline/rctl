@@ -711,22 +711,6 @@
   }
 }
 
-@utility tnum {
-  font-variant-numeric: tabular-nums;
-}
-
-@keyframes pulse-dot {
-  0%,
-  100% {
-    opacity: 1;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 0.45;
-    transform: scale(0.82);
-  }
-}
-
 /*
  * The shell (components/app/app-shell.tsx). One spring for everything that
  * slides: the tab pill, the inspector and the page narrowing beside it.
