@@ -192,9 +192,20 @@ route('GET', '/api/admin/audit', ({ state, query }) => {
 
 // ── Devices ──────────────────────────────────────────────────────────────────
 
+// A device restarts on its new package near the end of an install: it drops
+// off the relay for a few seconds, as a real one does.
+const RESTART_FROM = 12
+const RESTART_UNTIL = 22
+function restarting(state: FixtureState, id: string): boolean {
+  const job = state.updateJobs.get(id)
+  if (!job || job.fail) return false
+  const elapsed = now() - job.started
+  return elapsed >= RESTART_FROM && elapsed < RESTART_UNTIL
+}
+
 route('GET', '/api/admin/devices', ({ state }) => ({
   devices: state.devices
-    .map(({ local_access: _local, info: _info, ...d }) => d)
+    .map(({ local_access: _local, info: _info, ...d }) => (restarting(state, d.id) ? { ...d, online: false } : d))
     .sort((a, b) => b.updated_at - a.updated_at),
 }))
 
@@ -289,17 +300,18 @@ route('GET', '/proxy/devices/:id/v1/update_status', ({ state, params }) => {
   const d = find(state.devices, params.id, 'device')
   const job = state.updateJobs.get(d.id)
   if (!job) return { phase: 'idle', terminal: true }
+  if (restarting(state, d.id)) throw new HttpError(502, 'device_offline')
   const elapsed = now() - job.started
   // The updater's own phases (updater/main.mm), with its messages.
   const steps: [number, string, string][] = [
     [2, 'downloading_manifest', 'Downloading signed release catalog'],
     [6, 'downloading_artifacts', `Downloading ${job.to}`],
     [12, 'installing', 'Installing verified package'],
-    [16, 'verifying', 'Checking daemon, SpringBoard IPC, and relay'],
+    [26, 'verifying', 'Checking daemon, SpringBoard IPC, and relay'],
   ]
   const step = steps.find(([until]) => elapsed < until)
   if (!step && job.fail) {
-    const rolling = elapsed < 19
+    const rolling = elapsed < 29
     return {
       job_id: job.job_id,
       phase: rolling ? 'rolling_back' : 'rolled_back',

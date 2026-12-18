@@ -20,7 +20,7 @@ import { Button } from "@/components/ui/button"
 import { DialogFooter } from "@/components/ui/dialog"
 import { Spinner } from "@/components/ui/spinner"
 import { useAdminData } from "@/lib/admin-data"
-import { api } from "@/lib/api"
+import { api, ApiError } from "@/lib/api"
 import { toast } from "@/lib/toast"
 import { cn } from "@/lib/utils"
 import type { Device } from "@/types"
@@ -48,7 +48,8 @@ const Context = createContext<DeviceActions | null>(null)
 
 /** An action that went through, for views that show its effect. */
 export type DeviceActionDone =
-  | { action: "approve" | "revoke" | "delete" | "update"; deviceId: string }
+  | { action: "approve" | "revoke" | "delete"; deviceId: string }
+  | { action: "update"; deviceId: string; jobId?: string }
   | { action: "local-access"; deviceId: string; lan: boolean }
 
 const doneListeners = new Set<(done: DeviceActionDone) => void>()
@@ -68,6 +69,8 @@ export function onDeviceActionDone(listener: (done: DeviceActionDone) => void): 
 function announce(done: DeviceActionDone) {
   for (const listener of doneListeners) listener(done)
 }
+
+const unauthorized = (err: unknown) => err instanceof ApiError && err.status === 401
 
 // After a policy change the device restarts its listener and reconnects.
 const RECONNECT_RELOAD_MS = 4500
@@ -101,6 +104,9 @@ export function DeviceActionsProvider({ children }: { children: ReactNode }) {
         await reload({ silent: true })
       } catch (err) {
         handleError(err)
+        // Refused because the device changed meanwhile (approved or removed
+        // elsewhere, 409/404): show what the relay has now.
+        if (action === "approve" && !unauthorized(err)) void reload({ silent: true })
       } finally {
         setBusyId("")
       }
@@ -112,9 +118,11 @@ export function DeviceActionsProvider({ children }: { children: ReactNode }) {
     if (!confirming) return
     const { kind, device } = confirming
     setActing(true)
+    let jobId: string | undefined
     try {
       if (kind === "update") {
         const result = await api.updateDevice(device.id)
+        jobId = result.job_id
         toast.success(`Update started (${result.job_id.slice(0, 8)})`)
       } else if (kind === "delete") {
         await api.deleteDevice(device.id)
@@ -124,10 +132,13 @@ export function DeviceActionsProvider({ children }: { children: ReactNode }) {
         toast.success(`${device.name} access revoked`)
       }
       setConfirming(null)
-      announce({ action: kind, deviceId: device.id })
+      announce(kind === "update" ? { action: kind, deviceId: device.id, jobId } : { action: kind, deviceId: device.id })
       await reload({ silent: true })
     } catch (err) {
       handleError(err)
+      // The same for a refused revoke, delete or update: the device may
+      // have changed (gone offline, removed) since the list was drawn.
+      if (!unauthorized(err)) void reload({ silent: true })
     } finally {
       setActing(false)
     }

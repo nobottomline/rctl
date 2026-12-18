@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react"
-import { api } from "@/lib/api"
+import { useAdminData } from "@/lib/admin-data"
+import { api, ApiError } from "@/lib/api"
 import { onDeviceActionDone } from "@/lib/device-actions"
 import type { DeviceInfo, DiagnosticsResponse, LocalAccessStatus, UpdateStatus } from "@/types"
 import { updateRunning } from "./facts"
@@ -8,8 +9,11 @@ import { updateRunning } from "./facts"
  * What the inspector asks the device itself, through the relay tunnel.
  * Each request runs once per opening (and again when the device comes back
  * online, or when asked to), never on the 10 s poll: the poll carries the
- * relay's record, these carry the device's own report.
+ * relay's record, these carry the device's own report. A 401 from any of
+ * them signs out (useAdminData's handleError) and stops the asking.
  */
+
+const unauthorized = (err: unknown) => err instanceof ApiError && err.status === 401
 
 export type Fetched<T> = {
   data: T | null
@@ -27,6 +31,7 @@ export type Fetched<T> = {
  * so nothing sets state synchronously inside the effect.
  */
 function useDeviceRequest<T>(key: string, enabled: boolean, fetch: () => Promise<T>): Fetched<T> {
+  const { handleError } = useAdminData()
   const [attempt, setAttempt] = useState(0)
   const [result, setResult] = useState<{ key: string; data: T | null; error: unknown; successes: number } | null>(null)
   const request = `${key}#${attempt}`
@@ -37,14 +42,17 @@ function useDeviceRequest<T>(key: string, enabled: boolean, fetch: () => Promise
       (data) =>
         !cancelled &&
         setResult((prev) => ({ key: request, data, error: null, successes: (prev?.successes ?? 0) + 1 })),
-      (error: unknown) =>
-        !cancelled &&
+      (error: unknown) => {
+        if (cancelled) return
+        if (unauthorized(error)) return handleError(error)
         setResult((prev) => ({ key: request, data: prev?.data ?? null, error, successes: prev?.successes ?? 0 }))
+      }
     )
     return () => {
       cancelled = true
     }
-    // `fetch` is a fresh closure each render; the request key says when to run.
+    // `fetch` is a fresh closure each render and handleError is stable; the
+    // request key says when to run.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [request, enabled])
   const retry = useCallback(() => setAttempt((n) => n + 1), [])
@@ -113,40 +121,69 @@ const UPDATE_POLL_MS = 2000
 // After starting an update here, how long to wait for the device to report the job.
 const UPDATE_START_GRACE_MS = 60_000
 
+/** What one watch has seen of a job. */
+type Watch = {
+  /** Device and start it belongs to: `${id}#${kick}`. */
+  key: string
+  sawRunning: boolean
+  /** Until when to keep asking for a job that has not shown yet (ms). */
+  until: number
+  /** The job started from here, when known. */
+  jobId?: string
+  /** A terminal answer arrived: nothing more to ask. */
+  done: boolean
+}
+
 /**
  * The device's update job (/v1/update_status). Asked once on opening; while
  * a job runs, or after one is started from here, it is asked every 2 s,
- * and the asking stops when the job ends. A device that drops off
- * mid-install (it restarts on the new package) keeps its last answer on
- * screen until it is back.
+ * and the asking stops at the first terminal answer for that job.
+ *
+ * A device drops off mid-install (it restarts on the new package), which
+ * turns `enabled` off and on again. What the watch has seen (a running job,
+ * the grace window after a start) survives that and is reset only for
+ * another device or another start, so the device coming back idle, its job
+ * file gone, never replaces the job's last word.
  */
 export function useUpdateStatus(id: string, enabled: boolean, onFinished: () => void) {
+  const { handleError } = useAdminData()
   const [status, setStatus] = useState<UpdateStatus | null>(null)
   const [asked, setAsked] = useState(false)
   // Bumped when an update starts from here, to (re)start watching.
-  const [kick, setKick] = useState(0)
+  const [kick, setKick] = useState<{ n: number; jobId?: string }>({ n: 0 })
   const [starting, setStarting] = useState(false)
   const finished = useRef(onFinished)
   useEffect(() => {
     finished.current = onFinished
   })
+  const watch = useRef<Watch>({ key: "", sawRunning: false, until: 0, done: false })
+  const shown = useRef<UpdateStatus | null>(null)
 
   useEffect(
     () =>
       onDeviceActionDone((done) => {
         if (done.deviceId !== id || done.action !== "update") return
         setStarting(true)
-        setKick((n) => n + 1)
+        setKick((k) => ({ n: k.n + 1, jobId: done.jobId }))
       }),
     [id]
   )
 
   useEffect(() => {
     if (!enabled) return
+    const key = `${id}#${kick.n}`
+    if (watch.current.key !== key)
+      watch.current = {
+        key,
+        sawRunning: false,
+        until: kick.n ? Date.now() + UPDATE_START_GRACE_MS : 0,
+        jobId: kick.jobId,
+        done: false,
+      }
+    const w = watch.current
+    if (w.done) return
     let cancelled = false
     let timer = 0
-    const watchUntil = kick ? Date.now() + UPDATE_START_GRACE_MS : 0
-    let sawRunning = false
     const again = () => {
       timer = window.setTimeout(ask, UPDATE_POLL_MS)
     }
@@ -155,26 +192,42 @@ export function useUpdateStatus(id: string, enabled: boolean, onFinished: () => 
         (next) => {
           if (cancelled) return
           setAsked(true)
+          const graceful = !w.sawRunning && Date.now() < w.until
+          // Right after a start the device may still report the job before
+          // it (or none): not this job's answer yet.
+          const otherJob = !!w.jobId && !!next.job_id && next.job_id !== w.jobId
+          const early = graceful && (otherJob || next.phase === "idle" || (next.terminal && !w.jobId))
+          if (early) return again()
           const running = updateRunning(next)
           if (running) {
-            sawRunning = true
+            w.sawRunning = true
             setStarting(false)
           }
-          // Idle right after a running job is the device back on its new
+          // Idle after a job's last word is the device back on its new
           // package with the job file gone: keep the last word.
-          if (!(sawRunning && next.phase === "idle")) setStatus(next)
-          if (sawRunning && next.terminal) {
-            finished.current()
-            if (next.phase !== "idle") return
+          const last = shown.current
+          if (!(next.phase === "idle" && last && last.phase !== "idle")) {
+            shown.current = next
+            setStatus(next)
           }
-          if (running || (!sawRunning && Date.now() < watchUntil)) again()
+          if (next.terminal) {
+            w.done = true
+            setStarting(false)
+            if (w.sawRunning || kick.n) finished.current()
+            return
+          }
+          if (running || Date.now() < w.until) again()
           else setStarting(false)
         },
-        () => {
+        (err: unknown) => {
           if (cancelled) return
+          if (unauthorized(err)) {
+            w.done = true
+            return handleError(err)
+          }
           setAsked(true)
           // Unreachable mid-install is expected; keep asking while it runs.
-          if (sawRunning || Date.now() < watchUntil) again()
+          if (w.sawRunning || Date.now() < w.until) again()
         }
       )
     }
@@ -183,7 +236,7 @@ export function useUpdateStatus(id: string, enabled: boolean, onFinished: () => 
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [id, enabled, kick])
+  }, [id, enabled, kick, handleError])
 
   return { status, loading: enabled && !asked, starting }
 }

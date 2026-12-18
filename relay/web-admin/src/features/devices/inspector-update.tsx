@@ -32,7 +32,9 @@ export function UpdateGroup({ device, job }: { device: Device; job: UpdateJob })
   const { status } = useAdminData()
   const { progress, moving } = job
   const target = targetVersion(device, status)
-  const ready = !!device.update_available
+  // A job that just finished outranks the relay's record until the reload
+  // it triggers lands, so "Ready" never flashes back for a moment.
+  const ready = !!device.update_available && progress?.kind !== "done"
 
   if (!progress && !ready) return null
 
