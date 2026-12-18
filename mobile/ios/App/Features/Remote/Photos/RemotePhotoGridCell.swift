@@ -15,6 +15,40 @@ final class RemotePhotoGridCell: UICollectionViewCell {
     private(set) var assetID: String?
     private(set) var activeCacheKey: String?
     private weak var thumbnailCache: RemotePhotoThumbnailCache?
+    private var currentAsset: DeviceMediaAsset?
+    private var configuredGeneration: Int = -1
+    private var configuredPixelSize: Int = 0
+    private var fallbackGlyph: RCIconGlyph = .image
+    private var lastLaidOutSize: CGSize = .zero
+    private var topLeftPillNeedsLayout = true
+    private var bottomRightPillNeedsLayout = true
+
+    /// Lazily supplies VoiceOver custom actions so scrolling never allocates
+    /// per-cell action arrays and closures when VoiceOver is inactive.
+    var accessibilityActionsProvider: (() -> [UIAccessibilityCustomAction])?
+
+    override var accessibilityLabel: String? {
+        get {
+            if let explicit = super.accessibilityLabel { return explicit }
+            return currentAsset.map(Self.accessibilitySummary(for:))
+        }
+        set {
+            super.accessibilityLabel = newValue
+        }
+    }
+
+    override var accessibilityCustomActions: [UIAccessibilityCustomAction]? {
+        get {
+            if let provider = accessibilityActionsProvider {
+                return provider()
+            }
+            return super.accessibilityCustomActions
+        }
+        set {
+            accessibilityActionsProvider = nil
+            super.accessibilityCustomActions = newValue
+        }
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -60,11 +94,15 @@ final class RemotePhotoGridCell: UICollectionViewCell {
         super.prepareForReuse()
         cancelThumbnailLoad()
         assetID = nil
+        currentAsset = nil
+        configuredGeneration = -1
+        configuredPixelSize = 0
         imageView.image = nil
         fallbackIcon.isHidden = true
         topLeftPill.isHidden = true
         bottomRightPill.isHidden = true
-        accessibilityCustomActions = nil
+        accessibilityActionsProvider = nil
+        super.accessibilityCustomActions = nil
     }
 
     func cancelThumbnailLoad() {
@@ -81,33 +119,64 @@ final class RemotePhotoGridCell: UICollectionViewCell {
         cache: RemotePhotoThumbnailCache,
         service: any RemotePhotosService
     ) {
+        if assetID == asset.id,
+           configuredGeneration == generation,
+           configuredPixelSize == pixelSize,
+           currentAsset == asset,
+           thumbnailCache === cache,
+           imageView.image != nil,
+           activeCacheKey == nil {
+            return
+        }
+
         cancelThumbnailLoad()
         assetID = asset.id
+        currentAsset = asset
+        configuredGeneration = generation
+        configuredPixelSize = pixelSize
         thumbnailCache = cache
 
-        fallbackIcon.glyph = asset.kind == .video ? .film : .image
-        fallbackIcon.isHidden = true
+        fallbackGlyph = asset.kind == .video ? .film : .image
+        if !fallbackIcon.isHidden {
+            fallbackIcon.isHidden = true
+        }
 
         if asset.isLivePhoto {
-            topLeftPill.configure(text: "LIVE", icon: nil)
-            topLeftPill.isHidden = false
+            if topLeftPill.configure(text: "LIVE", icon: nil) {
+                topLeftPillNeedsLayout = true
+            }
+            if topLeftPill.isHidden {
+                topLeftPill.isHidden = false
+            }
         } else if asset.isAnimated {
-            topLeftPill.configure(text: "GIF", icon: nil)
-            topLeftPill.isHidden = false
-        } else {
+            if topLeftPill.configure(text: "GIF", icon: nil) {
+                topLeftPillNeedsLayout = true
+            }
+            if topLeftPill.isHidden {
+                topLeftPill.isHidden = false
+            }
+        } else if !topLeftPill.isHidden {
             topLeftPill.isHidden = true
         }
 
         if asset.kind == .video {
             let durationText = asset.duration.map { $0 > 0 ? RemoteFormatters.duration($0) : "Video" } ?? "Video"
-            bottomRightPill.configure(text: durationText, icon: .play)
-            bottomRightPill.isHidden = false
-        } else {
+            if bottomRightPill.configure(text: durationText, icon: .play) {
+                bottomRightPillNeedsLayout = true
+            }
+            if bottomRightPill.isHidden {
+                bottomRightPill.isHidden = false
+            }
+        } else if !bottomRightPill.isHidden {
             bottomRightPill.isHidden = true
         }
 
-        accessibilityLabel = Self.accessibilitySummary(for: asset)
-        setNeedsLayout()
+        let needsLayout = contentView.bounds.size != lastLaidOutSize
+            || (!topLeftPill.isHidden && topLeftPillNeedsLayout)
+            || (!bottomRightPill.isHidden && bottomRightPillNeedsLayout)
+        if needsLayout {
+            setNeedsLayout()
+        }
 
         if let cached = cache.cachedImage(id: asset.id, generation: generation, maxPixelSize: pixelSize) {
             imageView.image = cached
@@ -128,6 +197,9 @@ final class RemotePhotoGridCell: UICollectionViewCell {
                     self.fallbackIcon.isHidden = true
                 } else {
                     self.imageView.image = nil
+                    if self.fallbackIcon.glyph != self.fallbackGlyph {
+                        self.fallbackIcon.glyph = self.fallbackGlyph
+                    }
                     self.fallbackIcon.isHidden = false
                 }
             }
@@ -137,22 +209,30 @@ final class RemotePhotoGridCell: UICollectionViewCell {
     override func layoutSubviews() {
         super.layoutSubviews()
         let bounds = contentView.bounds
-        imageView.frame = bounds
-        let iconSide: CGFloat = 24
-        fallbackIcon.frame = RCLayout.pixelAligned(CGRect(
-            x: (bounds.width - iconSide) / 2,
-            y: (bounds.height - iconSide) / 2,
-            width: iconSide,
-            height: iconSide
-        ))
+        let sizeChanged = bounds.size != lastLaidOutSize
+        if sizeChanged {
+            lastLaidOutSize = bounds.size
+            topLeftPillNeedsLayout = true
+            bottomRightPillNeedsLayout = true
+            imageView.frame = bounds
+            let iconSide: CGFloat = 24
+            fallbackIcon.frame = RCLayout.pixelAligned(CGRect(
+                x: (bounds.width - iconSide) / 2,
+                y: (bounds.height - iconSide) / 2,
+                width: iconSide,
+                height: iconSide
+            ))
+        }
 
         let pad: CGFloat = 6
         let maxPillWidth = max(24, bounds.width - pad * 2)
-        if !topLeftPill.isHidden {
+        if !topLeftPill.isHidden && topLeftPillNeedsLayout {
+            topLeftPillNeedsLayout = false
             let fit = topLeftPill.sizeThatFits(CGSize(width: maxPillWidth, height: 24))
             topLeftPill.frame = RCLayout.pixelAligned(CGRect(x: pad, y: pad, width: min(maxPillWidth, ceil(fit.width)), height: ceil(fit.height)))
         }
-        if !bottomRightPill.isHidden {
+        if !bottomRightPill.isHidden && bottomRightPillNeedsLayout {
+            bottomRightPillNeedsLayout = false
             let fit = bottomRightPill.sizeThatFits(CGSize(width: maxPillWidth, height: 24))
             let width = min(maxPillWidth, ceil(fit.width))
             let height = ceil(fit.height)
@@ -185,6 +265,8 @@ private final class MediaBadgePill: RCView {
     private let iconView = RCIconView(.play, pointSize: 10)
     private let label = RCLabel(style: .caption, color: RCColor.onStage, lines: 1)
     private var showsIcon = false
+    private var currentText: String?
+    private var currentIcon: RCIconGlyph?
 
     override func setUp() {
         isUserInteractionEnabled = false
@@ -199,17 +281,26 @@ private final class MediaBadgePill: RCView {
         addSubview(label)
     }
 
-    func configure(text: String, icon: RCIconGlyph?) {
+    @discardableResult
+    func configure(text: String, icon: RCIconGlyph?) -> Bool {
+        guard text != currentText || icon != currentIcon else { return false }
+        currentText = text
         label.text = text
-        if let icon {
-            iconView.glyph = icon
-            iconView.isHidden = false
-            showsIcon = true
-        } else {
-            iconView.isHidden = true
-            showsIcon = false
+        if icon != currentIcon {
+            currentIcon = icon
+            if let icon {
+                if iconView.glyph != icon {
+                    iconView.glyph = icon
+                }
+                iconView.isHidden = false
+                showsIcon = true
+            } else {
+                iconView.isHidden = true
+                showsIcon = false
+            }
         }
         setNeedsLayout()
+        return true
     }
 
     override func sizeThatFits(_ size: CGSize) -> CGSize {

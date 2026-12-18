@@ -382,8 +382,12 @@ extension RemoteLinkHealth {
     /// The status line for Session Controls: the quality, then the round
     /// trip. The route has its own row there, so it is left out.
     var statusText: String {
-        let quality = summary.components(separatedBy: " · ").first ?? summary
-        guard let latency, level != .connecting, level != .down else { return quality }
+        let quality: Substring = if let range = summary.range(of: " · ") {
+            summary[..<range.lowerBound]
+        } else {
+            summary[...]
+        }
+        guard let latency, level != .connecting, level != .down else { return String(quality) }
         return "\(quality) · \(latency)"
     }
 

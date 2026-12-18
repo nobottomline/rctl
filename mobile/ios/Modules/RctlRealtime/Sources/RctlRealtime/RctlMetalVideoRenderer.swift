@@ -145,7 +145,11 @@ final class RctlVideoPresenter: @unchecked Sendable {
     private var drawableSize = CGSize.zero
     private var deviceRotation: Int?
     private var presented = PresentedSource(size: .zero, rotation: 0)
-    private var lastFrame: (pixelBuffer: CVPixelBuffer, rotation: Int)?
+    private var lastFrame: (pixelBuffer: CVPixelBuffer, rotation: Int, isDetached: Bool)?
+    private var frameGeneration: UInt64 = 0
+    private var idleDetachDelay: TimeInterval = 0.5
+    private var idleDetachWork: DispatchWorkItem?
+    private var notificationObservers: [NSObjectProtocol] = []
 #if DEBUG
     private var observer: (@Sendable (RenderEvent) -> Void)?
     private var drawableProvider: (@Sendable (CAMetalLayer) -> CAMetalDrawable?)?
@@ -164,6 +168,30 @@ final class RctlVideoPresenter: @unchecked Sendable {
                 .name: "rctl video renderer",
             ]
         )
+        let center = NotificationCenter.default
+        let bg = center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.releaseRetainedFrame()
+        }
+        let mem = center.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.releaseRetainedFrame()
+        }
+        notificationObservers = [bg, mem]
+    }
+
+    deinit {
+        idleDetachWork?.cancel()
+        idleDetachWork = nil
+        for observer in notificationObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     func attach(_ layer: CAMetalLayer) {
@@ -173,15 +201,41 @@ final class RctlVideoPresenter: @unchecked Sendable {
     /// Discards pending work and refuses new work. A render that has already
     /// committed its command buffer still reaches the screen.
     func invalidate() {
-        // The discarded work is released after the lock is dropped.
-        _ = withLock {
+        // The discarded work and retained frame are released after the lock is dropped.
+        let (_, _, observers): (Work?, (CVPixelBuffer, Int, Bool)?, [NSObjectProtocol]) = withLock {
             invalidated = true
             presented = PresentedSource(size: .zero, rotation: 0)
+            let oldFrame = lastFrame
             lastFrame = nil
-            return takePending()
+            frameGeneration &+= 1
+            idleDetachWork?.cancel()
+            idleDetachWork = nil
+            let obs = notificationObservers
+            notificationObservers = []
+            return (takePending(), oldFrame, obs)
+        }
+        for observer in observers {
+            NotificationCenter.default.removeObserver(observer)
         }
         // Release Core Image working textures once any in-flight encode finishes,
         // without retaining `self`.
+        let context = imageContext
+        renderQueue.async {
+            context.clearCaches()
+        }
+    }
+
+    /// Drops the retained screenshot frame outside `lock` (used on backgrounding
+    /// and memory warnings so decoder/IOSurface memory is released immediately).
+    func releaseRetainedFrame() {
+        let _: (CVPixelBuffer, Int, Bool)? = withLock {
+            let oldFrame = lastFrame
+            lastFrame = nil
+            frameGeneration &+= 1
+            idleDetachWork?.cancel()
+            idleDetachWork = nil
+            return oldFrame
+        }
         let context = imageContext
         renderQueue.async {
             context.clearCaches()
@@ -239,8 +293,18 @@ final class RctlVideoPresenter: @unchecked Sendable {
         schedule(.frame(frame))
     }
 
-    /// Replaces any pending frame with a black clear.
+    /// Replaces any pending frame with a black clear and immediately releases
+    /// any retained frame outside `lock` so decoder pool buffers are never held
+    /// waiting on a drawable.
     func clear() {
+        let _: (CVPixelBuffer, Int, Bool)? = withLock {
+            let oldFrame = lastFrame
+            lastFrame = nil
+            frameGeneration &+= 1
+            idleDetachWork?.cancel()
+            idleDetachWork = nil
+            return oldFrame
+        }
         schedule(.clear)
     }
 
@@ -313,9 +377,14 @@ final class RctlVideoPresenter: @unchecked Sendable {
                 commandBuffer: commandBuffer
             )
         case .clear:
-            withLock {
+            let _: (CVPixelBuffer, Int, Bool)? = withLock {
                 presented = PresentedSource(size: .zero, rotation: 0)
+                let oldFrame = lastFrame
                 lastFrame = nil
+                frameGeneration &+= 1
+                idleDetachWork?.cancel()
+                idleDetachWork = nil
+                return oldFrame
             }
             guard let drawable, let commandBuffer = makeClearedCommandBuffer(for: drawable) else {
 #if DEBUG
@@ -358,18 +427,23 @@ final class RctlVideoPresenter: @unchecked Sendable {
 #if DEBUG
         notify(.frame(frame, texture, commandBuffer))
 #endif
-        let isCurrent = withLock {
-            guard !invalidated else { return false }
+        let (isCurrent, _, generation, detachDelay): (Bool, (CVPixelBuffer, Int, Bool)?, UInt64, TimeInterval) = withLock {
+            guard !invalidated else { return (false, nil, 0, 0) }
             presented = PresentedSource(
                 size: CGSize(width: CGFloat(frame.width), height: CGFloat(frame.height)),
                 rotation: rotation
             )
-            lastFrame = (pixelBuffer, rotation)
-            return true
+            let oldFrame = lastFrame
+            lastFrame = (pixelBuffer, rotation, false)
+            frameGeneration &+= 1
+            idleDetachWork?.cancel()
+            idleDetachWork = nil
+            return (true, oldFrame, frameGeneration, idleDetachDelay)
         }
         guard isCurrent else { return }
         commandBuffer.present(drawable)
         commandBuffer.commit()
+        scheduleIdleDetach(forGeneration: generation, delay: detachDelay)
 
         if !loggedFirstFrame {
             loggedFirstFrame = true
@@ -377,6 +451,108 @@ final class RctlVideoPresenter: @unchecked Sendable {
                 "Presented first Metal frame: \(frame.width)x\(frame.height) frameRotation=\(frame.rotation.rawValue) displayRotation=\(rotation) drawable=\(texture.width)x\(texture.height)"
             )
         }
+    }
+
+    /// Schedules a single one-shot detach so if video pauses/stalls, the live
+    /// VideoToolbox decoder pool pixel buffer is copied into an app-owned buffer
+    /// and returned to the decoder pool without keeping any repeating timer.
+    private func scheduleIdleDetach(forGeneration generation: UInt64, delay: TimeInterval) {
+        let work = DispatchWorkItem { [weak self] in
+            self?.detachLastFrameIfIdle(expectedGeneration: generation)
+        }
+        let installed: Bool = withLock {
+            guard !invalidated, frameGeneration == generation else { return false }
+            idleDetachWork?.cancel()
+            idleDetachWork = work
+            return true
+        }
+        guard installed else { return }
+        renderQueue.asyncAfter(deadline: .now() + max(0, delay), execute: work)
+    }
+
+    private func detachLastFrameIfIdle(expectedGeneration: UInt64) {
+        let source: (pixelBuffer: CVPixelBuffer, rotation: Int)? = withLock {
+            idleDetachWork = nil
+            guard !invalidated, frameGeneration == expectedGeneration,
+                  let current = lastFrame, !current.isDetached else { return nil }
+            return (current.pixelBuffer, current.rotation)
+        }
+        guard let source else { return }
+        guard let detached = Self.copyDetachedPixelBuffer(source.pixelBuffer) else {
+            // If copying failed, drop the pool buffer rather than pinning it indefinitely.
+            let _: (CVPixelBuffer, Int, Bool)? = withLock {
+                guard frameGeneration == expectedGeneration else { return nil }
+                let old = lastFrame
+                lastFrame = nil
+                return old
+            }
+            return
+        }
+        let _: (CVPixelBuffer, Int, Bool)? = withLock {
+            guard !invalidated, frameGeneration == expectedGeneration else { return nil }
+            let old = lastFrame
+            lastFrame = (detached, source.rotation, true)
+            return old
+        }
+    }
+
+    /// Copies `source` into an unpooled, Metal-compatible `CVPixelBuffer` so
+    /// VideoToolbox decoder pool slots are returned once a stream goes idle.
+    private static func copyDetachedPixelBuffer(_ source: CVPixelBuffer) -> CVPixelBuffer? {
+        let width = CVPixelBufferGetWidth(source)
+        let height = CVPixelBufferGetHeight(source)
+        let format = CVPixelBufferGetPixelFormatType(source)
+        guard width > 0, height > 0 else { return nil }
+        var target: CVPixelBuffer?
+        let attributes: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+        ]
+        guard CVPixelBufferCreate(nil, width, height, format, attributes as CFDictionary, &target) == kCVReturnSuccess,
+              let target else {
+            return nil
+        }
+        if #available(iOS 15.0, macOS 12.0, *) {
+            CVBufferPropagateAttachments(source, target)
+        }
+        guard CVPixelBufferLockBaseAddress(source, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(source, .readOnly) }
+        guard CVPixelBufferLockBaseAddress(target, []) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(target, []) }
+
+        if CVPixelBufferIsPlanar(source) {
+            let planes = CVPixelBufferGetPlaneCount(source)
+            guard planes == CVPixelBufferGetPlaneCount(target) else { return nil }
+            for plane in 0..<planes {
+                guard let srcBase = CVPixelBufferGetBaseAddressOfPlane(source, plane),
+                      let dstBase = CVPixelBufferGetBaseAddressOfPlane(target, plane) else { return nil }
+                let srcRow = CVPixelBufferGetBytesPerRowOfPlane(source, plane)
+                let dstRow = CVPixelBufferGetBytesPerRowOfPlane(target, plane)
+                let planeHeight = CVPixelBufferGetHeightOfPlane(source, plane)
+                if srcRow == dstRow {
+                    memcpy(dstBase, srcBase, srcRow * planeHeight)
+                } else {
+                    let copyBytes = min(srcRow, dstRow)
+                    for row in 0..<planeHeight {
+                        memcpy(dstBase.advanced(by: row * dstRow), srcBase.advanced(by: row * srcRow), copyBytes)
+                    }
+                }
+            }
+        } else {
+            guard let srcBase = CVPixelBufferGetBaseAddress(source),
+                  let dstBase = CVPixelBufferGetBaseAddress(target) else { return nil }
+            let srcRow = CVPixelBufferGetBytesPerRow(source)
+            let dstRow = CVPixelBufferGetBytesPerRow(target)
+            if srcRow == dstRow {
+                memcpy(dstBase, srcBase, srcRow * height)
+            } else {
+                let copyBytes = min(srcRow, dstRow)
+                for row in 0..<height {
+                    memcpy(dstBase.advanced(by: row * dstRow), srcBase.advanced(by: row * srcRow), copyBytes)
+                }
+            }
+        }
+        return target
     }
 
     private func nextDrawable(from layer: CAMetalLayer) -> CAMetalDrawable? {
@@ -498,6 +674,14 @@ final class RctlVideoPresenter: @unchecked Sendable {
     /// starve for a layer that is not attached to a display.
     func setDrawableProvider(_ provider: (@Sendable (CAMetalLayer) -> CAMetalDrawable?)?) {
         withLock { drawableProvider = provider }
+    }
+
+    func setIdleDetachDelayForTesting(_ delay: TimeInterval) {
+        withLock { idleDetachDelay = delay }
+    }
+
+    var retainedFrameIsDetachedForTesting: Bool? {
+        withLock { lastFrame?.isDetached }
     }
 
     private func notify(_ event: RenderEvent) {

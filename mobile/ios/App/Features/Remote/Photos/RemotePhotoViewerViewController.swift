@@ -35,6 +35,11 @@ final class RemotePhotoViewerViewController: RCViewController, UICollectionViewD
     private var playerFailureCancellable: AnyCancellable?
     private var hasScrolledToInitialIndex = false
     private var lastPagerSize: CGSize = .zero
+    private var lastReloadedItemsRevision: Int = -1
+    private var lastReloadedGeneration: Int = -1
+    private var lastChromeAssetID: String?
+    private var lastChromeCanDelete: Bool?
+    private(set) var pagerReloadCountForTesting: Int = 0
 
     /// Testable seams for share/export/player presentation.
     var presentShareFile: (@MainActor (_ file: RemoteTempFile, _ presenter: UIViewController, _ sourceView: UIView) -> Void)?
@@ -157,11 +162,18 @@ final class RemotePhotoViewerViewController: RCViewController, UICollectionViewD
         if currentIndex >= model.items.count {
             currentIndex = max(0, model.items.count - 1)
         }
-        collectionView.reloadData()
-        if hasScrolledToInitialIndex, collectionView.bounds.width > 0 {
-            let expectedX = CGFloat(currentIndex) * collectionView.bounds.width
-            if abs(collectionView.contentOffset.x - expectedX) > 1 {
-                collectionView.setContentOffset(CGPoint(x: expectedX, y: 0), animated: false)
+        let needsReload = model.itemsRevision != lastReloadedItemsRevision
+            || model.generation != lastReloadedGeneration
+        if needsReload {
+            lastReloadedItemsRevision = model.itemsRevision
+            lastReloadedGeneration = model.generation
+            pagerReloadCountForTesting &+= 1
+            collectionView.reloadData()
+            if hasScrolledToInitialIndex, collectionView.bounds.width > 0 {
+                let expectedX = CGFloat(currentIndex) * collectionView.bounds.width
+                if abs(collectionView.contentOffset.x - expectedX) > 1 {
+                    collectionView.setContentOffset(CGPoint(x: expectedX, y: 0), animated: false)
+                }
             }
         }
         updateChromeForCurrentAsset()
@@ -169,17 +181,28 @@ final class RemotePhotoViewerViewController: RCViewController, UICollectionViewD
 
     private func updateChromeForCurrentAsset() {
         guard let asset = currentAsset else { return }
-        topBar.title = asset.name
-        var details = [RemoteFormatters.mediaDate(asset.created), RemoteFormatters.byteCount(asset.size)]
-        if asset.isLivePhoto { details.append("Live Photo") }
-        else if asset.isAnimated { details.append("GIF") }
-        else if asset.kind == .video, let duration = asset.duration, duration > 0 {
-            details.append(RemoteFormatters.duration(duration))
+        let assetChanged = lastChromeAssetID != asset.id
+        let deleteChanged = lastChromeCanDelete != model.canDelete
+        if assetChanged {
+            lastChromeAssetID = asset.id
+            topBar.title = asset.name
+            var details = [RemoteFormatters.mediaDate(asset.created), RemoteFormatters.byteCount(asset.size)]
+            if asset.isLivePhoto { details.append("Live Photo") }
+            else if asset.isAnimated { details.append("GIF") }
+            else if asset.kind == .video, let duration = asset.duration, duration > 0 {
+                details.append(RemoteFormatters.duration(duration))
+            }
+            subtitleLabel.text = details.joined(separator: " · ")
         }
-        subtitleLabel.text = details.joined(separator: " · ")
-        deleteButton.isHidden = !(model.canDelete && asset.isDeletable)
+        if assetChanged || deleteChanged {
+            lastChromeCanDelete = model.canDelete
+            deleteButton.isHidden = !(model.canDelete && asset.isDeletable)
+        }
+        let wasBannerHidden = transferBanner.isHidden
         transferBanner.apply(playbackBannerState ?? model.activeTransfer)
-        view.setNeedsLayout()
+        if assetChanged || deleteChanged || wasBannerHidden != transferBanner.isHidden || !transferBanner.isHidden {
+            view.setNeedsLayout()
+        }
     }
 
     private func layoutViewer() {
@@ -572,8 +595,13 @@ private final class RemotePhotoViewerPageCell: UICollectionViewCell, UIScrollVie
     private let limitCard = UIView()
 
     private var assetID: String?
-    private var loadTask: Task<Void, Never>?
+    // Only mutated on @MainActor; cancelled in deinit when no other references exist.
+    nonisolated(unsafe) private var loadTask: Task<Void, Never>?
     private var onPlayAction: (() -> Void)?
+
+    deinit {
+        loadTask?.cancel()
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)

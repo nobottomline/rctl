@@ -14,7 +14,10 @@ enum RemotePhotosPhase: Equatable, Sendable {
 final class RemotePhotosModel: ObservableObject {
     @Published private(set) var filter: DeviceMediaFilter = .all
     @Published private(set) var searchQuery: String = ""
-    @Published private(set) var items: [DeviceMediaAsset] = []
+    @Published private(set) var items: [DeviceMediaAsset] = [] {
+        didSet { itemsRevision &+= 1 }
+    }
+    private(set) var itemsRevision: Int = 0
     @Published private(set) var totalCount: Int = 0
     @Published private(set) var hasMore: Bool = false
     @Published private(set) var phase: RemotePhotosPhase = .loading
@@ -342,19 +345,24 @@ final class RemotePhotosModel: ObservableObject {
     // MARK: Internals
 
     private func syncCapabilities() {
-        canDelete = services.availability(of: .photosDelete).isAvailable
+        let nextCanDelete = services.availability(of: .photosDelete).isAvailable
+        if canDelete != nextCanDelete {
+            canDelete = nextCanDelete
+        }
         if case let .unavailable(block) = services.availability(of: RemoteCapability.photos) {
             debounceTask?.cancel()
             loadTask?.cancel()
             loadTask = nil
             cancelActiveTransfer()
             thumbnailCache.clear()
-            items = []
-            seenIDs = []
-            totalCount = 0
+            if !items.isEmpty { items = [] }
+            if !seenIDs.isEmpty { seenIDs = [] }
+            if totalCount != 0 { totalCount = 0 }
             nextCursor = nil
-            hasMore = false
-            phase = .unavailable(block)
+            if hasMore { hasMore = false }
+            if phase != .unavailable(block) {
+                phase = .unavailable(block)
+            }
         } else if case .unavailable = phase {
             loadFirstPage(refresh: false)
         }

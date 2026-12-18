@@ -37,13 +37,19 @@ final class RemoteStageInputLayer: RCView {
     func apply(activity next: RemoteStageActivity, animated: Bool) {
         guard next != activity else { return }
         let wasShown = activity != .none
+        let isShown = next != .none
         activity = next
-        if next != .none {
-            activityPill.configure(next)
+        var needsLayout = wasShown != isShown
+        if isShown {
+            if activityPill.configure(next) {
+                needsLayout = true
+            }
             if !wasShown { UIAccessibility.post(notification: .layoutChanged, argument: activityPill) }
         }
-        setVisible(activityPill, next != .none, animated: animated)
-        setNeedsLayout()
+        setVisible(activityPill, isShown, animated: animated)
+        if needsLayout {
+            setNeedsLayout()
+        }
     }
 
     func apply(compatibility message: String?, animated: Bool) {
@@ -135,6 +141,13 @@ private final class RemoteStageActivityPill: RCSurfaceView {
     private let progressTrack = UIView()
     private let progressFill = UIView()
     private var progress: CGFloat?
+    private var lastTitle: String?
+    private var lastDetail: String?
+    private var lastIcon: RCIconGlyph?
+    private var lastPauseIcon: RCIconGlyph?
+    private var lastDetailStyle: RCTextStyle?
+    private var lastButtonMask: UInt8 = 0
+    private var lastLaidOutBounds: CGRect = .zero
 
     init() {
         super.init(style: .floating, cornerRadius: 26)
@@ -161,54 +174,115 @@ private final class RemoteStageActivityPill: RCSurfaceView {
         progressFill.backgroundColor = RCColor.accent
     }
 
-    func configure(_ activity: RemoteStageActivity) {
+    @discardableResult
+    func configure(_ activity: RemoteStageActivity) -> Bool {
+        let icon: RCIconGlyph
+        let iconColor: UIColor
+        let title: String
         let detail: String
-        var spoken: String
+        let detailStyle: RCTextStyle
+        let spoken: String
+        let showPause: Bool
+        let showStop: Bool
+        let showExit: Bool
+        let pauseGlyph: RCIconGlyph?
+        let pauseA11y: String?
+        let stopA11y: String?
+        let nextProgress: CGFloat?
+
         switch activity {
         case .none:
-            return
+            return false
         case let .trackpad(status):
-            iconView.glyph = .mousePointer
-            iconView.tintColor = RCColor.accent
-            titleLabel.text = "Trackpad"
+            icon = .mousePointer
+            iconColor = RCColor.accent
+            title = "Trackpad"
             detail = switch status.mode {
             case .connecting: "Connecting to the device"
             case .active: "Tap to click"
             case .idle, .error: "Off"
             }
-            detailLabel.style = .footnote
+            detailStyle = .footnote
             spoken = "Trackpad, \(status.mode == .active ? "on" : detail.lowercased())"
-            show(pause: false, stop: false, exit: true)
-            progress = nil
+            showPause = false; showStop = false; showExit = true
+            pauseGlyph = nil; pauseA11y = nil; stopA11y = nil
+            nextProgress = nil
         case let .recording(elapsed, paused, events):
-            iconView.glyph = paused ? .circlePause : .circleDot
-            iconView.tintColor = paused ? RCColor.textSecondary : RCColor.danger
-            titleLabel.text = paused ? "Paused" : "Recording"
+            icon = paused ? .circlePause : .circleDot
+            iconColor = paused ? RCColor.textSecondary : RCColor.danger
+            title = paused ? "Paused" : "Recording"
             detail = Self.clock(elapsed)
-            detailLabel.style = .mono
+            detailStyle = .mono
             spoken = "\(paused ? "Recording paused" : "Recording"), \(Self.spokenClock(elapsed)), \(events) inputs"
-            pauseButton.icon = paused ? .circleDot : .pause
-            pauseButton.accessibilityLabel = paused ? "Resume recording" : "Pause recording"
-            stopButton.accessibilityLabel = "Stop recording"
-            show(pause: true, stop: true, exit: false)
-            progress = nil
+            showPause = true; showStop = true; showExit = false
+            pauseGlyph = paused ? .circleDot : .pause
+            pauseA11y = paused ? "Resume recording" : "Pause recording"
+            stopA11y = "Stop recording"
+            nextProgress = nil
         case let .playing(name, elapsed, duration, paused, loops):
-            iconView.glyph = loops ? .repeat : .play
-            iconView.tintColor = RCColor.accent
-            titleLabel.text = name
+            icon = loops ? .repeat : .play
+            iconColor = RCColor.accent
+            title = name
             detail = "\(Self.clock(elapsed)) / \(Self.clock(duration))"
-            detailLabel.style = .mono
+            detailStyle = .mono
             spoken = "Playing \(name), \(Self.spokenClock(elapsed)) of \(Self.spokenClock(duration))\(paused ? ", paused" : "")"
-            pauseButton.icon = paused ? .play : .pause
-            pauseButton.accessibilityLabel = paused ? "Resume playback" : "Pause playback"
-            stopButton.accessibilityLabel = "Stop playback"
-            show(pause: true, stop: true, exit: false)
-            progress = duration > 0 ? CGFloat(min(max(elapsed / duration, 0), 1)) : 0
+            showPause = true; showStop = true; showExit = false
+            pauseGlyph = paused ? .play : .pause
+            pauseA11y = paused ? "Resume playback" : "Pause playback"
+            stopA11y = "Stop playback"
+            nextProgress = duration > 0 ? CGFloat(min(max(elapsed / duration, 0), 1)) : 0
         }
-        detailLabel.text = detail
+
+        var layoutChanged = lastLaidOutBounds.isEmpty
+        if lastIcon != icon {
+            lastIcon = icon
+            iconView.glyph = icon
+        }
+        iconView.tintColor = iconColor
+        if lastTitle != title {
+            lastTitle = title
+            titleLabel.text = title
+            layoutChanged = true
+        }
+        if lastDetailStyle != detailStyle {
+            lastDetailStyle = detailStyle
+            detailLabel.style = detailStyle
+            layoutChanged = true
+        }
+        if lastDetail != detail {
+            lastDetail = detail
+            detailLabel.text = detail
+            layoutChanged = true
+        }
         titleLabel.accessibilityLabel = spoken
-        progressTrack.isHidden = progress == nil
-        setNeedsLayout()
+
+        let buttonMask: UInt8 = (showPause ? 1 : 0) | (showStop ? 2 : 0) | (showExit ? 4 : 0)
+        if buttonMask != lastButtonMask {
+            lastButtonMask = buttonMask
+            show(pause: showPause, stop: showStop, exit: showExit)
+            layoutChanged = true
+        }
+        if let pauseGlyph, lastPauseIcon != pauseGlyph {
+            lastPauseIcon = pauseGlyph
+            pauseButton.icon = pauseGlyph
+        }
+        if let pauseA11y { pauseButton.accessibilityLabel = pauseA11y }
+        if let stopA11y { stopButton.accessibilityLabel = stopA11y }
+
+        let progressVisibilityChanged = (progress == nil) != (nextProgress == nil)
+        progress = nextProgress
+        if progressVisibilityChanged {
+            progressTrack.isHidden = nextProgress == nil
+            layoutChanged = true
+        }
+
+        if layoutChanged {
+            setNeedsLayout()
+        } else if let progress, !progressTrack.isHidden {
+            let trackWidth = progressTrack.bounds.width
+            progressFill.frame = CGRect(x: 0, y: 0, width: trackWidth * progress, height: 2)
+        }
+        return layoutChanged
     }
 
     private func show(pause: Bool, stop: Bool, exit: Bool) {
@@ -219,7 +293,9 @@ private final class RemoteStageActivityPill: RCSurfaceView {
 
     static func clock(_ seconds: TimeInterval) -> String {
         let total = max(0, Int(seconds.rounded(.down)))
-        return String(format: "%d:%02d", total / 60, total % 60)
+        let minutes = total / 60
+        let secs = total % 60
+        return secs < 10 ? "\(minutes):0\(secs)" : "\(minutes):\(secs)"
     }
 
     static func spokenClock(_ seconds: TimeInterval) -> String {
@@ -241,6 +317,7 @@ private final class RemoteStageActivityPill: RCSurfaceView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        lastLaidOutBounds = bounds
         cornerRadius = bounds.height / 2
         let height = bounds.height
         var trailing = bounds.width - 8

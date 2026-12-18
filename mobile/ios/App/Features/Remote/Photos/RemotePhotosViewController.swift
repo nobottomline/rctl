@@ -51,7 +51,10 @@ final class RemotePhotosViewController: RCViewController, UICollectionViewDelega
     private var didStart = false
     private var lastGridWidth: CGFloat = 0
     private var lastGridColumns: Int = 0
+    private var cachedTilePixelSize: Int = 256
     private var lastGeneration: Int = 0
+    private var lastAppliedItemsRevision: Int = -1
+    private var lastAppliedLoadedSnapshot: Bool = false
 
     /// Testable seams for system share/export presentations.
     var presentShareFile: (@MainActor (_ file: RemoteTempFile, _ presenter: UIViewController, _ sourceView: UIView) -> Void)?
@@ -218,16 +221,17 @@ final class RemotePhotosViewController: RCViewController, UICollectionViewDelega
                 for: indexPath
             ) as! RemotePhotoGridCell
             guard let self, let asset = self.assetsByID[assetID] else { return cell }
-            let tileSide = self.gridLayout.itemSize.width
-            let pixelSize = max(128, Int((tileSide * UIScreen.main.scale).rounded()))
             cell.configure(
                 asset: asset,
                 generation: self.model.generation,
-                pixelSize: min(640, pixelSize),
+                pixelSize: self.cachedTilePixelSize,
                 cache: self.model.thumbnailCache,
                 service: self.model.service
             )
-            cell.accessibilityCustomActions = self.accessibilityActions(for: asset, sourceView: cell)
+            cell.accessibilityActionsProvider = { [weak self, weak cell] in
+                guard let self, let cell else { return [] }
+                return self.accessibilityActions(for: asset, sourceView: cell)
+            }
             return cell
         }
         source.supplementaryViewProvider = { [weak self] collectionView, kind, indexPath in
@@ -278,17 +282,30 @@ final class RemotePhotosViewController: RCViewController, UICollectionViewDelega
             staleBanner.isHidden = true
         }
 
-        var nextMap: [String: DeviceMediaAsset] = [:]
-        nextMap.reserveCapacity(model.items.count)
-        for item in model.items { nextMap[item.id] = item }
-        assetsByID = nextMap
-
         let generationChanged = model.generation != lastGeneration
         lastGeneration = model.generation
+        let isLoaded = model.phase == .loaded
+        let itemsChanged = model.itemsRevision != lastAppliedItemsRevision
+        let snapshotNeedsUpdate = itemsChanged || generationChanged || (isLoaded != lastAppliedLoadedSnapshot)
+
+        if snapshotNeedsUpdate {
+            if isLoaded {
+                var nextMap: [String: DeviceMediaAsset] = [:]
+                nextMap.reserveCapacity(model.items.count)
+                for item in model.items { nextMap[item.id] = item }
+                assetsByID = nextMap
+            } else {
+                assetsByID.removeAll(keepingCapacity: true)
+            }
+        }
 
         switch model.phase {
         case .loading:
-            applySnapshot(ids: [], forceReload: false)
+            if snapshotNeedsUpdate {
+                applySnapshot(ids: [], forceReload: false)
+                lastAppliedItemsRevision = model.itemsRevision
+                lastAppliedLoadedSnapshot = false
+            }
             emptyHost.isHidden = false
             emptyState.isHidden = true
             loadingSpinner.isHidden = false
@@ -296,7 +313,11 @@ final class RemotePhotosViewController: RCViewController, UICollectionViewDelega
             loadingSpinner.startAnimating()
 
         case let .unavailable(block):
-            applySnapshot(ids: [], forceReload: false)
+            if snapshotNeedsUpdate {
+                applySnapshot(ids: [], forceReload: false)
+                lastAppliedItemsRevision = model.itemsRevision
+                lastAppliedLoadedSnapshot = false
+            }
             loadingSpinner.stopAnimating()
             loadingSpinner.isHidden = true
             loadingLabel.isHidden = true
@@ -307,7 +328,11 @@ final class RemotePhotosViewController: RCViewController, UICollectionViewDelega
             emptyHost.isHidden = false
 
         case let .failed(message):
-            applySnapshot(ids: [], forceReload: false)
+            if snapshotNeedsUpdate {
+                applySnapshot(ids: [], forceReload: false)
+                lastAppliedItemsRevision = model.itemsRevision
+                lastAppliedLoadedSnapshot = false
+            }
             loadingSpinner.stopAnimating()
             loadingSpinner.isHidden = true
             loadingLabel.isHidden = true
@@ -321,7 +346,11 @@ final class RemotePhotosViewController: RCViewController, UICollectionViewDelega
             loadingSpinner.stopAnimating()
             loadingSpinner.isHidden = true
             loadingLabel.isHidden = true
-            applySnapshot(ids: model.items.map(\.id), forceReload: generationChanged)
+            if snapshotNeedsUpdate {
+                applySnapshot(ids: model.items.map(\.id), forceReload: generationChanged)
+                lastAppliedItemsRevision = model.itemsRevision
+                lastAppliedLoadedSnapshot = true
+            }
             if model.items.isEmpty {
                 emptyState.isHidden = false
                 let hasSearch = !model.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -415,8 +444,10 @@ final class RemotePhotosViewController: RCViewController, UICollectionViewDelega
             let insetRight = view.safeAreaInsets.right + spacing
             gridLayout.sectionInset = UIEdgeInsets(top: spacing, left: insetLeft, bottom: spacing, right: insetRight)
             let totalSpacing = spacing * CGFloat(columns - 1) + insetLeft + insetRight
-            let side = floor((gridFrame.width - totalSpacing) / CGFloat(columns))
-            gridLayout.itemSize = CGSize(width: max(44, side), height: max(44, side))
+            let side = max(44, floor((gridFrame.width - totalSpacing) / CGFloat(columns)))
+            gridLayout.itemSize = CGSize(width: side, height: side)
+            let scale = view.window?.screen.scale ?? UIScreen.main.scale
+            cachedTilePixelSize = min(640, max(128, Int((side * scale).rounded())))
             gridLayout.invalidateLayout()
         }
 
@@ -683,6 +714,7 @@ private final class RemotePhotosNoticeBanner: RCView {
     }
 
     func configure(message: String) {
+        guard label.text != message else { return }
         label.text = message
         setNeedsLayout()
     }

@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import Foundation
 
@@ -26,6 +27,29 @@ public final class RctlTalkCapture: @unchecked Sendable {
     private let send: @Sendable (Data) -> Bool
     let queue = DispatchQueue(label: "com.greatlove.rctl.audio.talk", qos: .userInteractive)
 
+    private final class SampleBlock: @unchecked Sendable {
+        var pointer: UnsafeMutablePointer<Float>
+        var capacity: Int
+        var count: Int
+
+        init(capacity: Int) {
+            self.capacity = capacity
+            self.count = 0
+            self.pointer = .allocate(capacity: capacity)
+        }
+
+        func ensureCapacity(_ required: Int) {
+            guard required > capacity else { return }
+            pointer.deallocate()
+            pointer = .allocate(capacity: required)
+            capacity = required
+        }
+
+        deinit {
+            pointer.deallocate()
+        }
+    }
+
     // Guarded by `lock` (read on the tap thread).
     private let lock = NSLock()
     private var running = false
@@ -35,6 +59,7 @@ public final class RctlTalkCapture: @unchecked Sendable {
     private var levelAt: TimeInterval = 0
     private var sentCount = 0
     private var unsentCount = 0
+    private var freeBlocks: [SampleBlock] = []
     private var failureHandler: (@Sendable (RctlAudioPipelineError) -> Void)?
 
     // Confined to `queue`.
@@ -42,8 +67,13 @@ public final class RctlTalkCapture: @unchecked Sendable {
     private var encoder: RctlOpusEncoder?
     private var resampler: AVAudioConverter?
     private var resamplerInput: AVAudioFormat?
+    private let resamplerOutputFormat = RctlOpus.pcmFormat(channels: 1)
+    private var resamplerSourceBuffer: AVAudioPCMBuffer?
+    private var resamplerTargetBuffer: AVAudioPCMBuffer?
     private var chunker = RctlAudioFrameChunker()
     private var configurationObserver: NSObjectProtocol?
+
+    private static let maxPooledBlockSamples = 16_384
 
     public init(send: @escaping @Sendable (Data) -> Bool) {
         self.send = send
@@ -114,12 +144,15 @@ public final class RctlTalkCapture: @unchecked Sendable {
         chunker.reset()
         resampler = nil
         resamplerInput = nil
+        resamplerSourceBuffer = nil
+        resamplerTargetBuffer = nil
         let current: Int = lock.audioLocked {
             running = true
             generation &+= 1
             pendingBlocks = 0
             sentCount = 0
             unsentCount = 0
+            freeBlocks.removeAll(keepingCapacity: true)
             return generation
         }
         input.installTap(onBus: 0, bufferSize: AVAudioFrameCount(RctlOpus.framesPerPacket), format: format) { [weak self] buffer, _ in
@@ -152,7 +185,10 @@ public final class RctlTalkCapture: @unchecked Sendable {
         encoder = nil
         resampler = nil
         resamplerInput = nil
+        resamplerSourceBuffer = nil
+        resamplerTargetBuffer = nil
         chunker.reset()
+        lock.audioLocked { freeBlocks.removeAll(keepingCapacity: false) }
     }
 
     private func fail(_ error: RctlAudioPipelineError, generation failed: Int) {
@@ -168,69 +204,121 @@ public final class RctlTalkCapture: @unchecked Sendable {
         handler(error)
     }
 
-    /// Runs on the tap's thread: copy, downmix and hand off. Nothing here
-    /// blocks beyond the short lock.
+    /// Runs on the tap's thread: copy, downmix and hand off into a recycled
+    /// sample buffer so steady-state audio callbacks avoid heap allocation.
     private func ingest(_ buffer: AVAudioPCMBuffer, generation tapGeneration: Int) {
         let frames = Int(buffer.frameLength)
         let channels = Int(buffer.format.channelCount)
         guard frames > 0, channels > 0, let data = buffer.floatChannelData else { return }
+        var recycled: SampleBlock?
         let admitted: Bool = lock.audioLocked {
             guard running, generation == tapGeneration, pendingBlocks < Self.maximumPendingBlocks else { return false }
             pendingBlocks += 1
+            recycled = freeBlocks.popLast()
             return true
         }
         guard admitted else { return }
-        var mono = [Float](repeating: 0, count: frames)
-        let scale = 1 / Float(channels)
-        for channel in 0..<channels {
-            let source = data[channel]
-            for index in 0..<frames { mono[index] += source[index] * scale }
+        let block = recycled ?? SampleBlock(capacity: max(frames, RctlOpus.framesPerPacket))
+        block.ensureCapacity(frames)
+        block.count = frames
+        let dst = block.pointer
+        if channels == 1 {
+            dst.update(from: data[0], count: frames)
+        } else if channels == 2 {
+            vDSP_vadd(data[0], 1, data[1], 1, dst, 1, vDSP_Length(frames))
+            var half: Float = 0.5
+            vDSP_vsmul(dst, 1, &half, dst, 1, vDSP_Length(frames))
+        } else {
+            var scale = 1 / Float(channels)
+            vDSP_vsmul(data[0], 1, &scale, dst, 1, vDSP_Length(frames))
+            for channel in 1..<channels {
+                vDSP_vsma(data[channel], 1, &scale, dst, 1, dst, 1, vDSP_Length(frames))
+            }
         }
         let rate = buffer.format.sampleRate
-        let block = mono
         queue.async { [self] in
-            lock.audioLocked { pendingBlocks = max(0, pendingBlocks - 1) }
-            process(block, sampleRate: rate, generation: tapGeneration)
+            let active: Bool = lock.audioLocked {
+                if pendingBlocks > 0 { pendingBlocks -= 1 }
+                return running && generation == tapGeneration
+            }
+            if active {
+                processBuffer(UnsafeBufferPointer(start: block.pointer, count: block.count), sampleRate: rate)
+            }
+            if block.capacity <= Self.maxPooledBlockSamples {
+                lock.audioLocked {
+                    if running, freeBlocks.count < Self.maximumPendingBlocks + 2 {
+                        freeBlocks.append(block)
+                    }
+                }
+            }
         }
     }
 
     func process(_ samples: [Float], sampleRate: Double, generation tapGeneration: Int) {
-        guard lock.audioLocked({ running && generation == tapGeneration }), let encoder else { return }
-        let resampled = sampleRate == RctlOpus.sampleRate ? samples : resample(samples, from: sampleRate)
-        for frame in chunker.append(resampled) {
-            let packet: Data? = frame.withUnsafeBufferPointer { pointer in
-                let peak = RctlAudioLevel.peak(pointer)
-                let now = ProcessInfo.processInfo.systemUptime
-                lock.audioLocked {
+        guard lock.audioLocked({ running && generation == tapGeneration }) else { return }
+        samples.withUnsafeBufferPointer { pointer in
+            processBuffer(pointer, sampleRate: sampleRate)
+        }
+    }
+
+    private func processBuffer(_ samples: UnsafeBufferPointer<Float>, sampleRate: Double) {
+        guard let encoder, !samples.isEmpty else { return }
+        var lastPeak: Float?
+        var sentDelta = 0
+        var unsentDelta = 0
+
+        let sendPacket = send
+        let encodeFrame: (UnsafeBufferPointer<Float>) -> Void = { pointer in
+            lastPeak = RctlAudioLevel.peak(pointer)
+            guard let packet = (try? encoder.encode(pointer)) ?? nil else { return }
+            if sendPacket(packet) { sentDelta += 1 } else { unsentDelta += 1 }
+        }
+
+        if sampleRate == RctlOpus.sampleRate {
+            chunker.append(samples, emit: encodeFrame)
+        } else if let resampled = resampleToPointer(samples, from: sampleRate) {
+            chunker.append(resampled, emit: encodeFrame)
+        }
+
+        if lastPeak != nil || sentDelta > 0 || unsentDelta > 0 {
+            let now = ProcessInfo.processInfo.systemUptime
+            lock.audioLocked {
+                if let peak = lastPeak {
                     levelPeak = peak
                     levelAt = now
                 }
-                return (try? encoder.encode(pointer)) ?? nil
-            }
-            guard let packet else { continue }
-            let delivered = send(packet)
-            lock.audioLocked {
-                if delivered { sentCount += 1 } else { unsentCount += 1 }
+                sentCount += sentDelta
+                unsentCount += unsentDelta
             }
         }
     }
 
-    /// Streams `samples` through one converter so filter state carries over
-    /// between blocks (no clicks at block boundaries).
-    private func resample(_ samples: [Float], from sampleRate: Double) -> [Float] {
-        guard sampleRate > 0, !samples.isEmpty, let output = RctlOpus.pcmFormat(channels: 1) else { return [] }
+    /// Streams `samples` through one converter and reusable PCM buffers so
+    /// filter state carries over between blocks with zero per-block allocations.
+    private func resampleToPointer(_ samples: UnsafeBufferPointer<Float>, from sampleRate: Double) -> UnsafeBufferPointer<Float>? {
+        guard sampleRate > 0, !samples.isEmpty, let base = samples.baseAddress,
+              let output = resamplerOutputFormat else { return nil }
         if resamplerInput?.sampleRate != sampleRate {
-            guard let input = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1) else { return [] }
+            guard let input = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1) else { return nil }
             resamplerInput = input
             resampler = AVAudioConverter(from: input, to: output)
+            resamplerSourceBuffer = nil
         }
-        guard let resampler, let inputFormat = resamplerInput,
-              let source = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: AVAudioFrameCount(samples.count)),
-              let channel = source.floatChannelData?[0] else { return [] }
-        samples.withUnsafeBufferPointer { channel.update(from: $0.baseAddress!, count: samples.count) }
-        source.frameLength = AVAudioFrameCount(samples.count)
-        let capacity = AVAudioFrameCount(ceil(Double(samples.count) * RctlOpus.sampleRate / sampleRate) + 64)
-        guard let target = AVAudioPCMBuffer(pcmFormat: output, frameCapacity: capacity) else { return [] }
+        guard let resampler, let inputFormat = resamplerInput else { return nil }
+        let inputFrames = AVAudioFrameCount(samples.count)
+        if resamplerSourceBuffer == nil || resamplerSourceBuffer!.frameCapacity < inputFrames {
+            resamplerSourceBuffer = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: max(inputFrames, 1_024))
+        }
+        guard let source = resamplerSourceBuffer, let channel = source.floatChannelData?[0] else { return nil }
+        channel.update(from: base, count: samples.count)
+        source.frameLength = inputFrames
+
+        let targetCapacity = AVAudioFrameCount(ceil(Double(samples.count) * RctlOpus.sampleRate / sampleRate) + 64)
+        if resamplerTargetBuffer == nil || resamplerTargetBuffer!.frameCapacity < targetCapacity {
+            resamplerTargetBuffer = AVAudioPCMBuffer(pcmFormat: output, frameCapacity: max(targetCapacity, 2_048))
+        }
+        guard let target = resamplerTargetBuffer else { return nil }
+        target.frameLength = 0
         var supplied = false
         var error: NSError?
         let status = resampler.convert(to: target, error: &error) { _, outStatus in
@@ -242,8 +330,8 @@ public final class RctlTalkCapture: @unchecked Sendable {
             outStatus.pointee = .haveData
             return source
         }
-        guard status != .error, let result = target.floatChannelData?[0] else { return [] }
-        return Array(UnsafeBufferPointer(start: result, count: Int(target.frameLength)))
+        guard status != .error, let result = target.floatChannelData?[0], target.frameLength > 0 else { return nil }
+        return UnsafeBufferPointer(start: result, count: Int(target.frameLength))
     }
 
 #if DEBUG

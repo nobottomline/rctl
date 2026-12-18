@@ -47,8 +47,26 @@ public struct DevicePackage: Equatable, Hashable, Sendable, Identifiable {
 
     /// True when the package is shown in the default User filter (matches web/Cydia).
     public var isUserPackage: Bool {
-        let lowered = role.lowercased()
-        return lowered != "cydia" && lowered != "developer" && lowered != "hacker"
+        let len = role.utf8.count
+        switch len {
+        case 5: return !Self.equalsASCIIIgnoringCase(role, "cydia")
+        case 6: return !Self.equalsASCIIIgnoringCase(role, "hacker")
+        case 9: return !Self.equalsASCIIIgnoringCase(role, "developer")
+        default: return true
+        }
+    }
+
+    private static func equalsASCIIIgnoringCase(_ value: String, _ lowerLiteral: StaticString) -> Bool {
+        let targetLen = lowerLiteral.utf8CodeUnitCount
+        guard value.utf8.count == targetLen else { return false }
+        let lit = lowerLiteral.utf8Start
+        var i = 0
+        for byte in value.utf8 {
+            let lower = (byte >= 0x41 && byte <= 0x5A) ? (byte &+ 0x20) : byte
+            if lower != lit[i] { return false }
+            i &+= 1
+        }
+        return true
     }
 
     public var safeDepictionURL: URL? { DeviceSystemValidation.safeHTTPURL(depiction) }

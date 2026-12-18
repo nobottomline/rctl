@@ -14,8 +14,14 @@ final class RemotePhotoThumbnailCache {
     static let defaultCostLimit = 24 * 1_024 * 1_024
     static let defaultCountLimit = 240
 
+    // Immutable CFDictionary shared read-only across background ImageIO decode threads.
+    nonisolated(unsafe) private static let sourceOptions: CFDictionary = [
+        kCGImageSourceShouldCache: false,
+    ] as CFDictionary
+
     private let cache = NSCache<NSString, UIImage>()
-    private var inFlight: [String: Task<Void, Never>] = [:]
+    private var inFlight: [String: (token: UInt64, task: Task<Void, Never>)] = [:]
+    private var nextLoadToken: UInt64 = 0
     private var memoryWarningCancellable: AnyCancellable?
 
     var totalCostLimit: Int { cache.totalCostLimit }
@@ -55,11 +61,14 @@ final class RemotePhotoThumbnailCache {
         completion: @escaping @MainActor (UIImage?) -> Void
     ) -> String {
         let key = Self.cacheKey(id: id, generation: generation, maxPixelSize: maxPixelSize)
-        if let hit = cache.object(forKey: key as NSString) {
+        let nsKey = key as NSString
+        if let hit = cache.object(forKey: nsKey) {
             completion(hit)
             return key
         }
-        inFlight[key]?.cancel()
+        inFlight[key]?.task.cancel()
+        nextLoadToken &+= 1
+        let token = nextLoadToken
         let pixelBound = max(64, maxPixelSize)
         let task = Task { [weak self] in
             do {
@@ -70,30 +79,36 @@ final class RemotePhotoThumbnailCache {
                 }.value
                 try Task.checkCancellation()
                 guard let self else { return }
-                self.inFlight.removeValue(forKey: key)
+                if self.inFlight[key]?.token == token {
+                    self.inFlight.removeValue(forKey: key)
+                }
                 if let image {
-                    self.cache.setObject(image, forKey: key as NSString, cost: Self.imageByteCost(image))
+                    self.cache.setObject(image, forKey: nsKey, cost: Self.imageByteCost(image))
                 }
                 completion(image)
             } catch is CancellationError {
-                self?.inFlight.removeValue(forKey: key)
+                if let self, self.inFlight[key]?.token == token {
+                    self.inFlight.removeValue(forKey: key)
+                }
             } catch {
-                self?.inFlight.removeValue(forKey: key)
+                if let self, self.inFlight[key]?.token == token {
+                    self.inFlight.removeValue(forKey: key)
+                }
                 completion(nil)
             }
         }
-        inFlight[key] = task
+        inFlight[key] = (token, task)
         return key
     }
 
     func cancelLoad(forKey key: String) {
-        inFlight.removeValue(forKey: key)?.cancel()
+        inFlight.removeValue(forKey: key)?.task.cancel()
     }
 
     func cancelAllLoads() {
         let pending = inFlight.values
         inFlight.removeAll()
-        pending.forEach { $0.cancel() }
+        pending.forEach { $0.task.cancel() }
     }
 
     func clear() {
@@ -107,8 +122,7 @@ final class RemotePhotoThumbnailCache {
     /// are never allocated in RAM.
     nonisolated static func downsample(data: Data, maxPixelSize: Int) -> UIImage? {
         guard !data.isEmpty, maxPixelSize > 0 else { return nil }
-        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
-        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else {
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions) else {
             return nil
         }
         let thumbOptions: [CFString: Any] = [
@@ -125,8 +139,7 @@ final class RemotePhotoThumbnailCache {
 
     /// Decodes a bounded animated GIF into a `UIImage` animation using ImageIO.
     nonisolated static func decodeAnimatedImage(from url: URL, maxPixelSize: Int = 1_200, maxFrames: Int = 120) -> UIImage? {
-        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions) else {
             return nil
         }
         let frameCount = min(CGImageSourceGetCount(source), maxFrames)

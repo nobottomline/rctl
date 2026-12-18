@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 
 /// Where each decoded packet goes on a player's sample timeline.
@@ -125,50 +126,129 @@ public struct RctlAudioFrameChunker: Sendable {
     public let capacity: Int
     public private(set) var discardedSamples = 0
     private var pending: [Float] = []
+    private var head = 0
 
     public init(frameLength: Int = RctlOpus.framesPerPacket, capacity: Int = 10) {
         self.frameLength = max(1, frameLength)
         self.capacity = max(1, capacity)
-        pending.reserveCapacity(self.frameLength * (self.capacity + 1))
+        pending.reserveCapacity(self.frameLength * (self.capacity + 2))
     }
 
-    public var pendingSamples: Int { pending.count }
+    public var pendingSamples: Int { pending.count - head }
 
     /// Appends samples and returns every complete frame, oldest first.
     public mutating func append<S: Collection>(_ samples: S) -> [[Float]] where S.Element == Float {
-        pending.append(contentsOf: samples)
-        let limit = frameLength * capacity
-        if pending.count > limit {
-            let excess = pending.count - limit
-            // Whole frames only, so frame boundaries stay aligned to the
-            // stream; at most `capacity` complete frames survive.
-            let removed = (excess / frameLength) * frameLength
-            if removed > 0 {
-                pending.removeFirst(removed)
-                discardedSamples += removed
-            }
+        if head > 0 && head == pending.count {
+            pending.removeAll(keepingCapacity: true)
+            head = 0
         }
-        let count = pending.count / frameLength
+        pending.append(contentsOf: samples)
+        trimOverflow()
+        let count = (pending.count - head) / frameLength
         guard count > 0 else { return [] }
         var frames: [[Float]] = []
         frames.reserveCapacity(count)
+        let base = head
         for index in 0..<count {
-            let start = index * frameLength
+            let start = base + index * frameLength
             frames.append(Array(pending[start..<(start + frameLength)]))
         }
-        pending.removeFirst(count * frameLength)
+        consume(count * frameLength)
         return frames
+    }
+
+    /// Zero-allocation streaming path for internal audio capture: invokes `emit`
+    /// with a borrowed pointer to each complete frame in order.
+    mutating func append(_ samples: UnsafeBufferPointer<Float>, emit: (UnsafeBufferPointer<Float>) -> Void) {
+        guard !samples.isEmpty else { return }
+        if head > 0 && head == pending.count {
+            pending.removeAll(keepingCapacity: true)
+            head = 0
+        }
+        // Fast path: empty backlog and at least one full frame arrives directly.
+        if head == pending.count && samples.count >= frameLength {
+            let limit = frameLength * capacity
+            var offset = 0
+            if samples.count > limit {
+                let excess = samples.count - limit
+                let removed = (excess / frameLength) * frameLength
+                if removed > 0 {
+                    offset = removed
+                    discardedSamples += removed
+                }
+            }
+            let remaining = samples.count - offset
+            let fullFrames = remaining / frameLength
+            if let base = samples.baseAddress {
+                for index in 0..<fullFrames {
+                    emit(UnsafeBufferPointer(start: base.advanced(by: offset + index * frameLength), count: frameLength))
+                }
+                let tailOffset = offset + fullFrames * frameLength
+                let tailCount = samples.count - tailOffset
+                if tailCount > 0 {
+                    pending.append(contentsOf: UnsafeBufferPointer(start: base.advanced(by: tailOffset), count: tailCount))
+                }
+            }
+            return
+        }
+
+        pending.append(contentsOf: samples)
+        trimOverflow()
+        let count = (pending.count - head) / frameLength
+        guard count > 0 else { return }
+        let baseIndex = head
+        pending.withUnsafeBufferPointer { buf in
+            guard let ptr = buf.baseAddress else { return }
+            for index in 0..<count {
+                emit(UnsafeBufferPointer(start: ptr.advanced(by: baseIndex + index * frameLength), count: frameLength))
+            }
+        }
+        consume(count * frameLength)
     }
 
     public mutating func reset() {
         pending.removeAll(keepingCapacity: true)
+        head = 0
+    }
+
+    private mutating func trimOverflow() {
+        let available = pending.count - head
+        let limit = frameLength * capacity
+        if available > limit {
+            let excess = available - limit
+            // Whole frames only, so frame boundaries stay aligned to the
+            // stream; at most `capacity` complete frames survive.
+            let removed = (excess / frameLength) * frameLength
+            if removed > 0 {
+                head += removed
+                discardedSamples += removed
+            }
+        }
+    }
+
+    private mutating func consume(_ samples: Int) {
+        head += samples
+        if head >= pending.count {
+            pending.removeAll(keepingCapacity: true)
+            head = 0
+        } else if head >= frameLength * 4 {
+            pending.removeFirst(head)
+            head = 0
+        }
     }
 }
 
 /// Peak level of a block of samples in 0...1, for activity indication.
 enum RctlAudioLevel {
     static func peak(_ samples: UnsafeBufferPointer<Float>) -> Float {
+        guard let base = samples.baseAddress, !samples.isEmpty else { return 0 }
         var peak: Float = 0
+        vDSP_maxmgv(base, 1, &peak, vDSP_Length(samples.count))
+        if peak.isFinite {
+            return min(1, peak)
+        }
+        // Fallback preserves exact handling of NaN / +/-Inf samples.
+        peak = 0
         for sample in samples {
             let magnitude = abs(sample)
             if magnitude > peak { peak = magnitude }

@@ -159,7 +159,7 @@ final class TerminalKeyButton: UIControl {
 
     private let label = UILabel()
     private let icon: RCIconView?
-    private var repeatTimer: Timer?
+    private let repeatTimer = RepeatTimerHolder()
     private var didRepeat = false
 
     init(key: TerminalKeyBar.Key) {
@@ -189,6 +189,10 @@ final class TerminalKeyButton: UIControl {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is unavailable")
+    }
+
+    deinit {
+        repeatTimer.invalidate()
     }
 
     func updateFont() {
@@ -245,25 +249,27 @@ final class TerminalKeyButton: UIControl {
     @objc private func touchDown() {
         didRepeat = false
         guard key.repeats else { return }
-        repeatTimer?.invalidate()
-        repeatTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: false) { [weak self] _ in
+        repeatTimer.set(Timer.scheduledTimer(withTimeInterval: 0.4, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { self?.startRepeating() }
-        }
+        })
     }
 
     private func startRepeating() {
-        guard isTracking else { return }
+        guard isTracking, window != nil else {
+            stopRepeating()
+            return
+        }
         didRepeat = true
         fire()
-        repeatTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
+        repeatTimer.set(Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.isTracking else {
+                guard let self, self.isTracking, self.window != nil else {
                     self?.stopRepeating()
                     return
                 }
                 self.fire()
             }
-        }
+        })
     }
 
     @objc private func touchUpInside() {
@@ -276,8 +282,12 @@ final class TerminalKeyButton: UIControl {
     }
 
     private func stopRepeating() {
-        repeatTimer?.invalidate()
-        repeatTimer = nil
+        repeatTimer.invalidate()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil { stopRepeating() }
     }
 
     override func removeFromSuperview() {
@@ -288,5 +298,25 @@ final class TerminalKeyButton: UIControl {
     private func fire() {
         RCHaptics.play(.selection)
         onAction?(key.action)
+    }
+}
+
+/// Ensures key-repeat timers are always invalidated on `deinit`.
+private final class RepeatTimerHolder: @unchecked Sendable {
+    // Accessed only on the main thread (UIControl events + deinit).
+    private var timer: Timer?
+
+    func set(_ next: Timer) {
+        timer?.invalidate()
+        timer = next
+    }
+
+    func invalidate() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    deinit {
+        timer?.invalidate()
     }
 }

@@ -11,16 +11,18 @@ final class RemoteSystemModel: ObservableObject {
     let services: RemoteDeviceServices
     private let service: any RemoteSystemServicing
 
-    @Published var selectedTab: RemoteSystemTab = .packages
-    @Published var searchQuery: String = ""
-    @Published var packageFilter: RemotePackageFilter = .user
-    @Published var packageSort: RemotePackageSort = .name
-    @Published var tweakFilter: RemoteTweakFilter = .all
-    @Published var dylibFilter: RemoteDylibFilter = .all
+    static let maxPackageMetaCacheEntries = 64
 
-    @Published private(set) var packages: [DevicePackage]?
-    @Published private(set) var tweaks: [DeviceTweak]?
-    @Published private(set) var dylibList: DeviceDylibList?
+    @Published var selectedTab: RemoteSystemTab = .packages { didSet { if selectedTab != oldValue { cachedVisibleRows = nil } } }
+    @Published var searchQuery: String = "" { didSet { if searchQuery != oldValue { cachedVisibleRows = nil } } }
+    @Published var packageFilter: RemotePackageFilter = .user { didSet { if packageFilter != oldValue { cachedVisibleRows = nil } } }
+    @Published var packageSort: RemotePackageSort = .name { didSet { if packageSort != oldValue { cachedVisibleRows = nil } } }
+    @Published var tweakFilter: RemoteTweakFilter = .all { didSet { if tweakFilter != oldValue { cachedVisibleRows = nil } } }
+    @Published var dylibFilter: RemoteDylibFilter = .all { didSet { if dylibFilter != oldValue { cachedVisibleRows = nil } } }
+
+    @Published private(set) var packages: [DevicePackage]? { didSet { cachedVisibleRows = nil } }
+    @Published private(set) var tweaks: [DeviceTweak]? { didSet { cachedVisibleRows = nil } }
+    @Published private(set) var dylibList: DeviceDylibList? { didSet { cachedVisibleRows = nil } }
 
     @Published private(set) var busyTabs: Set<RemoteSystemTab> = []
     @Published private(set) var tabErrors: [RemoteSystemTab: String] = [:]
@@ -30,7 +32,10 @@ final class RemoteSystemModel: ObservableObject {
     @Published private(set) var featureContext: RemoteFeatureContext
 
     private var sequences: [RemoteSystemTab: Int] = [.packages: 0, .tweaks: 0, .dylibs: 0]
-    private var activeTasks: [UUID: Task<Void, Never>] = [:]
+    // Only mutated on @MainActor; cancelled on deinit when no other references exist.
+    nonisolated(unsafe) private var activeTasks: [UUID: Task<Void, Never>] = [:]
+    private var cachedVisibleRows: [RemoteSystemRow]?
+    private var metaCacheOrder: [String] = []
     private var featureObserver: AnyCancellable?
     private var backgroundObserver: AnyCancellable?
 
@@ -40,7 +45,8 @@ final class RemoteSystemModel: ObservableObject {
         featureContext = services.featureContext
 
         featureObserver = services.$featureContext.sink { [weak self] next in
-            self?.featureContext = next
+            guard let self, next != self.featureContext else { return }
+            self.featureContext = next
         }
         backgroundObserver = NotificationCenter.default
             .publisher(for: UIApplication.didEnterBackgroundNotification)
@@ -50,6 +56,10 @@ final class RemoteSystemModel: ObservableObject {
         services.onInvalidate { [weak self] in
             self?.stop()
         }
+    }
+
+    deinit {
+        activeTasks.values.forEach { $0.cancel() }
     }
 
     var deviceName: String { services.deviceName }
@@ -79,23 +89,27 @@ final class RemoteSystemModel: ObservableObject {
     }
 
     var visibleRows: [RemoteSystemRow] {
+        if let cachedVisibleRows { return cachedVisibleRows }
+        let rows: [RemoteSystemRow]
         switch selectedTab {
         case .packages:
             guard let packages else { return [] }
-            return RemoteSystemPresentation.filterPackages(
+            rows = RemoteSystemPresentation.filterPackages(
                 packages, query: searchQuery, filter: packageFilter, sort: packageSort
             ).map(RemoteSystemRow.package)
         case .tweaks:
             guard let tweaks else { return [] }
-            return RemoteSystemPresentation.filterTweaks(
+            rows = RemoteSystemPresentation.filterTweaks(
                 tweaks, query: searchQuery, filter: tweakFilter
             ).map(RemoteSystemRow.tweak)
         case .dylibs:
             guard let dylibs = dylibList?.dylibs else { return [] }
-            return RemoteSystemPresentation.filterDylibs(
+            rows = RemoteSystemPresentation.filterDylibs(
                 dylibs, query: searchQuery, filter: dylibFilter
             ).map(RemoteSystemRow.dylib)
         }
+        cachedVisibleRows = rows
+        return rows
     }
 
     func package(id: String) -> DevicePackage? {
@@ -184,6 +198,13 @@ final class RemoteSystemModel: ObservableObject {
         do {
             let meta = try await service.packageMeta(id: id)
             guard !Task.isCancelled, !isStopped else { return nil }
+            if packageMetaCache[id] == nil {
+                if metaCacheOrder.count >= Self.maxPackageMetaCacheEntries {
+                    let evicted = metaCacheOrder.removeFirst()
+                    packageMetaCache.removeValue(forKey: evicted)
+                }
+                metaCacheOrder.append(id)
+            }
             packageMetaCache[id] = meta
             return meta
         } catch {

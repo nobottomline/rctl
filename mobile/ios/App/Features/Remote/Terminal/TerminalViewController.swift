@@ -35,10 +35,10 @@ final class TerminalViewController: RCViewController, UIScrollViewDelegate, Term
     private lazy var alternatePan = UIPanGestureRecognizer(target: self, action: #selector(alternateScroll(_:)))
 
     private var input = TerminalInput()
-    private var displayLink: CADisplayLink?
+    private let displayLink = TerminalDisplayLinkHolder()
     private(set) var status: TerminalStatus = .connecting
     private var keyboardOverlap: CGFloat = 0
-    private var resizeWork: DispatchWorkItem?
+    private let resizeWork = TerminalResizeWorkHolder()
     private var syncingScroll = false
     private var alternatePanRemainder: CGFloat = 0
     private var pinchStartSize: CGFloat = 0
@@ -55,6 +55,12 @@ final class TerminalViewController: RCViewController, UIScrollViewDelegate, Term
         terminalView = TerminalView(metrics: TerminalFontMetrics(pointSize: size, scale: UIScreen.main.scale))
         super.init(chrome: .stage)
         title = "Terminal"
+    }
+
+    deinit {
+        resizeWork.cancel()
+        displayLink.invalidate()
+        NotificationCenter.default.removeObserver(self)
     }
 
     /// The live device shell for a LAN session, or the demo shell.
@@ -150,14 +156,12 @@ final class TerminalViewController: RCViewController, UIScrollViewDelegate, Term
     func tearDown() {
         guard !isTornDown else { return }
         isTornDown = true
-        resizeWork?.cancel()
-        resizeWork = nil
+        resizeWork.cancel()
         connection?.onStateChange = nil
         connection?.onOutput = nil
         connection?.close()
         connection = nil
-        displayLink?.invalidate()
-        displayLink = nil
+        displayLink.invalidate()
         engine?.close()
         engine = nil
         NotificationCenter.default.removeObserver(self)
@@ -240,6 +244,7 @@ final class TerminalViewController: RCViewController, UIScrollViewDelegate, Term
     }
 
     @objc private func didEnterBackground() {
+        displayLink.setPaused(true)
         disconnect(reason: "Closed while rctl was in the background.")
     }
 
@@ -271,19 +276,19 @@ final class TerminalViewController: RCViewController, UIScrollViewDelegate, Term
 
     private func scheduleFrame() {
         guard !isTornDown else { return }
-        if displayLink == nil {
-            let link = CADisplayLink(target: DisplayLinkTarget(self), selector: #selector(DisplayLinkTarget.tick))
+        if !displayLink.isCreated {
+            let link = CADisplayLink(target: DisplayLinkTarget(self), selector: #selector(DisplayLinkTarget.tick(_:)))
             link.add(to: .main, forMode: .common)
-            displayLink = link
+            displayLink.set(link)
         }
-        displayLink?.isPaused = false
+        displayLink.setPaused(false)
     }
 
     /// One display frame: feed waiting output, draw what changed, and pause
     /// when nothing is left.
     func renderFrame() {
         guard let engine else {
-            displayLink?.isPaused = true
+            displayLink.setPaused(true)
             return
         }
         var fed = false
@@ -308,7 +313,8 @@ final class TerminalViewController: RCViewController, UIScrollViewDelegate, Term
             if now - lastBell > 0.5 { RCHaptics.play(.light) }
             lastBell = now
         }
-        if !fed { displayLink?.isPaused = true }
+        let morePending = connection?.hasPendingOutput ?? false
+        if !fed || !morePending { displayLink.setPaused(true) }
     }
 
     // MARK: Layout
@@ -360,14 +366,13 @@ final class TerminalViewController: RCViewController, UIScrollViewDelegate, Term
                       cellHeightPixels: UInt32((metrics.cell.height * metrics.scale).rounded()))
         scheduleFrame()
         guard notifyDevice else { return }
-        resizeWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, let engine = self.engine else { return }
                 self.connection?.resize(engine.size)
             }
         }
-        resizeWork = work
+        resizeWork.replace(with: work)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
 
@@ -635,6 +640,52 @@ final class TerminalViewController: RCViewController, UIScrollViewDelegate, Term
     func terminalViewFocusChanged(_ view: TerminalView) {}
 }
 
+/// Owns the terminal display link so `deinit` always invalidates it.
+private final class TerminalDisplayLinkHolder: @unchecked Sendable {
+    // Accessed only on the main thread (UIKit lifecycle + deinit).
+    private var link: CADisplayLink?
+
+    var isCreated: Bool { link != nil }
+
+    func set(_ next: CADisplayLink) {
+        link?.invalidate()
+        link = next
+    }
+
+    func setPaused(_ paused: Bool) {
+        link?.isPaused = paused
+    }
+
+    func invalidate() {
+        link?.invalidate()
+        link = nil
+    }
+
+    deinit {
+        link?.invalidate()
+    }
+}
+
+/// Owns the debounced resize work item so `deinit` always cancels it.
+private final class TerminalResizeWorkHolder: @unchecked Sendable {
+    // Accessed only on the main thread.
+    private var work: DispatchWorkItem?
+
+    func replace(with next: DispatchWorkItem) {
+        work?.cancel()
+        work = next
+    }
+
+    func cancel() {
+        work?.cancel()
+        work = nil
+    }
+
+    deinit {
+        work?.cancel()
+    }
+}
+
 /// Breaks the display link's strong reference to its target. The link is
 /// added to the main run loop, so `tick` always runs on the main thread.
 @MainActor
@@ -645,7 +696,11 @@ private final class DisplayLinkTarget: NSObject {
         self.controller = controller
     }
 
-    @objc func tick() {
-        controller?.renderFrame()
+    @objc func tick(_ link: CADisplayLink) {
+        guard let controller else {
+            link.invalidate()
+            return
+        }
+        controller.renderFrame()
     }
 }

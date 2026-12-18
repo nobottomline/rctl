@@ -89,14 +89,12 @@ final class RemoteSystemViewController: RCViewController, UIScrollViewDelegate {
             self.model.searchQuery = ""
             self.searchField.text = ""
             self.model.loadTab(tab)
-            self.render()
         }
 
         searchField.textField.accessibilityIdentifier = "system-search"
         searchField.onChange = { [weak self] text in
             guard let self else { return }
             self.model.searchQuery = text
-            self.render()
         }
 
         filterButton.accessibilityIdentifier = "system-filter-menu"
@@ -140,7 +138,6 @@ final class RemoteSystemViewController: RCViewController, UIScrollViewDelegate {
             let filters = RemotePackageFilter.allCases.map { filter in
                 RCMenuItem(filter.title, isChecked: model.packageFilter == filter) { [weak self] in
                     self?.model.packageFilter = filter
-                    self?.render()
                 }
             }
             let sorts = RemotePackageSort.allCases.map { sort in
@@ -150,7 +147,6 @@ final class RemoteSystemViewController: RCViewController, UIScrollViewDelegate {
                     isChecked: (model.packageFilter == .recent ? .installed : model.packageSort) == sort
                 ) { [weak self] in
                     self?.model.packageSort = sort
-                    self?.render()
                 }
             }
             return [
@@ -161,7 +157,6 @@ final class RemoteSystemViewController: RCViewController, UIScrollViewDelegate {
             let filters = RemoteTweakFilter.allCases.map { filter in
                 RCMenuItem(filter.title, isChecked: model.tweakFilter == filter) { [weak self] in
                     self?.model.tweakFilter = filter
-                    self?.render()
                 }
             }
             return [RCMenuSection(title: "Filter tweaks", items: filters)]
@@ -169,7 +164,6 @@ final class RemoteSystemViewController: RCViewController, UIScrollViewDelegate {
             let filters = RemoteDylibFilter.allCases.map { filter in
                 RCMenuItem(filter.title, isChecked: model.dylibFilter == filter) { [weak self] in
                     self?.model.dylibFilter = filter
-                    self?.render()
                 }
             }
             return [RCMenuSection(title: "Filter libraries", items: filters)]
@@ -269,7 +263,7 @@ final class RemoteSystemViewController: RCViewController, UIScrollViewDelegate {
                 )
             }
         }
-        list.apply(items: rows, animated: true)
+        list.apply(items: rows, animated: rows.count <= 200 && list.items.count <= 200)
     }
 
     private static func rowContent(for row: RemoteSystemRow) -> RCListRow.Content {

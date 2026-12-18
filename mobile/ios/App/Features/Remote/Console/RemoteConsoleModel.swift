@@ -49,11 +49,12 @@ final class RemoteConsoleModel: ObservableObject {
     private var deviceInfoGeneration = 0
     private var diagnosticsGeneration = 0
     private var appsGeneration = 0
-    private var activeTasks: [UUID: Task<Void, Never>] = [:]
+    // Only mutated on @MainActor; cancelled on deinit when no other references exist.
+    nonisolated(unsafe) private var activeTasks: [UUID: Task<Void, Never>] = [:]
 
     private var brightnessInFlight = false
     private var pendingBrightness: Double?
-    private var brightnessTask: Task<Void, Never>?
+    nonisolated(unsafe) private var brightnessTask: Task<Void, Never>?
 
     private var featureObserver: AnyCancellable?
     private var backgroundObserver: AnyCancellable?
@@ -64,7 +65,7 @@ final class RemoteConsoleModel: ObservableObject {
         featureContext = services.featureContext
 
         featureObserver = services.$featureContext.sink { [weak self] next in
-            guard let self else { return }
+            guard let self, next != self.featureContext else { return }
             // `$featureContext` fires before the services store `next`.
             let infoWasAvailable = self.featureContext.availability(of: .deviceInfo).isAvailable
             self.featureContext = next
@@ -82,6 +83,11 @@ final class RemoteConsoleModel: ObservableObject {
         services.onInvalidate { [weak self] in
             self?.stop()
         }
+    }
+
+    deinit {
+        brightnessTask?.cancel()
+        activeTasks.values.forEach { $0.cancel() }
     }
 
     // MARK: - Availability

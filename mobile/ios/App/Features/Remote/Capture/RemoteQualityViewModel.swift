@@ -45,7 +45,10 @@ final class RemoteQualityViewModel: ObservableObject {
         contextObservation = services.$featureContext.sink { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                self.availability = self.services.availability(of: RemoteCapability.quality)
+                let next = self.services.availability(of: RemoteCapability.quality)
+                if next != self.availability {
+                    self.availability = next
+                }
             }
         }
         diagnosticsObservation = diagnosticsUpdates?.sink { [weak self] diag in

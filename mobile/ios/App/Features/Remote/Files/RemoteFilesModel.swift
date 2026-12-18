@@ -44,7 +44,10 @@ enum RemoteFilesDownloadDestination: Sendable {
 final class RemoteFilesModel: ObservableObject {
     @Published private(set) var currentPath: String
     @Published private(set) var phase: RemoteFilesPhase = .loading
-    @Published private(set) var visibleItems: [RemoteFileRowItem] = []
+    @Published private(set) var visibleItems: [RemoteFileRowItem] = [] {
+        didSet { visibleItemsRevision &+= 1 }
+    }
+    private(set) var visibleItemsRevision: Int = 0
     @Published private(set) var totalEntryCount: Int = 0
     @Published private(set) var sortOrder: RemoteFilesSort = .nameAscending
     @Published private(set) var searchQuery: String = ""
@@ -57,6 +60,10 @@ final class RemoteFilesModel: ObservableObject {
     private let service: any RemoteFilesService
 
     private var rawEntries: [DeviceFileEntry] = []
+    private var baseDirectories: [RemoteFileRowItem] = []
+    private var baseFiles: [RemoteFileRowItem] = []
+    private var sortedItems: [RemoteFileRowItem] = []
+    private var entriesAreAllASCII = true
     private var loadSequence = 0
     private var loadTask: Task<Void, Never>?
     private var transferTask: Task<Void, Never>?
@@ -141,13 +148,14 @@ final class RemoteFilesModel: ObservableObject {
     func setSearchQuery(_ query: String) {
         guard query != searchQuery else { return }
         searchQuery = query
-        rebuildVisibleItems()
+        applySearchFilter()
     }
 
     func setSortOrder(_ order: RemoteFilesSort) {
         guard order != sortOrder else { return }
         sortOrder = order
-        rebuildVisibleItems()
+        rebuildSortedItems()
+        applySearchFilter()
     }
 
     // MARK: Transfers and mutations
@@ -317,7 +325,11 @@ final class RemoteFilesModel: ObservableObject {
         if DeviceFilePath.parent(of: normalized) == currentPath {
             let name = DeviceFilePath.lastComponent(of: normalized)
             rawEntries.removeAll { $0.name == name }
-            rebuildVisibleItems()
+            baseDirectories.removeAll { $0.name == name }
+            baseFiles.removeAll { $0.name == name }
+            sortedItems.removeAll { $0.name == name }
+            totalEntryCount = rawEntries.count
+            applySearchFilter()
         }
         loadDirectory(at: currentPath, userInitiatedRefresh: true)
     }
@@ -341,15 +353,18 @@ final class RemoteFilesModel: ObservableObject {
     // MARK: Internals
 
     private func syncCapabilities() {
-        canWrite = services.availability(of: .filesWrite).isAvailable
+        let nextCanWrite = services.availability(of: .filesWrite).isAvailable
+        if canWrite != nextCanWrite {
+            canWrite = nextCanWrite
+        }
         if case let .unavailable(block) = services.availability(of: RemoteCapability.files) {
             loadTask?.cancel()
             loadTask = nil
             cancelActiveTransfer()
-            rawEntries = []
-            visibleItems = []
-            totalEntryCount = 0
-            phase = .unavailable(block)
+            clearEntries()
+            if phase != .unavailable(block) {
+                phase = .unavailable(block)
+            }
         } else if case .unavailable = phase {
             loadDirectory(at: currentPath, userInitiatedRefresh: false)
         }
@@ -385,53 +400,267 @@ final class RemoteFilesModel: ObservableObject {
             totalEntryCount = listing.entries.count
             isRefreshing = false
             phase = .loaded
-            rebuildVisibleItems()
+            prepareBaseItems(for: listing.path, entries: listing.entries)
+            rebuildSortedItems()
+            applySearchFilter()
         } catch is CancellationError {
             if sequence == loadSequence { isRefreshing = false }
         } catch {
             guard !isEnded, sequence == loadSequence else { return }
             isRefreshing = false
             if case let RemoteFilesError.unavailable(block) = error {
-                rawEntries = []
-                visibleItems = []
-                totalEntryCount = 0
+                clearEntries()
                 phase = .unavailable(block)
             } else {
-                rawEntries = []
-                visibleItems = []
-                totalEntryCount = 0
+                clearEntries()
                 phase = .failed(message: Self.describe(error, fallback: "Could not open this folder."), failedPath: path)
             }
         }
     }
 
-    private func rebuildVisibleItems() {
-        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let filtered: [DeviceFileEntry]
-        if trimmed.isEmpty {
-            filtered = rawEntries
-        } else {
-            filtered = rawEntries.filter { $0.name.localizedCaseInsensitiveContains(trimmed) }
-        }
-        let sorted = filtered.sorted { lhs, rhs in
-            if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
-            switch sortOrder {
-            case .nameAscending:
-                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-            case .nameDescending:
-                return lhs.name.localizedStandardCompare(rhs.name) == .orderedDescending
-            case .sizeDescending:
-                if lhs.size != rhs.size { return lhs.size > rhs.size }
-                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-            case .sizeAscending:
-                if lhs.size != rhs.size { return lhs.size < rhs.size }
-                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+    private func clearEntries() {
+        rawEntries = []
+        baseDirectories = []
+        baseFiles = []
+        sortedItems = []
+        entriesAreAllASCII = true
+        if !visibleItems.isEmpty { visibleItems = [] }
+        if totalEntryCount != 0 { totalEntryCount = 0 }
+    }
+
+    private func prepareBaseItems(for normalizedDir: String, entries: [DeviceFileEntry]) {
+        // listing.path is already normalized and each entry.name was already
+        // validated by DeviceFileEntry.init, so only total UTF-8 byte length
+        // needs verification before joining once per directory load.
+        let prefix = normalizedDir == "/" ? "/" : normalizedDir + "/"
+        let prefixBytes = prefix.utf8.count
+        var dirs: [RemoteFileRowItem] = []
+        var files: [RemoteFileRowItem] = []
+        files.reserveCapacity(entries.count)
+        var allASCII = true
+        for entry in entries {
+            guard prefixBytes + entry.name.utf8.count <= DeviceFilePath.maxPathBytes else { continue }
+            if allASCII && !Self.isContiguousASCII(entry.name) {
+                allASCII = false
+            }
+            let item = RemoteFileRowItem(fullPath: prefix + entry.name, entry: entry)
+            if entry.isDirectory {
+                dirs.append(item)
+            } else {
+                files.append(item)
             }
         }
-        visibleItems = sorted.compactMap { entry in
-            guard let full = DeviceFilePath.join(currentPath, entry.name) else { return nil }
-            return RemoteFileRowItem(fullPath: full, entry: entry)
+        baseDirectories = dirs
+        baseFiles = files
+        entriesAreAllASCII = allASCII
+    }
+
+    private func rebuildSortedItems() {
+        var dirs = baseDirectories
+        var files = baseFiles
+        if entriesAreAllASCII {
+            switch sortOrder {
+            case .nameAscending:
+                dirs.sort { Self.compareASCIINatural($0.entry.name, $1.entry.name) == .orderedAscending }
+                files.sort { Self.compareASCIINatural($0.entry.name, $1.entry.name) == .orderedAscending }
+            case .nameDescending:
+                dirs.sort { Self.compareASCIINatural($0.entry.name, $1.entry.name) == .orderedDescending }
+                files.sort { Self.compareASCIINatural($0.entry.name, $1.entry.name) == .orderedDescending }
+            case .sizeDescending:
+                dirs.sort {
+                    if $0.entry.size != $1.entry.size { return $0.entry.size > $1.entry.size }
+                    return Self.compareASCIINatural($0.entry.name, $1.entry.name) == .orderedAscending
+                }
+                files.sort {
+                    if $0.entry.size != $1.entry.size { return $0.entry.size > $1.entry.size }
+                    return Self.compareASCIINatural($0.entry.name, $1.entry.name) == .orderedAscending
+                }
+            case .sizeAscending:
+                dirs.sort {
+                    if $0.entry.size != $1.entry.size { return $0.entry.size < $1.entry.size }
+                    return Self.compareASCIINatural($0.entry.name, $1.entry.name) == .orderedAscending
+                }
+                files.sort {
+                    if $0.entry.size != $1.entry.size { return $0.entry.size < $1.entry.size }
+                    return Self.compareASCIINatural($0.entry.name, $1.entry.name) == .orderedAscending
+                }
+            }
+        } else {
+            switch sortOrder {
+            case .nameAscending:
+                dirs.sort { $0.entry.name.localizedStandardCompare($1.entry.name) == .orderedAscending }
+                files.sort { $0.entry.name.localizedStandardCompare($1.entry.name) == .orderedAscending }
+            case .nameDescending:
+                dirs.sort { $0.entry.name.localizedStandardCompare($1.entry.name) == .orderedDescending }
+                files.sort { $0.entry.name.localizedStandardCompare($1.entry.name) == .orderedDescending }
+            case .sizeDescending:
+                dirs.sort {
+                    if $0.entry.size != $1.entry.size { return $0.entry.size > $1.entry.size }
+                    return $0.entry.name.localizedStandardCompare($1.entry.name) == .orderedAscending
+                }
+                files.sort {
+                    if $0.entry.size != $1.entry.size { return $0.entry.size > $1.entry.size }
+                    return $0.entry.name.localizedStandardCompare($1.entry.name) == .orderedAscending
+                }
+            case .sizeAscending:
+                dirs.sort {
+                    if $0.entry.size != $1.entry.size { return $0.entry.size < $1.entry.size }
+                    return $0.entry.name.localizedStandardCompare($1.entry.name) == .orderedAscending
+                }
+                files.sort {
+                    if $0.entry.size != $1.entry.size { return $0.entry.size < $1.entry.size }
+                    return $0.entry.name.localizedStandardCompare($1.entry.name) == .orderedAscending
+                }
+            }
         }
+
+        var combined: [RemoteFileRowItem] = []
+        combined.reserveCapacity(dirs.count + files.count)
+        combined.append(contentsOf: dirs)
+        combined.append(contentsOf: files)
+        sortedItems = combined
+    }
+
+    private func applySearchFilter() {
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            visibleItems = sortedItems
+            return
+        }
+        if entriesAreAllASCII && Self.isContiguousASCII(trimmed) {
+            let needle = Self.asciiLowercasedBytes(trimmed)
+            var matched: [RemoteFileRowItem] = []
+            for item in sortedItems {
+                if Self.containsASCIICaseInsensitive(item.name, lowerNeedle: needle) {
+                    matched.append(item)
+                }
+            }
+            visibleItems = matched
+        } else {
+            visibleItems = sortedItems.filter { $0.name.localizedCaseInsensitiveContains(trimmed) }
+        }
+    }
+
+    static func isContiguousASCII(_ text: String) -> Bool {
+        text.utf8.withContiguousStorageIfAvailable { buf -> Bool in
+            for byte in buf where byte >= 0x80 { return false }
+            return true
+        } ?? false
+    }
+
+    private static func asciiLowercasedBytes(_ text: String) -> [UInt8] {
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(text.utf8.count)
+        for byte in text.utf8 {
+            bytes.append((byte >= 0x41 && byte <= 0x5A) ? (byte &+ 0x20) : byte)
+        }
+        return bytes
+    }
+
+    static func containsASCIICaseInsensitive(_ haystack: String, lowerNeedle: [UInt8]) -> Bool {
+        let needleCount = lowerNeedle.count
+        guard needleCount > 0 else { return true }
+        return haystack.utf8.withContiguousStorageIfAvailable { buf -> Bool in
+            let count = buf.count
+            guard count >= needleCount else { return false }
+            let first = lowerNeedle[0]
+            let limit = count &- needleCount
+            var i = 0
+            while i <= limit {
+                let b = buf[i]
+                let lb = (b >= 0x41 && b <= 0x5A) ? (b &+ 0x20) : b
+                if lb == first {
+                    var matched = true
+                    var j = 1
+                    while j < needleCount {
+                        let hb = buf[i &+ j]
+                        let lhb = (hb >= 0x41 && hb <= 0x5A) ? (hb &+ 0x20) : hb
+                        if lhb != lowerNeedle[j] {
+                            matched = false
+                            break
+                        }
+                        j &+= 1
+                    }
+                    if matched { return true }
+                }
+                i &+= 1
+            }
+            return false
+        } ?? false
+    }
+
+    static func compareASCIINatural(_ lhs: String, _ rhs: String) -> ComparisonResult {
+        if let result = lhs.utf8.withContiguousStorageIfAvailable({ a in
+            rhs.utf8.withContiguousStorageIfAvailable { b in
+                compareASCIINaturalBytes(a, b)
+            }
+        }), let unwrapped = result {
+            return unwrapped
+        }
+        return lhs.localizedStandardCompare(rhs)
+    }
+
+    private static func compareASCIINaturalBytes(
+        _ a: UnsafeBufferPointer<UInt8>,
+        _ b: UnsafeBufferPointer<UInt8>
+    ) -> ComparisonResult {
+        var i = 0
+        var j = 0
+        let n = a.count
+        let m = b.count
+        var tiebreak: ComparisonResult = .orderedSame
+
+        while i < n && j < m {
+            let ca = a[i]
+            let cb = b[j]
+            if (ca >= 0x30 && ca <= 0x39) && (cb >= 0x30 && cb <= 0x39) {
+                let startA = i
+                let startB = j
+                while i < n && a[i] == 0x30 { i &+= 1 }
+                while j < m && b[j] == 0x30 { j &+= 1 }
+                let nzA = i
+                let nzB = j
+                while i < n && a[i] >= 0x30 && a[i] <= 0x39 { i &+= 1 }
+                while j < m && b[j] >= 0x30 && b[j] <= 0x39 { j &+= 1 }
+                let lenA = i &- nzA
+                let lenB = j &- nzB
+                if lenA != lenB {
+                    return lenA < lenB ? .orderedAscending : .orderedDescending
+                }
+                var k = 0
+                while k < lenA {
+                    let da = a[nzA &+ k]
+                    let db = b[nzB &+ k]
+                    if da != db {
+                        return da < db ? .orderedAscending : .orderedDescending
+                    }
+                    k &+= 1
+                }
+                if tiebreak == .orderedSame {
+                    let rawLenA = i &- startA
+                    let rawLenB = j &- startB
+                    if rawLenA != rawLenB {
+                        tiebreak = rawLenA > rawLenB ? .orderedAscending : .orderedDescending
+                    }
+                }
+                continue
+            }
+
+            let la = (ca >= 0x41 && ca <= 0x5A) ? (ca &+ 0x20) : ca
+            let lb = (cb >= 0x41 && cb <= 0x5A) ? (cb &+ 0x20) : cb
+            if la != lb {
+                return la < lb ? .orderedAscending : .orderedDescending
+            }
+            if ca != cb && tiebreak == .orderedSame {
+                tiebreak = ca > cb ? .orderedAscending : .orderedDescending
+            }
+            i &+= 1
+            j &+= 1
+        }
+
+        if i < n { return .orderedDescending }
+        if j < m { return .orderedAscending }
+        return tiebreak
     }
 
     private func clearTransferIfCurrent(_ file: RemoteTempFile) {

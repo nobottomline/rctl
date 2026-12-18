@@ -94,6 +94,7 @@ final class CapturedImagePreviewViewController: UIViewController, RCSheetScrolla
     func finishDismissal() {
         saveTask?.cancel()
         saveTask = nil
+        onRetry = nil
         onDismissCleanup?()
         onDismissCleanup = nil
     }

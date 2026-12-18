@@ -98,6 +98,43 @@ final class TerminalSocketTests: XCTestCase {
         XCTAssertEqual(socket.inboundBytes, 0)
     }
 
+    func testHeadIndexQueuesCompactCleanlyOverLargeInboundAndOutboundBursts() {
+        var limits = TerminalSocket.Limits()
+        limits.inboundBytes = 256 * 1024
+        limits.outboundBytes = 256 * 1024
+        let (socket, transport) = openSocket(limits)
+        transport.completeSend() // initial resize
+
+        // Deliver 300 inbound chunks and drain in small slices to exercise compaction multiple times.
+        for i in 0..<300 {
+            transport.deliver(Data([UInt8(i & 0xFF), UInt8((i >> 8) & 0xFF)]))
+        }
+        var drained: [Data] = []
+        while socket.inboundBytes > 0 {
+            drained.append(contentsOf: socket.drainInbound(maxBytes: 10))
+        }
+        XCTAssertEqual(drained.count, 300)
+        for i in 0..<300 {
+            XCTAssertEqual(drained[i], Data([UInt8(i & 0xFF), UInt8((i >> 8) & 0xFF)]))
+        }
+
+        // Queue 150 outbound inputs interleaved with resizes and verify strict order + coalesced resize.
+        for i in 0..<150 {
+            XCTAssertTrue(socket.send(input: [UInt8(0x41 + (i % 26))]))
+            if i == 70 || i == 71 || i == 72 {
+                socket.resize(TerminalGridSize(columns: 90 + i, rows: 30))
+            }
+        }
+        while socket.outboundBytes > 0 || transport.sent.count < 152 {
+            let before = transport.sent.count
+            transport.completeSend()
+            if transport.sent.count == before { break }
+        }
+        XCTAssertEqual(socket.outboundBytes, 0)
+        // 1 initial resize + 150 inputs + 1 coalesced resize = 152 frames total
+        XCTAssertEqual(transport.sent.count, 152)
+    }
+
     func testCallbacksFromAReplacedConnectionAreIgnored() {
         let socket = makeSocket()
         socket.connect(request, size: TerminalGridSize(columns: 80, rows: 24))

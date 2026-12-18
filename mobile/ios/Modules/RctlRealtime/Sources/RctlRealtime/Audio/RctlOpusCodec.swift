@@ -50,38 +50,58 @@ public final class RctlOpusDecoder {
     private let inputFormat: AVAudioFormat
     private let converter: AVAudioConverter
     private let input: AVAudioCompressedBuffer
+    private let scratchOutput: AVAudioPCMBuffer
 
     public init(channels: Int) throws {
         guard (1...2).contains(channels) else { throw RctlOpusError.unsupportedChannelCount(channels) }
         guard let inputFormat = RctlOpus.compressedFormat(channels: channels),
               let outputFormat = RctlOpus.pcmFormat(channels: channels),
-              let converter = AVAudioConverter(from: inputFormat, to: outputFormat) else {
+              let converter = AVAudioConverter(from: inputFormat, to: outputFormat),
+              let scratchOutput = AVAudioPCMBuffer(
+                  pcmFormat: outputFormat,
+                  frameCapacity: AVAudioFrameCount(RctlOpus.framesPerPacket * 2)
+              ) else {
             throw RctlOpusError.codecUnavailable
         }
         self.channels = channels
         self.inputFormat = inputFormat
         self.outputFormat = outputFormat
         self.converter = converter
+        self.scratchOutput = scratchOutput
         input = AVAudioCompressedBuffer(format: inputFormat, packetCapacity: 1,
                                         maximumPacketSize: RctlOpus.maximumPacketBytes)
     }
 
     /// Returns the decoded PCM, or nil while the codec is still priming.
     public func decode(_ packet: Data) throws -> AVAudioPCMBuffer? {
-        guard !packet.isEmpty, packet.count <= RctlOpus.maximumPacketBytes else { throw RctlOpusError.invalidPacket }
-        packet.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            input.data.copyMemory(from: base, byteCount: packet.count)
-        }
-        input.byteLength = UInt32(packet.count)
-        input.packetCount = 1
-        input.packetDescriptions?.pointee = AudioStreamPacketDescription(
-            mStartOffset: 0, mVariableFramesInPacket: 0, mDataByteSize: UInt32(packet.count)
-        )
         guard let output = AVAudioPCMBuffer(pcmFormat: outputFormat,
                                             frameCapacity: AVAudioFrameCount(RctlOpus.framesPerPacket * 2)) else {
             throw RctlOpusError.codecUnavailable
         }
+        return try packet.withUnsafeBytes { raw in
+            try decode(raw, into: output)
+        }
+    }
+
+    /// Decodes directly into this decoder's reusable scratch buffer, avoiding a
+    /// per-packet `AVAudioPCMBuffer` allocation. The returned buffer is only
+    /// valid until the next decode call on this instance.
+    func decodeIntoScratch(_ packet: UnsafeRawBufferPointer) throws -> AVAudioPCMBuffer? {
+        try decode(packet, into: scratchOutput)
+    }
+
+    private func decode(_ packet: UnsafeRawBufferPointer, into output: AVAudioPCMBuffer) throws -> AVAudioPCMBuffer? {
+        let count = packet.count
+        guard count > 0, count <= RctlOpus.maximumPacketBytes, let base = packet.baseAddress else {
+            throw RctlOpusError.invalidPacket
+        }
+        input.data.copyMemory(from: base, byteCount: count)
+        input.byteLength = UInt32(count)
+        input.packetCount = 1
+        input.packetDescriptions?.pointee = AudioStreamPacketDescription(
+            mStartOffset: 0, mVariableFramesInPacket: 0, mDataByteSize: UInt32(count)
+        )
+        output.frameLength = 0
         var supplied = false
         var error: NSError?
         let input = input
