@@ -1,4 +1,4 @@
-import { useState, type ComponentType, type ReactNode } from 'react'
+import { useRef, useState, type ComponentType, type ReactNode } from 'react'
 import {
   Activity,
   Boxes,
@@ -66,12 +66,13 @@ export default function ControlCenter({
   onConsole: () => void
   onSystem: () => void
 }) {
+  const panel = useRef<HTMLDivElement>(null)
   return (
-    <div className="glass animate-pop fixed right-3 bottom-[calc(4rem+env(safe-area-inset-bottom))] z-30 max-h-[calc(100dvh-5.5rem-env(safe-area-inset-bottom))] w-64 origin-bottom-right space-y-3 overflow-y-auto overscroll-contain rounded-2xl p-2.5 text-popover-foreground">
+    <div ref={panel} className="glass animate-pop fixed right-3 bottom-[calc(4rem+env(safe-area-inset-bottom))] z-30 max-h-[calc(100dvh-5.5rem-env(safe-area-inset-bottom))] w-64 origin-bottom-right space-y-3 overflow-y-auto overscroll-contain rounded-2xl p-2.5 text-popover-foreground">
       <div className="flex items-center gap-1 pl-1.5">
         <span className="text-[13px] font-semibold">Control</span>
         <div className="ml-auto flex gap-0.5">
-          <ThemePicker trigger={<IconButton label="Appearance" size="icon-sm" className="text-muted-foreground hover:text-foreground"><Palette /></IconButton>} />
+          <ThemePicker anchor={panel} trigger={<IconButton label="Appearance" size="icon-sm" className="text-muted-foreground hover:text-foreground"><Palette /></IconButton>} />
           <IconButton
             label="Stats"
             size="icon-sm"

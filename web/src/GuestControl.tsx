@@ -39,6 +39,7 @@ export default function GuestControl() {
   const [activities, setActivities] = useState<string[]>([])
   const panel = useRef<HTMLDivElement>(null)
   const controlsButton = useRef<HTMLButtonElement>(null)
+  const controlCenter = useRef<HTMLElement>(null)
   const activeTool = tools.find(tool => tool.id === view)
 
   useEffect(() => {
@@ -254,8 +255,8 @@ export default function GuestControl() {
 
     {!ended && <>
       <button ref={controlsButton} className={`guest-controls-button${controlsExpanded ? ' is-active' : ''}`} aria-label="Controls" aria-expanded={controlsExpanded} aria-controls="guest-controls" onClick={() => { setView(null); setControlsExpanded(!controlsExpanded) }}><Settings2 size={20} /></button>
-      <aside id="guest-controls" className="guest-control-center" hidden={!controlsExpanded} aria-label="Guest controls">
-        <header><strong>Control</strong><ThemePicker trigger={<button className="guest-icon-button" aria-label="Appearance"><Palette size={16} /></button>} /></header>
+      <aside ref={controlCenter} id="guest-controls" className="guest-control-center" hidden={!controlsExpanded} aria-label="Guest controls">
+        <header><strong>Control</strong><ThemePicker anchor={controlCenter} trigger={<button className="guest-icon-button" aria-label="Appearance"><Palette size={16} /></button>} /></header>
         {!inputBlocked && access.permissions.some(right => right.startsWith('input.button.')) && <section><h3>Device</h3><div className="guest-quick-grid">
           {(['home', 'lock', 'volup', 'voldn'] as const).filter(guestButtonHas).map(key => { const Icon = { home: House, lock: Lock, volup: Volume2, voldn: Volume1 }[key]; return <button key={key} onClick={() => engine.current?.sysPress(key)}><Icon size={15} />{({ home: 'Home', lock: 'Lock', volup: 'Volume +', voldn: 'Volume −' })[key]}</button> })}
           {guestHas('input.button.system_ui') && <><button onClick={() => engine.current?.springboard(1)}><SlidersHorizontal size={15} />Control Center</button><button onClick={() => engine.current?.springboard(2)}><ChevronDown size={15} />Notifications</button></>}

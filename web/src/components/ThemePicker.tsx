@@ -1,4 +1,4 @@
-import { useRef, type ReactElement } from 'react'
+import { useRef, type ReactElement, type RefObject } from 'react'
 import { Check, Trash2, Upload } from 'lucide-react'
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from './ui/popover'
 import { Segmented } from './ui/segmented'
@@ -10,14 +10,20 @@ import { selectTheme, setCustomThemes, setThemeMode, useTheme, type ThemeMode } 
 
 // Appearance and themes: the six built-in themes plus custom ones, which are
 // imported as the same theme files the relay admin exports. The choice is
-// kept in this browser (lib/theme/store.ts).
-export function ThemePicker({ trigger, side = 'top', align = 'end' }: {
+// kept in this browser (lib/theme/store.ts). It opens beside the control
+// center rather than over it where the window has room.
+export function ThemePicker({ trigger, anchor, side = 'left', align = 'start' }: {
   trigger: ReactElement
+  /** The surface to open beside (the control center); the trigger by default. */
+  anchor?: RefObject<HTMLElement | null>
   side?: 'top' | 'bottom' | 'left' | 'right'
   align?: 'start' | 'center' | 'end'
 }) {
   const theme = useTheme()
   const file = useRef<HTMLInputElement>(null)
+  // Beside the control center only where the window has room for both; on a
+  // phone it drops below its button, over the control center.
+  const beside = typeof window !== 'undefined' && window.innerWidth >= 640
 
   const importTheme = async (picked: File | undefined) => {
     if (!picked) return
@@ -85,7 +91,12 @@ export function ThemePicker({ trigger, side = 'top', align = 'end' }: {
   return (
     <Popover>
       <PopoverTrigger render={trigger} />
-      <PopoverContent side={side} align={align} className="w-[17.5rem]">
+      <PopoverContent
+        side={beside ? side : 'bottom'}
+        align={beside ? align : 'end'}
+        anchor={beside ? anchor : undefined}
+        className="w-[17.5rem]"
+      >
         <div className="flex items-center justify-between gap-2">
           <PopoverTitle>Appearance</PopoverTitle>
           <Segmented<ThemeMode>

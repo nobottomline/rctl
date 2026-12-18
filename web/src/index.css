@@ -182,11 +182,12 @@
   --negative: #c42b2b;
   --warning: #985a00;
 
-  /* Glass without blur (see above): far denser than the admin's, since sharp
-   * content showing through an unblurred layer reads as noise, not depth. */
-  --glass-alpha: 97%;
-  --glass-panel-alpha: 98%;
-  --glass-bar-alpha: 97%;
+  /* Glass without blur (see above): nearly opaque, since sharp text showing
+   * through an unblurred layer reads as noise, not depth. The tint, sheen and
+   * edge carry the material instead. */
+  --glass-alpha: 99%;
+  --glass-panel-alpha: 99%;
+  --glass-bar-alpha: 98%;
   --glass-edge: rgb(0 0 0 / 0.07);
   --glass-sheen: rgb(255 255 255 / 0.7);
   --glass-tint: rgb(255 255 255 / 0.5);
@@ -227,9 +228,9 @@
   --negative: #ff8a80;
   --warning: #f2c55c;
 
-  --glass-alpha: 96%;
-  --glass-panel-alpha: 97%;
-  --glass-bar-alpha: 96%;
+  --glass-alpha: 99%;
+  --glass-panel-alpha: 99%;
+  --glass-bar-alpha: 98%;
   --glass-edge: rgb(255 255 255 / 0.09);
   --glass-sheen: rgb(255 255 255 / 0.08);
   --glass-tint: rgb(255 255 255 / 0.04);
