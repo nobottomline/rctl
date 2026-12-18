@@ -5,6 +5,24 @@ import UIKit
 protocol RemoteClipboardServicing: Sendable {
     func fetchClipboard() async throws -> String
     func sendClipboard(_ text: String) async throws
+    /// The device text with a note when the reply holds only its beginning.
+    func fetchClipboardContent() async throws -> RemoteClipboardContent
+    /// The largest UTF-8 text this path accepts.
+    var maximumSendBytes: Int { get }
+}
+
+struct RemoteClipboardContent: Equatable, Sendable {
+    var text: String
+    /// The device holds more text than the reply carries.
+    var truncated: Bool
+}
+
+extension RemoteClipboardServicing {
+    func fetchClipboardContent() async throws -> RemoteClipboardContent {
+        RemoteClipboardContent(text: try await fetchClipboard(), truncated: false)
+    }
+
+    var maximumSendBytes: Int { LocalDeviceHTTP.maximumClipboardSendBytes }
 }
 
 final class LiveRemoteClipboardService: RemoteClipboardServicing {

@@ -1,8 +1,9 @@
 import RctlRealtime
 import UIKit
 
-/// Dark-stage Stream Quality sheet (LAN only): displays current stream profile
-/// values and applies Smooth / Balanced / Saver presets over `/config`.
+/// Dark-stage Stream Quality sheet: displays current stream profile values
+/// and applies Smooth / Balanced / Saver presets (LAN `/config`, or
+/// `screen.quality.set` over the relay).
 @MainActor
 final class RemoteQualityViewController: UIViewController, RCSheetScrollable {
     private let viewModel: RemoteQualityViewModel
@@ -45,6 +46,7 @@ final class RemoteQualityViewController: UIViewController, RCSheetScrollable {
 
         renderer.observe(viewModel)
         renderer.renderNow()
+        viewModel.loadCurrentQuality()
     }
 
     override func viewDidDisappear(_ animated: Bool) {
@@ -168,6 +170,9 @@ private final class RemoteQualityContentView: RCView {
         if let block = vm.availability.block {
             errorCallout.text = block.message
             errorCallout.isHidden = false
+        } else if vm.lockedByLocalViewer {
+            errorCallout.text = "A viewer on the local network is setting the stream quality. Presets apply after it closes."
+            errorCallout.isHidden = false
         } else if let err = vm.errorMessage, !err.isEmpty {
             errorCallout.text = err
             errorCallout.isHidden = false
@@ -182,7 +187,7 @@ private final class RemoteQualityContentView: RCView {
         for row in presetRows {
             let selected = vm.selectedPreset?.id == row.preset.id
             let loading = vm.applyingPresetID == row.preset.id
-            row.configure(selected: selected, loading: loading, enabled: vm.availability.isAvailable && !vm.isApplying)
+            row.configure(selected: selected, loading: loading, enabled: vm.canSelectPresets)
         }
         setNeedsLayout()
     }

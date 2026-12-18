@@ -67,6 +67,8 @@ final class RemoteAudioViewControllerTests: XCTestCase {
                   live: true, actions: [.stop], busy: nil, isEnabled: true),
             .init(title: "Recording ready", detail: "1:02:10 · 29.8 MB" + RemoteAudioPresentation.readyRecordingSuffix,
                   glyph: .fileAudio, live: false, actions: [.save, .delete], busy: nil, isEnabled: true),
+            .init(title: "Recording ready", detail: "1:02:10 · 29.8 MB" + RemoteAudioPresentation.unsavableRecordingSuffix,
+                  glyph: .fileAudio, live: false, actions: [.delete], busy: nil, isEnabled: true),
         ]
         let heights = states.map { state -> CGFloat in
             view.configure(state)

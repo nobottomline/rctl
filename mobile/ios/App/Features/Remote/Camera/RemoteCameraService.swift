@@ -6,6 +6,10 @@ import UIKit
 import VideoToolbox
 
 protocol RemoteCameraServicing: Sendable {
+    /// `setLive` starts and stops the device camera (LAN HTTP). False over
+    /// the relay, where the camera track itself is the lease and watching
+    /// is a session media switch.
+    var startsLiveCapture: Bool { get }
     func status(renewLease: Bool) async throws -> DeviceCameraStatus
     func setLive(enabled: Bool, position: DeviceCameraPosition, fps: Int, bitrate: Int) async throws -> DeviceCameraStatus
     func setRecording(_ enabled: Bool) async throws -> DeviceCameraStatus
@@ -16,6 +20,10 @@ protocol RemoteCameraServicing: Sendable {
         to destination: URL,
         progress: (@Sendable (Int64, Int64?) -> Void)?
     ) async throws -> Int64
+}
+
+extension RemoteCameraServicing {
+    var startsLiveCapture: Bool { true }
 }
 
 /// Live LAN camera client backed by `LocalDeviceHTTP`.

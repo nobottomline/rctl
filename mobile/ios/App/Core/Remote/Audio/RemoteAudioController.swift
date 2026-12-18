@@ -22,8 +22,9 @@ import UIKit
 ///   request that survives backgrounding and session teardown.
 /// - The audio session is active only while a lane is live and is
 ///   deactivated with `.notifyOthersOnDeactivation` afterwards.
-/// - Relay sessions offer Talk only; everything else needs the LAN API and
-///   is gated off by `RemoteFeatureContext`.
+/// - Relay sessions reach the device settings and capture through controller
+///   operations when the device and the grant allow it; `RemoteFeatureContext`
+///   decides per capability. Saving a recording still needs the LAN.
 @MainActor
 final class RemoteAudioController: ObservableObject {
     enum Lane: Equatable, Sendable {
@@ -444,6 +445,7 @@ final class RemoteAudioController: ObservableObject {
             throw RemoteAudioAPIError.invalidRecording
         }
         if case .unavailable = availability(of: .microphoneRecording) { throw RemoteAudioAPIError.invalidRecording }
+        if case .unavailable = availability(of: .microphoneRecordingExport) { throw RemoteAudioAPIError.invalidRecording }
         exportingRecording = true
         defer { exportingRecording = false }
         let file = try files.makeFile(named: "Microphone Recording.m4a")
@@ -756,13 +758,13 @@ extension RemoteAudioController {
     /// session ends.
     static func controller(for services: RemoteDeviceServices) -> RemoteAudioController {
         controller(for: services) {
+            let api = RemoteToolServiceFactory(services: services).audio()
 #if DEBUG
             if services.isDemo {
-                return RemoteAudioController(services: services, api: DemoRemoteAudioAPI(),
-                                             hardware: DemoRemoteAudioHardware())
+                return RemoteAudioController(services: services, api: api, hardware: DemoRemoteAudioHardware())
             }
 #endif
-            return RemoteAudioController(services: services, api: services.http.map(LiveRemoteAudioAPI.init),
+            return RemoteAudioController(services: services, api: api,
                                          hardware: LiveRemoteAudioHardware(realtime: services.realtime))
         }
     }

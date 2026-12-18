@@ -177,14 +177,16 @@ final class RemoteSessionModel: ObservableObject {
         deviceProtocol = relayProtocol
         let scopes: Set<String>? = http == nil ? Set((appModel.profile?.controller.scopes ?? []).map(\.rawValue)) : nil
         services = RemoteDeviceServices(
-            http: http, realtime: session, deviceName: deviceName,
+            http: http, operations: http == nil ? session.controllerOperations : nil, realtime: session, deviceName: deviceName,
             featureContext: RemoteFeatureContext(isLocal: http != nil, scopes: scopes, deviceFeatures: relayFeatures,
                                                  channels: [:], connected: false)
         )
         router.owner = self
-        featureObservation = Publishers.CombineLatest3($state, $channelStates, $deviceFeatures)
-            .sink { [weak self] state, channels, features in
-                MainActor.assumeIsolated { self?.publishFeatureContext(state: state, channels: channels, features: features) }
+        featureObservation = Publishers.CombineLatest4($state, $channelStates, $deviceFeatures, $media)
+            .sink { [weak self] state, channels, features, media in
+                MainActor.assumeIsolated {
+                    self?.publishFeatureContext(state: state, channels: channels, features: features, media: media)
+                }
             }
         if case .relay = target {
             authorizationObserver = appModel.$profile.dropFirst().sink { [weak self] updated in
@@ -216,11 +218,12 @@ final class RemoteSessionModel: ObservableObject {
 
     private func publishFeatureContext(state: RctlRealtimeConnectionState,
                                        channels: [String: RctlRealtimeChannelState],
-                                       features: Set<String>?) {
+                                       features: Set<String>?, media: ControllerMediaRole) {
         var next = services.featureContext
         next.connected = state == .connected
         next.channels = channels
         next.deviceFeatures = features
+        next.showsCamera = media == .camera
         if !next.isLocal {
             // Scopes are the negotiated grant: a changed grant ends the session
             // (see authorizationObserver), so the context never widens live.

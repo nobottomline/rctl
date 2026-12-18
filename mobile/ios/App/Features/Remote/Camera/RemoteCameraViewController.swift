@@ -299,8 +299,9 @@ private final class RemoteCameraContentView: RCView {
             noticeCallout.isHidden = true
         }
 
-        // Live section
-        let isLocal = vm.isLocalCameraControlAvailable
+        // Live section. "Local" here means the app starts the camera itself;
+        // over the relay the camera track is the lease.
+        let isLocal = vm.controlsLiveCapture
         if let status = vm.status {
             switch status.state {
             case .off:
@@ -366,7 +367,8 @@ private final class RemoteCameraContentView: RCView {
             recordButton.isHidden = false
 
             let isRecording = vm.status?.recording == true
-            let hasFinished = vm.status?.hasDownloadableRecording == true
+            let hasFinished = vm.hasFinishedRecording
+            let exportBlock = vm.recordingExportAvailability.block
             recordDot.isHidden = !isRecording
 
             if isRecording, let status = vm.status {
@@ -406,18 +408,24 @@ private final class RemoteCameraContentView: RCView {
 
             if let exportText = vm.exportStatusText, vm.isExportingRecording {
                 exportStatusLabel.text = exportText
+                exportStatusLabel.color = RCColor.accentText
+                exportStatusLabel.isHidden = false
+            } else if hasFinished, !isRecording, exportBlock != nil {
+                exportStatusLabel.text = "Saving recordings over the relay comes in a later update."
+                exportStatusLabel.color = RCColor.textSecondary
                 exportStatusLabel.isHidden = false
             } else {
                 exportStatusLabel.isHidden = true
             }
 
             let showExportControls = hasFinished && !isRecording
+            let canExport = showExportControls && exportBlock == nil
             let isRawFallback = vm.exportedRecording?.isMP4 == false
-            saveRecordingButton.isHidden = !showExportControls || isRawFallback
+            saveRecordingButton.isHidden = !canExport || isRawFallback
             saveRecordingButton.isLoading = vm.isExportingRecording
             saveRecordingButton.isEnabled = !vm.isBusy && !vm.isExportingRecording
 
-            shareRecordingButton.isHidden = !showExportControls
+            shareRecordingButton.isHidden = !canExport
             shareRecordingButton.title = isRawFallback ? "Share .ts file" : "Share"
             shareRecordingButton.isEnabled = !vm.isBusy && !vm.isExportingRecording
 

@@ -3,18 +3,7 @@ import UIKit
 extension RemoteToolCoordinator {
     func takeScreenshot() {
         let sessionHost = host as? RemoteSessionViewController
-        let screenshotService: (any RemoteScreenshotServicing)?
-#if DEBUG
-        if services.isDemo {
-            screenshotService = services.featureContext.isLocal ? DemoRemoteScreenshotService() : nil
-        } else if let http = services.http {
-            screenshotService = LiveRemoteScreenshotService(http: http)
-        } else {
-            screenshotService = nil
-        }
-#else
-        screenshotService = services.http.map(LiveRemoteScreenshotService.init)
-#endif
+        let screenshotService = serviceFactory.screenshot()
 
         let capturer = RemoteScreenshotCapturer(
             services: services,

@@ -391,17 +391,23 @@ struct RemoteAudioPresentation: Equatable {
 
         let recordingBlock = note(.microphoneRecording)
         let status = controller.recording
+        // Without a way to save it, a finished recording still exists and
+        // can be deleted; it is never hidden behind an idle row.
+        let canSave = controller.availability(of: .microphoneRecordingExport).isAvailable
+        let ready = canSave ? status?.hasFile == true : status?.hasArtifact == true
         let busyAction: RemoteAudioRecordingView.Action? = controller.exportingRecording ? .save
-            : (controller.recordingBusy ? (status?.recording == true ? .stop : (status?.hasFile == true ? .delete : .record)) : nil)
+            : (controller.recordingBusy ? (status?.recording == true ? .stop : (ready ? .delete : .record)) : nil)
         if let recordingBlock {
             recording = .init(title: "Record room audio", detail: recordingBlock, glyph: .mic, live: false,
                               actions: [.record], busy: nil, isEnabled: false)
         } else if let status, status.recording {
             recording = .init(title: "Recording on the device", detail: Self.recordingSummary(status), glyph: .circleDot,
                               live: true, actions: [.stop], busy: busyAction, isEnabled: true)
-        } else if let status, status.hasFile {
-            recording = .init(title: "Recording ready", detail: Self.recordingSummary(status) + Self.readyRecordingSuffix,
-                              glyph: .fileAudio, live: false, actions: [.save, .delete], busy: busyAction, isEnabled: true)
+        } else if let status, ready {
+            recording = .init(title: "Recording ready",
+                              detail: Self.recordingSummary(status) + (canSave ? Self.readyRecordingSuffix : Self.unsavableRecordingSuffix),
+                              glyph: .fileAudio, live: false, actions: canSave ? [.save, .delete] : [.delete],
+                              busy: busyAction, isEnabled: true)
         } else {
             recording = .init(title: "Record room audio", detail: Self.idleRecordingDetail,
                               glyph: .mic, live: false, actions: [.record], busy: busyAction,
@@ -411,12 +417,14 @@ struct RemoteAudioPresentation: Equatable {
 
     static let idleRecordingDetail = "Records the device microphone to a file on the device. It keeps recording if you leave."
     static let readyRecordingSuffix = ". Delete it to record again."
+    static let unsavableRecordingSuffix = ". Saving over the relay comes in a later update."
 
     /// Worst-case texts of each recording state, for a fixed card height.
     static let recordingTexts: [(title: String, detail: String)] = [
         ("Record room audio", idleRecordingDetail),
         ("Recording on the device", "00:00:00 · 999.9 MB"),
         ("Recording ready", "00:00:00 · 999.9 MB" + readyRecordingSuffix),
+        ("Recording ready", "00:00:00 · 999.9 MB" + unsavableRecordingSuffix),
     ]
 
     static func recordingSummary(_ status: RemoteMicRecordingStatus) -> String {

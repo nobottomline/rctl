@@ -69,11 +69,10 @@ final class RemoteInputController {
         if services.isDemo {
             let demo = DemoPointerTransport()
             pointerTransport = demo
-            deviceAPI = DemoRemoteInputDeviceAPI()
         } else {
             pointerTransport = RemoteSessionPointerTransport(session: services.realtime)
-            deviceAPI = services.http.map { LiveRemoteInputDeviceAPI(http: $0) }
         }
+        deviceAPI = RemoteToolServiceFactory(services: services).inputDevice()
         pointer = RemotePointerClient(transport: pointerTransport)
         pointer.onStatusChange = { [weak self] status in self?.pointerStatusChanged(status) }
         if let demo = pointerTransport as? DemoPointerTransport {
@@ -307,11 +306,13 @@ final class RemoteInputController {
 
     // MARK: Text
 
-    /// Unicode text reaches the device only through its pasteboard (LAN).
-    var acceptsUnicodeText: Bool { deviceAPI != nil && isLocal }
+    /// Unicode text reaches the device only through its pasteboard: the LAN
+    /// API, or `clipboard.write` over the relay when the grant allows it.
+    var acceptsUnicodeText: Bool { deviceAPI != nil && services.availability(of: RemoteCapability.clipboard).isAvailable }
 
-    /// ASCII goes out as key presses. Anything else is pasted on a LAN
-    /// session; on relay the model's refusal explains why it cannot be sent.
+    /// ASCII goes out as key presses. Anything else is pasted through the
+    /// device pasteboard when the session can write it; otherwise the
+    /// model's refusal explains why it cannot be sent.
     func sendText(_ text: String, completion: @escaping @MainActor (RemoteTextInputResult) -> Void) -> RemoteTextInputResult {
         let needsPaste: Bool
         do {

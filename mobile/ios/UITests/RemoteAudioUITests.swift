@@ -50,15 +50,22 @@ final class RemoteAudioUITests: XCTestCase {
                       "One tap stops every lane and the indicator leaves")
     }
 
+    /// The relay demo's device answers controller operations in memory:
+    /// Listen joins shared capture with `audio.playback.start`.
     @MainActor
-    func testRelayOffersTalkButNotListen() {
+    func testRelayListensThroughControllerOperations() {
         let app = launchAudio(["--rctl-remote-demo-path=relay"])
         let listen = app.buttons["Device audio"].firstMatch
         XCTAssertTrue(listen.waitForExistence(timeout: 10))
-        XCTAssertFalse(listen.isEnabled, "Listen needs the local network")
+        XCTAssertTrue(listen.isEnabled, "Listen works over the relay with the operations channel")
+        listen.tap()
+        XCTAssertTrue(waitForValue(listen, "On"), "Listen turns on once the device confirms")
         let talk = app.buttons["Talk"].firstMatch
         XCTAssertTrue(talk.isEnabled)
         talk.tap()
         XCTAssertTrue(waitForValue(talk, "On"))
+        talk.tap()
+        listen.tap()
+        XCTAssertTrue(waitForValue(listen, "Off"))
     }
 }

@@ -4,20 +4,7 @@ import UIKit
 extension RemoteToolCoordinator {
     func openCamera() {
         let sessionHost = host as? RemoteSessionViewController
-        let cameraService: (any RemoteCameraServicing)?
-#if DEBUG
-        if services.isDemo {
-            cameraService = services.featureContext.isLocal
-                ? (sessionHost?.demoCameraService ?? DemoRemoteCameraService())
-                : nil
-        } else if let http = services.http {
-            cameraService = LiveRemoteCameraService(http: http)
-        } else {
-            cameraService = nil
-        }
-#else
-        cameraService = services.http.map(LiveRemoteCameraService.init)
-#endif
+        let cameraService = serviceFactory.camera()
 
         let photoSaver: any RemotePhotoLibrarySaving
 #if DEBUG

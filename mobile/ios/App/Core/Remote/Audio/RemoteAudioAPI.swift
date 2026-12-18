@@ -39,7 +39,10 @@ struct RemoteMicRecordingStatus: Equatable, Sendable {
 
     static let idle = RemoteMicRecordingStatus(recording: false, seconds: 0, bytes: 0, path: nil)
 
+    /// A finished recording that can be downloaded by its device path (LAN).
     var hasFile: Bool { !recording && bytes > 0 && path != nil }
+    /// A finished recording exists on the device, downloadable or not.
+    var hasArtifact: Bool { !recording && bytes > 0 }
 
     /// Status from the device's JSON, or nil when it is not the expected shape.
     static func parse(_ data: Data) -> RemoteMicRecordingStatus? {
@@ -69,8 +72,9 @@ struct RemoteMicRecordingStatus: Equatable, Sendable {
     }
 }
 
-/// The device HTTP calls behind the Audio tool. Live sessions use
-/// `LiveRemoteAudioAPI` (LAN only); the debug demo and tests use fakes.
+/// The device calls behind the Audio tool. LAN sessions use
+/// `LiveRemoteAudioAPI`, relay sessions `RelayRemoteAudioAPI`; the debug
+/// demo and tests use fakes. `RemoteToolServiceFactory` picks one.
 @MainActor
 protocol RemoteAudioAPI: AnyObject {
     /// Starts or stops playback capture in `mediaserverd`. Throws unless the

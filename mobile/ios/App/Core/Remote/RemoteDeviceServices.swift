@@ -8,14 +8,19 @@ import RctlRealtime
 /// - `http` exists only for direct LAN sessions. Relay controllers have no
 ///   generic device tunnel (docs/CONTROLLER-AUTH.md), so relay features that
 ///   need it are unavailable rather than routed elsewhere.
+/// - `operations` exists only for relay sessions: typed, scope-checked
+///   requests on the screen peer's `controller-operations` channel
+///   (protocol/controller-operations-v1.md). Never set for LAN.
 /// - `realtime` is the screen peer. Media lanes (audio, Talk, pointer) attach
 ///   to it and stop with it.
 ///
 /// `invalidate()` runs when the session screen closes: in-flight transfers,
-/// sockets and timers of every tool end with it.
+/// sockets, timers and pending operations of every tool end with it.
+/// `RemoteToolServiceFactory` picks each tool's implementation from these.
 @MainActor
 final class RemoteDeviceServices {
     let http: LocalDeviceHTTP?
+    let operations: ControllerOperationsClient?
     let realtime: RctlRealtimeSession
     let deviceName: String
     /// Debug demo (`--rctl-remote-demo`): no device, no network. Tools use
@@ -24,25 +29,32 @@ final class RemoteDeviceServices {
     private(set) var isInvalidated = false
 
     /// Current gating inputs. Tools observe it to enable or disable controls.
+    /// `@Published` emits before it stores the new value, so availability
+    /// reads `current`, which is stored first: a subscriber that asks
+    /// `availability(of:)` from its sink sees the new state, not the last one.
     @Published private(set) var featureContext: RemoteFeatureContext
+    private var current: RemoteFeatureContext
 
     private var cleanups: [() -> Void] = []
 
-    init(http: LocalDeviceHTTP?, realtime: RctlRealtimeSession, deviceName: String,
-         featureContext: RemoteFeatureContext, isDemo: Bool = false) {
+    init(http: LocalDeviceHTTP?, operations: ControllerOperationsClient? = nil, realtime: RctlRealtimeSession,
+         deviceName: String, featureContext: RemoteFeatureContext, isDemo: Bool = false) {
         self.http = http
+        // A LAN session never talks to the relay operations channel.
+        self.operations = http == nil ? operations : nil
         self.isDemo = isDemo
         self.realtime = realtime
         self.deviceName = deviceName
         self.featureContext = featureContext
+        current = featureContext
     }
 
     func availability(of capability: RemoteCapability) -> RemoteFeatureAvailability {
-        isInvalidated ? .unavailable(.notConnected) : featureContext.availability(of: capability)
+        isInvalidated ? .unavailable(.notConnected) : current.availability(of: capability)
     }
 
     func availability(of tool: RemoteTool) -> RemoteFeatureAvailability {
-        isInvalidated ? .unavailable(.notConnected) : featureContext.availability(of: tool)
+        isInvalidated ? .unavailable(.notConnected) : current.availability(of: tool)
     }
 
     /// The LAN client when `capability` is available, otherwise nil. Tools
@@ -52,8 +64,15 @@ final class RemoteDeviceServices {
         return http
     }
 
+    /// The relay operations client when `capability` is available, otherwise nil.
+    func operations(for capability: RemoteCapability) -> ControllerOperationsClient? {
+        guard availability(of: capability).isAvailable else { return nil }
+        return operations
+    }
+
     func updateFeatureContext(_ next: RemoteFeatureContext) {
-        guard !isInvalidated, next != featureContext else { return }
+        guard !isInvalidated, next != current else { return }
+        current = next
         featureContext = next
     }
 
@@ -71,5 +90,6 @@ final class RemoteDeviceServices {
         cleanups.removeAll()
         pending.reversed().forEach { $0() }
         http?.invalidate()
+        operations?.transportDidClose()
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import RctlProtocol
 import RctlRealtime
 
 /// One device capability the remote session can offer. Each is gated by the
@@ -13,15 +14,22 @@ enum RemoteCapability: String, CaseIterable, Sendable {
     case talkRoute
     case deviceSpeaker
     case microphoneRecording
+    /// Saving the finished microphone recording to this phone.
+    case microphoneRecordingExport
     case cameraLive
     case cameraSwitch
     case cameraStill
     case cameraRecording
+    /// Saving the finished camera recording to this phone.
+    case cameraRecordingExport
     case files
     case filesWrite
     case photos
     case photosDelete
     case terminal
+    /// Device information and diagnostics (read-only).
+    case deviceInfo
+    /// Apps, URLs, typed text, alerts and effects.
     case console
     case clipboard
     case automation
@@ -48,6 +56,12 @@ enum RemoteFeatureBlock: Equatable, Sendable {
     /// The relay offers native controllers no route for this feature; it
     /// works over a direct local connection.
     case localNetworkOnly
+    /// The relay will carry this once the transfer channel ships in the app;
+    /// until then it works over a direct local connection.
+    case relayLater
+    /// Relay operations travel on the screen connection; the session shows
+    /// the camera instead.
+    case screenViewOnly
     /// The controller's relay grant does not include this scope.
     case missingScope(String)
     /// The device does not advertise the feature.
@@ -57,6 +71,8 @@ enum RemoteFeatureBlock: Equatable, Sendable {
         switch self {
         case .notConnected: "Available once the session is connected."
         case .localNetworkOnly: "Available on a local network connection. The relay does not carry this for app controllers."
+        case .relayLater: "Not available over the relay yet. It works on a local network connection."
+        case .screenViewOnly: "Over the relay this works while the session shows the screen."
         case let .missingScope(scope): "This controller is not allowed to use \(RemoteFeatureBlock.scopeName(scope))."
         case .deviceUnsupported: "The device software does not support this."
         }
@@ -66,6 +82,8 @@ enum RemoteFeatureBlock: Equatable, Sendable {
         switch self {
         case .notConnected: "Not connected"
         case .localNetworkOnly: "Local network only"
+        case .relayLater: "Not on the relay yet"
+        case .screenViewOnly: "Screen view only"
         case .missingScope: "Not permitted"
         case .deviceUnsupported: "Not supported"
         }
@@ -111,6 +129,8 @@ struct RemoteFeatureContext: Equatable, Sendable {
     var channels: [String: RctlRealtimeChannelState]
     /// The screen peer is connected.
     var connected: Bool
+    /// The session shows the camera. Its peer carries no operations channel.
+    var showsCamera = false
 
     static let disconnectedLocal = RemoteFeatureContext(isLocal: true, scopes: nil, deviceFeatures: nil, channels: [:], connected: false)
 
@@ -119,9 +139,14 @@ struct RemoteFeatureContext: Equatable, Sendable {
     func availability(of capability: RemoteCapability) -> RemoteFeatureAvailability {
         let rule = Self.rule(for: capability)
         if !isLocal {
-            guard rule.relay else { return .unavailable(.localNetworkOnly) }
-            for scope in rule.scopes where !(scopes?.contains(scope) ?? false) {
-                return .unavailable(.missingScope(scope))
+            if rule.relayLater { return .unavailable(.relayLater) }
+            if !rule.relayOperations.isEmpty {
+                if let block = relayOperationsBlock(rule.relayOperations) { return .unavailable(block) }
+            } else {
+                guard rule.relay else { return .unavailable(.localNetworkOnly) }
+                for scope in rule.scopes where !(scopes?.contains(scope) ?? false) {
+                    return .unavailable(.missingScope(scope))
+                }
             }
         }
         if let feature = rule.deviceFeature {
@@ -139,22 +164,51 @@ struct RemoteFeatureContext: Equatable, Sendable {
         return .available
     }
 
+    /// A relay capability carried by controller operations exists only when
+    /// the device advertises every operation's feature in the relay device
+    /// list, the controller holds every operation's scope (both from the
+    /// generated table), and this peer has the operations channel open.
+    /// There is no fallback to any other route.
+    private func relayOperationsBlock(_ names: [String]) -> RemoteFeatureBlock? {
+        let operations = names.compactMap(ControllerOperationsContract.operation(named:))
+        guard operations.count == names.count else { return .localNetworkOnly }
+        for operation in operations where !(deviceFeatures?.contains(operation.feature) ?? false) {
+            return .localNetworkOnly
+        }
+        for operation in operations {
+            guard let scope = ControllerOperationsContract.scope(of: operation) else { return .localNetworkOnly }
+            if !(scopes?.contains(scope) ?? false) { return .missingScope(scope) }
+        }
+        if showsCamera { return .screenViewOnly }
+        return open(ControllerOperationsContract.operationsChannel) ? nil : .notConnected
+    }
+
     struct Rule {
-        /// The capability exists for relay-native sessions at all.
+        /// The capability exists for relay-native sessions at all, over its
+        /// own DataChannels (`channels`, `scopes`).
         var relay = false
         /// Relay scopes required (ignored on LAN).
         var scopes: [String] = []
         var deviceFeature: String?
         /// DataChannels that must all be open on the current peer.
         var channels: [String] = []
+        /// Controller operations that carry the capability over the relay,
+        /// by their names in `protocol/controller-operations.json`. Their
+        /// scopes and device features come from the generated table.
+        var relayOperations: [String] = []
+        /// Planned for the relay's transfer channel; not offered there yet.
+        var relayLater = false
 
         init(relay: Bool = false, scopes: [String] = [], deviceFeature: String? = nil,
-             channel: String? = nil, extraChannel: String? = nil, requiresPeer: Bool = false) {
+             channel: String? = nil, extraChannel: String? = nil, requiresPeer: Bool = false,
+             relayOperations: [String] = [], relayLater: Bool = false) {
             self.relay = relay
             self.scopes = scopes
             self.deviceFeature = deviceFeature
             self.channels = [channel, extraChannel].compactMap { $0 }
             self.requiresPeer = requiresPeer
+            self.relayOperations = relayOperations
+            self.relayLater = relayLater
         }
         /// Needs the screen peer connected (not only the device HTTP API).
         var requiresPeer = false
@@ -162,23 +216,46 @@ struct RemoteFeatureContext: Equatable, Sendable {
 
     static func rule(for capability: RemoteCapability) -> Rule {
         switch capability {
-        case .listen: Rule(deviceFeature: "audio.playback", channel: "audio")
-        case .roomMicrophone: Rule(deviceFeature: "audio.room_mic", channel: "room-mic")
+        case .listen:
+            Rule(deviceFeature: "audio.playback", channel: "audio",
+                 relayOperations: ["audio.playback.start", "audio.playback.stop", "audio.playback.status"])
+        case .roomMicrophone:
+            Rule(deviceFeature: "audio.room_mic", channel: "room-mic",
+                 relayOperations: ["audio.microphone.start", "audio.microphone.stop", "audio.microphone.status"])
         case .talk: Rule(relay: true, scopes: ["microphone.talk"], channel: "mic-in")
-        case .talkRoute: Rule(deviceFeature: "audio.virtual_mic")
-        case .deviceSpeaker: Rule(deviceFeature: "audio.playback")
-        case .microphoneRecording: Rule(deviceFeature: "audio.room_mic")
+        case .talkRoute: Rule(deviceFeature: "audio.virtual_mic", relayOperations: ["talk.route.get", "talk.route.set"])
+        case .deviceSpeaker: Rule(deviceFeature: "audio.playback", relayOperations: ["audio.output.get", "audio.output.set"])
+        case .microphoneRecording:
+            Rule(deviceFeature: "audio.room_mic",
+                 relayOperations: ["audio.record.start", "audio.record.stop", "audio.record.discard", "audio.record.status"])
+        // `capture.download` needs the transfer channel (Stage 2).
+        case .microphoneRecordingExport: Rule(deviceFeature: "audio.room_mic", relayLater: true)
         // Opening the camera track is itself the capture lease, so relay
         // controllers can watch the last selected camera without HTTP.
         case .cameraLive: Rule(relay: true, scopes: ["camera"], deviceFeature: "camera.live")
-        case .cameraSwitch, .cameraRecording, .cameraStill: Rule(deviceFeature: "camera.live")
+        case .cameraSwitch:
+            Rule(deviceFeature: "camera.live", relayOperations: ["camera.live.status", "camera.live.position"])
+        case .cameraRecording:
+            Rule(deviceFeature: "camera.live",
+                 relayOperations: ["camera.live.status", "camera.record.start", "camera.record.stop", "camera.record.discard"])
+        case .cameraRecordingExport: Rule(deviceFeature: "camera.live", relayLater: true)
+        case .cameraStill: Rule(deviceFeature: "camera.live")
         case .files: Rule(deviceFeature: "files.streaming")
         case .filesWrite: Rule(deviceFeature: "files.streaming")
         case .photos: Rule(deviceFeature: "media.library")
         case .photosDelete: Rule(deviceFeature: "media.library")
         case .terminal: Rule(deviceFeature: "terminal.pty")
-        case .console, .clipboard, .automation, .orientation, .brightness, .system, .quality, .screenshotFull:
-            Rule()
+        case .deviceInfo: Rule(relayOperations: ["device.info", "device.diagnostics"])
+        case .console:
+            Rule(relayOperations: ["apps.list", "apps.launch", "apps.open_url", "input.text",
+                                   "device.alert", "device.toast", "device.fx"])
+        case .clipboard: Rule(relayOperations: ["clipboard.read", "clipboard.write"])
+        case .orientation: Rule(relayOperations: ["device.orientation.get", "device.orientation.set"])
+        case .brightness: Rule(relayOperations: ["device.brightness"])
+        case .system: Rule(relayOperations: ["system.inventory", "system.pkg_meta", "system.pkg_files", "system.owner"])
+        case .quality: Rule(relayOperations: ["screen.quality.get", "screen.quality.set"])
+        // `/v1/script` is never exposed to relay controllers.
+        case .automation, .screenshotFull: Rule()
         case .respring, .systemDestructive: Rule(deviceFeature: "destructive.confirmation")
         case .screenshotFrame: Rule(relay: true, scopes: ["screen.view"], requiresPeer: true)
         case .pointer: Rule(relay: true, scopes: ["device.control"], channel: "pointer", extraChannel: "pointer-motion")
@@ -244,7 +321,7 @@ enum RemoteTool: String, CaseIterable, Sendable {
         case .files: [.files, .filesWrite]
         case .photos: [.photos, .photosDelete]
         case .terminal: [.terminal]
-        case .console: [.console, .automation, .orientation, .brightness, .respring]
+        case .console: [.deviceInfo, .console, .automation, .orientation, .brightness, .respring]
         case .system: [.system, .systemDestructive]
         case .clipboard: [.clipboard]
         case .screenshot: [.screenshotFull, .screenshotFrame]

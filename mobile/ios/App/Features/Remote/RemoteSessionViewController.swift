@@ -97,8 +97,10 @@ final class RemoteSessionViewController: RCViewController, AppRoutable, RemoteIn
         if let model { return RemoteToolCoordinator(services: model.services, model: model, host: self) }
 #if DEBUG
         if demo != nil, let context = currentFeatureContext {
+            // The relay demo talks to an in-memory operations peer.
             let services = RemoteDeviceServices(
-                http: nil, realtime: RctlRealtimeSession { _ in }, deviceName: deviceName,
+                http: nil, operations: context.isLocal ? nil : RemoteRelayDemoOperations.makeClient(),
+                realtime: RctlRealtimeSession { _ in }, deviceName: deviceName,
                 featureContext: context, isDemo: true
             )
             return RemoteToolCoordinator(services: services, model: nil, host: self)
@@ -416,11 +418,14 @@ final class RemoteSessionViewController: RCViewController, AppRoutable, RemoteIn
             let open: RctlRealtimeChannelState = .open
             return RemoteFeatureContext(
                 isLocal: local,
-                scopes: local ? nil : ["screen.view", "device.control", "microphone.talk", "camera"],
+                scopes: local ? nil : ["screen.view", "device.control", "audio.listen", "microphone.talk", "camera"],
                 deviceFeatures: ["screen.webrtc", "camera.live", "audio.playback", "audio.room_mic", "audio.virtual_mic",
-                                 "files.streaming", "media.library", "terminal.pty", "destructive.confirmation"],
-                channels: ["control": open, "audio": open, "room-mic": open, "mic-in": open, "pointer": open, "pointer-motion": open, "state": open],
-                connected: demo.snapshot.state == .connected
+                                 "files.streaming", "media.library", "terminal.pty", "destructive.confirmation",
+                                 "controller.operations_v1"],
+                channels: ["control": open, "audio": open, "room-mic": open, "mic-in": open, "pointer": open, "pointer-motion": open,
+                           "state": open, "controller-operations": open],
+                connected: demo.snapshot.state == .connected,
+                showsCamera: demo.snapshot.media == .camera
             )
         }
 #endif
