@@ -477,6 +477,18 @@ Invariants:
   than ~8 KiB is buffered instead of adding delay.
 - Opus uses AudioToolbox's built-in codec through `AVAudioConverter`
   (available since iOS 11); no libopus build is added to the app.
+- The controller's `AVAudioSession` is `.playAndRecord` with mode
+  `.default`, configured once per activation and never switched while
+  engines run. Voice-processing modes would add echo cancellation, AGC and
+  noise suppression to Talk, which must stay raw; `.measurement` would lower
+  the speaker level Listen needs. A2DP and AirPlay are allowed; HFP is not,
+  because it would drop Listen to telephone quality. The session is not
+  mixable and deactivates with `.notifyOthersOnDeactivation` once every lane
+  stops. Talking with Listen on the speaker feeds iPad audio back into the
+  microphone; that is accepted rather than adding processing by default.
+- Audio stops on background, interruption, route loss and media-services
+  reset. There is no background audio mode yet; an explicit, user-started
+  background Listen is a separate decision.
 
 ## Files, Photos And Terminal
 
