@@ -569,7 +569,10 @@ static char *controller_device_action(const char *owner, const char *operation, 
             if (op == "talk.route.set") {
                 const auto mode = args["mode"].get<std::string>();
                 const int route = mode == "speaker" ? RCTL_TALK_SPEAKER : mode == "mic" ? RCTL_TALK_VIRTUAL_MIC : RCTL_TALK_BOTH;
-                if (!rctl_webrtc_controller_talk_route(owner, route)) ctl_fail("access_ended");
+                // A session without a mic-in channel (the camera PeerConnection)
+                // has no route of its own to choose.
+                if (!rctl_webrtc_controller_talk_route(owner, route))
+                    ctl_fail(rctl_webrtc_controller_operations_current(owner) ? "operation_unavailable" : "access_ended");
             }
             const int selected = rctl_webrtc_controller_talk_route_get(owner);
             const int effective = selected < 0 ? rctl_vmic_route() : selected;

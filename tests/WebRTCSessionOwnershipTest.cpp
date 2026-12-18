@@ -316,9 +316,12 @@ static void testControllerOperations() {
     assert(!g_sessions.count("controller-pc-closed"));
     rctl_webrtc_unroute_session("controller-pc-closed");
 
-    // Only lease-bound scoped screen sessions get the channel.
+    // Lease-bound scoped sessions get the channel, on the camera PeerConnection
+    // too (its own lease), but without transfer or terminal channels.
     auto camera = openController("controller-camera", &owner, R"(["camera","screen.view"])", true);
-    assert(!camera->controllerOperations);
+    assert(camera->controllerOperations && !camera->controllerTransfer && !camera->controllerTerminal);
+    assert(rctl_webrtc_controller_operations_current("controller-camera"));
+    assert(!rctl_webrtc_controller_talk_route("controller-camera", RCTL_TALK_SPEAKER));   // no mic-in there
     rctl_webrtc_route_session("controller-legacy", discard, &owner);
     rctl_webrtc_handle_signal(R"({"id":"controller-legacy","kind":"open","payload":{"role":"screen","scopes":["screen.view","device.control"],"ice":[]}})");
     assert(!g_sessions.at("controller-legacy")->controllerOperations && !rctl_webrtc_controller_operations_current("controller-legacy"));
@@ -350,7 +353,7 @@ struct LoopbackController {
     std::condition_variable changed;
     std::map<std::string, std::shared_ptr<rtc::DataChannel>> channels;
     std::set<std::string> open;
-    std::vector<std::string> transferBytes;
+    std::vector<std::string> transferBytes, operationReplies;
     bool stopReading = false;   // a controller that no longer reads controller-transfer
     std::string id, nonce;
 };
@@ -398,9 +401,14 @@ static void testControllerChannels() {
     assert(rctl_webrtc_controller_channel_buffered("channels-viewer", RCTL_CONTROLLER_TRANSFER) == SIZE_MAX);
     assert(rctl_webrtc_controller_channel_buffered("channels-viewer", RCTL_CONTROLLER_TERMINAL) == SIZE_MAX);
     assert(rctl_webrtc_controller_channel_buffered("nobody", RCTL_CONTROLLER_TRANSFER) == SIZE_MAX);
-    // Camera, lease-less scoped and LAN sessions never get them.
+    // Camera, lease-less scoped and LAN sessions never get them; the camera
+    // session still has controller-operations.
     auto camera = openController("channels-camera", &owner, R"(["camera","screen.view","terminal"])", true);
-    assert(!camera->controllerTransfer && !camera->controllerTerminal);
+    assert(camera->controllerOperations && !camera->controllerTransfer && !camera->controllerTerminal);
+    assert(!rctl_webrtc_controller_has_channel("channels-camera", RCTL_CONTROLLER_TRANSFER) &&
+           !rctl_webrtc_controller_has_channel("channels-camera", RCTL_CONTROLLER_TERMINAL));
+    assert(rctl_webrtc_controller_has_channel("channels-viewer", RCTL_CONTROLLER_TRANSFER) &&
+           !rctl_webrtc_controller_has_channel("channels-viewer", RCTL_CONTROLLER_TERMINAL));
     rctl_webrtc_route_session("channels-legacy", discard, &owner);
     rctl_webrtc_handle_signal(R"({"id":"channels-legacy","kind":"open","payload":{"role":"screen","scopes":["screen.view","terminal"],"ice":[]}})");
     assert(!g_sessions.at("channels-legacy")->controllerTransfer && !g_sessions.at("channels-legacy")->controllerTerminal);
@@ -545,7 +553,7 @@ static void testControllerChannels() {
 }
 
 
-// --- Review round 1: teardown ordering and routes ---------------------------------
+// --- Review round 1: teardown ordering, routes and the camera operations channel --
 
 static std::mutex signalLogMutex;
 static std::vector<std::pair<std::string, std::string>> signalLog;   // id, kind
@@ -699,12 +707,84 @@ static void testRouteKeptUntilClosed() {
     puts("routes stay until closed is sent; relay disconnect still removes them");
 }
 
+// controller-operations opens on a real camera PeerConnection and carries a
+// request and its reply; transfer and terminal channels are not offered there.
+static void testCameraOperationsLoopback() {
+    int owner;
+    rctl_webrtc_set_controller_operations(controllerRequest, controllerEnd);
+    rctl_webrtc_set_controller_channels(recordChannelMessage, recordChannelWritable, 0);
+    LoopbackController peer;
+    loopback = &peer;
+    peer.id = "camera-operations";
+    peer.pc = std::make_shared<rtc::PeerConnection>(rtc::Configuration());
+    peer.pc->onLocalDescription([&](rtc::Description description) {
+        rctl_webrtc_handle_signal(json{{"id", peer.id}, {"kind", "answer"}, {"payload", {{"sdp", std::string(description)}}}}.dump().c_str());
+    });
+    peer.pc->onLocalCandidate([&](rtc::Candidate candidate) {
+        rctl_webrtc_handle_signal(json{{"id", peer.id}, {"kind", "candidate"}, {"payload", {{"candidate", std::string(candidate)}, {"mid", candidate.mid()}}}}.dump().c_str());
+    });
+    peer.pc->onDataChannel([&](std::shared_ptr<rtc::DataChannel> channel) {
+        const auto label = channel->label();
+        channel->onOpen([&, label] { std::lock_guard<std::mutex> lock(peer.mutex); peer.open.insert(label); peer.changed.notify_all(); });
+        channel->onMessage([&, label](rtc::message_variant message) {
+            if (label != "controller-operations" || !std::holds_alternative<std::string>(message)) return;
+            std::lock_guard<std::mutex> lock(peer.mutex);
+            peer.operationReplies.push_back(std::get<std::string>(message));
+            peer.changed.notify_all();
+        });
+        std::lock_guard<std::mutex> lock(peer.mutex);
+        peer.channels[label] = channel;
+        if (channel->isOpen()) peer.open.insert(label);
+        peer.changed.notify_all();
+    });
+    rctl_webrtc_route_session(peer.id.c_str(), loopbackSignal, &owner);
+    rctl_webrtc_handle_signal(json{{"id", peer.id}, {"kind", "open"}, {"payload", {{"role", "camera"},
+        {"scopes", {"camera", "files.read", "screen.view", "terminal"}}, {"authorization_revision", 4}, {"ice", json::array()}}}}.dump().c_str());
+    assert(waitLoopback([&] { return !peer.nonce.empty(); }));
+    rctl_webrtc_handle_signal(json{{"id", peer.id}, {"kind", "authorization_renew"}, {"payload", {{"nonce", peer.nonce}, {"authorization_revision", 4}}}}.dump().c_str());
+    assert(waitLoopback([&] { return peer.open.count("controller-operations") != 0; }, 20));
+    std::shared_ptr<rtc::DataChannel> operations;
+    { std::lock_guard<std::mutex> lock(peer.mutex); operations = peer.channels["controller-operations"]; }
+    controllerScopesSeen.clear();
+    operations->send(std::string(R"({"id":1,"op":"camera.live.status","args":{}})"));
+    assert(waitLoopback([&] { return !peer.operationReplies.empty(); }));
+    assert(peer.operationReplies[0] == R"({"id":1,"result":{}})" && controllerScopesSeen == R"(["camera","files.read","screen.view","terminal"])");
+    {
+        std::lock_guard<std::mutex> lock(peer.mutex);
+        assert(!peer.channels.count("controller-transfer") && !peer.channels.count("controller-terminal"));
+    }
+    auto session = g_sessions.at(peer.id);
+    assert(session->camera && !session->controllerTransfer && !session->controllerTerminal);
+    controllerDrained = true;
+    rctl_webrtc_handle_signal(json{{"id", peer.id}, {"kind", "close"}}.dump().c_str());
+    assert(!g_sessions.count(peer.id));
+    rctl_webrtc_unroute_session(peer.id.c_str());
+    peer.pc->close();
+    loopback = nullptr;
+    rctl_webrtc_set_controller_channels(nullptr, nullptr, 64 * 1024);
+    rctl_webrtc_set_controller_operations(nullptr, nullptr);
+    puts("camera PeerConnection: controller-operations opens and replies; no transfer or terminal channel");
+}
+
+// No controller channel exists before the dispatcher is installed (startup).
+static void testNoOperationsBeforeDispatcher() {
+    int owner;
+    rctl_webrtc_set_controller_operations(nullptr, nullptr);
+    auto early = openController("before-dispatcher", &owner, R"(["screen.view","terminal"])");
+    assert(!early->controllerOperations && !early->controllerTransfer && !early->controllerTerminal);
+    assert(!rctl_webrtc_controller_operations_current("before-dispatcher"));
+    rctl_webrtc_close_owner(&owner);
+    puts("no controller channels before the dispatcher is installed");
+}
+
 int main() {
     testControllerOperations();
     testControllerChannels();
     testClosedAfterTeardown();
     testCloseRacingTeardown();
     testRouteKeptUntilClosed();
+    testCameraOperationsLoopback();
+    testNoOperationsBeforeDispatcher();
     testGuestOperationsRetirement();
     testVideoPacketBudget();
     testLeaseClock();

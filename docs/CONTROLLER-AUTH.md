@@ -172,8 +172,8 @@ would expose every P2P DataChannel regardless of scope.
 
 The device creates `control` only for `device.control`, `audio` and `room-mic`
 only for `audio.listen`, and `mic-in` only for `microphone.talk`. A lease-bound
-scoped screen session also gets `controller-operations` (device feature
-`controller.operations_v1`, contract
+scoped screen or camera session also gets `controller-operations` (device
+feature `controller.operations_v1`, contract
 [controller-operations-v1](../protocol/controller-operations-v1.md)). Each typed
 operation there is authorized by exactly one scope from the generated table, so
 every device scope is meaningful on the device, including `terminal` and
@@ -187,9 +187,10 @@ session-owned `controller-transfer` v2 channel instead (device feature
 session, and protected paths are refused after symlinks are resolved. The root
 terminal uses `controller-terminal` v1 (`controller.terminal_v1`), a channel
 the device creates only for a session holding `terminal`; no shell exists
-until `terminal.open` succeeds with its confirmation token. A device that does
-not advertise one of these features answers `operation_unavailable` for its
-operations. A scoped open without `authorization_revision` (a
+until `terminal.open` succeeds with its confirmation token. Both exist only on
+the screen PeerConnection. A device that does not advertise one of these
+features, and the camera PeerConnection, answer `operation_unavailable` for
+their operations. A scoped open without `authorization_revision` (a
 relay without leases) gets no operations channel. Missing, malformed, unknown,
 or self-asserted scopes grant nothing. Admin-browser and local-LAN sessions omit
 the scopes field and preserve their existing full-access behavior.

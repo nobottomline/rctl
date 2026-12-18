@@ -11,17 +11,24 @@ the root terminal uses [controller-terminal v1](datachannel/controller-terminal-
 
 ## Channels and negotiation
 
-All three channels are created by the device, as offerer, on the
-lease-authorized **screen** PeerConnection of a scoped native controller
-session. They never exist on the camera PeerConnection, for guests, for
-admin-browser or LAN sessions, or for a scoped open without
+The device creates the channels, as offerer, on the lease-authorized
+PeerConnections of a scoped native controller. They never exist for guests,
+for admin-browser or LAN sessions, or for a scoped open without
 `authorization_revision` (a relay without leases).
 
-| Label | Device feature | Created when the session holds |
+| Label | Device feature | Created on |
 | --- | --- | --- |
-| `controller-operations` | `controller.operations_v1` | `screen.view` (always, on the screen role) |
-| `controller-transfer` | `controller.transfer_v2` | `screen.view` |
-| `controller-terminal` | `controller.terminal_v1` | `terminal` |
+| `controller-operations` | `controller.operations_v1` | the screen and the camera PeerConnection |
+| `controller-transfer` | `controller.transfer_v2` | the screen PeerConnection |
+| `controller-terminal` | `controller.terminal_v1` | the screen PeerConnection, when the session holds `terminal` |
+
+The screen and camera PeerConnections are separate sessions, each with its
+own lease, limits and confirmation slot; the same scopes authorize the same
+operations on both. The camera PeerConnection has no transfer or terminal
+channel, so the operations of those features answer `operation_unavailable`
+there, and `talk.route.set` does too (it has no `mic-in` channel). A client
+recognizes a device that serves operations on the camera PeerConnection by
+the channel opening there; no separate feature is advertised.
 
 A device advertises a feature only when it serves that channel. A client offers
 a relay capability only when the feature is advertised in the relay device
@@ -241,7 +248,8 @@ refuses control.
 
 ### `files.read`, `files.write`, `system.destructive`, `terminal`
 
-A device that does not advertise their feature answers `operation_unavailable`.
+A device that does not advertise their feature answers `operation_unavailable`,
+and so does the camera PeerConnection for the transfer and terminal operations.
 
 | Operation | Scope | Arguments | Result |
 | --- | --- | --- | --- |

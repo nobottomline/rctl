@@ -60,6 +60,12 @@ extern "C" size_t rctl_webrtc_controller_channel_buffered(const char *owner, int
     std::lock_guard<std::mutex> lock(channelMutex);
     return fakeChannels[{owner, channel}].queued;
 }
+// Sessions opened on a camera PeerConnection have the operations channel only.
+static std::set<std::string> cameraOwners;
+extern "C" bool rctl_webrtc_controller_has_channel(const char *owner, int) {
+    std::lock_guard<std::mutex> lock(currentMutex);
+    return owner && !cameraOwners.count(owner);
+}
 
 #include "../core/net/ControllerDispatcher.cpp"
 #include "net/RootShell.h"
@@ -919,6 +925,27 @@ void testStaleSessionCreation() {
     std::cout << "a session created after retirement is withdrawn, not leaked\n";
 }
 
+// A camera PeerConnection session has controller-operations only: transfer and
+// terminal operations are unavailable there, the rest is the same dispatcher.
+void testCameraSession() {
+    enableFeatures({spec::Feature::OperationsV1, spec::Feature::TransferV2, spec::Feature::TerminalV1});
+    const std::string owner = "camera-pc";
+    { std::lock_guard<std::mutex> lock(currentMutex); cameraOwners.insert(owner); }
+    setCurrent(owner, true);
+    const json scopes = {"camera", "files.read", "screen.view", "terminal"};
+    assert(call(owner, scopes, "camera.live.status", json::object()).contains("result"));
+    assert(call(owner, scopes, "device.info", json::object()).contains("result"));
+    assert(call(owner, scopes, "files.open", {{"path", "/var/mobile/Media/a.jpg"}})["error"] == "operation_unavailable");
+    assert(call(owner, scopes, "camera.snapshot", json::object())["error"] == "operation_unavailable");
+    assert(call(owner, scopes, "transfer.status", {{"transfer", "x"}})["error"] == "operation_unavailable");
+    assert(call(owner, scopes, "terminal.status", json::object())["error"] == "operation_unavailable");
+    assert(call(owner, scopes, "confirmation.issue", {{"operation", "terminal.open"}, {"args", {{"cols", 80}, {"rows", 24}}}})["error"] == "operation_unavailable");
+    assert(!sessionOf(owner)->terminal && deviceCalls(owner) == 2);
+    finish(owner);
+    { std::lock_guard<std::mutex> lock(currentMutex); cameraOwners.erase(owner); }
+    std::cout << "camera session: operations served, transfer and terminal unavailable\n";
+}
+
 // Frames for a session without transfers are answered only while the peer reads.
 void testStrangerFloodBound() {
     const std::string stranger = "flood-stranger";
@@ -960,6 +987,7 @@ int main(int argc, char **argv) {
     testTerminalSessions();
     testDeepNesting();
     testStaleSessionCreation();
+    testCameraSession();
     testStrangerFloodBound();
     (void)system(("rm -rf '" + sandbox + "'").c_str());
     std::cout << "controller dispatcher tests passed\n";

@@ -850,6 +850,11 @@ static std::shared_ptr<Session> current_controller_session(const char *owner) {
 // Transfer and terminal bytes are fenced like replies: nothing leaves a retired
 // or expired session, and destroy_session's sendGate drain waits for a send in
 // progress. libdatachannel queues instead of blocking; callers bound the queue.
+extern "C" bool rctl_webrtc_controller_has_channel(const char *owner, int which) {
+    std::lock_guard<std::mutex> lk(g_mtx);
+    auto it = g_sessions.find(owner ? owner : "");
+    return it != g_sessions.end() && !it->second->guest && controller_channel(*it->second, which) != nullptr;
+}
 extern "C" bool rctl_webrtc_controller_channel_send(const char *owner, int which, const void *data, size_t len, bool binary) {
     auto session = current_controller_session(owner);
     if (!session || !data) return false;
@@ -1059,10 +1064,12 @@ static void start_session(const std::string &id, const json &ice, bool camera,
             }, reply);
         });
     }
-    // Native controller operations exist only for a lease-bound scoped screen
-    // session; legacy scoped opens from relays without leases do not get them.
-    // Old controllers close this unknown label without affecting the session.
-    if (!camera && permissions.scoped && !permissions.guest && lease) {
+    // Native controller operations exist only for a lease-bound scoped
+    // controller session (screen or camera PeerConnection, each with its own
+    // lease) once the dispatcher is installed; legacy scoped opens from relays
+    // without leases do not get them. Old controllers close this unknown label
+    // without affecting the session.
+    if (permissions.scoped && !permissions.guest && lease && g_controller_request_cb.load(std::memory_order_acquire)) {
         auto operations = pc->createDataChannel(std::string(rctl::controller::operationsChannel));
         sess->controllerOperations = operations;
         sess->controllerScopes = json(permissions.controllerScopes).dump();
@@ -1080,9 +1087,10 @@ static void start_session(const std::string &id, const json &ice, bool camera,
             const auto &body = std::get<std::string>(message);
             requestCb(id.c_str(), scopes.c_str(), body.data(), body.size(), controller_reply, new ControllerReply{weakSession});
         });
-        // Bulk bytes and the root terminal, once the dispatcher serves them.
-        // controller-terminal exists only for a session holding `terminal`.
-        if (g_controller_channel_message.load(std::memory_order_acquire)) {
+        // Bulk bytes and the root terminal, once the dispatcher serves them,
+        // on the screen PeerConnection only. controller-terminal exists only
+        // for a session holding `terminal`.
+        if (!camera && g_controller_channel_message.load(std::memory_order_acquire)) {
             auto open = [&](std::string_view label, int which) {
                 auto channel = pc->createDataChannel(std::string(label));
                 channel->setBufferedAmountLowThreshold(g_controller_channel_low_water.load(std::memory_order_acquire));

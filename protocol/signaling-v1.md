@@ -37,9 +37,10 @@ authenticated device-side `open` envelope. A daemon advertising
 authorized by that set. Browser-admin and direct-LAN opens omit scopes and retain
 their existing full-trust behavior. The controller never supplies its own scopes.
 The legacy `files` channel, with its process-global upload slot, is never offered
-to scoped native sessions. A revision-bearing screen open also gets
-`controller-operations` and, when the device advertises them, the transfer and
-terminal channels of [controller operations v1](controller-operations-v1.md).
+to scoped native sessions. A revision-bearing screen or camera open also gets
+`controller-operations`; a screen open gets, when the device advertises them,
+the transfer and terminal channels of
+[controller operations v1](controller-operations-v1.md) as well.
 
 ## Controller Authorization Lease v1
 
