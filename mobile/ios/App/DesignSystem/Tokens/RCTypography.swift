@@ -94,12 +94,19 @@ enum RCTextStyle: CaseIterable, Sendable {
 @MainActor
 enum RCTypography {
     private static var cache: [CacheKey: UIFont] = [:]
+    private static var paragraphStyles: [ParagraphKey: NSParagraphStyle] = [:]
 
     private struct CacheKey: Hashable {
         let style: RCTextStyle
         let category: UIContentSizeCategory
         let boldText: Bool
         let monospacedDigits: Bool
+    }
+
+    private struct ParagraphKey: Hashable {
+        let lineHeight: CGFloat
+        let alignment: NSTextAlignment
+        let lineBreakMode: NSLineBreakMode
     }
 
     /// Scaled font for a style and content size category. Cached; cheap to call
@@ -157,11 +164,7 @@ enum RCTypography {
         let spec = style.spec
         let scale = font.pointSize / spec.size
         let lineHeight = (spec.lineHeight * scale).rounded()
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.minimumLineHeight = lineHeight
-        paragraph.maximumLineHeight = lineHeight
-        paragraph.alignment = alignment
-        paragraph.lineBreakMode = lineBreakMode
+        let paragraph = paragraphStyle(lineHeight: lineHeight, alignment: alignment, lineBreakMode: lineBreakMode)
         return [
             .font: font,
             .foregroundColor: color,
@@ -169,6 +172,23 @@ enum RCTypography {
             .paragraphStyle: paragraph,
             .baselineOffset: baselineOffset(lineHeight: lineHeight, font: font),
         ]
+    }
+
+    private static func paragraphStyle(
+        lineHeight: CGFloat,
+        alignment: NSTextAlignment,
+        lineBreakMode: NSLineBreakMode
+    ) -> NSParagraphStyle {
+        let key = ParagraphKey(lineHeight: lineHeight, alignment: alignment, lineBreakMode: lineBreakMode)
+        if let cached = paragraphStyles[key] { return cached }
+        let style = NSMutableParagraphStyle()
+        style.minimumLineHeight = lineHeight
+        style.maximumLineHeight = lineHeight
+        style.alignment = alignment
+        style.lineBreakMode = lineBreakMode
+        let immutable = (style.copy() as? NSParagraphStyle) ?? style
+        paragraphStyles[key] = immutable
+        return immutable
     }
 
     /// Styled string for `text`: uppercases overline styles and drops the
@@ -186,8 +206,11 @@ enum RCTypography {
     ) -> NSAttributedString {
         let value = style.spec.uppercase ? text.uppercased() : text
         let attributes = attributes(style, color: color, alignment: alignment, lineBreakMode: lineBreakMode, compatibleWith: traits, monospacedDigits: monospacedDigits)
+        if style.spec.tracking == 0 || value.isEmpty {
+            return NSAttributedString(string: value, attributes: attributes)
+        }
         let string = NSMutableAttributedString(string: value, attributes: attributes)
-        if style.spec.tracking != 0, let last = value.indices.last {
+        if let last = value.indices.last {
             string.removeAttribute(.kern, range: NSRange(last..<value.endIndex, in: value))
         }
         return string
@@ -231,11 +254,13 @@ enum RCTypography {
 
     static func invalidateCache() {
         cache.removeAll()
+        paragraphStyles.removeAll()
+        ListTextMetrics.invalidateCache()
     }
 
     /// A view outside a window can report `.unspecified`; fall back to the
     /// screen so the cache never stores a font for a stale category.
-    private static func resolvedCategory(_ traits: UITraitCollection?) -> UIContentSizeCategory {
+    static func resolvedCategory(_ traits: UITraitCollection?) -> UIContentSizeCategory {
         let category = traits?.preferredContentSizeCategory ?? .unspecified
         if category != .unspecified { return category }
         let screen = UIScreen.main.traitCollection.preferredContentSizeCategory

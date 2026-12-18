@@ -377,6 +377,10 @@ final class RCAmbientBackgroundView: RCView {
             ensureMotionAnimations()
         } else {
             cancelIdleCheck()
+            if isResizeSettleScheduled {
+                NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(settleResize), object: nil)
+                isResizeSettleScheduled = false
+            }
             isIdle = false
         }
         updateMotion()

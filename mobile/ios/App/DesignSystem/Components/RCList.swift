@@ -193,15 +193,22 @@ final class RCListRow: RCControl, RCListGroupRow {
             if old.glyph != content.glyph || Self.effectiveTone(old) != Self.effectiveTone(content) { crossfade(tile) }
         }
 
-        titleLabel.text = content.title
-        titleLabel.color = content.appearsEnabled ? RCColor.text : RCColor.textSecondary
-        detailLabel.text = content.detail
-        detailLabel.style = content.detailIsMonospaced ? .monoSmall : .footnote
-        detailLabel.numberOfLines = content.detailAccessory == nil ? content.detailLines : 1
-        detailLabel.lineBreakMode = content.detailIsMonospaced && content.detailLines == 1 ? .byTruncatingMiddle : .byTruncatingTail
-        detailAccessoryLabel.text = content.detailAccessory.map { Self.detailAccessorySeparator + $0 }
-        detailAccessoryLabel.style = detailLabel.style
-        detailAccessoryLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.performBatchUpdates {
+            titleLabel.text = content.title
+            titleLabel.color = content.appearsEnabled ? RCColor.text : RCColor.textSecondary
+        }
+        let detailStyle: RCTextStyle = content.detailIsMonospaced ? .monoSmall : .footnote
+        detailLabel.performBatchUpdates {
+            detailLabel.text = content.detail
+            detailLabel.style = detailStyle
+            detailLabel.numberOfLines = content.detailAccessory == nil ? content.detailLines : 1
+            detailLabel.lineBreakMode = content.detailIsMonospaced && content.detailLines == 1 ? .byTruncatingMiddle : .byTruncatingTail
+        }
+        detailAccessoryLabel.performBatchUpdates {
+            detailAccessoryLabel.text = content.detailAccessory.map { Self.detailAccessorySeparator + $0 }
+            detailAccessoryLabel.style = detailStyle
+            detailAccessoryLabel.lineBreakMode = .byTruncatingTail
+        }
         if let glyph = content.glyph { tile.glyph = glyph }
         tile.tone = Self.effectiveTone(content)
         var appearing: [UIView] = []
@@ -346,6 +353,15 @@ final class RCListRow: RCControl, RCListGroupRow {
         didShowHighlightForTouch = false
         if let haptic { RCHaptics.prepare(haptic) }
         super.touchesBegan(touches, with: event)
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil {
+            NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(showPendingHighlight), object: nil)
+            NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(hideFlashedHighlight), object: nil)
+            isFlashingHighlight = false
+        }
     }
 
     override var isHighlighted: Bool {
@@ -553,20 +569,31 @@ final class RCListRow: RCControl, RCListGroupRow {
         let inlineTextWidth = hasBadge ? max(0, cursor - resolvedBadgeSize.width - RCSpace.sm - textX) : stackedTextWidth
 
         var isStacked = false
+        var inlineTitleLines: Int?
         if hasBadge {
             if forcesStacking || traits.preferredContentSizeCategory.isAccessibilityCategory || inlineTextWidth < minimumInlineTextWidth {
                 isStacked = true
-            } else if ListTextMetrics.lineCount(content.title, style: .bodyStrong, width: inlineTextWidth, traits: traits) > 2 {
-                isStacked = true
-            } else if detail != nil {
-                let widths = measuredDetailWidths()
-                // The whole line counts: stacking beside a badge keeps the metadata visible too.
-                if widths.detail + widths.accessory > inlineTextWidth { isStacked = true }
+            } else {
+                let measuredLines = ListTextMetrics.lineCount(content.title, style: .bodyStrong, width: inlineTextWidth, traits: traits)
+                inlineTitleLines = measuredLines
+                if measuredLines > 2 {
+                    isStacked = true
+                } else if detail != nil {
+                    let widths = measuredDetailWidths()
+                    // The whole line counts: stacking beside a badge keeps the metadata visible too.
+                    if widths.detail + widths.accessory > inlineTextWidth { isStacked = true }
+                }
             }
         }
 
         let textWidth = isStacked ? stackedTextWidth : inlineTextWidth
-        let titleLines = min(2, ListTextMetrics.lineCount(content.title, style: .bodyStrong, width: textWidth, traits: traits))
+        let measuredTitleLines: Int
+        if !isStacked, let inlineTitleLines {
+            measuredTitleLines = inlineTitleLines
+        } else {
+            measuredTitleLines = ListTextMetrics.lineCount(content.title, style: .bodyStrong, width: textWidth, traits: traits)
+        }
+        let titleLines = min(2, measuredTitleLines)
         let titleHeight = CGFloat(titleLines) * titleLineHeight
         var detailHeight = detailLineHeight
         if let detail, accessory == nil, content.detailLines > 1 {
@@ -722,21 +749,113 @@ private extension RCListRow.Trailing {
 /// Text measurement for row layout with explicit traits (no label instances).
 @MainActor
 enum ListTextMetrics {
+    private static let maximumCachedUTF8Length = 256
+    private static let maximumCacheEntries = 1024
+
+    private struct WidthKey: Hashable {
+        let text: String
+        let style: RCTextStyle
+        let category: UIContentSizeCategory
+        let boldText: Bool
+        let monospacedDigits: Bool
+    }
+
+    private struct LineCountKey: Hashable {
+        let text: String
+        let style: RCTextStyle
+        let widthBits: UInt
+        let category: UIContentSizeCategory
+        let boldText: Bool
+        let lineBreakMode: NSLineBreakMode
+    }
+
+    private static var widthCache: [WidthKey: CGFloat] = [:]
+    private static var lineCountCache: [LineCountKey: Int] = [:]
+    private static var memoryWarningObserver: NSObjectProtocol?
+
+    private static func installMemoryWarningObserverIfNeeded() {
+        guard memoryWarningObserver == nil else { return }
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated { invalidateCache() }
+        }
+    }
+
+    static func invalidateCache() {
+        widthCache.removeAll(keepingCapacity: false)
+        lineCountCache.removeAll(keepingCapacity: false)
+    }
+
     /// Width a single-line `RCLabel` needs to show `text` without truncating,
     /// rounded up to whole points (never below the pixel-rounded ink width).
     static func naturalWidth(_ text: String, style: RCTextStyle, traits: UITraitCollection, monospacedDigits: Bool = false) -> CGFloat {
-        ceil(attributed(text, style: style, traits: traits, monospacedDigits: monospacedDigits).size().width)
+        guard !text.isEmpty else { return 0 }
+        let cacheable = text.utf8.count <= maximumCachedUTF8Length
+        let key: WidthKey?
+        if cacheable {
+            let k = WidthKey(
+                text: text,
+                style: style,
+                category: RCTypography.resolvedCategory(traits),
+                boldText: traits.legibilityWeight == .bold,
+                monospacedDigits: monospacedDigits
+            )
+            if let cached = widthCache[k] {
+                return cached
+            }
+            key = k
+        } else {
+            key = nil
+        }
+        let width = ceil(attributed(text, style: style, traits: traits, monospacedDigits: monospacedDigits).size().width)
+        if let key {
+            installMemoryWarningObserverIfNeeded()
+            if widthCache.count >= maximumCacheEntries {
+                widthCache.removeAll(keepingCapacity: true)
+            }
+            widthCache[key] = width
+        }
+        return width
     }
 
     static func lineCount(_ text: String, style: RCTextStyle, width: CGFloat, traits: UITraitCollection, lineBreakMode: NSLineBreakMode = .byWordWrapping) -> Int {
         guard !text.isEmpty, width > 0 else { return 1 }
+        let cacheable = text.utf8.count <= maximumCachedUTF8Length
+        let key: LineCountKey?
+        if cacheable {
+            let k = LineCountKey(
+                text: text,
+                style: style,
+                widthBits: width.bitPattern,
+                category: RCTypography.resolvedCategory(traits),
+                boldText: traits.legibilityWeight == .bold,
+                lineBreakMode: lineBreakMode
+            )
+            if let cached = lineCountCache[k] {
+                return cached
+            }
+            key = k
+        } else {
+            key = nil
+        }
         let rect = attributed(text, style: style, traits: traits, lineBreakMode: lineBreakMode).boundingRect(
             with: CGSize(width: width, height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin],
             context: nil
         )
         let lineHeight = max(1, RCTypography.lineHeight(style, compatibleWith: traits))
-        return max(1, Int((rect.height / lineHeight).rounded()))
+        let lines = max(1, Int((rect.height / lineHeight).rounded()))
+        if let key {
+            installMemoryWarningObserverIfNeeded()
+            if lineCountCache.count >= maximumCacheEntries {
+                lineCountCache.removeAll(keepingCapacity: true)
+            }
+            lineCountCache[key] = lines
+        }
+        return lines
     }
 
     static func wrappingHeight(_ text: String, style: RCTextStyle, width: CGFloat, traits: UITraitCollection, lineBreakMode: NSLineBreakMode = .byWordWrapping) -> CGFloat {
@@ -932,7 +1051,8 @@ final class RCListGroupView: RCSurfaceView {
 
     private func fadeOut(_ views: [UIView]) {
         guard !views.isEmpty else { return }
-        let ids = Set(items.filter { item in views.contains { $0 === item.view } }.map(\.id))
+        let viewIDs = Set(views.map(ObjectIdentifier.init))
+        let ids = Set(items.filter { viewIDs.contains(ObjectIdentifier($0.view)) }.map(\.id))
         let separatorViews = ids.compactMap { separators[$0] }
         for view in views {
             view.accessibilityElementsHidden = true
@@ -1033,7 +1153,9 @@ final class RCListGroupView: RCSurfaceView {
             attachHooks(to: item.view)
         }
 
+        var removedAny = false
         for item in oldItems where !newViews.contains(ObjectIdentifier(item.view)) {
+            removedAny = true
             detachHooks(from: item.view)
             // A replacement already faded its leaving rows out.
             depart(item.view, animated: animated && style != .replace)
@@ -1041,26 +1163,39 @@ final class RCListGroupView: RCSurfaceView {
 
         let width = bounds.width - contentInsets.left - contentInsets.right
         let frames = rowFrames(width: max(0, width))
-        let arrivingSet = Set(arriving.map(ObjectIdentifier.init))
-        UIView.performWithoutAnimation {
-            for (index, item) in newItems.enumerated() where arrivingSet.contains(ObjectIdentifier(item.view)) {
-                item.view.transform = .identity
-                item.view.frame = frames[index]
-                item.view.layoutIfNeeded()
-                item.view.alpha = 1
+        if !arriving.isEmpty {
+            let arrivingSet = Set(arriving.map(ObjectIdentifier.init))
+            UIView.performWithoutAnimation {
+                for (index, item) in newItems.enumerated() where arrivingSet.contains(ObjectIdentifier(item.view)) {
+                    item.view.transform = .identity
+                    item.view.frame = frames[index]
+                    item.view.layoutIfNeeded()
+                    item.view.alpha = 1
+                }
             }
         }
         updateSeparators(frames: frames, animated: animated, style: style)
 
-        let newHeight = fittedHeight(width: bounds.width)
+        let newHeight = ceil((frames.last?.maxY ?? 0) + contentInsets.top + contentInsets.bottom)
         let heightChanged = abs(newHeight - bounds.height) > 0.5
+        let sameOrder = oldItems.count == newItems.count && zip(oldItems, newItems).allSatisfy {
+            $0.id == $1.id && $0.view === $1.view
+        }
         guard animated else {
             setNeedsLayout()
             if heightChanged { onHeightChange?(newHeight) }
             return
         }
-        let movedIDs = Set(Self.diff(from: oldItems.map(\.id), to: newItems.map(\.id)).moved)
-        newItems.filter { movedIDs.contains($0.id) && oldViews.contains(ObjectIdentifier($0.view)) }.forEach(lift)
+        if sameOrder && arriving.isEmpty && !removedAny && !heightChanged {
+            setNeedsLayout()
+            return
+        }
+        if !sameOrder {
+            let movedIDs = Set(Self.diff(from: oldItems.map(\.id), to: newItems.map(\.id)).moved)
+            if !movedIDs.isEmpty {
+                newItems.filter { movedIDs.contains($0.id) && oldViews.contains(ObjectIdentifier($0.view)) }.forEach(lift)
+            }
+        }
         beginMove()
         RCMotion.animate(RCMotion.standard, animations: {
             self.setNeedsLayout()
@@ -1282,13 +1417,28 @@ final class RCListGroupView: RCSurfaceView {
     /// narrow column, long address), every badge row stacks, so statuses line
     /// up in one place instead of alternating between two.
     private func updateSharedStacking(width: CGFloat) {
-        let rows = items.compactMap { $0.view as? RCListRow }
-        guard rows.count > 1, width > 0 else {
-            rows.forEach { $0.groupStacksBadges = false }
+        var rowCount = 0
+        for item in items where item.view is RCListRow {
+            rowCount += 1
+        }
+        guard rowCount > 1, width > 0 else {
+            if rowCount == 1 {
+                for item in items {
+                    if let row = item.view as? RCListRow { row.groupStacksBadges = false }
+                }
+            }
             return
         }
-        let stacks = rows.contains { $0.requiresStacking(forWidth: width) }
-        rows.forEach { $0.groupStacksBadges = stacks }
+        var stacks = false
+        for item in items {
+            if let row = item.view as? RCListRow, row.requiresStacking(forWidth: width) {
+                stacks = true
+                break
+            }
+        }
+        for item in items {
+            if let row = item.view as? RCListRow { row.groupStacksBadges = stacks }
+        }
     }
 
     private func fittedHeight(width: CGFloat) -> CGFloat {

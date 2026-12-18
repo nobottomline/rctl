@@ -13,22 +13,26 @@ import UIKit
 @MainActor
 final class RCLabel: UILabel {
     var style: RCTextStyle {
-        didSet { if style != oldValue { rebuild() } }
+        didSet { if style != oldValue { scheduleRebuild() } }
     }
 
     /// Dynamic color token; resolved automatically by UIKit for attributed text.
     var color: UIColor {
-        didSet { if color != oldValue { rebuild() } }
+        didSet { if color != oldValue { scheduleRebuild() } }
     }
 
     var usesMonospacedDigits = false {
-        didSet { if usesMonospacedDigits != oldValue { rebuild() } }
+        didSet { if usesMonospacedDigits != oldValue { scheduleRebuild() } }
     }
 
     private var storedText: String?
     /// Set while assigning `super.attributedText`, which can echo paragraph
     /// attributes back through the overridden setters below.
     private var isApplying = false
+    /// Defers attributed-string rebuilds across multi-property updates so
+    /// configuring a reused row rebuilds each label at most once.
+    private var batchDepth = 0
+    private var needsRebuildAfterBatch = false
     /// Font the current attributed string was built with (fonts are cached by
     /// `RCTypography`, so identity tells whether traits changed anything).
     private var builtFont: UIFont?
@@ -62,8 +66,23 @@ final class RCLabel: UILabel {
         set {
             guard newValue != storedText else { return }
             storedText = newValue
-            rebuild()
+            scheduleRebuild()
         }
+    }
+
+    /// Groups multiple property mutations (`text`, `style`, `color`,
+    /// `lineBreakMode`, `textAlignment`, `usesMonospacedDigits`) into at most
+    /// one attributed-string rebuild.
+    func performBatchUpdates(_ updates: () -> Void) {
+        batchDepth += 1
+        defer {
+            batchDepth -= 1
+            if batchDepth == 0, needsRebuildAfterBatch {
+                needsRebuildAfterBatch = false
+                rebuild()
+            }
+        }
+        updates()
     }
 
     /// The source text, not the uppercased rendering, so VoiceOver reads
@@ -74,17 +93,25 @@ final class RCLabel: UILabel {
     }
 
     override var textAlignment: NSTextAlignment {
-        didSet { if textAlignment != oldValue, !isApplying { rebuild() } }
+        didSet { if textAlignment != oldValue, !isApplying { scheduleRebuild() } }
     }
 
     override var lineBreakMode: NSLineBreakMode {
-        didSet { if lineBreakMode != oldValue, !isApplying { rebuild() } }
+        didSet { if lineBreakMode != oldValue, !isApplying { scheduleRebuild() } }
     }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
         guard storedText?.isEmpty == false else { return }
         if RCTypography.font(style, compatibleWith: traitCollection, monospacedDigits: usesMonospacedDigits) !== builtFont {
+            scheduleRebuild()
+        }
+    }
+
+    private func scheduleRebuild() {
+        if batchDepth > 0 {
+            needsRebuildAfterBatch = true
+        } else {
             rebuild()
         }
     }

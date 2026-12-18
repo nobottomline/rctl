@@ -196,23 +196,107 @@ final class RCCollectionList<Item: Identifiable & Hashable>: RCView, UICollectio
     /// value changed are updated in place via `RCListRow.configure(_:animated:)`
     /// without reloading or flashing cells.
     func apply(items newItems: [Item], animated: Bool = true) {
-        var seen = Set<Item.ID>()
-        let unique = newItems.filter { seen.insert($0.id).inserted }
-        let oldIDs = items.map(\.id)
-        let newIDs = unique.map(\.id)
-        let oldItemsByID = itemsByID
         let wasShowingSkeleton = isShowingSkeleton
 
+        // Fast path 1: identical item sequence with no pending structural change.
+        // Still refreshes visible cells' accessibility custom actions because
+        // actions can depend on external state (e.g., asynchronously loaded names).
+        if !wasShowingSkeleton && !hasDeferredSnapshot && items == newItems {
+            let provider = accessibilityActionsProvider
+            for indexPath in collectionView.indexPathsForVisibleItems {
+                guard case let .item(id) = dataSource.itemIdentifier(for: indexPath),
+                      let item = itemsByID[id],
+                      let cell = collectionView.cellForItem(at: indexPath) as? RCCollectionRowCell
+                else { continue }
+                if let provider {
+                    cell.accessibilityCustomActions = provider(item)
+                } else if cell.accessibilityCustomActions != nil {
+                    cell.accessibilityCustomActions = nil
+                }
+            }
+            return
+        }
+
+        // Deduplicate while avoiding an extra array copy when IDs are already unique.
+        var seen = Set<Item.ID>()
+        seen.reserveCapacity(newItems.count)
+        var hasDuplicates = false
+        for item in newItems {
+            if !seen.insert(item.id).inserted {
+                hasDuplicates = true
+                break
+            }
+        }
+        let unique: [Item]
+        if hasDuplicates {
+            seen.removeAll(keepingCapacity: true)
+            unique = newItems.filter { seen.insert($0.id).inserted }
+        } else {
+            unique = newItems
+        }
+
+        let sameIDs = !wasShowingSkeleton
+            && !hasDeferredSnapshot
+            && items.count == unique.count
+            && zip(items, unique).allSatisfy { $0.id == $1.id }
+        let animate = animated && window != nil
+
+        // Fast path 2: identical ID order (snapshot only holds IDs, and section
+        // structure is unchanged), so skip NSDiffableDataSourceSnapshot build +
+        // apply and update only changed items and visible cells in place.
+        if sameIDs {
+            var changedIDs: Set<Item.ID> = []
+            for index in unique.indices {
+                let nextItem = unique[index]
+                if items[index] != nextItem {
+                    itemsByID[nextItem.id] = nextItem
+                    changedIDs.insert(nextItem.id)
+                }
+            }
+            items = unique
+
+            var needsLayoutInvalidation = false
+            for indexPath in collectionView.indexPathsForVisibleItems {
+                guard case let .item(id) = dataSource.itemIdentifier(for: indexPath),
+                      let item = itemsByID[id],
+                      let cell = collectionView.cellForItem(at: indexPath) as? RCCollectionRowCell
+                else { continue }
+                let isLast = indexPath.item == items.count - 1
+                if changedIDs.contains(id) {
+                    let oldHeight = cell.bounds.height
+                    let content = configureRow(item)
+                    cell.configure(
+                        content: content,
+                        isSelectable: onSelect != nil,
+                        showsSeparator: !isLast,
+                        separatorInset: separatorInset,
+                        animated: animate
+                    )
+                    let newHeight = ceil(cell.row.sizeThatFits(CGSize(width: cell.bounds.width, height: .greatestFiniteMagnitude)).height)
+                    if abs(newHeight - oldHeight) > 0.5 {
+                        needsLayoutInvalidation = true
+                    }
+                }
+                cell.accessibilityCustomActions = accessibilityActionsProvider?(item)
+            }
+            if needsLayoutInvalidation {
+                collectionView.collectionViewLayout.invalidateLayout()
+            }
+            return
+        }
+
+        let oldItemsByID = itemsByID
         isShowingSkeleton = false
         skeletonRowCount = 0
         items = unique
-        itemsByID = Dictionary(uniqueKeysWithValues: unique.map { ($0.id, $0) })
-
-        if oldIDs != newIDs || wasShowingSkeleton {
-            reachEndFired = false
+        var nextItemsByID: [Item.ID: Item] = [:]
+        nextItemsByID.reserveCapacity(unique.count)
+        for item in unique {
+            nextItemsByID[item.id] = item
         }
+        itemsByID = nextItemsByID
+        reachEndFired = false
 
-        let animate = animated && window != nil
         applyCurrentSnapshot(animated: animate)
         updateEmptyStateVisibility()
         updateLoadingAccessibility()

@@ -231,9 +231,11 @@ final class RCStatusBadge: RCView {
         let busyChanged = busy != isBusy
 
         if animate, textChanged, !self.text.isEmpty {
-            outgoingLabel.style = label.style
-            outgoingLabel.color = label.color
-            outgoingLabel.text = self.text
+            outgoingLabel.performBatchUpdates {
+                outgoingLabel.style = label.style
+                outgoingLabel.color = label.color
+                outgoingLabel.text = self.text
+            }
             outgoingLabel.frame = label.frame
             outgoingLabel.alpha = 1
             label.alpha = 0
@@ -245,11 +247,13 @@ final class RCStatusBadge: RCView {
         self.tone = tone
         isBusy = busy
         isPulsing = pulsing
-        label.text = text
+        label.performBatchUpdates {
+            label.text = text
+            if toneChanged || textChanged { applyColors(animated: animate && toneChanged) }
+        }
         accessibilityLabel = text
         accessibilityValue = busy ? "In progress" : nil
 
-        if toneChanged || textChanged { applyColors(animated: animate && toneChanged) }
         if busyChanged { applyBusy(animated: animate) }
         updatePulse()
 
