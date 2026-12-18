@@ -313,8 +313,17 @@ func TestRelayAdminMembershipSurvivesUnknownStoredScope(t *testing.T) {
 	// The browser can still repair the record by saving a new grant.
 	resp := controllerRequest(t, ts, admin.cookie, http.MethodPost, "/api/admin/controllers/"+deputy.id+"/permissions",
 		strings.NewReader(`{"scopes":["screen.view"],"expected_revision":1}`))
-	if status, code := result(t, resp); status != http.StatusOK {
-		t.Fatalf("browser repair got %d %s", status, code)
+	var repaired struct {
+		Changed  bool  `json:"changed"`
+		Revision int64 `json:"authorization_revision"`
+	}
+	decodeBody(t, resp, http.StatusOK, &repaired)
+	if !repaired.Changed || repaired.Revision != 2 {
+		t.Fatalf("browser repair not applied: %+v", repaired)
+	}
+	var stored string
+	if err := ts.db.QueryRow(`SELECT scopes_json FROM controllers WHERE id=?`, deputy.id).Scan(&stored); err != nil || stored != `["screen.view"]` {
+		t.Fatalf("stored scopes after repair = %q, %v", stored, err)
 	}
 }
 
