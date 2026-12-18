@@ -2,14 +2,16 @@
 #import "../platform/Paths.h"
 
 #import <Foundation/Foundation.h>
+#import <errno.h>
 #import <fcntl.h>
+#import <pthread.h>
 #import <spawn.h>
+#import <stdlib.h>
+#import <string.h>
 #import <sys/stat.h>
 #import <sys/wait.h>
-#import <pthread.h>
 #import <time.h>
 #import <unistd.h>
-#include <errno.h>
 
 extern char **environ;
 
@@ -21,8 +23,11 @@ static pthread_mutex_t gLaunchLock = PTHREAD_MUTEX_INITIALIZER;
 
 static char *json_bytes(NSDictionary *value) {
     NSData *data = [NSJSONSerialization dataWithJSONObject:value options:0 error:nil];
+    if (!data) return strdup("{\"error\":\"json_failed\"}");
     char *result = (char *)malloc(data.length + 1);
-    memcpy(result, data.bytes, data.length); result[data.length] = 0;
+    if (!result) return NULL;
+    memcpy(result, data.bytes, data.length);
+    result[data.length] = 0;
     return result;
 }
 
@@ -30,6 +35,33 @@ static BOOL secure_manifest_url(NSString *value) {
     NSURLComponents *parts = [NSURLComponents componentsWithString:value];
     return [parts.scheme.lowercaseString isEqualToString:@"https"] && parts.host.length > 0 &&
            !parts.user.length && !parts.password.length && !parts.fragment.length;
+}
+
+static BOOL write_file_atomic_mode(NSData *data, NSString *dest, mode_t mode) {
+    if (!data || !dest.fileSystemRepresentation) return NO;
+    char *tmp = strdup([[dest stringByAppendingString:@".XXXXXX"] fileSystemRepresentation]);
+    if (!tmp) return NO;
+    int fd = mkstemp(tmp);
+    if (fd < 0) { free(tmp); return NO; }
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    BOOL ok = fchmod(fd, mode) == 0;
+    size_t off = 0;
+    while (ok && off < data.length) {
+        ssize_t n = write(fd, static_cast<const char *>(data.bytes) + off, data.length - off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { ok = NO; break; }
+        off += (size_t)n;
+    }
+    if (ok) {
+        int rc;
+        do { rc = fsync(fd); } while (rc < 0 && errno == EINTR);
+        if (rc != 0) ok = NO;
+    }
+    if (close(fd) != 0) ok = NO;
+    if (ok) ok = rename(tmp, dest.fileSystemRepresentation) == 0;
+    if (!ok) unlink(tmp);
+    free(tmp);
+    return ok;
 }
 
 static BOOL write_launch_status(NSString *job, NSString *phase, NSString *message, BOOL terminal) {
@@ -43,15 +75,7 @@ static BOOL write_launch_status(NSString *job, NSString *phase, NSString *messag
         @"updated_at": @((long long)time(nullptr)),
     } options:0 error:nil];
     if (!data) return NO;
-
-    NSString *temporary = [kStatusPath stringByAppendingFormat:@".tmp.%d", getpid()];
-    if (![data writeToFile:temporary atomically:NO]) return NO;
-    chmod(temporary.fileSystemRepresentation, 0644);
-    if (rename(temporary.fileSystemRepresentation, kStatusPath.fileSystemRepresentation) != 0) {
-        unlink(temporary.fileSystemRepresentation);
-        return NO;
-    }
-    return YES;
+    return write_file_atomic_mode(data, kStatusPath, 0644);
 }
 
 static int spawn_updater(NSString *executable, NSString *request) {
@@ -62,8 +86,15 @@ static int spawn_updater(NSString *executable, NSString *request) {
     posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
     posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
     posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO);
+
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+#ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+#endif
     pid_t child = -1;
-    int result = posix_spawn(&child, executable.fileSystemRepresentation, &actions, nullptr, argv, environ);
+    int result = posix_spawn(&child, executable.fileSystemRepresentation, &actions, &attr, argv, environ);
+    posix_spawnattr_destroy(&attr);
     posix_spawn_file_actions_destroy(&actions);
     if (result == 0) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
@@ -96,7 +127,7 @@ char *rctl_update_launch(const char *manifest_url, int *status) {
         return json_bytes(@{@"error": @"update_already_active"});
     }
     unlink(kLaunchGuard.fileSystemRepresentation);
-    int guard = open(kLaunchGuard.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    int guard = open(kLaunchGuard.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (guard < 0) {
         if (status) *status = 409;
         pthread_mutex_unlock(&gLaunchLock);
@@ -107,13 +138,12 @@ char *rctl_update_launch(const char *manifest_url, int *status) {
     NSString *request = [kStateRoot stringByAppendingPathComponent:[job stringByAppendingString:@".request.json"]];
     NSData *requestData = [NSJSONSerialization dataWithJSONObject:@{@"job_id": job, @"manifest_url": manifest}
                                                            options:0 error:nil];
-    if (![requestData writeToFile:request atomically:YES]) {
+    if (!write_file_atomic_mode(requestData, request, 0600)) {
         if (status) *status = 500;
         unlink(kLaunchGuard.fileSystemRepresentation);
         pthread_mutex_unlock(&gLaunchLock);
         return json_bytes(@{@"error": @"update_request_write_failed"});
     }
-    chmod(request.fileSystemRepresentation, 0600);
 
     // Publish the new job before spawning. Otherwise a fast status poll can
     // observe a terminal result left by the previous transaction.

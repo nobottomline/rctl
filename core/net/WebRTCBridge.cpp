@@ -30,8 +30,10 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <ctime>
+#include <fcntl.h>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -42,29 +44,32 @@
 using nlohmann::json;
 using std::chrono::duration;
 
-static void (*g_send)(const char *) = nullptr;
+static std::atomic<void (*)(const char *)> g_send{nullptr};
 // Per-session outbound signaling override: local /ws/signal sessions route their
 // offer/ICE to their own WebSocket via (fn,ctx) instead of the global relay
 // sender g_send. Guarded by g_mtx.
 struct SessionSender { void (*fn)(void *ctx, const char *json); void *ctx; };
 static std::map<std::string, SessionSender> g_session_send;
-static void (*g_viewer_cb)(bool) = nullptr;
-static void (*g_camera_viewer_cb)(bool) = nullptr;
-static void (*g_keyframe_cb)(void) = nullptr;
-static void (*g_camera_keyframe_cb)(void) = nullptr;
-static void (*g_touch_cb)(int phase, int finger, double x, double y) = nullptr;
-static void (*g_key_cb)(int page, int usage, int down) = nullptr;
-static void (*g_guest_event_cb)(const char *, double, int, int, int, int, double, double) = nullptr;
-static bool (*g_guest_end_cb)(const char *, bool) = nullptr;
-static rctl_pointer_request g_pointer_cb = nullptr;
-static rctl_guest_request g_guest_request_cb = nullptr;
-static bool (*g_guest_operations_end)(const char *) = nullptr;
-static void (*g_guest_operations_renew)(const char *, double) = nullptr;
+static std::atomic<void (*)(bool)> g_viewer_cb{nullptr};
+static std::atomic<void (*)(bool)> g_camera_viewer_cb{nullptr};
+static std::atomic<void (*)(void)> g_keyframe_cb{nullptr};
+static std::atomic<void (*)(void)> g_camera_keyframe_cb{nullptr};
+static std::atomic<void (*)(int, int, double, double)> g_touch_cb{nullptr};
+static std::atomic<void (*)(int, int, int)> g_key_cb{nullptr};
+static std::atomic<void (*)(const char *, double, int, int, int, int, double, double)> g_guest_event_cb{nullptr};
+static std::atomic<bool (*)(const char *, bool)> g_guest_end_cb{nullptr};
+static std::atomic<rctl_pointer_request> g_pointer_cb{nullptr};
+static std::atomic<rctl_guest_request> g_guest_request_cb{nullptr};
+static std::atomic<bool (*)(const char *)> g_guest_operations_end{nullptr};
+static std::atomic<void (*)(const char *, double)> g_guest_operations_renew{nullptr};
 extern "C" void rctl_webrtc_set_guest_operations(rctl_guest_request request,
     bool (*end)(const char *), void (*renew)(const char *, double)) {
-    g_guest_request_cb = request; g_guest_operations_end = end; g_guest_operations_renew = renew;
+    g_guest_request_cb.store(request, std::memory_order_release);
+    g_guest_operations_end.store(end, std::memory_order_release);
+    g_guest_operations_renew.store(renew, std::memory_order_release);
 }
 static std::mutex g_mtx;
+static std::condition_variable g_authWatchCv;
 
 static double authorization_now() {
     static const mach_timebase_info_data_t base = [] { mach_timebase_info_data_t v; mach_timebase_info(&v); return v; }();
@@ -127,7 +132,8 @@ static std::set<std::pair<int,int>> g_ownerKeys;
 static void release_guest_input_locked(const std::shared_ptr<Session> &session) {
     if (!session || !session->guestInput) return;
     g_guestRetiring.insert(session->id);
-    if (g_guest_end_cb) (void)g_guest_end_cb(session->id.c_str(), false);
+    g_authWatchCv.notify_one();
+    if (auto endCb = g_guest_end_cb.load(std::memory_order_acquire)) (void)endCb(session->id.c_str(), false);
     session->guestInput->release([](int,int,double,double){}, [](int,int,int){});
     if (g_guestInputOwner == session->id) g_guestInputOwner.clear();
 }
@@ -136,7 +142,8 @@ static void release_guest_input_locked(const std::shared_ptr<Session> &session) 
 static bool guest_input_fence(const std::string &id) {
     std::vector<std::string> pending;
     { std::lock_guard<std::mutex> lk(g_mtx); pending.assign(g_guestRetiring.begin(), g_guestRetiring.end()); }
-    if (!g_guest_end_cb || !g_guest_end_cb(id.c_str(), true)) return false;
+    auto endCb = g_guest_end_cb.load(std::memory_order_acquire);
+    if (!endCb || !endCb(id.c_str(), true)) return false;
     { std::lock_guard<std::mutex> lk(g_mtx); for (const auto &owner : pending) g_guestRetiring.erase(owner); }
     return true;
 }
@@ -174,9 +181,16 @@ static std::vector<std::shared_ptr<rtc::DataChannel>> g_audio_dcs;
 // Opus encoder, kept separate from the system-output "audio" path.
 static std::vector<std::shared_ptr<rtc::DataChannel>> g_microom_dcs;
 static std::vector<std::shared_ptr<rtc::DataChannel>> g_state_dcs;
+// Atomic mirror counts updated under g_mtx so hot media paths return lock-free
+// with zero allocations when no WebRTC subscriber is attached.
+static std::atomic<size_t> g_screen_track_count{0};
+static std::atomic<size_t> g_camera_track_count{0};
+static std::atomic<size_t> g_audio_dc_count{0};
+static std::atomic<size_t> g_microom_dc_count{0};
 static uint8_t g_orientation = 1;
 static OpusEncoder *g_micEnc = nullptr;
 static std::vector<int16_t> g_micPcm;
+static size_t g_micPcm_off = 0;
 // File transfer rides its own reliable+ordered "files" DataChannel (P2P, so it
 // bypasses the relay's body cap and streams any size). Each session's channel is
 // registered under a generation id; the daemon replies to the id that sent the
@@ -186,7 +200,7 @@ static std::vector<int16_t> g_micPcm;
 static std::mutex g_files_mtx;
 static std::map<uint64_t, std::weak_ptr<rtc::DataChannel>> g_files_channels;  // guarded by g_files_mtx
 static uint64_t g_next_files_id = 1;  // 0 is never a valid token; guarded by g_files_mtx
-static void (*g_files_cb)(const uint8_t *data, size_t len, int is_binary, void *sender_token) = nullptr;
+static std::atomic<void (*)(const uint8_t *, size_t, int, void *)> g_files_cb{nullptr};
 static std::chrono::steady_clock::time_point g_lastPli{};
 static std::chrono::steady_clock::time_point g_lastCameraPli{};
 
@@ -196,12 +210,20 @@ static std::chrono::steady_clock::time_point g_lastCameraPli{};
 static OpusEncoder *g_opus = nullptr;
 static int g_opus_channels = 0;
 static std::vector<int16_t> g_pcm;     // interleaved s16 accumulator
+static size_t g_pcm_off = 0;
 
 static void wlog(const std::string &m) {
-    FILE *f = fopen("/tmp/rctld.log", "a");
-    if (!f) return;
-    fprintf(f, "[%ld pid=%d] [webrtc] %s\n", (long)time(NULL), getpid(), m.c_str());
-    fclose(f);
+    int fd = open("/tmp/rctld.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    char buf[512];
+    int n = snprintf(buf, sizeof(buf), "[%ld pid=%d] [webrtc] %.*s\n",
+                     (long)time(NULL), (int)getpid(), 440, m.c_str());
+    if (n > 0) {
+        size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
+        ssize_t ignored = write(fd, buf, len);
+        (void)ignored;
+    }
+    close(fd);
 }
 
 static void send_signal(const std::string &id, const std::string &kind, const json &payload) {
@@ -219,7 +241,7 @@ static void send_signal(const std::string &id, const std::string &kind, const js
         if (it != g_session_send.end()) { fn = it->second.fn; ctx = it->second.ctx; }
     }
     if (fn) fn(ctx, s.c_str());
-    else if (g_send) g_send(s.c_str());
+    else if (auto sendCb = g_send.load(std::memory_order_acquire)) sendCb(s.c_str());
 }
 
 // A PLI/FIR from the browser asks for an intra frame (it lost reference frames
@@ -231,7 +253,8 @@ static void send_signal(const std::string &id, const std::string &kind, const js
 // (collapsing the healthy LAN Mac too). NACK still repairs ordinary loss fast;
 // PLI is only the unrecoverable-loss fallback, so a long window is cheap.
 static void request_keyframe(bool camera) {
-    void (*cb)(void) = camera ? g_camera_keyframe_cb : g_keyframe_cb;
+    void (*cb)(void) = camera ? g_camera_keyframe_cb.load(std::memory_order_acquire)
+                              : g_keyframe_cb.load(std::memory_order_acquire);
     if (!cb) return;
     auto now = std::chrono::steady_clock::now();
     {
@@ -263,9 +286,11 @@ static void retire_track(const std::string &id) {
         tracks.erase(std::remove_if(tracks.begin(), tracks.end(),
                           [tptr](const std::shared_ptr<rtc::Track> &t) { return t.get() == tptr; }),
                        tracks.end());
+        (camera ? g_camera_track_count : g_screen_track_count).store(tracks.size(), std::memory_order_release);
         lastGone = (before > 0 && tracks.empty());
     }
-    auto viewerCb = camera ? g_camera_viewer_cb : g_viewer_cb;
+    auto viewerCb = camera ? g_camera_viewer_cb.load(std::memory_order_acquire)
+                           : g_viewer_cb.load(std::memory_order_acquire);
     if (lastGone && viewerCb) viewerCb(false);
 }
 
@@ -327,8 +352,11 @@ static void destroy_session(std::shared_ptr<Session> dead) {
     if (!dead) return;
     { std::lock_guard<std::mutex> lk(g_mtx); release_guest_input_locked(dead); }
     if (dead->guestOperations) dead->guestOperations->resetCallbacks();
-    if (dead->guest && g_guest_operations_end && !g_guest_operations_end(dead->id.c_str())) {
-        std::lock_guard<std::mutex> lk(g_mtx); g_guestOperationsRetiring.insert(dead->id);
+    auto opsEnd = g_guest_operations_end.load(std::memory_order_acquire);
+    if (dead->guest && opsEnd && !opsEnd(dead->id.c_str())) {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        g_guestOperationsRetiring.insert(dead->id);
+        g_authWatchCv.notify_one();
     }
     if (dead->control) dead->control->resetCallbacks();
     if (dead->pointer) dead->pointer->resetCallbacks();
@@ -357,6 +385,7 @@ static void destroy_session(std::shared_ptr<Session> dead) {
             tracks.erase(std::remove_if(tracks.begin(), tracks.end(),
                               [tp](const std::shared_ptr<rtc::Track> &t) { return t.get() == tp; }),
                            tracks.end());
+            (dead->camera ? g_camera_track_count : g_screen_track_count).store(tracks.size(), std::memory_order_release);
             lastGone = (before > 0 && tracks.empty());
         }
         if (dead->audioDc) {
@@ -364,12 +393,14 @@ static void destroy_session(std::shared_ptr<Session> dead) {
             g_audio_dcs.erase(std::remove_if(g_audio_dcs.begin(), g_audio_dcs.end(),
                                   [ap](const std::shared_ptr<rtc::DataChannel> &d) { return d.get() == ap; }),
                               g_audio_dcs.end());
+            g_audio_dc_count.store(g_audio_dcs.size(), std::memory_order_release);
         }
         if (dead->roomMic) {
             rtc::DataChannel *rp = dead->roomMic.get();
             g_microom_dcs.erase(std::remove_if(g_microom_dcs.begin(), g_microom_dcs.end(),
                                   [rp](const std::shared_ptr<rtc::DataChannel> &d) { return d.get() == rp; }),
                               g_microom_dcs.end());
+            g_microom_dc_count.store(g_microom_dcs.size(), std::memory_order_release);
         }
         if (dead->stateDc) {
             rtc::DataChannel *sp = dead->stateDc.get();
@@ -378,7 +409,8 @@ static void destroy_session(std::shared_ptr<Session> dead) {
                               g_state_dcs.end());
         }
     }
-    auto viewerCb = dead->camera ? g_camera_viewer_cb : g_viewer_cb;
+    auto viewerCb = dead->camera ? g_camera_viewer_cb.load(std::memory_order_acquire)
+                                 : g_viewer_cb.load(std::memory_order_acquire);
     if (lastGone && viewerCb) viewerCb(false);
     if (dead->micIn) mic_teardown_owner(dead->id);   // its onClosed is detached above
     std::lock_guard<std::mutex> drain(dead->sendGate);
@@ -416,6 +448,7 @@ extern "C" bool rctl_audio_session_activate(void);  // defined in main.mm
 extern "C" void rctl_audio_boost_begin(void);       // defined in main.mm
 extern "C" void rctl_audio_boost_end(void);         // defined in main.mm
 static std::mutex g_micMtx;
+static std::condition_variable g_micWatchCv;
 static OpusDecoder *g_micDec = nullptr;
 static AudioQueueRef g_micAQ = nullptr;       // created once per process, never disposed
 static std::string g_micOwner;
@@ -449,6 +482,7 @@ static void mic_speaker_failed(const char *operation, OSStatus status) {
     g_micSpeakerFailed = true;
     if (g_micBoosted) rctl_audio_boost_end();
     g_micBoosted = false;
+    g_micWatchCv.notify_one();
     mic_reset_queue();
 }
 
@@ -457,23 +491,27 @@ static void mic_speaker_failed(const char *operation, OSStatus status) {
 // interruption, even while IsRunning remains true. Explicitly pause/restart it
 // at a new user-driven burst, after enqueueing the first new buffer.
 static void mic_watchdog() {
+    std::unique_lock<std::mutex> lk(g_micMtx);
     for (;;) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
-        std::lock_guard<std::mutex> lk(g_micMtx);
-        if (!g_micBoosted) continue;
-        auto idle = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - g_micLast).count();
-        if (idle > 700) {
-            rctl_audio_boost_end();
-            wlog("mic intercom: idle enqueued=" + std::to_string(g_micEnqueuedBuffers) +
-                 " returned=" + std::to_string(g_micReturnedBuffers.load()) +
-                 " queued_frames=" + std::to_string(g_micQueuedFrames.load()) +
-                 " dropped_packets=" + std::to_string(g_micDroppedPackets));
-            mic_reset_queue();
-            if (g_micDec) opus_decoder_ctl(g_micDec, OPUS_RESET_STATE);
-            g_micBoosted = false;
-            wlog("mic intercom: talk idle -> volume restored");
+        if (!g_micBoosted) {
+            g_micWatchCv.wait(lk, [] { return g_micBoosted; });
+            continue;
         }
+        auto deadline = g_micLast + std::chrono::milliseconds(700);
+        auto now = std::chrono::steady_clock::now();
+        if (now < deadline) {
+            g_micWatchCv.wait_until(lk, deadline);
+            continue;
+        }
+        rctl_audio_boost_end();
+        wlog("mic intercom: idle enqueued=" + std::to_string(g_micEnqueuedBuffers) +
+             " returned=" + std::to_string(g_micReturnedBuffers.load()) +
+             " queued_frames=" + std::to_string(g_micQueuedFrames.load()) +
+             " dropped_packets=" + std::to_string(g_micDroppedPackets));
+        mic_reset_queue();
+        if (g_micDec) opus_decoder_ctl(g_micDec, OPUS_RESET_STATE);
+        g_micBoosted = false;
+        wlog("mic intercom: talk idle -> volume restored");
     }
 }
 
@@ -506,6 +544,7 @@ static void mic_play_opus(const uint8_t *opus, size_t len, int routeOverride = -
             rctl_audio_boost_end();
             mic_reset_queue();
             g_micBoosted = false;
+            g_micWatchCv.notify_one();
         }
         return;
     }
@@ -548,6 +587,7 @@ static void mic_play_opus(const uint8_t *opus, size_t len, int routeOverride = -
         if (status != noErr) { mic_speaker_failed("burst reset", status); return; }
         rctl_audio_boost_begin();
         g_micBoosted = true;
+        g_micWatchCv.notify_one();
         g_micDroppedPackets = 0;
         g_micProgressReturned = g_micReturnedBuffers.load();
         g_micProgressAt = std::chrono::steady_clock::now();
@@ -600,13 +640,14 @@ static void mic_play_opus(const uint8_t *opus, size_t len, int routeOverride = -
         mic_reset_queue();
         if (g_micDec) opus_decoder_ctl(g_micDec, OPUS_RESET_STATE);
         g_micBoosted = false;
+        g_micWatchCv.notify_one();
     }
 }
 
 static void mic_teardown_owner(const std::string &owner) {
     std::lock_guard<std::mutex> lk(g_micMtx);
     if (g_micOwner != owner) return;
-    if (g_micBoosted) { rctl_audio_boost_end(); mic_reset_queue(); g_micBoosted = false; }
+    if (g_micBoosted) { rctl_audio_boost_end(); mic_reset_queue(); g_micBoosted = false; g_micWatchCv.notify_one(); }
     if (g_micDec) opus_decoder_ctl(g_micDec, OPUS_RESET_STATE);
     rctl_vmic_clear();g_micOwner.clear();
 }
@@ -619,7 +660,7 @@ extern "C" bool rctl_webrtc_guest_text_key(const char *owner, int usage, int dow
        !g_ownerContacts.empty() || !g_ownerKeys.empty() || (!g_guestInputOwner.empty()&&g_guestInputOwner!=owner))return false;
     if(!session->guestInput->key(7,usage,down,true,false))return false;
     g_guestInputOwner=owner;
-    if(g_guest_event_cb)g_guest_event_cb(owner,session->lease->expiresAt,1,7,usage,down,0,0);
+    if(auto eventCb = g_guest_event_cb.load(std::memory_order_acquire)) eventCb(owner,session->lease->expiresAt,1,7,usage,down,0,0);
     return true;
 }
 extern "C" bool rctl_webrtc_guest_talk_route(const char *owner, int route) {
@@ -676,8 +717,10 @@ static void start_session(const std::string &id, const json &ice, bool camera,
             // resetCallbacks never waits on the callback currently executing.
             { std::lock_guard<std::mutex> lk(g_mtx);
               auto it=g_sessions.find(id);
-              if(it!=g_sessions.end() && it->second->guest && it->second->lease)
+              if(it!=g_sessions.end() && it->second->guest && it->second->lease) {
                   it->second->lease->retired=true;
+                  g_authWatchCv.notify_one();
+              }
             }
             retire_track(id);
         }
@@ -751,8 +794,10 @@ static void start_session(const std::string &id, const json &ice, bool camera,
             auto &tracks = camera ? g_camera_tracks : g_tracks;
             firstViewer = tracks.empty();
             tracks.push_back(it->second->track);
+            (camera ? g_camera_track_count : g_screen_track_count).store(tracks.size(), std::memory_order_release);
         }
-        auto viewerCb = camera ? g_camera_viewer_cb : g_viewer_cb;
+        auto viewerCb = camera ? g_camera_viewer_cb.load(std::memory_order_acquire)
+                               : g_viewer_cb.load(std::memory_order_acquire);
         if (firstViewer && viewerCb) viewerCb(true);
         wlog("session " + id + (camera ? " camera" : " screen") + " track open");
     });
@@ -767,9 +812,11 @@ static void start_session(const std::string &id, const json &ice, bool camera,
                                   return t.get() == tptr;
                               }),
                           tracks.end());
+            (camera ? g_camera_track_count : g_screen_track_count).store(tracks.size(), std::memory_order_release);
             lastGone = before > 0 && tracks.empty();
         }
-        auto viewerCb = camera ? g_camera_viewer_cb : g_viewer_cb;
+        auto viewerCb = camera ? g_camera_viewer_cb.load(std::memory_order_acquire)
+                               : g_viewer_cb.load(std::memory_order_acquire);
         if (lastGone && viewerCb) viewerCb(false);
         wlog("session " + id + (camera ? " camera" : " screen") + " track closed");
     });
@@ -782,7 +829,8 @@ static void start_session(const std::string &id, const json &ice, bool camera,
         auto inFlight = std::make_shared<std::atomic<unsigned>>(0);
         const auto rights = json(permissions.guestRights).dump();
         operations->onMessage([weakSession, inFlight, rights, id, lease](rtc::message_variant message) {
-            if (!authorized(lease) || !g_guest_request_cb || !std::holds_alternative<std::string>(message)) return;
+            auto reqCb = g_guest_request_cb.load(std::memory_order_acquire);
+            if (!authorized(lease) || !reqCb || !std::holds_alternative<std::string>(message)) return;
             const auto &body = std::get<std::string>(message);
             if (body.empty() || body.size() > 49152 || inFlight->fetch_add(1) >= 2) {
                 if (!body.empty() && body.size() <= 49152) inFlight->fetch_sub(1);
@@ -792,13 +840,15 @@ static void start_session(const std::string &id, const json &ice, bool camera,
             auto *reply = new Reply{weakSession, inFlight};
             double deadline;
             { std::lock_guard<std::mutex> lk(g_mtx); deadline = lease->expiresAt; }
-            g_guest_request_cb(id.c_str(), deadline, rights.c_str(), body.data(), body.size(), [](void *raw, const char *body) {
+            reqCb(id.c_str(), deadline, rights.c_str(), body.data(), body.size(), [](void *raw, const char *body) {
                 std::unique_ptr<Reply> reply((Reply *)raw); reply->inFlight->fetch_sub(1);
                 auto session = reply->session.lock();
                 if (!session) return;
                 std::lock_guard<std::mutex> gate(session->sendGate);
-                if (!authorized(session->lease) || !session->guestOperations || !body || strlen(body) > 65536) return;
-                try { if (session->guestOperations->isOpen() && session->guestOperations->bufferedAmount() < 131072) session->guestOperations->send(std::string(body)); } catch (...) {}
+                if (!authorized(session->lease) || !session->guestOperations || !body) return;
+                size_t blen = strnlen(body, 65537);
+                if (blen > 65536) return;
+                try { if (session->guestOperations->isOpen() && session->guestOperations->bufferedAmount() < 131072) session->guestOperations->send(std::string(body, blen)); } catch (...) {}
             }, reply);
         });
     }
@@ -835,12 +885,20 @@ static void start_session(const std::string &id, const json &ice, bool camera,
     // H.264 track per connection keeps native RTP/NACK/PLI without that failure.
     if (camera) {
         std::shared_ptr<Session> prior;
+        bool rejected = false;
         {
             std::lock_guard<std::mutex> lk(g_mtx);
-            if (lease && !lease->authorized(authorization_now())) return;
-            auto it = g_sessions.find(id);
-            if (it != g_sessions.end()) prior = it->second;
-            g_sessions[id] = sess;
+            if (lease && !lease->authorized(authorization_now())) {
+                rejected = true;
+            } else {
+                auto it = g_sessions.find(id);
+                if (it != g_sessions.end()) prior = it->second;
+                g_sessions[id] = sess;
+            }
+        }
+        if (rejected) {
+            destroy_session(sess);
+            return;
         }
         destroy_session(prior);
         pc->setLocalDescription();
@@ -862,6 +920,7 @@ static void start_session(const std::string &id, const json &ice, bool camera,
             auto it = g_sessions.find(id);
             if (it == g_sessions.end() || !it->second->audioDc || it->second->audioDc.get() != adptr) return;
             g_audio_dcs.push_back(it->second->audioDc);
+            g_audio_dc_count.store(g_audio_dcs.size(), std::memory_order_release);
             wlog("session " + id + " audio channel open");
         });
         audioDc->onClosed([adptr]() {
@@ -869,6 +928,7 @@ static void start_session(const std::string &id, const json &ice, bool camera,
             g_audio_dcs.erase(std::remove_if(g_audio_dcs.begin(), g_audio_dcs.end(),
                                   [adptr](const std::shared_ptr<rtc::DataChannel> &d) { return d.get() == adptr; }),
                               g_audio_dcs.end());
+            g_audio_dc_count.store(g_audio_dcs.size(), std::memory_order_release);
         });
     }
 
@@ -884,6 +944,7 @@ static void start_session(const std::string &id, const json &ice, bool camera,
             auto it = g_sessions.find(id);
             if (it == g_sessions.end() || !it->second->roomMic || it->second->roomMic.get() != rmptr) return;
             g_microom_dcs.push_back(it->second->roomMic);
+            g_microom_dc_count.store(g_microom_dcs.size(), std::memory_order_release);
             wlog("session " + id + " room-mic channel open");
         });
         roomMic->onClosed([rmptr]() {
@@ -891,6 +952,7 @@ static void start_session(const std::string &id, const json &ice, bool camera,
             g_microom_dcs.erase(std::remove_if(g_microom_dcs.begin(), g_microom_dcs.end(),
                                   [rmptr](const std::shared_ptr<rtc::DataChannel> &d) { return d.get() == rmptr; }),
                               g_microom_dcs.end());
+            g_microom_dc_count.store(g_microom_dcs.size(), std::memory_order_release);
         });
     }
 
@@ -907,7 +969,8 @@ static void start_session(const std::string &id, const json &ice, bool camera,
         auto motionPending = std::make_shared<std::atomic<bool>>(false);
         motion->onMessage([motionPending, lease](rtc::message_variant msg) {
             if (!authorized(lease)) return;
-            if (!g_pointer_cb || !std::holds_alternative<std::string>(msg)) return;
+            auto pointerCb = g_pointer_cb.load(std::memory_order_acquire);
+            if (!pointerCb || !std::holds_alternative<std::string>(msg)) return;
             const auto &body = std::get<std::string>(msg);
             if (body.empty() || body.size() > 1024) return;
             try {
@@ -917,7 +980,7 @@ static void start_session(const std::string &id, const json &ice, bool camera,
             } catch (...) { return; }
             if (motionPending->exchange(true)) return;
             auto *context = new std::shared_ptr<std::atomic<bool>>(motionPending);
-            g_pointer_cb(body.data(), body.size(), [](void *raw, const char *) {
+            pointerCb(body.data(), body.size(), [](void *raw, const char *) {
                 std::unique_ptr<std::shared_ptr<std::atomic<bool>>> pending((std::shared_ptr<std::atomic<bool>> *)raw);
                 (*pending)->store(false);
             }, context);
@@ -931,7 +994,8 @@ static void start_session(const std::string &id, const json &ice, bool camera,
             auto channel = weakPointer.lock();
             if (!channel || !std::holds_alternative<std::string>(msg)) return;
             const auto &body = std::get<std::string>(msg);
-            if (body.empty() || body.size() > 1024 || !g_pointer_cb) return;
+            auto pointerCb = g_pointer_cb.load(std::memory_order_acquire);
+            if (body.empty() || body.size() > 1024 || !pointerCb) return;
             // Bound both this peer and daemon work. A legitimate controller has
             // at most two states in flight; a release may overlap them.
             if (pending->fetch_add(1) >= 3) { pending->fetch_sub(1); return; }
@@ -940,7 +1004,7 @@ static void start_session(const std::string &id, const json &ice, bool camera,
                 std::shared_ptr<std::atomic<unsigned>> pending;
             };
             auto *context = new ReplyContext{weakPointer, pending};
-            g_pointer_cb(body.data(), body.size(), [](void *raw, const char *reply) {
+            pointerCb(body.data(), body.size(), [](void *raw, const char *reply) {
                 std::unique_ptr<ReplyContext> context((ReplyContext *)raw);
                 context->pending->fetch_sub(1);
                 if (auto channel = context->channel.lock()) {
@@ -986,10 +1050,10 @@ static void start_session(const std::string &id, const json &ice, bool camera,
                     bool injected = false;
                     if(t=="t" && permissions.inputTouch && number("p") && number("i") && e.contains("x") && e["x"].is_number() && e.contains("y") && e["y"].is_number()) {
                         int p=e["p"].get<int>(),f=e["i"].get<int>();double x=e["x"].get<double>(),y=e["y"].get<double>();
-                        if(input->touch(p,f,x,y)) {injected=true;g_guestInputOwner=id;if(g_guest_event_cb)g_guest_event_cb(id.c_str(),lease->expiresAt,0,p,f,0,x,y);}
+                        if(input->touch(p,f,x,y)) {injected=true;g_guestInputOwner=id;if(auto eventCb = g_guest_event_cb.load(std::memory_order_acquire)) eventCb(id.c_str(),lease->expiresAt,0,p,f,0,x,y);}
                     } else if(t=="k" && number("pg") && number("u") && number("d")) {
                         int pg=e["pg"].get<int>(),u=e["u"].get<int>(),d=e["d"].get<int>();
-                        if(input->key(pg,u,d,permissions.inputKeyboard,permissions.inputButtons,permissions.buttonMask)) {injected=true;g_guestInputOwner=id;if(g_guest_event_cb)g_guest_event_cb(id.c_str(),lease->expiresAt,1,pg,u,d,0,0);}
+                        if(input->key(pg,u,d,permissions.inputKeyboard,permissions.inputButtons,permissions.buttonMask)) {injected=true;g_guestInputOwner=id;if(auto eventCb = g_guest_event_cb.load(std::memory_order_acquire)) eventCb(id.c_str(),lease->expiresAt,1,pg,u,d,0,0);}
                     }
                     if (injected && input->feedbackAt > 0) {
                         input->feedbackAt = 0;
@@ -1000,10 +1064,13 @@ static void start_session(const std::string &id, const json &ice, bool camera,
                     return;
                 }
                 rctl_webrtc_owner_input_override();
-                if (t == "t" && g_touch_cb)
-                    g_touch_cb(e.value("p", 0), e.value("i", 0), e.value("x", 0.0), e.value("y", 0.0));
-                else if (t == "k" && g_key_cb)
-                    g_key_cb(e.value("pg", 0), e.value("u", 0), e.value("d", 0));
+                if (t == "t") {
+                    if (auto touchCb = g_touch_cb.load(std::memory_order_acquire))
+                        touchCb(e.value("p", 0), e.value("i", 0), e.value("x", 0.0), e.value("y", 0.0));
+                } else if (t == "k") {
+                    if (auto keyCb = g_key_cb.load(std::memory_order_acquire))
+                        keyCb(e.value("pg", 0), e.value("u", 0), e.value("d", 0));
+                }
             } catch (...) {}
         });
     }
@@ -1031,7 +1098,8 @@ static void start_session(const std::string &id, const json &ice, bool camera,
             wlog("session " + id + " files channel open");
         });
         filesDc->onMessage([permissions, token](rtc::message_variant msg) {
-            if (!g_files_cb) return;
+            auto filesCb = g_files_cb.load(std::memory_order_acquire);
+            if (!filesCb) return;
             if (std::holds_alternative<std::string>(msg)) {
                 const std::string &s = std::get<std::string>(msg);
                 std::string operation;
@@ -1042,11 +1110,11 @@ static void start_session(const std::string &id, const json &ice, bool camera,
                     return;
                 }
                 if (!rctl::webRTCFilesMessageAllowed(permissions, false, operation)) return;
-                g_files_cb(reinterpret_cast<const uint8_t *>(s.data()), s.size(), 0, token);
+                filesCb(reinterpret_cast<const uint8_t *>(s.data()), s.size(), 0, token);
             } else {
                 if (!rctl::webRTCFilesMessageAllowed(permissions, true, "")) return;
                 const auto &b = std::get<rtc::binary>(msg);
-                g_files_cb(reinterpret_cast<const uint8_t *>(b.data()), b.size(), 1, token);
+                filesCb(reinterpret_cast<const uint8_t *>(b.data()), b.size(), 1, token);
             }
         });
         filesDc->onClosed([filesId]() {
@@ -1075,12 +1143,20 @@ static void start_session(const std::string &id, const json &ice, bool camera,
     }
 
     std::shared_ptr<Session> prior;
+    bool rejected = false;
     {
         std::lock_guard<std::mutex> lk(g_mtx);
-        if (lease && !lease->authorized(authorization_now())) return;
-        auto it = g_sessions.find(id);
-        if (it != g_sessions.end()) prior = it->second;
-        g_sessions[id] = sess;
+        if (lease && !lease->authorized(authorization_now())) {
+            rejected = true;
+        } else {
+            auto it = g_sessions.find(id);
+            if (it != g_sessions.end()) prior = it->second;
+            g_sessions[id] = sess;
+        }
+    }
+    if (rejected) {
+        destroy_session(sess);
+        return;
     }
     destroy_session(prior);     // safe teardown if a stale session reused this id
     pc->setLocalDescription();  // device offers
@@ -1140,13 +1216,22 @@ extern "C" void rctl_webrtc_handle_local_signal(const char *id, const char *brow
 }
 
 extern "C" void rctl_webrtc_set_sender(void (*send)(const char *)) {
-    g_send = send;
+    g_send.store(send, std::memory_order_release);
     wlog("bridge ready");
     static std::once_flag watchdog;
     std::call_once(watchdog, [] {
         std::thread([] {
             for (;;) {
-                std::this_thread::sleep_for(std::chrono::seconds(1));
+                {
+                    std::unique_lock<std::mutex> lk(g_mtx);
+                    if (g_authorizations.empty() && g_guestRetiring.empty() && g_guestOperationsRetiring.empty()) {
+                        g_authWatchCv.wait(lk, [] {
+                            return !g_authorizations.empty() || !g_guestRetiring.empty() || !g_guestOperationsRetiring.empty();
+                        });
+                    } else {
+                        g_authWatchCv.wait_for(lk, std::chrono::seconds(1));
+                    }
+                }
                 authorization_tick(authorization_now());
             }
         }).detach();
@@ -1154,34 +1239,39 @@ extern "C" void rctl_webrtc_set_sender(void (*send)(const char *)) {
 }
 
 extern "C" void rctl_webrtc_set_viewer_cb(void (*cb)(bool)) {
-    g_viewer_cb = cb;
+    g_viewer_cb.store(cb, std::memory_order_release);
 }
 
 extern "C" void rctl_webrtc_set_camera_viewer_cb(void (*cb)(bool)) {
-    g_camera_viewer_cb = cb;
+    g_camera_viewer_cb.store(cb, std::memory_order_release);
 }
 
 extern "C" void rctl_webrtc_set_keyframe_cb(void (*cb)(void)) {
-    g_keyframe_cb = cb;
+    g_keyframe_cb.store(cb, std::memory_order_release);
 }
 
 extern "C" void rctl_webrtc_set_camera_keyframe_cb(void (*cb)(void)) {
-    g_camera_keyframe_cb = cb;
+    g_camera_keyframe_cb.store(cb, std::memory_order_release);
 }
 
 extern "C" void rctl_webrtc_set_guest_input_cb(
     void (*event)(const char *, double, int, int, int, int, double, double),
-    bool (*end)(const char *, bool)) { g_guest_event_cb = event; g_guest_end_cb = end; }
+    bool (*end)(const char *, bool)) {
+    g_guest_event_cb.store(event, std::memory_order_release);
+    g_guest_end_cb.store(end, std::memory_order_release);
+}
 
 extern "C" void rctl_webrtc_set_input_cb(void (*touch)(int, int, double, double),
                                          void (*key)(int, int, int)) {
-    g_touch_cb = touch;
-    g_key_cb = key;
+    g_touch_cb.store(touch, std::memory_order_release);
+    g_key_cb.store(key, std::memory_order_release);
 }
-extern "C" void rctl_webrtc_set_pointer_cb(rctl_pointer_request cb) { g_pointer_cb = cb; }
+extern "C" void rctl_webrtc_set_pointer_cb(rctl_pointer_request cb) {
+    g_pointer_cb.store(cb, std::memory_order_release);
+}
 
 extern "C" void rctl_webrtc_set_files_cb(void (*cb)(const uint8_t *, size_t, int, void *)) {
-    g_files_cb = cb;
+    g_files_cb.store(cb, std::memory_order_release);
 }
 
 extern "C" void rctl_webrtc_set_orientation(uint8_t orientation) {
@@ -1190,6 +1280,7 @@ extern "C" void rctl_webrtc_set_orientation(uint8_t orientation) {
     {
         std::lock_guard<std::mutex> lk(g_mtx);
         g_orientation = orientation;
+        if (g_state_dcs.empty()) return;
         channels = g_state_dcs;
     }
     const std::string message = json{{"v", 1}, {"orientation", orientation}}.dump();
@@ -1227,9 +1318,13 @@ extern "C" void rctl_webrtc_files_send_text_to(void *sender_token, const char *s
 extern "C" void rctl_webrtc_files_send_binary_to(void *sender_token, const uint8_t *data, size_t len) {
     if (!data || !len) return;
     if (auto dc = files_channel_for(sender_token)) {
-        rtc::binary b(reinterpret_cast<const std::byte *>(data),
-                      reinterpret_cast<const std::byte *>(data + len));
-        try { dc->send(std::move(b)); } catch (...) {}
+        thread_local rtc::binary files_buf;
+        files_buf.assign(reinterpret_cast<const std::byte *>(data),
+                         reinterpret_cast<const std::byte *>(data + len));
+        try { dc->send(files_buf); } catch (...) {}
+        if (files_buf.capacity() > (256u << 10)) {
+            rtc::binary().swap(files_buf);
+        }
     }
 }
 
@@ -1262,10 +1357,14 @@ static void authorization_tick(double now) {
                 unsigned char bytes[32];
                 arc4random_buf(bytes, sizeof(bytes));
                 static const char hex[] = "0123456789abcdef";
-                std::string nonce;
-                for (auto byte : bytes) { nonce += hex[byte >> 4]; nonce += hex[byte & 15]; }
+                char nonceBuf[64];
+                for (size_t i = 0; i < sizeof(bytes); ++i) {
+                    nonceBuf[i * 2] = hex[bytes[i] >> 4];
+                    nonceBuf[i * 2 + 1] = hex[bytes[i] & 15];
+                }
+                std::string nonce(nonceBuf, sizeof(nonceBuf));
                 lease.challenge(nonce, now);
-                challenges.emplace_back(it->first, json{{"nonce", nonce}, {"authorization_revision", lease.revision}});
+                challenges.emplace_back(it->first, json{{"nonce", std::move(nonce)}, {"authorization_revision", lease.revision}});
             }
             ++it;
         }
@@ -1282,7 +1381,8 @@ static void authorization_tick(double now) {
         bool operationsPending=false,inputPending=false;
         {std::lock_guard<std::mutex> lock(g_mtx);operationsPending=g_guestOperationsRetiring.count(id);inputPending=g_guestRetiring.count(id);}
         if(operationsPending) {
-            if(!g_guest_operations_end || !g_guest_operations_end(id.c_str()))continue;
+            auto opsEnd = g_guest_operations_end.load(std::memory_order_acquire);
+            if(!opsEnd || !opsEnd(id.c_str()))continue;
             std::lock_guard<std::mutex> lock(g_mtx);g_guestOperationsRetiring.erase(id);
         }
         if(inputPending && !guest_input_fence(id))continue;
@@ -1318,11 +1418,15 @@ extern "C" void rctl_webrtc_handle_signal(const char *jsonStr) {
                 remaining=(double)ms/1000;
             }
             if (!lease->renew(p["authorization_revision"].get<int64_t>(), p["nonce"].get<std::string>(), authorization_now(),remaining)) return;
-            if (it->second.guest && g_guest_operations_renew) g_guest_operations_renew(id.c_str(), lease->expiresAt);
-            if (it->second.guest && g_guestInputOwner == id && g_guest_event_cb) {
+            if (it->second.guest) {
+                if (auto renewCb = g_guest_operations_renew.load(std::memory_order_acquire))
+                    renewCb(id.c_str(), lease->expiresAt);
+            }
+            if (it->second.guest && g_guestInputOwner == id) {
                 // Held input follows only protected device-issued lease replies,
                 // never a browser heartbeat or another session's renewal.
-                g_guest_event_cb(id.c_str(), lease->expiresAt, 2, 0, 0, 0, 0, 0);
+                if (auto eventCb = g_guest_event_cb.load(std::memory_order_acquire))
+                    eventCb(id.c_str(), lease->expiresAt, 2, 0, 0, 0, 0, 0);
             }
             if (!it->second.payload.value("opened",false)) {pending=it->second.payload;it->second.payload["opened"]=true;}
         }
@@ -1388,6 +1492,7 @@ extern "C" void rctl_webrtc_handle_signal(const char *jsonStr) {
                 std::lock_guard<std::mutex> lk(g_mtx);
                 if (!g_session_send.count(id) || g_authorizations.count(id) || g_sessions.count(id) || g_guestRetiring.count(id) || g_guestOperationsRetiring.count(id) || g_authorizations.size() + g_guestRetiring.size() + g_guestOperationsRetiring.size() >= 512) return;
                 g_authorizations.emplace(id, AuthorizedOpen{std::make_shared<rctl::ControllerAuthorizationLease>(revision, authorization_now()), payload, permissions.guest});
+                g_authWatchCv.notify_one();
             }
             authorization_tick(authorization_now());
             return; // No SDP, media or input before a current-grant challenge reply.
@@ -1415,7 +1520,8 @@ extern "C" void rctl_webrtc_handle_signal(const char *jsonStr) {
         { std::lock_guard<std::mutex> lk(g_mtx); needsFence = g_guestRetiring.count(id) != 0; }
         bool operationsReleased = true;
         { std::lock_guard<std::mutex> lk(g_mtx); operationsReleased = !g_guestOperationsRetiring.count(id); }
-        if (!operationsReleased && g_guest_operations_end && g_guest_operations_end(id.c_str())) {
+        auto opsEnd = g_guest_operations_end.load(std::memory_order_acquire);
+        if (!operationsReleased && opsEnd && opsEnd(id.c_str())) {
             std::lock_guard<std::mutex> lk(g_mtx); g_guestOperationsRetiring.erase(id); operationsReleased = true;
         }
         const bool released = operationsReleased && (!needsFence || guest_input_fence(id));
@@ -1449,19 +1555,28 @@ extern "C" void rctl_webrtc_handle_signal(const char *jsonStr) {
 // Feed one encoded Annex-B access unit to every open video track. The H.264 RTP
 // packetizer fragments it into MTU-sized RTP packets; loss is repaired by NACK,
 // and the browser's jitter buffer absorbs timing. Whole-AU send (no chunking).
-extern "C" void rctl_webrtc_push_au(const uint8_t *data, size_t len, bool keyframe, uint64_t pts_us) {
+static void push_video_au(const uint8_t *data, size_t len, bool keyframe, uint64_t pts_us, bool camera) {
     if (!data || len == 0) return;
+    if ((camera ? g_camera_track_count : g_screen_track_count).load(std::memory_order_acquire) == 0) return;
 
-    std::vector<std::shared_ptr<Session>> sessions;
+    thread_local std::vector<std::shared_ptr<Session>> sessions;
+    struct ClearGuard {
+        std::vector<std::shared_ptr<Session>> &v;
+        ~ClearGuard() { v.clear(); }
+    } clearSessions{sessions};
+    sessions.clear();
     {
         std::lock_guard<std::mutex> lk(g_mtx);
-        if (g_tracks.empty()) return;
+        const auto &tracks = camera ? g_camera_tracks : g_tracks;
+        if (tracks.empty()) return;
         for (const auto &entry : g_sessions)
-            if (!entry.second->camera && entry.second->track) sessions.push_back(entry.second);
+            if (entry.second->camera == camera && entry.second->track) sessions.push_back(entry.second);
     }
+    if (sessions.empty()) return;
 
-    rtc::binary au(reinterpret_cast<const std::byte *>(data),
-                   reinterpret_cast<const std::byte *>(data + len));
+    thread_local rtc::binary au;
+    au.assign(reinterpret_cast<const std::byte *>(data),
+              reinterpret_cast<const std::byte *>(data + len));
     rtc::FrameInfo info(duration<double>((double)pts_us / 1e6));
     info.isKeyFrame = keyframe;
 
@@ -1472,42 +1587,51 @@ extern "C" void rctl_webrtc_push_au(const uint8_t *data, size_t len, bool keyfra
         try { t->sendFrame(au, info); } catch (...) {}
     }
 
-    if (keyframe)
-        wlog("keyframe " + std::to_string(len) + "B -> " + std::to_string(sessions.size()) + " track(s)");
+    if (au.capacity() > (2u << 20) && len <= (512u << 10)) {
+        rtc::binary().swap(au);
+    }
+
+    if (keyframe) {
+        wlog(std::string(camera ? "camera keyframe " : "keyframe ") +
+             std::to_string(len) + "B -> " + std::to_string(sessions.size()) + " track(s)");
+    }
+}
+
+extern "C" void rctl_webrtc_push_au(const uint8_t *data, size_t len, bool keyframe, uint64_t pts_us) {
+    push_video_au(data, len, keyframe, pts_us, false);
 }
 
 extern "C" void rctl_webrtc_push_camera_au(const uint8_t *data, size_t len, bool keyframe, uint64_t pts_us) {
-    if (!data || len == 0) return;
-
-    std::vector<std::shared_ptr<Session>> sessions;
-    {
-        std::lock_guard<std::mutex> lk(g_mtx);
-        if (g_camera_tracks.empty()) return;
-        for (const auto &entry : g_sessions)
-            if (entry.second->camera && entry.second->track) sessions.push_back(entry.second);
-    }
-
-    rtc::binary au(reinterpret_cast<const std::byte *>(data),
-                   reinterpret_cast<const std::byte *>(data + len));
-    rtc::FrameInfo info(duration<double>((double)pts_us / 1e6));
-    info.isKeyFrame = keyframe;
-    for (auto &session : sessions) {
-        auto &t = session->track;
-        std::lock_guard<std::mutex> send(session->sendGate);
-        if (!authorized(session->lease) || !t->isOpen()) continue;
-        try { t->sendFrame(au, info); } catch (...) {}
-    }
-    if (keyframe)
-        wlog("camera keyframe " + std::to_string(len) + "B -> " + std::to_string(sessions.size()) + " track(s)");
+    push_video_au(data, len, keyframe, pts_us, true);
 }
 
 // Encode captured 48kHz PCM to Opus and send every open audio DataChannel. Opus
 // needs fixed 20ms frames (960 samples/channel @ 48kHz), so accumulate and drain.
 // Wire format per message: [1B channels][Opus frame] -- the browser configures a
 // WebCodecs Opus decoder from the channel count, then decodes each frame.
+static void send_opus_packet(const std::vector<std::shared_ptr<rtc::DataChannel>> &dcs,
+                             int channels, const unsigned char *out, int n,
+                             size_t maxBuffered, rtc::binary &msg) {
+    if (n <= 0) return;
+    msg.resize(1 + (size_t)n);
+    msg[0] = static_cast<std::byte>(channels);
+    std::memcpy(msg.data() + 1, out, (size_t)n);
+    for (const auto &d : dcs) {
+        if (!d->isOpen() || d->bufferedAmount() > maxBuffered) continue;
+        try { d->send(msg); } catch (...) {}
+    }
+}
+
 extern "C" void rctl_webrtc_push_mic(const int16_t *pcm, int frames, int channels, int rate) {
     if (!pcm || frames <= 0 || channels != 1 || rate != 48000) return;
-    std::vector<std::shared_ptr<rtc::DataChannel>> dcs;
+    if (g_microom_dc_count.load(std::memory_order_acquire) == 0) return;
+
+    thread_local std::vector<std::shared_ptr<rtc::DataChannel>> dcs;
+    struct ClearGuard {
+        std::vector<std::shared_ptr<rtc::DataChannel>> &v;
+        ~ClearGuard() { v.clear(); }
+    } clearDcs{dcs};
+    dcs.clear();
     {
         std::lock_guard<std::mutex> lk(g_mtx);
         if (g_microom_dcs.empty()) return;   // nobody listening
@@ -1517,23 +1641,48 @@ extern "C" void rctl_webrtc_push_mic(const int16_t *pcm, int frames, int channel
         int err = 0;
         g_micEnc = opus_encoder_create(48000, 1, OPUS_APPLICATION_VOIP, &err);
         g_micPcm.clear();
+        g_micPcm_off = 0;
         if (err != 0 || !g_micEnc) { g_micEnc = nullptr; return; }
     }
-    g_micPcm.insert(g_micPcm.end(), pcm, pcm + (size_t)frames);
-    const int FRAME = 960;  // 20ms @ 48k mono
+    const size_t FRAME = 960;  // 20ms @ 48k mono
     const size_t MAX_BUFFERED = 256u * 1024;
     unsigned char out[4000];
-    while ((int)g_micPcm.size() >= FRAME) {
-        int n = opus_encode(g_micEnc, g_micPcm.data(), FRAME, out, (opus_int32)sizeof out);
-        g_micPcm.erase(g_micPcm.begin(), g_micPcm.begin() + FRAME);
-        if (n <= 0) continue;
-        std::vector<std::byte> msg(1 + (size_t)n);
-        msg[0] = static_cast<std::byte>(1);
-        std::memcpy(msg.data() + 1, out, (size_t)n);
-        for (auto &d : dcs) {
-            if (!d->isOpen() || d->bufferedAmount() > MAX_BUFFERED) continue;
-            try { d->send(msg); } catch (...) {}
+    thread_local rtc::binary msg;
+    if (msg.capacity() < 1280) msg.reserve(1280);
+
+    size_t in_frames = (size_t)frames;
+    if (g_micPcm_off == g_micPcm.size()) {
+        // Fast zero-copy path when accumulator is empty.
+        g_micPcm.clear();
+        g_micPcm_off = 0;
+        size_t pos = 0;
+        while (in_frames - pos >= FRAME) {
+            int n = opus_encode(g_micEnc, pcm + pos, (int)FRAME, out, (opus_int32)sizeof out);
+            send_opus_packet(dcs, 1, out, n, MAX_BUFFERED, msg);
+            pos += FRAME;
         }
+        if (pos < in_frames) {
+            g_micPcm.assign(pcm + pos, pcm + in_frames);
+        }
+        return;
+    }
+
+    if (g_micPcm.size() - g_micPcm_off > 48000) {
+        g_micPcm.clear();
+        g_micPcm_off = 0;
+    }
+    g_micPcm.insert(g_micPcm.end(), pcm, pcm + in_frames);
+    while (g_micPcm.size() - g_micPcm_off >= FRAME) {
+        int n = opus_encode(g_micEnc, g_micPcm.data() + g_micPcm_off, (int)FRAME, out, (opus_int32)sizeof out);
+        g_micPcm_off += FRAME;
+        send_opus_packet(dcs, 1, out, n, MAX_BUFFERED, msg);
+    }
+    if (g_micPcm_off == g_micPcm.size()) {
+        g_micPcm.clear();
+        g_micPcm_off = 0;
+    } else if (g_micPcm_off >= FRAME * 4) {
+        g_micPcm.erase(g_micPcm.begin(), g_micPcm.begin() + (ptrdiff_t)g_micPcm_off);
+        g_micPcm_off = 0;
     }
 }
 
@@ -1541,8 +1690,14 @@ extern "C" void rctl_webrtc_push_audio(const int16_t *pcm, int frames, int chann
                                        int rate, uint64_t pts_us) {
     (void)pts_us;
     if (!pcm || frames <= 0 || channels < 1 || channels > 2 || rate != 48000) return;
+    if (g_audio_dc_count.load(std::memory_order_acquire) == 0) return;
 
-    std::vector<std::shared_ptr<rtc::DataChannel>> dcs;
+    thread_local std::vector<std::shared_ptr<rtc::DataChannel>> dcs;
+    struct ClearGuard {
+        std::vector<std::shared_ptr<rtc::DataChannel>> &v;
+        ~ClearGuard() { v.clear(); }
+    } clearDcs{dcs};
+    dcs.clear();
     {
         std::lock_guard<std::mutex> lk(g_mtx);
         if (g_audio_dcs.empty()) return;  // nobody listening
@@ -1556,23 +1711,49 @@ extern "C" void rctl_webrtc_push_audio(const int16_t *pcm, int frames, int chann
         g_opus = opus_encoder_create(48000, channels, OPUS_APPLICATION_AUDIO, &err);
         g_opus_channels = channels;
         g_pcm.clear();
+        g_pcm_off = 0;
         if (err != 0 || !g_opus) { g_opus = nullptr; return; }
     }
 
-    g_pcm.insert(g_pcm.end(), pcm, pcm + (size_t)frames * channels);
-    const int FRAME = 960;  // 20ms @ 48kHz, per channel
+    const size_t FRAME = 960;  // 20ms @ 48kHz, per channel
+    const size_t FRAME_SAMPLES = FRAME * (size_t)channels;
     const size_t MAX_BUFFERED = 512u * 1024;  // drop if a channel falls behind
     unsigned char out[4000];
-    while ((int)g_pcm.size() >= FRAME * channels) {
-        int n = opus_encode(g_opus, g_pcm.data(), FRAME, out, (opus_int32)sizeof out);
-        g_pcm.erase(g_pcm.begin(), g_pcm.begin() + (size_t)FRAME * channels);
-        if (n <= 0) continue;
-        std::vector<std::byte> msg(1 + (size_t)n);
-        msg[0] = static_cast<std::byte>(channels);
-        std::memcpy(msg.data() + 1, out, (size_t)n);
-        for (auto &d : dcs) {
-            if (!d->isOpen() || d->bufferedAmount() > MAX_BUFFERED) continue;
-            try { d->send(msg); } catch (...) {}
+    thread_local rtc::binary msg;
+    if (msg.capacity() < 1280) msg.reserve(1280);
+
+    size_t in_samples = (size_t)frames * (size_t)channels;
+    if (g_pcm_off == g_pcm.size()) {
+        // Fast zero-copy path when accumulator is empty.
+        g_pcm.clear();
+        g_pcm_off = 0;
+        size_t pos = 0;
+        while (in_samples - pos >= FRAME_SAMPLES) {
+            int n = opus_encode(g_opus, pcm + pos, (int)FRAME, out, (opus_int32)sizeof out);
+            send_opus_packet(dcs, channels, out, n, MAX_BUFFERED, msg);
+            pos += FRAME_SAMPLES;
         }
+        if (pos < in_samples) {
+            g_pcm.assign(pcm + pos, pcm + in_samples);
+        }
+        return;
+    }
+
+    if (g_pcm.size() - g_pcm_off > 48000u * (size_t)channels) {
+        g_pcm.clear();
+        g_pcm_off = 0;
+    }
+    g_pcm.insert(g_pcm.end(), pcm, pcm + in_samples);
+    while (g_pcm.size() - g_pcm_off >= FRAME_SAMPLES) {
+        int n = opus_encode(g_opus, g_pcm.data() + g_pcm_off, (int)FRAME, out, (opus_int32)sizeof out);
+        g_pcm_off += FRAME_SAMPLES;
+        send_opus_packet(dcs, channels, out, n, MAX_BUFFERED, msg);
+    }
+    if (g_pcm_off == g_pcm.size()) {
+        g_pcm.clear();
+        g_pcm_off = 0;
+    } else if (g_pcm_off >= FRAME_SAMPLES * 4) {
+        g_pcm.erase(g_pcm.begin(), g_pcm.begin() + (ptrdiff_t)g_pcm_off);
+        g_pcm_off = 0;
     }
 }
