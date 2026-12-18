@@ -76,3 +76,69 @@ such as `ping` are supplied by the device's packages, not emulated by the termin
   internet transport are implemented.
 - `/v1/exec` can be added later for bounded automation commands, but the primary
   operator interface should remain the PTY terminal.
+
+## Native iOS client
+
+The iOS controller's Terminal tool speaks the same `/ws/term` protocol over a
+direct LAN session. Relay sessions never offer it: the relay gives app
+controllers no route to `/ws/term` (see
+[CONTROLLER-AUTH.md](CONTROLLER-AUTH.md)), so the tool is shown as local
+network only instead of being tunnelled. Leaving the screen, the app moving to
+the background, or the session ending closes the socket and so hangs up the
+shell; reconnecting is an explicit tap.
+
+### VT engine: libghostty-vt
+
+Escape-sequence handling, the screen and scrollback, selection, key encoding
+and paste framing come from libghostty-vt, the terminal core of
+[Ghostty](https://github.com/ghostty-org/ghostty) exposed through a C ABI that
+is stable from vt-1.0. `mobile/ios/Modules/RctlTerminal` wraps it: one engine
+type owns every handle on the main actor and frees them deterministically; the
+app draws its render state (only rows marked dirty, at most once per display
+frame) with Core Text.
+
+Why this engine:
+
+- It is MIT licensed, maintained as the core of a widely used terminal, and
+  fuzzed upstream; malformed and hostile input is its normal diet.
+- Its iOS build targets iOS 13.0, the controller's baseline.
+- The C API covers everything a native view needs: dirty-row render state
+  with resolved colors and cursor, selection gestures and text, key encoding
+  that follows the terminal's modes (application cursor keys, Kitty keyboard
+  flags), bracketed paste with an unsafe-paste check, resize with reflow,
+  bounded scrollback and callbacks for device replies.
+
+Alternatives rejected:
+
+- SwiftTerm requires iOS 14 and brings its own view and package graph.
+- A hand-written emulator would be more code to own and far less proven
+  against real programs and malformed input.
+- xterm.js in a web view would wrap the browser UI, which the controller does
+  not do ([MOBILE.md](MOBILE.md#why-uikit)).
+
+Pinned inputs: tag `vt-1.1.0`, commit
+`58deb5fb92503433c9da25047f9e7932b0ef1a2c`, Zig 0.17.1 (official tarball
+SHA-256 pinned per Mac architecture), and Zig package hashes from that commit.
+`scripts/build-libghostty-vt.sh` (`make deps-mobile`) fetches exactly that
+commit, builds the `ios-arm64` (iOS 13.0), `ios-arm64_x86_64-simulator` and
+macOS slices into the git-ignored
+`mobile/ios/.derivedData/libghostty-vt/GhosttyVt.xcframework`, and prints its
+SHA-256. It returns at once when the artifact for the pinned commit, Zig
+version and flags exists, so the mobile build and test commands call it every
+time. Without it, the RctlTerminal manifest stops with the instruction to run
+`make deps-mobile`.
+
+Trade-offs to keep in mind:
+
+- Contributors need nothing beyond Xcode: a matching Zig is downloaded into
+  `.derivedData/tools` when it is not on `PATH`. The first build takes a few
+  minutes. Publishing a checksum-pinned prebuilt XCFramework would remove the
+  local build; that is an owner decision and nothing is published today.
+- The library uses libSystem's private `__ulock_wait`/`__ulock_wake` for
+  futexes (as Zig's standard library does on Apple platforms). Check App Store
+  review policy before distributing through the store.
+- Ghostty's arm64 simulator slice is built for the A17 CPU model. Simulators
+  on older Apple Silicon Macs are not qualified.
+- OSC 52 clipboard writes and reads from the shell are ignored, images (Kitty
+  graphics) are not drawn, and the cursor does not blink, so an idle terminal
+  does no work.

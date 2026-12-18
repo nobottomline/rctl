@@ -2,6 +2,8 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+# The terminal's VT engine; returns at once when the pinned build exists.
+bash scripts/build-libghostty-vt.sh
 simulator=""
 cleanup() {
     if [[ -n "$simulator" ]]; then

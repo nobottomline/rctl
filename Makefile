@@ -6,7 +6,9 @@
 #   audio/        -> rctlaudio.dylib  (inactive mediaserverd audio payload)
 # Extra payload (web client, LaunchDaemon plist) ships via layout/.
 #
-#   make deps              build the pinned iOS WebRTC static libs (run once, first)
+#   make deps              build every pinned native dependency (run once, first)
+#   make deps-device       the iOS WebRTC static libs for the device package
+#   make deps-mobile       libghostty-vt for the native iOS controller (Xcode only)
 #   make package           build the .deb into ./packages/
 #   make package-relay     build a private relay-enabled .deb into ./personalized/
 #   scripts/deploy.sh      build and safely install over SSH (USB tunnel by default)
@@ -28,6 +30,16 @@ export TARGET
 export THEOS_DEVICE_IP ?= rctl-device
 export THEOS_DEVICE_PORT ?= 2222
 
+# The native controller and dependency targets need only Xcode, not Theos.
+RCTL_XCODE_GOALS := deps deps-device deps-mobile protocol-generate protocol-check \
+	mobile-ios-test mobile-ios-build mobile-ios-app-test mobile-ios-typecheck-ios13 mobile-test
+ifneq ($(MAKECMDGOALS),)
+ifeq ($(filter-out $(RCTL_XCODE_GOALS),$(MAKECMDGOALS)),)
+RCTL_WITHOUT_THEOS := 1
+endif
+endif
+
+ifndef RCTL_WITHOUT_THEOS
 include $(THEOS)/makefiles/common.mk
 
 SUBPROJECTS += springboard
@@ -36,6 +48,7 @@ SUBPROJECTS += app
 SUBPROJECTS += updater
 
 include $(THEOS)/makefiles/aggregate.mk
+endif
 
 ifeq ($(THEOS_PACKAGE_SCHEME),rootless)
 RCTL_WEB_STAGE = usr/local/share/rctl/web
@@ -88,9 +101,14 @@ test-personalize:
 	@python3 scripts/test_build_packages.py
 	@scripts/test_personalize_deb.sh
 
-.PHONY: deps
-deps:
+.PHONY: deps deps-device deps-mobile
+deps: deps-device deps-mobile
+
+deps-device:
 	@third_party/webrtc/build-ios.sh
+
+deps-mobile:
+	@bash scripts/build-libghostty-vt.sh
 
 .PHONY: test-camera-recorder
 test-camera-recorder:
@@ -217,12 +235,13 @@ protocol-check:
 	@node protocol/generate.mjs --check
 	@cd protocol && { [ -d node_modules ] || npm ci; } && npm test
 
-mobile-ios-test: protocol-check
+mobile-ios-test: protocol-check deps-mobile
 	@swift test --package-path mobile/ios/Modules/RctlProtocol
 	@swift test --package-path mobile/ios/Modules/RctlClient
 	@swift test --package-path mobile/ios/Modules/RctlRealtime
+	@swift test --package-path mobile/ios/Modules/RctlTerminal
 
-mobile-ios-build:
+mobile-ios-build: deps-mobile
 	@xcodebuild -project mobile/ios/Rctl.xcodeproj -scheme Rctl \
 		-configuration Debug -destination 'generic/platform=iOS Simulator' \
 		-derivedDataPath mobile/ios/.derivedData CODE_SIGNING_ALLOWED=NO build
