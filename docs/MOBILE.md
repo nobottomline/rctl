@@ -433,6 +433,51 @@ stale backlog rather than increasing latency. File transfer has explicit
 backpressure, cancellation and integrity state. Application suspension must not
 leave camera, microphones, recordings or iPad power assertions active.
 
+## Remote Tools And Access Paths
+
+Decision (2026-12): the iOS controller reaches parity with the browser device
+client through one Tools surface in Session Controls, gated by a single
+capability table (`App/Core/Remote/RemoteFeature.swift`). The access path, not
+the screen, decides what a tool may do:
+
+| Capability | Direct LAN | Relay (native controller) |
+|---|---|---|
+| Screen, touch, keyboard, hardware buttons, macros | yes | `screen.view` / `device.control` over DataChannels |
+| Trackpad / pointer | yes | `device.control` (`pointer`, `pointer-motion`) |
+| Talk (phone microphone to iPad) | yes | `microphone.talk` (`mic-in`) |
+| Live camera | yes, with front/back switch | `camera`; the track is the lease, last selected position |
+| Listen (iPad playback), room microphone | yes | no: capture is started over HTTP |
+| Camera switch, recording, stills | yes | no |
+| Files, Photos, Terminal, Console, System | yes | no |
+| Clipboard, quality, orientation, brightness | yes | no |
+| Screenshot | full-resolution PNG | latest decoded frame |
+
+Relay controllers have no generic device tunnel (see
+[CONTROLLER-AUTH.md](CONTROLLER-AUTH.md#relay-administration)); `/proxy`,
+`/stream` and `/term` stay browser-only. A relay row marked "no" is shown as
+unavailable with the reason instead of being routed another way. Lighting it
+up requires a session-owned, scope-checked native operation channel on the
+device (the guest `guest-operations` dispatcher is the closest existing
+design) — a device and protocol change with its own qualification, not an
+app change.
+
+Invariants:
+
+- The table is a UI gate only. The relay and `rctld` enforce authorization
+  again, and the LAN HTTP client is constructed only for LAN sessions.
+- Unknown device features fail closed once the device has answered; a closed
+  channel makes its capability unavailable until it reopens.
+- `RemoteDeviceServices` belongs to the session screen. Closing it invalidates
+  the LAN client, sockets, audio pipelines, leases and timers of every tool;
+  backgrounding stops media and input. Pushed workspaces keep the session
+  running so Talk and Listen continue while a panel is open.
+- Media lanes (Opus playback, Talk, pointer) bypass the transport queue on a
+  locked channel registry that `stop()` clears synchronously, so a replaced
+  peer can neither deliver nor accept a packet. Talk drops frames when more
+  than ~8 KiB is buffered instead of adding delay.
+- Opus uses AudioToolbox's built-in codec through `AVAudioConverter`
+  (available since iOS 11); no libopus build is added to the app.
+
 ## Files, Photos And Terminal
 
 Large downloads continue through the authenticated HTTP stream tunnel directly
