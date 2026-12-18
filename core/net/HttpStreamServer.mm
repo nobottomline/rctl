@@ -212,61 +212,47 @@ static bool send_full(int fd, const void *buf, size_t len) {
     return true;
 }
 
-// Zero-copy Darwin sendfile with HTTP response headers in the same syscall;
-// falls back cleanly to buffered read+send if sendfile reports ENOTSUP/EINVAL.
-static bool sendfile_with_header(int sock_fd, int file_fd, off_t file_size,
-                                 const char *header, size_t header_len) {
+// Bounded-memory file streaming with HTTP response headers coalesced into the
+// first writev() syscall. Do NOT use Darwin sendfile(): on iOS XNU, SYS_sendfile
+// (#337) is unimplemented and terminates the process with SIGSYS.
+static bool stream_file_with_header(int sock_fd, int file_fd, off_t file_size,
+                                    const char *header, size_t header_len) {
     if (file_size <= 0) return send_full(sock_fd, header, header_len);
-    struct iovec hdr_iov = { (void *)header, header_len };
-    struct sf_hdtr hdtr = { &hdr_iov, 1, NULL, 0 };
-    off_t offset = 0;
+    static constexpr size_t kStreamChunkBytes = 256 * 1024;
+    size_t buf_cap = (off_t)kStreamChunkBytes < file_size ? kStreamChunkBytes : (size_t)file_size;
+    uint8_t *buffer = (uint8_t *)malloc(buf_cap);
+    if (!buffer) return false;
+
+    off_t rem = file_size;
     bool hdr_sent = false;
-    bool any_sent = false;
-    while (offset < file_size || !hdr_sent) {
-        off_t want = (file_size - offset) + (hdr_sent ? 0 : (off_t)hdr_iov.iov_len);
-        off_t len = want;
-        int rc = sendfile(file_fd, sock_fd, offset, &len,
-                          hdr_sent ? NULL : &hdtr, 0);
-        if (len > 0) {
-            any_sent = true;
-            if (!hdr_sent) {
-                if ((size_t)len >= hdr_iov.iov_len) {
-                    offset += len - (off_t)hdr_iov.iov_len;
-                    hdr_sent = true;
-                } else {
-                    hdr_iov.iov_base = (uint8_t *)hdr_iov.iov_base + (size_t)len;
-                    hdr_iov.iov_len -= (size_t)len;
-                }
-            } else {
-                offset += len;
-            }
+    bool ok = true;
+    while (rem > 0) {
+        size_t to_read = (off_t)buf_cap < rem ? buf_cap : (size_t)rem;
+        ssize_t count = read(file_fd, buffer, to_read);
+        if (count == 0) break; // file truncated before EOF
+        if (count < 0) {
+            if (errno == EINTR) continue;
+            ok = false;
+            break;
         }
-        if (rc == 0) {
-            if (len == 0) break; // EOF reached (file truncated)
-            continue;
+        if (!hdr_sent) {
+            struct iovec iov[2] = {
+                { (void *)header, header_len },
+                { buffer, (size_t)count },
+            };
+            if (!writev_full(sock_fd, iov, 2)) { ok = false; break; }
+            hdr_sent = true;
+        } else {
+            if (!send_full(sock_fd, buffer, (size_t)count)) { ok = false; break; }
         }
-        if (errno == EINTR) continue;
-        if ((errno == ENOTSUP || errno == EOPNOTSUPP || errno == EINVAL) && !any_sent) {
-            // Fallback for non-sendfile-capable filesystems.
-            if (!send_full(sock_fd, header, header_len)) return false;
-            uint8_t *buffer = (uint8_t *)malloc(256 * 1024);
-            if (!buffer) return false;
-            off_t rem = file_size;
-            bool ok = true;
-            while (rem > 0) {
-                size_t to_read = rem > 256 * 1024 ? 256 * 1024 : (size_t)rem;
-                ssize_t count = read(file_fd, buffer, to_read);
-                if (count == 0) break;
-                if (count < 0) { if (errno == EINTR) continue; ok = false; break; }
-                if (!send_full(sock_fd, buffer, (size_t)count)) { ok = false; break; }
-                rem -= count;
-            }
-            free(buffer);
-            return ok;
-        }
-        return false;
+        rem -= count;
     }
-    return true;
+    if (ok && !hdr_sent) {
+        // File shrank to 0 bytes between fstat() and the first read().
+        ok = send_full(sock_fd, header, header_len);
+    }
+    free(buffer);
+    return ok;
 }
 
 static bool decode_query_value(const char *source, size_t source_len, char *out, size_t out_cap) {
@@ -357,7 +343,7 @@ static void stream_file_download(int fd, const char *request) {
         "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
         "Connection: close\r\n\r\n", name, (long long)st.st_size);
     if (header_len > 0 && header_len < (int)sizeof(header)) {
-        (void)sendfile_with_header(fd, file_fd, st.st_size, header, (size_t)header_len);
+        (void)stream_file_with_header(fd, file_fd, st.st_size, header, (size_t)header_len);
     }
     close(file_fd);
 }
@@ -1156,7 +1142,7 @@ static void route_request(rctl_http_server *s, int fd, char *req, ssize_t n, cha
         int file_fd = open(RCTL_WEB_CLIENT, O_RDONLY | O_CLOEXEC);
         struct stat st = {};
         if (file_fd >= 0 && fstat(file_fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
-            // Stream the single-file control app with zero-copy sendfile so large
+            // Stream the single-file control app in bounded 256 KiB chunks so large
             // inlined bundles never spike rctld's 128 MiB jetsam heap.
             char hdr[640];
             int hn = snprintf(hdr, sizeof(hdr), kSecurityHeadersFmt,
@@ -1164,7 +1150,7 @@ static void route_request(rctl_http_server *s, int fd, char *req, ssize_t n, cha
             if (hn > 0 && hn < (int)sizeof(hdr)) {
                 struct timeval stv = { 30, 0 };
                 setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
-                (void)sendfile_with_header(fd, file_fd, st.st_size, hdr, (size_t)hn);
+                (void)stream_file_with_header(fd, file_fd, st.st_size, hdr, (size_t)hn);
             }
             close(file_fd);
         } else {

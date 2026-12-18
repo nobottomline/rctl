@@ -166,6 +166,9 @@ fi
 strings "${WORK}/pkg/${PREFIX}usr/local/bin/rctld" | \
   grep -F 'jetsam hard limit configured:' >/dev/null || \
   fail "rctld binary has no runtime jetsam limit configuration"
+if nm -u "${WORK}/pkg/${PREFIX}usr/local/bin/rctld" | grep -Eq '(^|[[:space:]])_sendfile$'; then
+  fail "rctld imports sendfile(), which terminates with SIGSYS on iOS"
+fi
 UPDATE_BINARY="${PREFIX}usr/local/libexec/rctl-updater"
 UPDATE_PUBLIC_KEY="${PREFIX}usr/local/share/rctl/update-public-key.pem"
 [[ -x "${WORK}/pkg/${UPDATE_BINARY}" ]] || fail "public .deb is missing executable updater"
