@@ -53,7 +53,10 @@ final class RelayAdminActivityStore: RelayAdminStore<RelayAdminActivityFeed> {
         defer { if self.generation == generation { isLoadingMore = false } }
         do {
             let page = try await service.audit(limit: Self.pageSize, beforeID: oldest)
-            guard self.generation == generation, let current = value else { return }
+            // A refresh that replaced the tail meanwhile (more than a page of
+            // new rows) would leave a gap above this page: drop it, and the
+            // user pages back again from the new tail.
+            guard self.generation == generation, let current = value, current.entries.last?.id == oldest else { return }
             let known = Set(current.entries.map(\.id))
             replaceValue(RelayAdminActivityFeed(entries: current.entries + page.filter { !known.contains($0.id) },
                                                 hasMore: page.count >= Self.pageSize))

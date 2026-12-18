@@ -60,8 +60,9 @@ final class RelayAdminControllersStore: RelayAdminStore<[RelayAdminController]> 
     /// Replaces the controller's device scopes. The relay expects the complete
     /// set and only the browser may change `relay.admin`, so this keeps the
     /// target's `relay.admin` membership exactly as loaded, whatever `deviceScopes`
-    /// contains. Fails with a conflict when the controller changed since it
-    /// was loaded (`isConflict`), so the screen can offer Reload.
+    /// contains, and passes back scopes this app does not recognize unchanged.
+    /// Fails with a conflict when the controller changed since it was loaded
+    /// (`isConflict`), so the screen can offer Reload.
     func updatePermissions(of controller: RelayAdminController, deviceScopes: [ControllerScope]) async throws -> RelayAdminControllerPermissions {
         guard controller.isActive else {
             throw RelayAdminFailure(message: "This controller is no longer authorized.", status: 409, code: "controller_revoked")
@@ -73,8 +74,9 @@ final class RelayAdminControllersStore: RelayAdminStore<[RelayAdminController]> 
         guard scopes.contains(where: \.isDeviceScope) else {
             throw RelayAdminFailure(message: "Select at least one permission. Use Revoke access to remove all access.")
         }
+        let complete = Self.wireScopes(for: controller, deviceScopes: deviceScopes)
         return try await mutate("permissions:\(controller.id)") {
-            try await $0.updateControllerPermissions(id: controller.id, scopes: scopes, expectedRevision: revision)
+            try await $0.updateControllerPermissions(id: controller.id, scopes: complete, expectedRevision: revision)
         }
     }
 
@@ -82,6 +84,13 @@ final class RelayAdminControllersStore: RelayAdminStore<[RelayAdminController]> 
     static func permissionSet(for controller: RelayAdminController, deviceScopes: [ControllerScope]) -> [ControllerScope] {
         let selected = ControllerScope.deviceScopes.filter(deviceScopes.contains)
         return controller.hasRelayAdmin ? selected + [.relayAdmin] : selected
+    }
+
+    /// What goes on the wire: `permissionSet` plus the target's unrecognized
+    /// scopes, which a newer relay granted and this app must not strip.
+    static func wireScopes(for controller: RelayAdminController, deviceScopes: [ControllerScope]) -> [String] {
+        let known = permissionSet(for: controller, deviceScopes: deviceScopes).map(\.rawValue)
+        return known + controller.unrecognizedScopes.filter { !known.contains($0) }
     }
 
     func revoke(id: String) async throws {

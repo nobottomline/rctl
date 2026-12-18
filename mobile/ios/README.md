@@ -226,8 +226,10 @@ screens close at once.
   fields, enum values and scope strings never fail a response or a saved
   profile, and one malformed row never hides a list.
 - `ControllerAppModel.authorizedRequest` is the only way admin requests run:
-  shared token refresh, one retry after 401, results discarded after a relay
-  switch.
+  shared token refresh, one retry after 401 (refreshing only if no other
+  request already replaced the rejected token, because the relay revokes every
+  access token on refresh), results and errors discarded after a relay switch,
+  and confirmed actions bound to the relay they were confirmed for.
 - `RelayAdminModel` (owned by `AppEnvironment`) has one store per area. Stores
   keep stale values with a notice, poll only while a screen holding a token is
   visible and the scene is active, and reset when the relay identity changes or

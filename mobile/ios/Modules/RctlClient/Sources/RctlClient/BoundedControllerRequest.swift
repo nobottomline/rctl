@@ -50,6 +50,9 @@ final class BoundedControllerRequest: NSObject, URLSessionDataDelegate, @uncheck
     private var timeout: DispatchWorkItem?
     /// Open while a successful body streams to `destination`.
     private var output: OutputStream?
+    /// This request opened `destination` for writing, so a failure must delete
+    /// it. Tracked apart from `output`, which `finish` clears before cleanup.
+    private var wroteFile = false
     private var written = 0
 
     init(session: URLSession, request: URLRequest, limit: Int,
@@ -113,10 +116,14 @@ final class BoundedControllerRequest: NSObject, URLSessionDataDelegate, @uncheck
         data.removeAll()
         let output = output
         self.output = nil
-        let streamed = output != nil
+        // Only the first terminal path decides: a delivered success hands the
+        // file to the caller, and a later cancel must not delete it.
+        var removesFile = false
+        if case .failure = result { removesFile = wroteFile }
+        wroteFile = false
         lock.unlock()
         output?.close()
-        if continuation != nil, streamed, case .failure = result, case let .file(url) = destination {
+        if removesFile, case let .file(url) = destination {
             // A partial package must never look like a finished one.
             try? FileManager.default.removeItem(at: url)
         }
@@ -140,33 +147,60 @@ final class BoundedControllerRequest: NSObject, URLSessionDataDelegate, @uncheck
             completionHandler(.cancel)
             return
         }
+        lock.lock()
+        // A cancel or deadline that already finished must not leave a file
+        // behind: the file is opened only while the request is still live.
+        guard !cancelled, continuation != nil else {
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
         if streams, case let .file(url) = destination {
-            guard let stream = OutputStream(url: url, append: false) else {
+            wroteFile = true
+            guard let stream = Self.openOutput(url) else {
+                lock.unlock()
                 finish(.failure(CocoaError(.fileWriteUnknown)))
                 completionHandler(.cancel)
                 return
             }
-            stream.open()
-            lock.lock()
             output = stream
-            lock.unlock()
         }
-        lock.lock()
         self.response = http
         lock.unlock()
         completionHandler(.allow)
+    }
+
+    /// Opens `url` for writing from the start. A missing file (the caller's
+    /// was removed after a failed attempt) is created owner-only first; it
+    /// inherits the data protection class of its directory.
+    private static func openOutput(_ url: URL) -> OutputStream? {
+        if !FileManager.default.fileExists(atPath: url.path) {
+            _ = FileManager.default.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        }
+        guard let stream = OutputStream(url: url, append: false) else { return nil }
+        stream.open()
+        guard stream.streamStatus != .error else {
+            stream.close()
+            return nil
+        }
+        return stream
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
         lock.lock()
         guard continuation != nil else { lock.unlock(); return }
         if let output {
-            let oversized = chunk.count > limit - written
-            let failed = !oversized && !Self.write(chunk, to: output)
-            if !oversized, !failed { written += chunk.count }
+            var failure: Error?
+            if chunk.count > limit - written {
+                failure = ControllerClientError.responseTooLarge
+            } else if Self.write(chunk, to: output) {
+                written += chunk.count
+            } else {
+                // Read while the lock still keeps `finish` from closing the stream.
+                failure = output.streamError ?? CocoaError(.fileWriteUnknown)
+            }
             lock.unlock()
-            if oversized { finish(.failure(ControllerClientError.responseTooLarge)) }
-            if failed { finish(.failure(output.streamError ?? CocoaError(.fileWriteUnknown))) }
+            if let failure { finish(.failure(failure)) }
             return
         }
         let bound = destination.isFile ? Self.errorBodyLimit : limit
@@ -189,6 +223,15 @@ final class BoundedControllerRequest: NSObject, URLSessionDataDelegate, @uncheck
         }
         lock.unlock()
         finish(result)
+    }
+
+    /// Signed admin reads already send `Cache-Control: no-store` and ignore
+    /// the local cache; refusing to store the answer covers a relay or proxy
+    /// that omits the header.
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    willCacheResponse proposedResponse: CachedURLResponse,
+                    completionHandler: @escaping @Sendable (CachedURLResponse?) -> Void) {
+        completionHandler(nil)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask,

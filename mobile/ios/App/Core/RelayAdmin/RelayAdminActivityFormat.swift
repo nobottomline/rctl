@@ -157,7 +157,8 @@ enum RelayAdminActivityFormat {
         func count(_ key: String) -> Int { Int(fields[key] ?? "") ?? 0 }
         switch entry.event {
         case "history_retention_applied":
-            return "\(RelayAdminFormat.plural(count("controllers"), "controller")) · \(RelayAdminFormat.plural(count("tokens"), "token"))"
+            // The relay (retention.go) reports enrollment rows as "enrollments"; they are tokens to the user.
+            return "\(RelayAdminFormat.plural(count("controllers"), "controller")) · \(RelayAdminFormat.plural(count("enrollments"), "token"))"
         case "controller_history_cleared":
             return RelayAdminFormat.plural(count("deleted"), "controller")
         case "admin_enrollment_history_cleared":

@@ -30,6 +30,14 @@ struct RelayAdminContext: Equatable, Sendable {
     }
 }
 
+/// The relay an administration action was confirmed for.
+/// `AdminSectionViewController.perform` binds it for the action's task, and
+/// the live service refuses to send that action to any other relay: a relay
+/// switch while a confirmation or the system prompt is up cancels it.
+enum RelayAdminActionScope {
+    static let confirmedRelay = TaskLocal<RelayAdminContext?>(wrappedValue: nil)
+}
+
 /// Relay administration state for the selected relay, owned by
 /// `AppEnvironment`. One store per area; screens observe the stores they
 /// show and hold polling tokens while visible.
@@ -118,7 +126,9 @@ final class RelayAdminModel: ObservableObject {
                 if delay > 0 {
                     do { try await Task.sleep(seconds: delay) } catch { return }
                 }
-                guard let self, self.isAvailable else { return }
+                // A superseded or reset refresh must neither clear the entry
+                // of the one that replaced it nor load for another relay.
+                guard !Task.isCancelled, let self, self.isAvailable else { return }
                 self.delayedRefreshes[section] = nil
                 await store.refresh()
             }
@@ -145,9 +155,12 @@ final class RelayAdminModel: ObservableObject {
     private func apply(_ next: RelayAdminContext?) {
         let previous = context
         if !(next?.hasSameIdentity(as: previous) ?? false) {
-            // Another relay, or no administration: nothing from before may survive.
+            // Another relay, or no administration: nothing from before may
+            // survive. Polling stops before the reset, so the reset does not
+            // start a poll for the old relay only to cancel it again.
             for task in delayedRefreshes.values { task.cancel() }
             delayedRefreshes = [:]
+            setPollingAllowance(false)
             for store in allStores { store.reset() }
             for item in itemStores { item.store?.reset() }
         }
@@ -156,7 +169,10 @@ final class RelayAdminModel: ObservableObject {
     }
 
     private func updatePollingAllowance() {
-        let allowed = isAvailable && isSceneActive
+        setPollingAllowance(isAvailable && isSceneActive)
+    }
+
+    private func setPollingAllowance(_ allowed: Bool) {
         for store in allStores { store.setPollingAllowed(allowed) }
         for item in itemStores { item.store?.setPollingAllowed(allowed) }
     }

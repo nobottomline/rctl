@@ -72,7 +72,9 @@ final class ControllerAppModel: ObservableObject {
     @discardableResult
     func pair(using rawPayload: String) async -> Bool {
         guard !isBusy else { return false }
-        invalidateProfileRequests()
+        // The selected relay stays selected until the claim succeeds, so a
+        // rejected code must not hide its administration row.
+        invalidateProfileRequests(keepingCapabilities: true)
         let revision = profileRevision
         var paired = false
         isBusy = true
@@ -112,17 +114,21 @@ final class ControllerAppModel: ObservableObject {
             )
             try profiles.save(newProfile)
             savedProfiles = try profiles.loadAll()
+            // The previous relay's capabilities go before the new profile is
+            // published, so the two are never combined, even for a moment.
+            forgetRelayCapabilities()
             profile = newProfile
             paired = true
             accessToken = claim.tokens.accessToken
             accessExpiresAt = claim.tokens.accessExpiresAt
             devices = []
+            // Read right away, whether or not the first device read succeeds.
+            refreshRelayCapabilities(force: true)
             try await loadDevices(
                 session: AccessSession(profile: newProfile, token: claim.tokens.accessToken, key: key),
                 revision: revision
             )
             syncClientProfile(for: newProfile)
-            refreshRelayCapabilities(force: true)
             return true
         } catch {
             if profileRevision == revision, !(error is CancellationError), !Task.isCancelled {
@@ -156,7 +162,7 @@ final class ControllerAppModel: ObservableObject {
                 try await loadDevices(session: session, revision: revision)
             } catch ControllerClientError.http(status: 401, code: _) {
                 try requireCurrentProfile(revision)
-                let refreshed = try await ensureAccessSession(forceRefresh: true)
+                let refreshed = try await ensureAccessSession(replacing: session.token)
                 try await loadDevices(session: refreshed, revision: revision)
             }
         } catch {
@@ -284,7 +290,7 @@ final class ControllerAppModel: ObservableObject {
                 // A stale access token is retried once; a rejected refresh
                 // credential is the relay saying the controller is already gone.
                 try requireCurrentProfile(revision)
-                let refreshed = try await ensureAccessSession(forceRefresh: true)
+                let refreshed = try await ensureAccessSession(replacing: session.token)
                 try requireCurrentProfile(revision)
                 try await api.revokeCurrentController(origin: selected.origin, accessToken: refreshed.token,
                     signingKey: refreshed.key, allowInsecureLoopback: allowInsecureLoopback)
@@ -349,16 +355,24 @@ final class ControllerAppModel: ObservableObject {
 
     /// Runs one signed request for the selected relay. Every relay
     /// administration call goes through here:
-    /// - ensures an access session (sharing an in-flight refresh);
-    /// - on 401 forces one token refresh and retries once;
-    /// - drops results that finish after the selected relay changed
+    /// - with `expectedRelay`, runs only against that relay identity, so an
+    ///   action confirmed for one relay never reaches another
     ///   (`CancellationError`);
+    /// - ensures an access session (sharing an in-flight refresh);
+    /// - on 401 retries once, refreshing only if no other request already
+    ///   replaced the rejected token;
+    /// - drops results and errors that arrive after the selected relay
+    ///   changed (`CancellationError`);
     /// - on `403 insufficient_scope` re-reads `/me`, so a removed
     ///   `relay.admin` hides administration right away, then rethrows.
     func authorizedRequest<Value: Sendable>(
+        expectedRelay: RelayAdminContext? = nil,
         _ operation: @escaping @Sendable (ControllerRequestCredentials) async throws -> Value
     ) async throws -> Value {
-        guard profile != nil else { throw CancellationError() }
+        guard let profile else { throw CancellationError() }
+        if let expectedRelay, !expectedRelay.hasSameIdentity(as: RelayAdminContext(profile: profile)) {
+            throw CancellationError()
+        }
         let revision = profileRevision
         let session = try await ensureAccessSession(forceRefresh: accessToken == nil)
         try requireCurrentProfile(revision)
@@ -366,7 +380,7 @@ final class ControllerAppModel: ObservableObject {
             return try await attemptAuthorized(operation, session: session, revision: revision)
         } catch ControllerClientError.http(status: 401, code: _) {
             try requireCurrentProfile(revision)
-            let refreshed = try await ensureAccessSession(forceRefresh: true)
+            let refreshed = try await ensureAccessSession(replacing: session.token)
             try requireCurrentProfile(revision)
             return try await attemptAuthorized(operation, session: refreshed, revision: revision)
         }
@@ -374,9 +388,10 @@ final class ControllerAppModel: ObservableObject {
 
     /// `authorizedRequest` with a relay administration client.
     func withRelayAdmin<Value: Sendable>(
+        expectedRelay: RelayAdminContext? = nil,
         _ operation: @escaping @Sendable (RelayAdminClient) async throws -> Value
     ) async throws -> Value {
-        try await authorizedRequest { [api] credentials in
+        try await authorizedRequest(expectedRelay: expectedRelay) { [api] credentials in
             try await operation(RelayAdminClient(api: api, credentials: credentials))
         }
     }
@@ -391,9 +406,11 @@ final class ControllerAppModel: ObservableObject {
             let value = try await operation(credentials)
             try requireCurrentProfile(revision)
             return value
-        } catch let error as ControllerClientError {
+        } catch {
+            // Whatever failed (HTTP, transport, file), it belongs to the relay
+            // that was selected when the request started.
             try requireCurrentProfile(revision)
-            if case .http(status: 403, code: "insufficient_scope") = error {
+            if case ControllerClientError.http(status: 403, code: "insufficient_scope") = error {
                 // The relay re-reads scopes on every request; follow it now
                 // instead of waiting for the next heartbeat.
                 try? await synchronizeController(session: session, revision: revision)
@@ -429,7 +446,7 @@ final class ControllerAppModel: ObservableObject {
                         accessToken: session.token, signingKey: session.key, allowInsecureLoopback: allowInsecureLoopback)
                 } catch ControllerClientError.http(status: 401, code: _) {
                     try requireCurrentProfile(revision)
-                    session = try await ensureAccessSession(forceRefresh: true)
+                    session = try await ensureAccessSession(replacing: session.token)
                     try requireCurrentProfile(revision)
                     guard profile?.hasSameIdentity(as: expectedProfile) == true else { return }
                     acceptedVersion = try await api.updateClientProfile(origin: session.profile.origin, profile: current,
@@ -479,7 +496,7 @@ final class ControllerAppModel: ObservableObject {
         } catch ControllerClientError.http(status: 401, code: _) {
             try requireCurrentProfile(revision)
             guard !isRevoking else { throw CancellationError() }
-            session = try await ensureAccessSession(forceRefresh: true)
+            session = try await ensureAccessSession(replacing: session.token)
             try requireCurrentProfile(revision)
             guard !isRevoking else { throw CancellationError() }
             try await api.heartbeat(origin: session.profile.origin, telemetry: telemetry, accessToken: session.token,
@@ -513,6 +530,15 @@ final class ControllerAppModel: ObservableObject {
         try profiles.save(updated)
         savedProfiles = try profiles.loadAll()
         profile = updated
+    }
+
+    /// The session to retry with after `rejectedToken` got a 401. The relay
+    /// deletes every access token when it issues a new one, so refreshing
+    /// again after a concurrent request already did would revoke the token
+    /// that request just obtained. Refresh only while the rejected token is
+    /// still the current one; otherwise retry with (or wait for) the newer one.
+    private func ensureAccessSession(replacing rejectedToken: String) async throws -> AccessSession {
+        try await ensureAccessSession(forceRefresh: accessToken == nil || accessToken == rejectedToken)
     }
 
     private func ensureAccessSession(forceRefresh: Bool) async throws -> AccessSession {
@@ -588,7 +614,10 @@ final class ControllerAppModel: ObservableObject {
         guard profileRevision == revision else { throw CancellationError() }
     }
 
-    private func invalidateProfileRequests() {
+    /// `keepingCapabilities` leaves the selected relay's capabilities in
+    /// place for work that may still fail without changing the profile
+    /// (pairing); the in-flight read is cancelled either way.
+    private func invalidateProfileRequests(keepingCapabilities: Bool = false) {
         profileRevision &+= 1
         refreshOperation?.task.cancel()
         refreshOperation = nil
@@ -596,11 +625,17 @@ final class ControllerAppModel: ObservableObject {
         profileSyncTask = nil
         capabilitiesTask?.cancel()
         capabilitiesTask = nil
-        capabilitiesFetchedAt = nil
-        relayCapabilities = nil
+        if !keepingCapabilities { forgetRelayCapabilities() }
         relayDeletionFailure = nil
         isBusy = false
         presentedError = nil
+    }
+
+    private func forgetRelayCapabilities() {
+        capabilitiesTask?.cancel()
+        capabilitiesTask = nil
+        capabilitiesFetchedAt = nil
+        if relayCapabilities != nil { relayCapabilities = nil }
     }
 
     private static var debugLoopbackEnabled: Bool {

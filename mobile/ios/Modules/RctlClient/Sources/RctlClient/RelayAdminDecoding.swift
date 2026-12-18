@@ -61,14 +61,15 @@ struct LossyList<Element: Decodable>: Decodable {
 }
 
 /// Envelope for endpoints that answer `{"ok": true, ...}` with nothing the
-/// app needs. A body without `ok`, or a non-JSON body, still counts as
-/// accepted when the status was 2xx.
+/// app needs. Any JSON object counts as accepted when the status was 2xx,
+/// with or without `ok`; a body that is not a JSON object fails to decode.
+/// An empty body is accepted before decoding (`RelayAdminClient.acknowledge`).
 struct RelayAdminAcknowledgement: Decodable {
     var ok: Bool
 
     init(from decoder: Decoder) throws {
-        let container = try? decoder.container(keyedBy: CodingKeys.self)
-        ok = container?.lenient(.ok, true) ?? true
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        ok = container.lenient(.ok, true)
     }
 
     private enum CodingKeys: String, CodingKey { case ok }

@@ -110,7 +110,7 @@ class RelayAdminStore<Value: Sendable>: ObservableObject, RelayAdminStoring {
     /// Bumped by `reset()`; work that started before it is discarded.
     private(set) var generation: UInt64 = 0
     private var loadSequence: UInt64 = 0
-    private var inFlight: (sequence: UInt64, task: Task<Void, Never>)?
+    private var inFlight: InFlightLoad?
     private var pollingTokens: Set<UUID> = []
     private var pollingAllowed = false
     private var pollTask: Task<Void, Never>?
@@ -135,9 +135,16 @@ class RelayAdminStore<Value: Sendable>: ObservableObject, RelayAdminStoring {
     func merge(_ fresh: Value, into current: Value?) -> Value { fresh }
 
     /// Lets a subclass change the value in place after a mutation it knows the
-    /// result of (for example the next audit page), without a reload.
+    /// result of (for example the next audit page), without a reload. Only
+    /// the value changes: a failed last refresh keeps its notice, and a
+    /// running one keeps running.
     func replaceValue(_ value: Value) {
-        state = .loaded(value, at: state.loadedAt ?? Date())
+        let snapshot = RelayAdminSnapshot(value: value, loadedAt: state.loadedAt ?? Date())
+        switch state {
+        case let .failed(failure, _): state = .failed(failure, previous: snapshot)
+        case .loading: state = .loading(previous: snapshot)
+        case .idle, .loaded: state = .loaded(value, at: snapshot.loadedAt)
+        }
     }
 
     // MARK: Reading
@@ -150,20 +157,36 @@ class RelayAdminStore<Value: Sendable>: ObservableObject, RelayAdminStoring {
     /// Loads now, superseding a load in flight. Shows `.loading` with the
     /// previous value kept.
     func refresh() async {
-        await performLoad(coalesce: false, silent: false)
+        await performLoad(coalesce: false, silent: false, background: false)
     }
 
     /// Loads only when there is no value or it is older than `maxAge`.
     func refreshIfStale(maxAge: TimeInterval) async {
         if let loadedAt = state.loadedAt, Date().timeIntervalSince(loadedAt) < maxAge, state.failure == nil { return }
-        await performLoad(coalesce: true, silent: state.hasValue)
+        await performLoad(coalesce: true, silent: state.hasValue, background: false)
     }
 
-    private func performLoad(coalesce: Bool, silent: Bool) async {
+    /// One load in flight.
+    private struct InFlightLoad {
+        let sequence: UInt64
+        let task: Task<Void, Never>
+        /// Started by polling and awaited by no other caller, so it ends
+        /// when polling stops.
+        var isBackground: Bool
+        /// The failure on screen before the load began; a load that ends
+        /// silently puts it back.
+        let failureBefore: RelayAdminFailure?
+    }
+
+    private func performLoad(coalesce: Bool, silent: Bool, background: Bool) async {
         if coalesce, let inFlight {
+            // A caller that waits for a poll's load makes it foreground work.
+            if !background { self.inFlight?.isBackground = false }
             await inFlight.task.value
             return
         }
+        // A superseded load already showed `.loading`; keep the failure it replaced.
+        let failureBefore = state.isLoading ? inFlight?.failureBefore : state.failure
         inFlight?.task.cancel()
         loadSequence &+= 1
         let sequence = loadSequence
@@ -174,21 +197,29 @@ class RelayAdminStore<Value: Sendable>: ObservableObject, RelayAdminStoring {
             let outcome: Result<Value, Error>
             do { outcome = .success(try await self.load(using: service)) } catch { outcome = .failure(error) }
             guard self.generation == generation, self.loadSequence == sequence else { return }
+            // A cancelled load (polling stopped) changes nothing it shows, even
+            // when its answer arrived anyway.
+            let failure: RelayAdminFailure?
             switch outcome {
-            case let .success(value):
+            case let .success(value) where !Task.isCancelled:
                 self.state = .loaded(self.merge(value, into: self.state.value), at: Date())
+                return
+            case .success:
+                failure = nil
             case let .failure(error):
-                let failure = RelayAdminFailure(error)
-                if failure.isSilent {
-                    if self.state.isLoading {
-                        self.state = previous.map { .loaded($0.value, at: $0.loadedAt) } ?? .idle
-                    }
-                } else {
-                    self.state = .failed(failure, previous: self.state.snapshot)
-                }
+                failure = Task.isCancelled ? nil : RelayAdminFailure(error)
+            }
+            if let failure, !failure.isSilent {
+                self.state = .failed(failure, previous: self.state.snapshot)
+            } else if self.state.isLoading {
+                // Nothing new arrived: show exactly what was there before,
+                // the failure notice included.
+                let snapshot = self.state.snapshot
+                self.state = failureBefore.map { .failed($0, previous: snapshot) }
+                    ?? snapshot.map { .loaded($0.value, at: $0.loadedAt) } ?? .idle
             }
         }
-        inFlight = (sequence, task)
+        inFlight = InFlightLoad(sequence: sequence, task: task, isBackground: background, failureBefore: failureBefore)
         await task.value
         if inFlight?.sequence == sequence { inFlight = nil }
     }
@@ -236,18 +267,31 @@ class RelayAdminStore<Value: Sendable>: ObservableObject, RelayAdminStoring {
                     if delay > 0 {
                         do { try await Task.sleep(seconds: delay) } catch { return }
                     }
-                    guard let store = self, !Task.isCancelled else { return }
-                    await store.performLoad(coalesce: true, silent: store.state.hasValue)
-                    // A failed poll waits a full interval before the next attempt.
-                    if store.state.failure != nil {
-                        do { try await Task.sleep(seconds: store.pollingInterval) } catch { return }
+                    guard !Task.isCancelled, let fresh = await self?.poll() else { return }
+                    // Without fresh data (any failure, a silent one included)
+                    // the delay above is zero again: wait a full interval
+                    // instead of spinning on the main actor.
+                    if !fresh {
+                        guard let interval = self?.pollingInterval else { return }
+                        do { try await Task.sleep(seconds: interval) } catch { return }
                     }
                 }
             }
         } else if !shouldPoll {
             pollTask?.cancel()
             pollTask = nil
+            // An inactive store does no work: a poll's load that no screen
+            // waits for stops with polling instead of landing later.
+            if let inFlight, inFlight.isBackground { inFlight.task.cancel() }
         }
+    }
+
+    /// One poll. True when it stored a newer value.
+    private func poll() async -> Bool {
+        let before = state.loadedAt
+        await performLoad(coalesce: true, silent: state.hasValue, background: true)
+        guard let after = state.loadedAt else { return false }
+        return before.map { after > $0 } ?? true
     }
 
     /// Zero when the value is missing or older than one interval, so a screen

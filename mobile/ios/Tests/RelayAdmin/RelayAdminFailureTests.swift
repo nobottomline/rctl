@@ -55,7 +55,20 @@ final class RelayAdminFailureTests: XCTestCase {
         XCTAssertEqual(RelayAdminFailure(URLError(.timedOut)).message, ControllerAppModel.relayTimeoutMessage)
         XCTAssertTrue(RelayAdminFailure(ControllerClientError.invalidResponse).message.contains("cannot read"))
         XCTAssertTrue(RelayAdminFailure(CancellationError()).isSilent)
-        XCTAssertTrue(RelayAdminFailure(URLError(.cancelled)).isSilent)
+    }
+
+    /// The transport turns task cancellation into `CancellationError`; a
+    /// cancelled URL load is a refused sign-in challenge and must be heard.
+    func testARefusedSignInChallengeIsReported() {
+        let failure = RelayAdminFailure(URLError(.cancelled))
+        XCTAssertFalse(failure.isSilent)
+        XCTAssertEqual(failure.message, "The relay asked for a sign-in this app does not support, such as a proxy password or a client certificate. Check how the relay is reached, then try again.")
+    }
+
+    /// Local access and respring share the code with updates.
+    func testDeviceConfirmationCopyFitsEveryAction() {
+        XCTAssertEqual(RelayAdminFailure(ControllerClientError.http(status: 502, code: "device_confirmation_failed")).message,
+                       "The device did not confirm the action. Try again.")
     }
 
     func testClassifications() {

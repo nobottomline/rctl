@@ -58,7 +58,8 @@ protocol RelayAdminService: AnyObject {
     func createControllerPairing(_ request: RelayAdminPairingRequest) async throws -> ControllerPairingPayload
     func revokeControllerPairing(id: String) async throws
     func renameController(id: String, name: String) async throws -> String
-    func updateControllerPermissions(id: String, scopes: [ControllerScope], expectedRevision: Int64) async throws -> RelayAdminControllerPermissions
+    /// `scopes` is the complete raw set, including scopes this app does not recognize.
+    func updateControllerPermissions(id: String, scopes: [String], expectedRevision: Int64) async throws -> RelayAdminControllerPermissions
     func revokeController(id: String) async throws
     func deleteController(id: String) async throws
     func clearControllerHistory() async throws -> Int

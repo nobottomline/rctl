@@ -22,20 +22,35 @@ protocol DeviceOwnerAuthenticating: AnyObject {
 
 /// LocalAuthentication with `.deviceOwnerAuthentication` (biometrics with
 /// passcode fallback). A fresh context per prompt, so one approval never
-/// covers a later action.
+/// covers a later action. Cancelling the calling task dismisses the system
+/// prompt and resolves to `.cancelled`.
 @MainActor
 final class LocalDeviceOwnerAuthentication: DeviceOwnerAuthenticating {
+    private let makeContext: @MainActor () -> LAContext
+
+    init(makeContext: @escaping @MainActor () -> LAContext = { LAContext() }) {
+        self.makeContext = makeContext
+    }
+
     func authenticate(reason: String) async -> DeviceOwnerAuthenticationResult {
-        let context = LAContext()
+        let context = makeContext()
         var availability: NSError?
         guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &availability) else {
             return Self.result(for: availability)
         }
-        let outcome: (Bool, NSError?) = await withCheckedContinuation { continuation in
-            context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { success, error in
-                continuation.resume(returning: (success, error as NSError?))
+        guard !Task.isCancelled else { return .cancelled }
+        let prompt = PromptContext(context)
+        let outcome: (Bool, NSError?) = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                prompt.context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { success, error in
+                    continuation.resume(returning: (success, error as NSError?))
+                }
             }
+        } onCancel: {
+            // Ends the evaluation with `appCancel`, which resumes the continuation.
+            prompt.context.invalidate()
         }
+        if Task.isCancelled { return .cancelled }
         return outcome.0 ? .authorized : Self.result(for: outcome.1)
     }
 
@@ -56,6 +71,13 @@ final class LocalDeviceOwnerAuthentication: DeviceOwnerAuthenticating {
             return .failed("This phone could not confirm it is you. Try again.")
         }
     }
+}
+
+/// `LAContext.invalidate()` may be called from any thread; the cancellation
+/// handler runs wherever the task was cancelled.
+private final class PromptContext: @unchecked Sendable {
+    let context: LAContext
+    init(_ context: LAContext) { self.context = context }
 }
 
 #if DEBUG
