@@ -9,6 +9,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <notify.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -18,6 +19,7 @@
 
 #include <atomic>
 #include <ctype.h>
+#include <new>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,6 +45,9 @@ static std::map<uint64_t,std::map<std::string,pid_t>> g_camera_agents;
 static void (*g_camera_expired_cb)(void) = NULL;
 static std::atomic<int> g_camera_clients{0};
 static constexpr int kMaxCameraClients = 16;
+static constexpr size_t kMaxPendingHello = 32;
+static constexpr uint32_t kMaxHelloPayload = 1024;
+static constexpr uint64_t kHelloTimeoutMs = 2000;
 
 static pthread_mutex_t g_record_lock = PTHREAD_MUTEX_INITIALIZER;
 static rctl_ts_recorder *g_camera_recorder = NULL;
@@ -52,6 +57,12 @@ static uint64_t g_record_last_ms = 0;
 static void camera_set_cloexec(int fd) {
     int flags = fcntl(fd, F_GETFD, 0);
     if (flags >= 0) (void)fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+}
+
+static void camera_set_nonblock(int fd, bool nonblock) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) return;
+    (void)fcntl(fd, F_SETFL, nonblock ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK));
 }
 
 static uint64_t camera_now_ms(void) {
@@ -120,11 +131,18 @@ static void camera_sanitize_owner(char *dst, size_t dst_len, const uint8_t *src,
     dst[n] = 0;
 }
 
-static void *camera_client_main(void *raw_fd) {
-    int fd = (int)(intptr_t)raw_fd;
-    uint64_t epoch = 0;
-    uint64_t generation = 0;
-    bool greeted = false;
+struct CameraClientArgs {
+    int fd;
+    uint64_t generation;
+    uint64_t epoch;
+};
+
+static void *camera_client_main(void *raw_args) {
+    CameraClientArgs *args = static_cast<CameraClientArgs *>(raw_args);
+    int fd = args->fd;
+    uint64_t generation = args->generation;
+    uint64_t epoch = args->epoch;
+    delete args;
 
     CameraReader reader;
     reader.fd = fd;
@@ -139,22 +157,11 @@ static void *camera_client_main(void *raw_fd) {
         uint32_t length = ntohl(header.length_be);
         uint16_t flags = ntohs(header.flags_be);
         uint64_t pts_us = camera_ntoh64(header.pts_us_be);
-        uint64_t message_generation = camera_ntoh64(header.generation_be);
         if (length > RCTL_CAMERA_MAX_PAYLOAD) break;
         payload.resize(length);
         if (length && !reader.read_exact(payload.data(), length)) break;
 
-        if (header.type == RCTL_CAMERA_MSG_HELLO && !greeted) {
-            pthread_mutex_lock(&g_camera_lock);
-            if (g_camera_enabled && message_generation == g_camera_generation) {
-                generation = message_generation;
-                epoch = ++g_camera_owner_epoch;
-                camera_sanitize_owner(g_camera_owner, sizeof(g_camera_owner), payload.data(), length);
-                g_camera_last_frame_ms = 0;
-                greeted = true;
-            }
-            pthread_mutex_unlock(&g_camera_lock);
-        } else if (header.type == RCTL_CAMERA_MSG_VIDEO && greeted && length > 0) {
+        if (header.type == RCTL_CAMERA_MSG_VIDEO && length > 0) {
             bool current = false;
             pthread_mutex_lock(&g_camera_lock);
             current = g_camera_enabled && generation == g_camera_generation &&
@@ -179,7 +186,6 @@ static void *camera_client_main(void *raw_fd) {
                 pthread_mutex_unlock(&g_record_lock);
             }
         }
-        if (!greeted) break;
     }
 
     close(fd);
@@ -187,31 +193,204 @@ static void *camera_client_main(void *raw_fd) {
     return NULL;
 }
 
+struct PendingHello {
+    int fd = -1;
+    uint64_t deadline_ms = 0;
+    uint32_t body_len = 0;
+    size_t got = 0;
+    bool have_header = false;
+    uint8_t buf[sizeof(rctl_camera_header) + kMaxHelloPayload];
+};
+
+// Advance a non-blocking pre-HELLO socket. Returns true to keep waiting, false
+// if the socket was closed or promoted to an authenticated camera worker.
+static bool service_pending_hello(PendingHello &p, short revents, uint64_t now) {
+    if (revents & (POLLERR | POLLNVAL)) {
+        close(p.fd);
+        p.fd = -1;
+        return false;
+    }
+    if (revents & (POLLIN | POLLHUP)) {
+        for (;;) {
+            if (!p.have_header) {
+                size_t want = sizeof(rctl_camera_header) - p.got;
+                ssize_t n = read(p.fd, p.buf + p.got, want);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                    close(p.fd);
+                    p.fd = -1;
+                    return false;
+                }
+                if (n == 0) {
+                    close(p.fd);
+                    p.fd = -1;
+                    return false;
+                }
+                p.got += (size_t)n;
+                if (p.got < sizeof(rctl_camera_header)) continue;
+                rctl_camera_header hdr;
+                memcpy(&hdr, p.buf, sizeof(hdr));
+                uint32_t len = ntohl(hdr.length_be);
+                if (ntohl(hdr.magic_be) != RCTL_CAMERA_MAGIC ||
+                    hdr.version != RCTL_CAMERA_VERSION ||
+                    hdr.type != RCTL_CAMERA_MSG_HELLO ||
+                    len > kMaxHelloPayload) {
+                    close(p.fd);
+                    p.fd = -1;
+                    return false;
+                }
+                p.body_len = len;
+                p.have_header = true;
+            }
+            size_t total = sizeof(rctl_camera_header) + p.body_len;
+            if (p.got < total) {
+                ssize_t n = read(p.fd, p.buf + p.got, total - p.got);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                    close(p.fd);
+                    p.fd = -1;
+                    return false;
+                }
+                if (n == 0) {
+                    close(p.fd);
+                    p.fd = -1;
+                    return false;
+                }
+                p.got += (size_t)n;
+                if (p.got < total) continue;
+            }
+
+            // Complete HELLO received without over-reading into VIDEO frames.
+            rctl_camera_header hdr;
+            memcpy(&hdr, p.buf, sizeof(hdr));
+            uint64_t message_generation = camera_ntoh64(hdr.generation_be);
+            uint64_t epoch = 0;
+            bool admitted = false;
+            pthread_mutex_lock(&g_camera_lock);
+            if (g_camera_enabled && message_generation == g_camera_generation) {
+                if (g_camera_clients.fetch_add(1, std::memory_order_relaxed) < kMaxCameraClients) {
+                    epoch = ++g_camera_owner_epoch;
+                    camera_sanitize_owner(g_camera_owner, sizeof(g_camera_owner),
+                                          p.buf + sizeof(rctl_camera_header), p.body_len);
+                    g_camera_last_frame_ms = 0;
+                    admitted = true;
+                } else {
+                    g_camera_clients.fetch_sub(1, std::memory_order_relaxed);
+                }
+            }
+            pthread_mutex_unlock(&g_camera_lock);
+
+            if (!admitted) {
+                close(p.fd);
+                p.fd = -1;
+                return false;
+            }
+
+            // Restore blocking mode with no receive timeout (matches base: paused
+            // live camera streams must remain open across silent intervals).
+            int fd = p.fd;
+            p.fd = -1;
+            camera_set_nonblock(fd, false);
+            CameraClientArgs *args = new (std::nothrow) CameraClientArgs{ fd, message_generation, epoch };
+            pthread_t thread;
+            if (args && pthread_create(&thread, NULL, camera_client_main, args) == 0) {
+                pthread_detach(thread);
+            } else {
+                delete args;
+                g_camera_clients.fetch_sub(1, std::memory_order_relaxed);
+                close(fd);
+            }
+            return false;
+        }
+    }
+    if (now >= p.deadline_ms) {
+        close(p.fd);
+        p.fd = -1;
+        return false;
+    }
+    return true;
+}
+
+// Single non-blocking poll() loop handles pre-HELLO handshakes with a strict
+// monotonic deadline and oldest-pending eviction, so silent or slowloris
+// sockets cannot spawn threads or starve an authentic CameraAgent.
 static void *camera_listener_main(void *raw_listener) {
     int listener = (int)(intptr_t)raw_listener;
+    camera_set_nonblock(listener, true);
     int one = 1;
+    std::vector<PendingHello> pending(kMaxPendingHello);
+    size_t pending_count = 0;
+    struct pollfd pfds[1 + kMaxPendingHello];
+
     for (;;) {
-        int fd = accept(listener, NULL, NULL);
-        if (fd < 0) {
+        int timeout_ms = -1;
+        if (pending_count > 0) {
+            uint64_t now = camera_now_ms();
+            uint64_t min_deadline = pending[0].deadline_ms;
+            for (size_t i = 1; i < pending_count; ++i) {
+                if (pending[i].deadline_ms < min_deadline) min_deadline = pending[i].deadline_ms;
+            }
+            timeout_ms = (min_deadline > now) ? (int)(min_deadline - now) : 0;
+        }
+        pfds[0].fd = listener;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        for (size_t i = 0; i < pending_count; ++i) {
+            pfds[1 + i].fd = pending[i].fd;
+            pfds[1 + i].events = POLLIN;
+            pfds[1 + i].revents = 0;
+        }
+        int rc = poll(pfds, (nfds_t)(1 + pending_count), timeout_ms);
+        if (rc < 0) {
             if (errno == EINTR) continue;
             usleep(50000);
             continue;
         }
-        camera_set_cloexec(fd);
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-        struct timeval rtv = { 15, 0 };
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
-        if (g_camera_clients.fetch_add(1, std::memory_order_relaxed) >= kMaxCameraClients) {
-            g_camera_clients.fetch_sub(1, std::memory_order_relaxed);
-            close(fd);
-            continue;
+        uint64_t now = camera_now_ms();
+
+        // Service pending pre-HELLO sockets (compact on close/promotion).
+        size_t i = 0;
+        while (i < pending_count) {
+            if (!service_pending_hello(pending[i], pfds[1 + i].revents, now)) {
+                pending_count--;
+                if (i < pending_count) {
+                    pending[i] = pending[pending_count];
+                    pfds[1 + i] = pfds[1 + pending_count];
+                }
+                continue;
+            }
+            ++i;
         }
-        pthread_t thread;
-        if (pthread_create(&thread, NULL, camera_client_main, (void *)(intptr_t)fd) == 0) {
-            pthread_detach(thread);
-        } else {
-            g_camera_clients.fetch_sub(1, std::memory_order_relaxed);
-            close(fd);
+
+        // Drain newly accepted sockets into pending[].
+        if (pfds[0].revents & POLLIN) {
+            for (;;) {
+                int fd = accept(listener, NULL, NULL);
+                if (fd < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                camera_set_cloexec(fd);
+                setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+                camera_set_nonblock(fd, true);
+                size_t slot;
+                if (pending_count >= kMaxPendingHello) {
+                    slot = 0;
+                    for (size_t k = 1; k < pending_count; ++k) {
+                        if (pending[k].deadline_ms < pending[slot].deadline_ms) slot = k;
+                    }
+                    close(pending[slot].fd);
+                } else {
+                    slot = pending_count++;
+                }
+                pending[slot].fd = fd;
+                pending[slot].deadline_ms = now + kHelloTimeoutMs;
+                pending[slot].body_len = 0;
+                pending[slot].got = 0;
+                pending[slot].have_header = false;
+            }
         }
     }
 }
@@ -259,7 +438,7 @@ bool rctl_camera_ingest_start(void) {
     address.sin_port = htons(RCTL_CAMERA_INGEST_PORT);
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (bind(listener, (struct sockaddr *)&address, sizeof(address)) != 0 ||
-        listen(listener, 8) != 0) {
+        listen(listener, 64) != 0) {
         close(listener);
         return false;
     }

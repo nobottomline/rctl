@@ -121,6 +121,7 @@ static std::map<std::string, std::shared_ptr<Session>> g_sessions;
 static std::string g_guestInputOwner;
 static std::set<std::string> g_guestRetiring;
 static std::set<std::string> g_guestOperationsRetiring;
+static std::map<std::string, unsigned> g_guestDestroying;
 extern "C" bool rctl_webrtc_guest_operations_current(const char *owner) {
     std::lock_guard<std::mutex> lock(g_mtx);
     auto it=g_sessions.find(owner?owner:"");
@@ -350,13 +351,32 @@ static void add_ice_servers(rtc::Configuration &config, const json &arr) {
 static void mic_teardown_owner(const std::string &owner);
 static void destroy_session(std::shared_ptr<Session> dead) {
     if (!dead) return;
-    { std::lock_guard<std::mutex> lk(g_mtx); release_guest_input_locked(dead); }
-    if (dead->guestOperations) dead->guestOperations->resetCallbacks();
     auto opsEnd = g_guest_operations_end.load(std::memory_order_acquire);
-    if (dead->guest && opsEnd && !opsEnd(dead->id.c_str())) {
+    const bool needsOpsEnd = (dead->guest && opsEnd != nullptr);
+    {
         std::lock_guard<std::mutex> lk(g_mtx);
-        g_guestOperationsRetiring.insert(dead->id);
-        g_authWatchCv.notify_one();
+        // Mark operations retiring and in-flight destruction BEFORE releasing
+        // guest input (which wakes g_authWatchCv), so authorization_tick()
+        // cannot emit a premature "closed" ack before resetCallbacks()+opsEnd()
+        // finish draining.
+        if (needsOpsEnd) {
+            g_guestOperationsRetiring.insert(dead->id);
+            ++g_guestDestroying[dead->id];
+        }
+        release_guest_input_locked(dead);
+    }
+    if (dead->guestOperations) dead->guestOperations->resetCallbacks();
+    if (needsOpsEnd) {
+        const bool drained = opsEnd(dead->id.c_str());
+        std::lock_guard<std::mutex> lk(g_mtx);
+        auto dit = g_guestDestroying.find(dead->id);
+        if (dit != g_guestDestroying.end() && --dit->second == 0) g_guestDestroying.erase(dit);
+        if (drained) {
+            g_guestOperationsRetiring.erase(dead->id);
+        }
+        if (!drained || g_guestRetiring.count(dead->id)) {
+            g_authWatchCv.notify_one();
+        }
     }
     if (dead->control) dead->control->resetCallbacks();
     if (dead->pointer) dead->pointer->resetCallbacks();
@@ -1318,13 +1338,9 @@ extern "C" void rctl_webrtc_files_send_text_to(void *sender_token, const char *s
 extern "C" void rctl_webrtc_files_send_binary_to(void *sender_token, const uint8_t *data, size_t len) {
     if (!data || !len) return;
     if (auto dc = files_channel_for(sender_token)) {
-        thread_local rtc::binary files_buf;
-        files_buf.assign(reinterpret_cast<const std::byte *>(data),
-                         reinterpret_cast<const std::byte *>(data + len));
-        try { dc->send(files_buf); } catch (...) {}
-        if (files_buf.capacity() > (256u << 10)) {
-            rtc::binary().swap(files_buf);
-        }
+        rtc::binary b(reinterpret_cast<const std::byte *>(data),
+                      reinterpret_cast<const std::byte *>(data + len));
+        try { dc->send(std::move(b)); } catch (...) {}
     }
 }
 
@@ -1378,8 +1394,14 @@ static void authorization_tick(double now) {
     std::set<std::string> retiring;
     {std::lock_guard<std::mutex> lock(g_mtx);retiring=g_guestRetiring;retiring.insert(g_guestOperationsRetiring.begin(),g_guestOperationsRetiring.end());}
     for(const auto &id:retiring) {
-        bool operationsPending=false,inputPending=false;
-        {std::lock_guard<std::mutex> lock(g_mtx);operationsPending=g_guestOperationsRetiring.count(id);inputPending=g_guestRetiring.count(id);}
+        bool operationsPending=false,inputPending=false,destroying=false;
+        {
+            std::lock_guard<std::mutex> lock(g_mtx);
+            destroying=g_guestDestroying.count(id)!=0;
+            operationsPending=g_guestOperationsRetiring.count(id)!=0;
+            inputPending=g_guestRetiring.count(id)!=0;
+        }
+        if(destroying || (!operationsPending && !inputPending))continue;
         if(operationsPending) {
             auto opsEnd = g_guest_operations_end.load(std::memory_order_acquire);
             if(!opsEnd || !opsEnd(id.c_str()))continue;
@@ -1611,14 +1633,24 @@ extern "C" void rctl_webrtc_push_camera_au(const uint8_t *data, size_t len, bool
 // WebCodecs Opus decoder from the channel count, then decodes each frame.
 static void send_opus_packet(const std::vector<std::shared_ptr<rtc::DataChannel>> &dcs,
                              int channels, const unsigned char *out, int n,
-                             size_t maxBuffered, rtc::binary &msg) {
+                             size_t maxBuffered) {
     if (n <= 0) return;
-    msg.resize(1 + (size_t)n);
+    size_t eligible = 0;
+    for (const auto &d : dcs) {
+        if (d->isOpen() && d->bufferedAmount() <= maxBuffered) ++eligible;
+    }
+    if (eligible == 0) return;
+    rtc::binary msg(1 + (size_t)n);
     msg[0] = static_cast<std::byte>(channels);
     std::memcpy(msg.data() + 1, out, (size_t)n);
+    size_t remaining = eligible;
     for (const auto &d : dcs) {
         if (!d->isOpen() || d->bufferedAmount() > maxBuffered) continue;
-        try { d->send(msg); } catch (...) {}
+        --remaining;
+        try {
+            if (remaining == 0) d->send(std::move(msg));
+            else d->send(msg);
+        } catch (...) {}
     }
 }
 
@@ -1647,8 +1679,6 @@ extern "C" void rctl_webrtc_push_mic(const int16_t *pcm, int frames, int channel
     const size_t FRAME = 960;  // 20ms @ 48k mono
     const size_t MAX_BUFFERED = 256u * 1024;
     unsigned char out[4000];
-    thread_local rtc::binary msg;
-    if (msg.capacity() < 1280) msg.reserve(1280);
 
     size_t in_frames = (size_t)frames;
     if (g_micPcm_off == g_micPcm.size()) {
@@ -1658,7 +1688,7 @@ extern "C" void rctl_webrtc_push_mic(const int16_t *pcm, int frames, int channel
         size_t pos = 0;
         while (in_frames - pos >= FRAME) {
             int n = opus_encode(g_micEnc, pcm + pos, (int)FRAME, out, (opus_int32)sizeof out);
-            send_opus_packet(dcs, 1, out, n, MAX_BUFFERED, msg);
+            send_opus_packet(dcs, 1, out, n, MAX_BUFFERED);
             pos += FRAME;
         }
         if (pos < in_frames) {
@@ -1675,7 +1705,7 @@ extern "C" void rctl_webrtc_push_mic(const int16_t *pcm, int frames, int channel
     while (g_micPcm.size() - g_micPcm_off >= FRAME) {
         int n = opus_encode(g_micEnc, g_micPcm.data() + g_micPcm_off, (int)FRAME, out, (opus_int32)sizeof out);
         g_micPcm_off += FRAME;
-        send_opus_packet(dcs, 1, out, n, MAX_BUFFERED, msg);
+        send_opus_packet(dcs, 1, out, n, MAX_BUFFERED);
     }
     if (g_micPcm_off == g_micPcm.size()) {
         g_micPcm.clear();
@@ -1719,8 +1749,6 @@ extern "C" void rctl_webrtc_push_audio(const int16_t *pcm, int frames, int chann
     const size_t FRAME_SAMPLES = FRAME * (size_t)channels;
     const size_t MAX_BUFFERED = 512u * 1024;  // drop if a channel falls behind
     unsigned char out[4000];
-    thread_local rtc::binary msg;
-    if (msg.capacity() < 1280) msg.reserve(1280);
 
     size_t in_samples = (size_t)frames * (size_t)channels;
     if (g_pcm_off == g_pcm.size()) {
@@ -1730,7 +1758,7 @@ extern "C" void rctl_webrtc_push_audio(const int16_t *pcm, int frames, int chann
         size_t pos = 0;
         while (in_samples - pos >= FRAME_SAMPLES) {
             int n = opus_encode(g_opus, pcm + pos, (int)FRAME, out, (opus_int32)sizeof out);
-            send_opus_packet(dcs, channels, out, n, MAX_BUFFERED, msg);
+            send_opus_packet(dcs, channels, out, n, MAX_BUFFERED);
             pos += FRAME_SAMPLES;
         }
         if (pos < in_samples) {
@@ -1747,7 +1775,7 @@ extern "C" void rctl_webrtc_push_audio(const int16_t *pcm, int frames, int chann
     while (g_pcm.size() - g_pcm_off >= FRAME_SAMPLES) {
         int n = opus_encode(g_opus, g_pcm.data() + g_pcm_off, (int)FRAME, out, (opus_int32)sizeof out);
         g_pcm_off += FRAME_SAMPLES;
-        send_opus_packet(dcs, channels, out, n, MAX_BUFFERED, msg);
+        send_opus_packet(dcs, channels, out, n, MAX_BUFFERED);
     }
     if (g_pcm_off == g_pcm.size()) {
         g_pcm.clear();

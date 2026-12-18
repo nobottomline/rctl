@@ -3,12 +3,10 @@
 #import "protocol/Capabilities.h"
 #import "config/LocalAccess.h"
 #import <Foundation/Foundation.h>
-#import <errno.h>
 #import <fcntl.h>
 #import <pthread.h>
 #import <stdlib.h>
 #import <string.h>
-#import <sys/stat.h>
 #import <time.h>
 #import <unistd.h>
 
@@ -34,43 +32,6 @@ static void relay_log(NSString *line) {
         (void)write(fd, buf, len);
     }
     close(fd);
-}
-
-static BOOL relay_write_private_plist(NSDictionary *root, NSString *path) {
-    NSData *data = [NSPropertyListSerialization dataWithPropertyList:root
-                                                              format:NSPropertyListXMLFormat_v1_0
-                                                             options:0
-                                                               error:nil];
-    if (!data || !path.fileSystemRepresentation) return NO;
-    const char *dest = path.fileSystemRepresentation;
-    struct stat existing = {};
-    const bool had_existing = stat(dest, &existing) == 0;
-    char *tmp = strdup([[path stringByAppendingString:@".XXXXXX"] fileSystemRepresentation]);
-    if (!tmp) return NO;
-    int fd = mkstemp(tmp);
-    if (fd < 0) { free(tmp); return NO; }
-    fcntl(fd, F_SETFD, FD_CLOEXEC);
-    BOOL ok = fchmod(fd, 0600) == 0;
-    if (ok && had_existing && geteuid() == 0) {
-        (void)fchown(fd, existing.st_uid, existing.st_gid);
-    }
-    size_t off = 0;
-    while (ok && off < data.length) {
-        ssize_t n = write(fd, static_cast<const char *>(data.bytes) + off, data.length - off);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) { ok = NO; break; }
-        off += (size_t)n;
-    }
-    if (ok) {
-        int rc;
-        do { rc = fsync(fd); } while (rc < 0 && errno == EINTR);
-        if (rc != 0) ok = NO;
-    }
-    if (close(fd) != 0) ok = NO;
-    if (ok) ok = rename(tmp, dest) == 0;
-    if (!ok) unlink(tmp);
-    free(tmp);
-    return ok;
 }
 
 static NSString *relay_random_hex(NSUInteger bytes) {
@@ -226,7 +187,7 @@ static NSMutableArray *g_relay_clients;
         root[@"DeviceID"] = self.deviceID ?: @"";
         NSString *dir = [RCTL_RELAY_CONFIG_PLIST stringByDeletingLastPathComponent];
         [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-        if (!relay_write_private_plist(root, RCTL_RELAY_CONFIG_PLIST)) {
+        if (!rctl_write_private_plist(root, RCTL_RELAY_CONFIG_PLIST)) {
             relay_log(@"failed to save relay config");
         }
     } @finally {
@@ -1044,25 +1005,37 @@ static void relay_webrtc_send_routed(void *ctx, const char *json) {
 }
 
 void rctl_relay_start(void) {
-    NSDictionary *raw = [NSDictionary dictionaryWithContentsOfFile:RCTL_RELAY_CONFIG_PLIST];
-    if (![raw isKindOfClass:[NSDictionary class]] ||
-        ![raw[@"Enabled"] respondsToSelector:@selector(boolValue)] || ![raw[@"Enabled"] boolValue]) {
+    NSMutableDictionary *root = nil;
+    NSString *deviceID = nil;
+    BOOL persistFailed = NO;
+    // Read and conditionally persist DeviceID under the shared config lock so
+    // concurrent LocalAccessEnabled updates can never be clobbered.
+    rctl_relay_config_lock();
+    @try {
+        NSDictionary *raw = [NSDictionary dictionaryWithContentsOfFile:RCTL_RELAY_CONFIG_PLIST];
+        if ([raw isKindOfClass:[NSDictionary class]] &&
+            [raw[@"Enabled"] respondsToSelector:@selector(boolValue)] &&
+            [raw[@"Enabled"] boolValue]) {
+            root = [raw mutableCopy];
+            deviceID = [root[@"DeviceID"] isKindOfClass:[NSString class]] ? root[@"DeviceID"] : nil;
+            if (deviceID.length < 16) {
+                deviceID = relay_random_hex(16);
+                root[@"DeviceID"] = deviceID;
+                if (!rctl_write_private_plist(root, RCTL_RELAY_CONFIG_PLIST)) {
+                    persistFailed = YES;
+                }
+            }
+        }
+    } @finally {
+        rctl_relay_config_unlock();
+    }
+    if (!root) {
         relay_log(@"disabled: config plist missing or Enabled=false");
         return;
     }
-
-    NSMutableDictionary *root = [raw mutableCopy];
-    NSString *deviceID = [root[@"DeviceID"] isKindOfClass:[NSString class]] ? root[@"DeviceID"] : nil;
-    if (deviceID.length < 16) {
-        deviceID = relay_random_hex(16);
-        root[@"DeviceID"] = deviceID;
-        rctl_relay_config_lock();
-        BOOL saved = relay_write_private_plist(root, RCTL_RELAY_CONFIG_PLIST);
-        rctl_relay_config_unlock();
-        if (!saved) {
-            relay_log(@"disabled: failed to persist DeviceID");
-            return;
-        }
+    if (persistFailed) {
+        relay_log(@"disabled: failed to persist DeviceID");
+        return;
     }
 
     NSArray *configured = [root[@"Relays"] isKindOfClass:[NSArray class]] ? root[@"Relays"] : nil;

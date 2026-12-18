@@ -43,9 +43,11 @@ bool has_approved_relay(NSDictionary *root) {
     return false;
 }
 
-// Atomically write the relay plist with mode 0600 (preserving existing owner when
+} // namespace
+
+// Atomically write a plist with mode 0600 (preserving existing owner when
 // running as root) so DeviceSecret is never exposed with a world-readable mode.
-bool write_private_plist(NSDictionary *dict, NSString *path) {
+bool rctl_write_private_plist(NSDictionary *dict, NSString *path) {
     NSData *data = [NSPropertyListSerialization dataWithPropertyList:dict
                                                               format:NSPropertyListXMLFormat_v1_0
                                                              options:0
@@ -76,15 +78,17 @@ bool write_private_plist(NSDictionary *dict, NSString *path) {
         if (n <= 0) { ok = false; break; }
         offset += (size_t)n;
     }
-    if (ok) ok = fsync(fd) == 0;
+    if (ok) {
+        int rc;
+        do { rc = fsync(fd); } while (rc < 0 && errno == EINTR);
+        if (rc != 0) ok = false;
+    }
     if (close(fd) != 0) ok = false;
     if (ok) ok = rename(temporary, dest) == 0;
     if (!ok) unlink(temporary);
     free(temporary);
     return ok;
 }
-
-} // namespace
 
 void rctl_relay_config_lock(void) {
     pthread_mutex_lock(&gRelayConfigLock);
@@ -122,7 +126,7 @@ bool rctl_local_access_set_enabled(bool enabled, char *error, size_t error_len) 
         }
         NSMutableDictionary *updated = [existing mutableCopy];
         updated[@"LocalAccessEnabled"] = @(enabled);
-        if (!write_private_plist(updated, RCTL_RELAY_CONFIG_PLIST)) {
+        if (!rctl_write_private_plist(updated, RCTL_RELAY_CONFIG_PLIST)) {
             rctl_relay_config_unlock();
             set_error(error, error_len, "relay_config_write_failed");
             return false;

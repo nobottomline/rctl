@@ -89,15 +89,26 @@ static constexpr uint32_t kRctldMemoryLimitMB = 128;
 static void respring_device(void) {
     pid_t pid = -1;
     char *argv[] = { (char *)"killall", (char *)"SpringBoard", NULL };
+    posix_spawn_file_actions_t actions;
+    bool hasActions = (posix_spawn_file_actions_init(&actions) == 0);
+    if (hasActions) {
+        posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+        posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+        posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO);
+    }
     posix_spawnattr_t attr;
     bool hasAttr = (posix_spawnattr_init(&attr) == 0);
     if (hasAttr) {
         short flags = 0;
         posix_spawnattr_getflags(&attr, &flags);
+#ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
         posix_spawnattr_setflags(&attr, (short)(flags | POSIX_SPAWN_CLOEXEC_DEFAULT));
+#endif
     }
-    int rc = posix_spawn(&pid, RCTL_ROOT_PATH("/usr/bin/killall"), NULL, hasAttr ? &attr : NULL, argv, environ);
+    int rc = posix_spawn(&pid, RCTL_ROOT_PATH("/usr/bin/killall"),
+                         hasActions ? &actions : NULL, hasAttr ? &attr : NULL, argv, environ);
     if (hasAttr) posix_spawnattr_destroy(&attr);
+    if (hasActions) posix_spawn_file_actions_destroy(&actions);
     if (rc == 0 && pid > 0) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             int st = 0;
@@ -2319,7 +2330,10 @@ static void *adapt_thread(void *unused) {
             prev_clients = 0;
             pthread_mutex_lock(&gAdaptLock);
             while (!gHttp || !rctl_http_has_clients(gHttp)) {
-                pthread_cond_wait(&gAdaptCond, &gAdaptLock);
+                // Bounded monotonic wait recovers from coalesced 1->0->1 viewer
+                // reload races while avoiding idle polling churn.
+                struct timespec rel = { 2, 0 };
+                pthread_cond_timedwait_relative_np(&gAdaptCond, &gAdaptLock, &rel);
             }
             pthread_mutex_unlock(&gAdaptLock);
             continue;
@@ -2409,10 +2423,8 @@ static void *audio_lease_thread(void *arg) {
         while (!gAudioCaptureDesired) {
             pthread_cond_wait(&gAudioCtlCond, &gAudioCtlLock);
         }
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_sec += 60;
-        pthread_cond_timedwait(&gAudioCtlCond, &gAudioCtlLock, &ts);
+        struct timespec rel = { 60, 0 };
+        pthread_cond_timedwait_relative_np(&gAudioCtlCond, &gAudioCtlLock, &rel);
         // utimes() bumps mtime even on an existing file (open(O_CREAT) does NOT), so
         // the rctlaudio lease watchdog sees a fresh marker and keeps capture alive.
         if (gAudioCaptureDesired && utimes(RCTL_AUDIO_CAPTURE_MARKER, NULL) != 0)

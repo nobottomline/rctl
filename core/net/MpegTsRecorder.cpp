@@ -15,7 +15,7 @@ static const uint16_t kVideoPid = 0x101;
 static const size_t kTsPacketSize = 188;
 
 struct rctl_ts_recorder {
-    FILE *file = nullptr;
+    int fd = -1;
     uint8_t pat_cc = 0;
     uint8_t pmt_cc = 0;
     uint8_t video_cc = 0;
@@ -97,8 +97,18 @@ static void append_tables(rctl_ts_recorder *recorder, uint8_t *dst) {
 }
 
 static bool flush_buffer(rctl_ts_recorder *recorder, const uint8_t *data, size_t len) {
-    if (!recorder || !recorder->file || fwrite(data, 1, len, recorder->file) != len) return false;
-    recorder->bytes += len;
+    if (!recorder || recorder->fd < 0) return false;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(recorder->fd, data + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        off += (size_t)n;
+        recorder->bytes += (uint64_t)n;
+    }
     return true;
 }
 
@@ -208,14 +218,8 @@ rctl_ts_recorder *rctl_ts_recorder_open(const char *path) {
     if (!path || !path[0]) return nullptr;
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) return nullptr;
-    FILE *file = fdopen(fd, "wb");
-    if (!file) {
-        close(fd);
-        return nullptr;
-    }
-    setvbuf(file, nullptr, _IOFBF, 64 * 1024);
     rctl_ts_recorder *recorder = new rctl_ts_recorder();
-    recorder->file = file;
+    recorder->fd = fd;
     recorder->out_buf.reserve(128 * 1024);
     uint8_t tables[2 * kTsPacketSize];
     append_tables(recorder, tables);
@@ -244,9 +248,9 @@ bool rctl_ts_recorder_write(rctl_ts_recorder *recorder, const uint8_t *annex_b,
 
 void rctl_ts_recorder_close(rctl_ts_recorder *recorder) {
     if (!recorder) return;
-    if (recorder->file) {
-        fflush(recorder->file);
-        fclose(recorder->file);
+    if (recorder->fd >= 0) {
+        close(recorder->fd);
+        recorder->fd = -1;
     }
     delete recorder;
 }

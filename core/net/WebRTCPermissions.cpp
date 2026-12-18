@@ -29,6 +29,8 @@ struct PermEntry {
 };
 
 constexpr size_t kTableSize = 128; // power-of-two, load factor ~0.36 for 46 entries
+static_assert(std::size(guestPermissionIDs) * 2 <= kTableSize,
+              "guestPermissionTable load factor too high");
 constexpr size_t kTableMask = kTableSize - 1;
 
 inline uint32_t hashPerm(std::string_view sv) noexcept {

@@ -20,6 +20,14 @@ bool rctl_local_access_set_enabled(bool enabled, char *error, size_t error_len);
 void rctl_relay_config_lock(void);
 void rctl_relay_config_unlock(void);
 
+#ifdef __OBJC__
+@class NSDictionary;
+@class NSString;
+// Atomically write a plist with mode 0600 (preserving existing owner when
+// running as root) so relay credentials are never exposed with 0644 perms.
+bool rctl_write_private_plist(NSDictionary *dict, NSString *path);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

@@ -12,7 +12,9 @@
 
 #define RCTL_IPC_MAX_FRAME (64u << 20)
 #define RCTL_IPC_RBUF_CAP  (64u * 1024u)
-#define RCTL_IPC_SOCK_BUF  (256 * 1024)
+// Bound kernel IPC buffering to a single 64 KiB frame so realtime video/input
+// never accumulates deep stale queues when a peer stalls.
+#define RCTL_IPC_SOCK_BUF  (64 * 1024)
 
 struct rctl_ipc {
     int fd;

@@ -84,6 +84,7 @@ static inline int rctl_http_fields_valid(const char *request, const char *end) {
     const char *line = NULL;
     while (p < end) {
         unsigned char c = (unsigned char)*p;
+        if (__builtin_expect(c == '\0', 0)) return 0;
         if (__builtin_expect(c == '\r' || c == '\n', 0)) {
             if (c == '\n' || p + 1 >= end || p[1] != '\n') return 0;
             line = p + 2;
@@ -93,20 +94,21 @@ static inline int rctl_http_fields_valid(const char *request, const char *end) {
     }
     if (!line || line >= end) return 1; // no field lines
     while (line < end) {
-        // Field name: non-empty, terminated by ':', no spaces/tabs/CR/LF.
+        // Field name: non-empty, terminated by ':', no NUL/spaces/tabs/CR/LF.
         p = line;
         while (p < end) {
             unsigned char c = (unsigned char)*p;
             if (c == ':') break;
-            if (__builtin_expect(c == ' ' || c == '\t' || c == '\r' || c == '\n', 0)) return 0;
+            if (__builtin_expect(c == '\0' || c == ' ' || c == '\t' || c == '\r' || c == '\n', 0)) return 0;
             ++p;
         }
         if (p >= end || p == line) return 0; // missing colon or empty field name
-        // Field value: scan up to CRLF (or `end` for the final line), rejecting bare CR/LF.
+        // Field value: scan up to CRLF (or `end` for the final line), rejecting NUL and bare CR/LF.
         ++p;
         const char *next = NULL;
         while (p < end) {
             unsigned char c = (unsigned char)*p;
+            if (__builtin_expect(c == '\0', 0)) return 0;
             if (__builtin_expect(c == '\r' || c == '\n', 0)) {
                 if (c == '\n' || p + 1 >= end || p[1] != '\n') return 0;
                 next = p;
@@ -145,6 +147,7 @@ static inline bool rctl_http_parse_post_headers(const char *request, const char 
     const char *line = NULL;
     while (p < end) {
         unsigned char c = (unsigned char)*p;
+        if (__builtin_expect(c == '\0', 0)) return false;
         if (__builtin_expect(c == '\r' || c == '\n', 0)) {
             if (c == '\n' || p + 1 >= end || p[1] != '\n') return false;
             line = p + 2;
@@ -161,7 +164,7 @@ static inline bool rctl_http_parse_post_headers(const char *request, const char 
         while (p < end) {
             unsigned char c = (unsigned char)*p;
             if (c == ':') break;
-            if (__builtin_expect(c == ' ' || c == '\t' || c == '\r' || c == '\n', 0)) return false;
+            if (__builtin_expect(c == '\0' || c == ' ' || c == '\t' || c == '\r' || c == '\n', 0)) return false;
             ++p;
         }
         if (p >= end || p == line) return false;
@@ -171,6 +174,7 @@ static inline bool rctl_http_parse_post_headers(const char *request, const char 
         p = val;
         while (p < end) {
             unsigned char c = (unsigned char)*p;
+            if (__builtin_expect(c == '\0', 0)) return false;
             if (__builtin_expect(c == '\r' || c == '\n', 0)) {
                 if (c == '\n' || p + 1 >= end || p[1] != '\n') return false;
                 next = p;

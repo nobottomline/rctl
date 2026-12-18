@@ -247,6 +247,7 @@ struct MediaIndexState {
 };
 
 static const std::string &resolve_relative_dir(MediaIndexState &st, const char *rel_dir) {
+    if (!rel_dir || rel_dir[0] == '\0') return st.root_std;
     auto it = st.dir_cache.find(rel_dir);
     if (it != st.dir_cache.end()) return it->second;
 
@@ -356,10 +357,23 @@ static BOOL load_photos_database(MediaIndexState &st,
                     full_path.assign(resolved_dir);
                     full_path.push_back('/');
                     full_path.append(filenameBytes);
-                    inside = true;
-                    if (!hidden_or_trashed) {
-                        regular_file = (lstat(full_path.c_str(), &info) == 0 &&
-                                        S_ISREG(info.st_mode) && !S_ISLNK(info.st_mode));
+                    if (lstat(full_path.c_str(), &info) == 0) {
+                        if (S_ISLNK(info.st_mode)) {
+                            @autoreleasepool {
+                                NSString *rawNS = [NSString stringWithUTF8String:full_path.c_str()];
+                                NSString *canonNS = rawNS ? rawNS.stringByResolvingSymlinksInPath.stringByStandardizingPath : nil;
+                                const char *rstr = canonNS ? canonNS.fileSystemRepresentation : nullptr;
+                                if (rstr && std::string_view(rstr).compare(0, st.root_prefix.size(), st.root_prefix) == 0) {
+                                    full_path.assign(rstr);
+                                    inside = true;
+                                }
+                            }
+                        } else {
+                            inside = true;
+                            if (!hidden_or_trashed) regular_file = S_ISREG(info.st_mode);
+                        }
+                    } else {
+                        inside = true;
                     }
                 }
             } else {
@@ -730,8 +744,9 @@ static BOOL write_private_file(NSData *data, NSString *dest) {
 }
 
 static NSString *rendered_path(NSDictionary *asset, NSInteger maxPixel, double quality,
-                               NSString *tag, NSData **outFreshData) {
+                               NSString *tag, NSData **outFreshData, int *outCachedFd) {
     if (outFreshData) *outFreshData = nil;
+    if (outCachedFd) *outCachedFd = -1;
     NSString *path = asset[@"path"];
     struct stat st = {};
     if (stat(path.fileSystemRepresentation, &st) != 0) return nil;
@@ -754,7 +769,22 @@ static NSString *rendered_path(NSDictionary *asset, NSInteger maxPixel, double q
     // Photos can replace its poster without modifying the original video.
     NSString *out = [thumb_root() stringByAppendingPathComponent:
         [NSString stringWithFormat:@"%@-%lld-%@%s.jpg", asset[@"id"], stamp, tag, sourceTag]];
-    if (access(out.fileSystemRepresentation, R_OK) == 0) return out;
+    // Open directly instead of access()+reopen so concurrent cache eviction
+    // cannot unlink the file before the caller reads it.
+    int cached_fd = open(out.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (cached_fd >= 0) {
+        struct stat cst = {};
+        if (fstat(cached_fd, &cst) == 0 && S_ISREG(cst.st_mode) &&
+            cst.st_size > 0 && cst.st_size <= 8 * 1024 * 1024) {
+            if (outCachedFd) {
+                *outCachedFd = cached_fd;
+            } else {
+                close(cached_fd);
+            }
+            return out;
+        }
+        close(cached_fd);
+    }
     [[NSFileManager defaultManager] createDirectoryAtPath:thumb_root() withIntermediateDirectories:YES
                                                 attributes:@{NSFilePosixPermissions: @0700} error:nil];
     CGImageRef image = thumbnail ? cached_video_frame(thumbnail, maxPixel) : NULL;
@@ -790,9 +820,37 @@ static char *copy_jpeg_bytes(NSData *data, int *status, int *out_len, const char
     return out;
 }
 
-static char *read_binary(NSString *path, int *status, int *out_len, const char **out_ctype) {
-    NSData *data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
-    return copy_jpeg_bytes(data, status, out_len, out_ctype);
+static char *read_binary_fd(int fd, int *status, int *out_len, const char **out_ctype) {
+    struct stat st = {};
+    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size <= 0 || st.st_size > 8 * 1024 * 1024) {
+        if (fd >= 0) close(fd);
+        *status = 500;
+        return strdup("{\"error\":\"thumbnail_failed\"}");
+    }
+    size_t want = (size_t)st.st_size;
+    char *out = (char *)malloc(want);
+    if (!out) {
+        close(fd);
+        *status = 500;
+        return strdup("{\"error\":\"out_of_memory\"}");
+    }
+    size_t off = 0;
+    while (off < want) {
+        ssize_t n = read(fd, out + off, want - off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        off += (size_t)n;
+    }
+    close(fd);
+    if (off != want) {
+        free(out);
+        *status = 500;
+        return strdup("{\"error\":\"thumbnail_failed\"}");
+    }
+    *out_len = (int)want;
+    *out_ctype = "image/jpeg";
+    return out;
 }
 
 char *rctl_media_handle(const char *path, const char *query, const char *body,
@@ -938,6 +996,7 @@ char *rctl_media_handle(const char *path, const char *query, const char *body,
         __block NSDictionary *asset = nil;
         __block NSString *rendered = nil;
         __block NSData *freshJPEG = nil;
+        __block int cachedFd = -1;
         NSString *identifier = query_value(query, "id");
         BOOL preview = !strcmp(path, "/v1/media_preview");
         dispatch_sync(media_queue(), ^{
@@ -945,18 +1004,34 @@ char *rctl_media_handle(const char *path, const char *query, const char *body,
                 asset = [lookup_asset(identifier) copy];
                 if (asset && strcmp(path, "/v1/media_asset")) {
                     NSData *generated = nil;
+                    int fd = -1;
                     rendered = rendered_path(asset, preview ? 2048 : 640, preview ? 0.88 : 0.72,
-                                             preview ? @"preview" : @"thumb", &generated);
+                                             preview ? @"preview" : @"thumb", &generated, &fd);
                     freshJPEG = generated;
+                    cachedFd = fd;
                 }
             }
         });
-        if (!asset) { *status = 404; return strdup("{\"error\":\"asset_not_found\"}"); }
-        if (!strcmp(path, "/v1/media_asset")) return json_body(asset);
+        if (!asset) {
+            if (cachedFd >= 0) close(cachedFd);
+            *status = 404;
+            return strdup("{\"error\":\"asset_not_found\"}");
+        }
+        if (!strcmp(path, "/v1/media_asset")) {
+            if (cachedFd >= 0) close(cachedFd);
+            return json_body(asset);
+        }
 
-        if (!rendered) { *status = 415; return strdup("{\"error\":\"thumbnail_unavailable\"}"); }
-        if (freshJPEG) return copy_jpeg_bytes(freshJPEG, status, out_len, out_ctype);
-        return read_binary(rendered, status, out_len, out_ctype);
+        if (!rendered) {
+            if (cachedFd >= 0) close(cachedFd);
+            *status = 415;
+            return strdup("{\"error\":\"thumbnail_unavailable\"}");
+        }
+        if (freshJPEG) {
+            if (cachedFd >= 0) close(cachedFd);
+            return copy_jpeg_bytes(freshJPEG, status, out_len, out_ctype);
+        }
+        return read_binary_fd(cachedFd, status, out_len, out_ctype);
     }
 
     *status = 404;
@@ -965,31 +1040,33 @@ char *rctl_media_handle(const char *path, const char *query, const char *body,
 
 int rctl_media_guest_open(const char *identifier, const char *rendition) {
     if (!identifier || strlen(identifier) > 128 || !rendition) return -1;
-    __block NSString *path = nil;
+    __block int result_fd = -1;
     dispatch_sync(media_queue(), ^{
         @autoreleasepool {
             NSDictionary *asset = lookup_asset(@(identifier));
             if (!asset) return;
+            NSString *path = nil;
             if (!strcmp(rendition, "original")) path = [asset[@"path"] copy];
             else if (!strcmp(rendition, "motion")) path = [asset[@"motion_path"] copy];
             else if (!strcmp(rendition, "preview") || !strcmp(rendition, "thumb"))
-                path = rendered_path(asset, !strcmp(rendition, "preview") ? 2048 : 640, 0.88, @(rendition), NULL);
+                path = rendered_path(asset, !strcmp(rendition, "preview") ? 2048 : 640, 0.88, @(rendition), NULL, NULL);
+            NSString *root = @RCTL_GUEST_MEDIA_BOUNDARY_ROOT;
+            NSString *prefix = [root stringByAppendingString:@"/"];
+            if (!path.length || ![path hasPrefix:prefix]) return;
+            int dir = open(root.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            NSArray *parts = [[path substringFromIndex:prefix.length] componentsSeparatedByString:@"/"];
+            for (NSUInteger i = 0; dir >= 0 && i < parts.count; ++i) {
+                NSString *part = parts[i];
+                if (!part.length || [part isEqualToString:@"."] || [part isEqualToString:@".."]) { close(dir); return; }
+                int next = openat(dir, part.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | (i + 1 < parts.count ? O_DIRECTORY : 0));
+                close(dir); dir = next;
+            }
+            struct stat st = {};
+            if (dir >= 0 && (fstat(dir, &st) || !S_ISREG(st.st_mode))) { close(dir); dir = -1; }
+            result_fd = dir;
         }
     });
-    NSString *root = @RCTL_GUEST_MEDIA_BOUNDARY_ROOT;
-    NSString *prefix = [root stringByAppendingString:@"/"];
-    if (!path.length || ![path hasPrefix:prefix]) return -1;
-    int dir = open(root.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    NSArray *parts = [[path substringFromIndex:prefix.length] componentsSeparatedByString:@"/"];
-    for (NSUInteger i = 0; dir >= 0 && i < parts.count; ++i) {
-        NSString *part = parts[i];
-        if (!part.length || [part isEqualToString:@"."] || [part isEqualToString:@".."]) { close(dir); return -1; }
-        int next = openat(dir, part.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | (i + 1 < parts.count ? O_DIRECTORY : 0));
-        close(dir); dir = next;
-    }
-    struct stat st = {};
-    if (dir >= 0 && (fstat(dir, &st) || !S_ISREG(st.st_mode))) { close(dir); dir = -1; }
-    return dir;
+    return result_fd;
 }
 
 char *rctl_media_guest_name(const char *identifier) {

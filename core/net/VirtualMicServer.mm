@@ -21,25 +21,58 @@ static const size_t kMaxFrameSamples = 5760;
 
 // Fixed-size pre-allocated slot: stores [4B BE byte-length][PCM samples]
 // contiguously so pushes do zero heap allocations and broadcasts issue one
-// send() syscall per client.
-struct VirtualMicSlot {
+// send() syscall per client. Kept trivially destructible and structurally
+// compatible with tests/VirtualMicOwnershipTest.mm.
+struct VirtualMicSamples {
     uint8_t wire[4 + kMaxFrameSamples * sizeof(int16_t)];
     size_t wire_bytes;
     size_t sample_count;
+};
+
+struct VirtualMicFrame {
+    VirtualMicSamples samples;
     uint64_t generation;
+};
+
+struct VirtualMicRing {
+    VirtualMicFrame slots[kMaxQueuedFrames];
+    size_t head;
+    size_t count;
+
+    bool empty() const { return count == 0; }
+    size_t size() const { return count; }
+    VirtualMicFrame &front() { return slots[head]; }
+    void pop_front() {
+        head = (head + 1) % kMaxQueuedFrames;
+        count--;
+    }
+    void clear() {
+        head = 0;
+        count = 0;
+    }
+};
+
+struct VirtualMicClients {
+    int fds[kMaxClients];
+    size_t count;
+
+    bool empty() const { return count == 0; }
+    size_t size() const { return count; }
+    void push_back(int fd) {
+        if (count >= kMaxClients) close(fd);
+        else fds[count++] = fd;
+    }
+    void clear() { count = 0; }
 };
 
 // Keep process-lifetime state trivially destructible so detached server
 // threads never race C++ static destructors at process exit.
 static std::atomic<int> g_route{RCTL_TALK_SPEAKER};
 static pthread_mutex_t g_clients_mutex = PTHREAD_MUTEX_INITIALIZER;
-static int g_clients[kMaxClients];
-static size_t g_client_count = 0;
+static VirtualMicClients g_clients = {};
 static pthread_mutex_t g_queue_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_queue_cond = PTHREAD_COND_INITIALIZER;
-static VirtualMicSlot g_ring[kMaxQueuedFrames];
-static size_t g_ring_head = 0;
-static size_t g_ring_count = 0;
+static VirtualMicRing g_queue = {};
 static bool g_sender_stop = false;
 static std::atomic<uint64_t> g_generation{1};
 static std::atomic<uint64_t> g_last_notify_ms{0};
@@ -76,49 +109,48 @@ static bool write_all(int fd, const void *buffer, size_t length) {
     return true;
 }
 
-static void broadcast(const VirtualMicSlot &slot) {
+static void broadcast(const VirtualMicSamples &samples, uint64_t generation) {
     pthread_mutex_lock(&g_clients_mutex);
-    if (slot.generation != g_generation.load(std::memory_order_acquire)) {
+    if (generation != g_generation.load(std::memory_order_acquire)) {
         pthread_mutex_unlock(&g_clients_mutex);
         return;
     }
     size_t keep = 0;
-    for (size_t i = 0; i < g_client_count; ++i) {
-        int fd = g_clients[i];
-        if (!write_all(fd, slot.wire, slot.wire_bytes)) {
+    for (size_t i = 0; i < g_clients.count; ++i) {
+        int fd = g_clients.fds[i];
+        if (!write_all(fd, samples.wire, samples.wire_bytes)) {
             close(fd);
         } else {
-            g_clients[keep++] = fd;
+            g_clients.fds[keep++] = fd;
         }
     }
-    g_client_count = keep;
-    if (g_client_count > 0) {
-        g_frames_broadcast.fetch_add(slot.sample_count, std::memory_order_relaxed);
+    g_clients.count = keep;
+    if (g_clients.count > 0) {
+        g_frames_broadcast.fetch_add(samples.sample_count, std::memory_order_relaxed);
     }
     pthread_mutex_unlock(&g_clients_mutex);
 }
 
 static void *sender_main(void *) {
     pthread_setname_np("com.greatlove.rctl.vmic.send");
-    VirtualMicSlot local;
+    VirtualMicFrame local;
     for (;;) {
         pthread_mutex_lock(&g_queue_mutex);
-        while (g_ring_count == 0 && !g_sender_stop) {
+        while (g_queue.empty() && !g_sender_stop) {
             pthread_cond_wait(&g_queue_cond, &g_queue_mutex);
         }
-        if (g_sender_stop && g_ring_count == 0) {
+        if (g_sender_stop && g_queue.empty()) {
             pthread_mutex_unlock(&g_queue_mutex);
             break;
         }
-        const VirtualMicSlot &front = g_ring[g_ring_head];
-        local.wire_bytes = front.wire_bytes;
-        local.sample_count = front.sample_count;
+        const VirtualMicFrame &front = g_queue.front();
+        local.samples.wire_bytes = front.samples.wire_bytes;
+        local.samples.sample_count = front.samples.sample_count;
         local.generation = front.generation;
-        memcpy(local.wire, front.wire, front.wire_bytes);
-        g_ring_head = (g_ring_head + 1) % kMaxQueuedFrames;
-        g_ring_count--;
+        memcpy(local.samples.wire, front.samples.wire, front.samples.wire_bytes);
+        g_queue.pop_front();
         pthread_mutex_unlock(&g_queue_mutex);
-        if (local.sample_count > 0) broadcast(local);
+        if (local.samples.sample_count > 0) broadcast(local.samples, local.generation);
     }
     return nullptr;
 }
@@ -142,8 +174,7 @@ static void *accept_main(void *rawListener) {
         timeval timeout = {.tv_sec = 0, .tv_usec = 100000};
         setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
         pthread_mutex_lock(&g_clients_mutex);
-        if (g_client_count >= kMaxClients) close(client);
-        else g_clients[g_client_count++] = client;
+        g_clients.push_back(client);
         pthread_mutex_unlock(&g_clients_mutex);
     }
     return nullptr;
@@ -206,17 +237,16 @@ void rctl_vmic_push_routed(const int16_t *pcm, int frames) {
     const uint32_t pcm_bytes = static_cast<uint32_t>(frames) * sizeof(int16_t);
     const uint32_t header = htonl(pcm_bytes);
     pthread_mutex_lock(&g_queue_mutex);
-    if (g_ring_count >= kMaxQueuedFrames) {
-        g_ring_head = (g_ring_head + 1) % kMaxQueuedFrames;
-        g_ring_count--;
+    if (g_queue.count >= kMaxQueuedFrames) {
+        g_queue.pop_front();
     }
-    VirtualMicSlot &slot = g_ring[(g_ring_head + g_ring_count) % kMaxQueuedFrames];
-    memcpy(slot.wire, &header, sizeof(header));
-    memcpy(slot.wire + sizeof(header), pcm, pcm_bytes);
-    slot.wire_bytes = sizeof(header) + pcm_bytes;
-    slot.sample_count = static_cast<size_t>(frames);
+    VirtualMicFrame &slot = g_queue.slots[(g_queue.head + g_queue.count) % kMaxQueuedFrames];
+    memcpy(slot.samples.wire, &header, sizeof(header));
+    memcpy(slot.samples.wire + sizeof(header), pcm, pcm_bytes);
+    slot.samples.wire_bytes = sizeof(header) + pcm_bytes;
+    slot.samples.sample_count = static_cast<size_t>(frames);
     slot.generation = g_generation.load(std::memory_order_acquire);
-    g_ring_count++;
+    g_queue.count++;
     pthread_cond_signal(&g_queue_cond);
     pthread_mutex_unlock(&g_queue_mutex);
 }
@@ -224,17 +254,16 @@ void rctl_vmic_push_routed(const int16_t *pcm, int frames) {
 void rctl_vmic_clear(void) {
     pthread_mutex_lock(&g_queue_mutex);
     g_generation.fetch_add(1, std::memory_order_acq_rel);
-    g_ring_head = 0;
-    g_ring_count = 0;
+    g_queue.clear();
     pthread_mutex_unlock(&g_queue_mutex);
     // Drain/fence all old writes before returning. App receivers clear their
     // realtime rings on EOF and on the independent reset notification.
     pthread_mutex_lock(&g_clients_mutex);
-    for (size_t i = 0; i < g_client_count; ++i) {
-        shutdown(g_clients[i], SHUT_RDWR);
-        close(g_clients[i]);
+    for (size_t i = 0; i < g_clients.count; ++i) {
+        shutdown(g_clients.fds[i], SHUT_RDWR);
+        close(g_clients.fds[i]);
     }
-    g_client_count = 0;
+    g_clients.clear();
     pthread_mutex_unlock(&g_clients_mutex);
     notify_post("com.greatlove.rctl.vmic.reset");
 }
@@ -250,7 +279,7 @@ int rctl_vmic_route(void) {
 
 size_t rctl_vmic_client_count(void) {
     pthread_mutex_lock(&g_clients_mutex);
-    size_t count = g_client_count;
+    size_t count = g_clients.size();
     pthread_mutex_unlock(&g_clients_mutex);
     return count;
 }
