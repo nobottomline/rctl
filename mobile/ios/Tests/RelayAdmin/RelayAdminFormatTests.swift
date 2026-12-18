@@ -44,8 +44,8 @@ final class RelayAdminFormatTests: XCTestCase {
     }
 
     func testDurationsAndSizes() {
-        XCTAssertEqual(RelayAdminFormat.uptime(3 * 86_400 + 4 * 3_600 + 60), "3d 4h")
-        XCTAssertEqual(RelayAdminFormat.uptime(4 * 3_600 + 12 * 60), "4h 12m")
+        XCTAssertEqual(RelayAdminFormat.uptime(273_660), "3d 4h") // 3 days 4 hours 1 minute
+        XCTAssertEqual(RelayAdminFormat.uptime(15_120), "4h 12m") // 4 hours 12 minutes
         XCTAssertEqual(RelayAdminFormat.uptime(12 * 60), "12m")
         XCTAssertEqual(RelayAdminFormat.uptime(40), "40s")
         XCTAssertEqual(RelayAdminFormat.durationWords(30 * 86_400), "30 days")

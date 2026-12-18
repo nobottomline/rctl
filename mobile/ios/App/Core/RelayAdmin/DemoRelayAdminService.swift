@@ -35,8 +35,9 @@ final class DemoRelayAdminService: RelayAdminService {
     init(latency: TimeInterval = 0.25, now: @escaping () -> Date = Date.init) {
         self.latency = latency
         self.now = now
-        // Typed separately: older compilers time out inferring the literal sum.
-        let uptime: TimeInterval = 3 * 86_400 + 4 * 3_600 + 17 * 60
+        // 3 days 4 hours 17 minutes. A plain literal: older compilers time out
+        // inferring a sum of products here.
+        let uptime: TimeInterval = 274_620
         startedAt = now().addingTimeInterval(-uptime)
         seed()
     }

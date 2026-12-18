@@ -28,7 +28,7 @@ final class RelayAdminHubTests: XCTestCase {
         let loading = RelayAdminHubState(snapshot)
         XCTAssertEqual(loading.subtitle, "relay.example.net\nLoading relay status…")
         var status = RelayAdminStatus(version: "1.4.0")
-        status.uptimeSeconds = 3 * 86_400 + 4 * 3_600
+        status.uptimeSeconds = 273_600 // 3 days 4 hours
         status.protocolMajor = 1
         status.protocolMinor = 6
         snapshot.status = .loaded(status, at: Date())
