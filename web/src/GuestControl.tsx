@@ -70,6 +70,18 @@ export default function GuestControl() {
 
   const show = (next: GuestTool | 'access') => setView(next)
 
+  // On a narrow card the tool tabs scroll: the chosen one moves to the
+  // middle, so it is whole and its neighbours show there is more.
+  const tabStrip = useRef<HTMLElement>(null)
+  useEffect(() => {
+    const strip = tabStrip.current
+    const tab = strip?.querySelector<HTMLElement>('[aria-current="page"]')
+    if (!strip || !tab || strip.scrollWidth <= strip.clientWidth) return
+    const offset = tab.getBoundingClientRect().left - strip.getBoundingClientRect().left
+    const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches
+    strip.scrollTo({ left: strip.scrollLeft + offset - (strip.clientWidth - tab.offsetWidth) / 2, behavior: reduce ? 'auto' : 'smooth' })
+  }, [view])
+
   // Keep expiry presentation current after transport teardown without polling
   // the network or retaining a per-second clock for a disconnected session.
   useEffect(() => {
@@ -301,7 +313,7 @@ export default function GuestControl() {
     </div>,
   }
 
-  const toolTabs = toolsOnly && tools.length > 1 && <nav className="guest-tool-nav" aria-label="Permitted tools">{tools.map(tool => { const Icon = toolIcons[tool.id]; return <button key={tool.id} type="button" aria-current={view === tool.id ? 'page' : undefined} onClick={() => show(tool.id)}><Icon size={15} aria-hidden />{tool.label}</button> })}</nav>
+  const toolTabs = toolsOnly && tools.length > 1 && <nav ref={tabStrip} className="guest-tool-nav" aria-label="Permitted tools">{tools.map(tool => { const Icon = toolIcons[tool.id]; return <button key={tool.id} type="button" aria-current={view === tool.id ? 'page' : undefined} onClick={() => show(tool.id)}><Icon size={15} aria-hidden />{tool.label}</button> })}</nav>
 
   return <TooltipProvider><main className={`guest-control${screen ? '' : ' guest-tools-only'}`}>
     <StageLayout
