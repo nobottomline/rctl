@@ -40,6 +40,20 @@ enum RemoteFilesDownloadDestination: Sendable {
     case exportToFiles
 }
 
+/// An upload would replace an existing file on the device.
+struct RemoteFilesReplaceRequest: Equatable, Sendable {
+    let filename: String
+    let destination: String
+    let deviceName: String
+}
+
+enum RemoteFilesUploadOutcome: Equatable, Sendable {
+    case uploaded(name: String, bytes: Int64)
+    /// The user declined to replace an existing file.
+    case declined
+    case failed(title: String, message: String?)
+}
+
 @MainActor
 final class RemoteFilesModel: ObservableObject {
     @Published private(set) var currentPath: String
@@ -67,9 +81,17 @@ final class RemoteFilesModel: ObservableObject {
     private var loadSequence = 0
     private var loadTask: Task<Void, Never>?
     private var transferTask: Task<Void, Never>?
+    /// Identifies the current transfer. Every new transfer and every cancel
+    /// bumps it, so progress or completion of a superseded transfer never
+    /// touches the newer transfer's state.
+    private var transferToken: UInt64 = 0
     private var activeDownloadTempFile: RemoteTempFile?
+    private var activeUploadTempFile: RemoteTempFile?
     private var contextCancellable: AnyCancellable?
     private var isEnded = false
+    /// The folder the current non-refresh load is opening.
+    private var loadingPath: String?
+    private var reloadPathOnForeground: String?
 
     init(
         services: RemoteDeviceServices,
@@ -103,12 +125,6 @@ final class RemoteFilesModel: ObservableObject {
 
     var breadcrumbs: [(name: String, path: String)] {
         DeviceFilePath.breadcrumbs(for: currentPath)
-    }
-
-    var hasEntryNamed: (String) -> Bool {
-        { [weak self] name in
-            self?.rawEntries.contains { $0.name == name } ?? false
-        }
     }
 
     func start() {
@@ -161,13 +177,35 @@ final class RemoteFilesModel: ObservableObject {
     // MARK: Transfers and mutations
 
     func cancelActiveTransfer() {
+        transferToken &+= 1
         transferTask?.cancel()
         transferTask = nil
+        removeTransferTempFiles()
+        activeTransfer = nil
+    }
+
+    private func beginTransfer() -> UInt64 {
+        cancelActiveTransfer()
+        return transferToken
+    }
+
+    /// Ends the transfer identified by `token` if it is still the current one.
+    private func finishTransfer(_ token: UInt64) {
+        guard transferToken == token else { return }
+        transferTask = nil
+        removeTransferTempFiles()
+        activeTransfer = nil
+    }
+
+    private func removeTransferTempFiles() {
         if let temp = activeDownloadTempFile {
             activeDownloadTempFile = nil
             fileStore.remove(temp)
         }
-        activeTransfer = nil
+        if let temp = activeUploadTempFile {
+            activeUploadTempFile = nil
+            fileStore.remove(temp)
+        }
     }
 
     /// Streams `item` to an owner-only temporary file and invokes `onReady` with
@@ -183,7 +221,7 @@ final class RemoteFilesModel: ObservableObject {
             onFailure(block.message)
             return
         }
-        cancelActiveTransfer()
+        let token = beginTransfer()
 
         let tempFile: RemoteTempFile
         do {
@@ -209,7 +247,7 @@ final class RemoteFilesModel: ObservableObject {
             let total = expected ?? expectedFallback
             let progress = RemoteFormatters.transferProgress(completed: received, total: total)
             Task { @MainActor [weak self] in
-                guard let self, self.activeDownloadTempFile == tempFile else { return }
+                guard let self, self.transferToken == token else { return }
                 self.activeTransfer = RemoteTransferBannerView.State(
                     icon: .download,
                     title: "Downloading \(name)",
@@ -223,90 +261,199 @@ final class RemoteFilesModel: ObservableObject {
         transferTask = Task { [weak self] in
             do {
                 _ = try await service.downloadFile(at: remotePath, to: tempFile.url, progress: onProgress)
-                guard !Task.isCancelled, let self, !self.isEnded else {
+                guard !Task.isCancelled, let self, !self.isEnded, self.transferToken == token else {
                     self?.fileStore.remove(tempFile)
                     return
                 }
+                // Hand the file over before ending the transfer so it is not deleted.
                 self.activeDownloadTempFile = nil
-                self.transferTask = nil
-                self.activeTransfer = nil
+                self.finishTransfer(token)
                 onReady(tempFile, destination)
             } catch is CancellationError {
                 self?.fileStore.remove(tempFile)
-                self?.clearTransferIfCurrent(tempFile)
+                self?.finishTransfer(token)
             } catch {
                 self?.fileStore.remove(tempFile)
-                self?.clearTransferIfCurrent(tempFile)
+                guard let self, self.transferToken == token else { return }
+                self.finishTransfer(token)
                 onFailure(Self.describe(error, fallback: "Could not download \(name)."))
             }
         }
     }
 
-    /// Uploads a local file URL into `targetPath`, showing progress and
-    /// refreshing the current folder on completion.
-    func upload(
-        localFile: URL,
-        to targetPath: String,
-        displayName: String,
-        cleanupLocalFile: Bool = false,
-        onComplete: @escaping @MainActor (Result<Int64, Error>) -> Void
+    /// Uploads a file picked on this phone into `directory` on the device.
+    ///
+    /// The picked file is first copied into an owner-only temporary file (the
+    /// picker's own Inbox copy is moved and never left behind). The target
+    /// folder is then listed fresh, wherever the user has navigated since:
+    /// an existing folder with the same name refuses the upload, and an
+    /// existing file is replaced only after `confirmReplace` gets `true`.
+    /// Cancelling, backgrounding or starting another transfer deletes the
+    /// staged copy and stops the upload; `onFinish` is not called then.
+    func beginUpload(
+        from pickedURL: URL,
+        into directory: String,
+        confirmReplace: @escaping @MainActor (RemoteFilesReplaceRequest, _ decide: @escaping @MainActor (Bool) -> Void) -> Void,
+        onFinish: @escaping @MainActor (RemoteFilesUploadOutcome) -> Void
     ) {
-        guard !isEnded else { return }
+        guard !isEnded else {
+            Self.removePickerInboxCopy(pickedURL)
+            return
+        }
+        let filename = DeviceFilePath.safeLocalFilename(for: pickedURL.lastPathComponent, fallback: "upload")
         if case let .unavailable(block) = services.availability(of: .filesWrite) {
-            if cleanupLocalFile { try? FileManager.default.removeItem(at: localFile) }
-            onComplete(.failure(RemoteFilesError.unavailable(block)))
+            Self.removePickerInboxCopy(pickedURL)
+            onFinish(.failed(title: "Upload unavailable", message: block.message))
             return
         }
-        guard let normalizedTarget = DeviceFilePath.normalize(targetPath) else {
-            if cleanupLocalFile { try? FileManager.default.removeItem(at: localFile) }
-            onComplete(.failure(RemoteFilesError.invalidPath))
+        guard let target = DeviceFilePath.normalize(directory), let destination = DeviceFilePath.join(target, filename) else {
+            Self.removePickerInboxCopy(pickedURL)
+            onFinish(.failed(title: "Upload failed", message: RemoteFilesError.invalidPath.localizedDescription))
             return
         }
-        cancelActiveTransfer()
-
-        let localSize = (try? FileManager.default.attributesOfItem(atPath: localFile.path)[.size] as? NSNumber)?.int64Value
+        let token = beginTransfer()
         activeTransfer = RemoteTransferBannerView.State(
             icon: .upload,
-            title: "Uploading \(displayName)",
-            detail: localSize.map { "0 B of \(RemoteFormatters.byteCount($0))" } ?? "Starting…",
-            fraction: localSize.map { $0 > 0 ? 0 : 1 },
+            title: "Preparing \(filename)",
+            detail: "Reading the file…",
+            fraction: nil,
             cancellable: true
         )
 
+        let store = fileStore
         let service = self.service
-        let onProgress: @Sendable (Int64, Int64?) -> Void = { [weak self] sent, expected in
-            let total = expected ?? localSize
-            let progress = RemoteFormatters.transferProgress(completed: sent, total: total)
-            Task { @MainActor [weak self] in
-                guard let self, self.transferTask != nil else { return }
+        let deviceName = services.deviceName
+        transferTask = Task { [weak self] in
+            let staged: RemoteTempFile
+            do {
+                staged = try await Self.detachedCancellable {
+                    try Self.stageUploadCopy(of: pickedURL, filename: filename, store: store)
+                }
+            } catch {
+                guard let self, self.transferToken == token else { return }
+                self.finishTransfer(token)
+                guard !(error is CancellationError), !Task.isCancelled else { return }
+                onFinish(.failed(title: "Could not read selected file", message: nil))
+                return
+            }
+            guard let self, !Task.isCancelled, !self.isEnded, self.transferToken == token else {
+                store.remove(staged)
+                return
+            }
+            self.activeUploadTempFile = staged
+
+            do {
+                let listing = try await service.listDirectory(at: target)
+                guard !Task.isCancelled, self.transferToken == token else { return }
+                if let existing = listing.entries.first(where: { $0.name == filename }) {
+                    if existing.isDirectory { throw RemoteFilesError.targetIsDirectory(filename) }
+                    let decision = OneShotDecision()
+                    confirmReplace(RemoteFilesReplaceRequest(filename: filename, destination: destination,
+                                                             deviceName: deviceName)) { decision.resolve($0) }
+                    let replace = await decision.wait()
+                    guard !Task.isCancelled, self.transferToken == token else { return }
+                    guard replace else {
+                        self.finishTransfer(token)
+                        onFinish(.declined)
+                        return
+                    }
+                }
+
+                let localSize = (try? FileManager.default.attributesOfItem(atPath: staged.url.path)[.size] as? NSNumber)?.int64Value
                 self.activeTransfer = RemoteTransferBannerView.State(
                     icon: .upload,
-                    title: "Uploading \(displayName)",
-                    detail: progress.detail,
-                    fraction: progress.fraction,
+                    title: "Uploading \(filename)",
+                    detail: localSize.map { "0 B of \(RemoteFormatters.byteCount($0))" } ?? "Starting…",
+                    fraction: localSize.map { $0 > 0 ? 0 : 1 },
                     cancellable: true
                 )
+                let onProgress: @Sendable (Int64, Int64?) -> Void = { [weak self] sent, expected in
+                    let progress = RemoteFormatters.transferProgress(completed: sent, total: expected ?? localSize)
+                    Task { @MainActor [weak self] in
+                        guard let self, self.transferToken == token else { return }
+                        self.activeTransfer = RemoteTransferBannerView.State(
+                            icon: .upload,
+                            title: "Uploading \(filename)",
+                            detail: progress.detail,
+                            fraction: progress.fraction,
+                            cancellable: true
+                        )
+                    }
+                }
+                let reply = try await service.uploadFile(from: staged.url, to: destination, progress: onProgress)
+                guard !Task.isCancelled, !self.isEnded, self.transferToken == token else { return }
+                self.finishTransfer(token)
+                onFinish(.uploaded(name: filename, bytes: reply.bytes))
+                self.loadDirectory(at: self.currentPath, userInitiatedRefresh: true)
+            } catch {
+                guard self.transferToken == token else { return }
+                self.finishTransfer(token)
+                guard !(error is CancellationError), !Task.isCancelled else { return }
+                onFinish(.failed(title: "Upload failed",
+                                 message: Self.describe(error, fallback: "Could not upload \(filename).")))
             }
         }
-        transferTask = Task { [weak self] in
-            defer {
-                if cleanupLocalFile { try? FileManager.default.removeItem(at: localFile) }
+    }
+
+    /// Copies (or, for the picker's Inbox copy, moves) the picked file into an
+    /// owner-only temporary file with complete file protection.
+    nonisolated static func stageUploadCopy(of pickedURL: URL, filename: String, store: RemoteTransferFileStore) throws -> RemoteTempFile {
+        let manager = FileManager.default
+        let scoped = pickedURL.startAccessingSecurityScopedResource()
+        defer { if scoped { pickedURL.stopAccessingSecurityScopedResource() } }
+        let isInboxCopy = isPickerInboxCopy(pickedURL)
+        defer { if isInboxCopy { try? manager.removeItem(at: pickedURL) } }
+        try Task.checkCancellation()
+        let temp = try store.makeFile(forRemoteName: filename, fallback: "upload")
+        do {
+            try manager.removeItem(at: temp.url)
+            if isInboxCopy, (try? manager.moveItem(at: pickedURL, to: temp.url)) != nil {
+                // Moved: no second copy of the bytes exists.
+            } else {
+                try manager.copyItem(at: pickedURL, to: temp.url)
             }
-            do {
-                let reply = try await service.uploadFile(from: localFile, to: normalizedTarget, progress: onProgress)
-                guard !Task.isCancelled, let self, !self.isEnded else { return }
-                self.transferTask = nil
-                self.activeTransfer = nil
-                onComplete(.success(reply.bytes))
-                self.loadDirectory(at: self.currentPath, userInitiatedRefresh: true)
-            } catch is CancellationError {
-                self?.transferTask = nil
-                self?.activeTransfer = nil
-            } catch {
-                self?.transferTask = nil
-                self?.activeTransfer = nil
-                onComplete(.failure(error))
-            }
+            // A copy or move keeps the source's attributes; restore the store's.
+            try manager.setAttributes([.protectionKey: FileProtectionType.complete, .posixPermissions: 0o600],
+                                      ofItemAtPath: temp.url.path)
+            try Task.checkCancellation()
+            return temp
+        } catch {
+            store.remove(temp)
+            throw error
+        }
+    }
+
+    /// The document picker hands over its own copy inside this app's
+    /// container (`tmp/<bundle>-Inbox` or `Documents/Inbox`). That copy is
+    /// ours to delete; a file anywhere else is not.
+    nonisolated static func isPickerInboxCopy(
+        _ url: URL,
+        roots: [URL] = [FileManager.default.temporaryDirectory]
+            + FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)
+    ) -> Bool {
+        guard url.isFileURL else { return false }
+        let path = url.resolvingSymlinksInPath().standardizedFileURL.path
+        for root in roots {
+            let rootPath = root.resolvingSymlinksInPath().standardizedFileURL.path
+            guard path.hasPrefix(rootPath + "/") else { continue }
+            let relative = path.dropFirst(rootPath.count + 1).split(separator: "/")
+            if relative.dropLast().contains(where: { $0.hasSuffix("Inbox") }) { return true }
+        }
+        return false
+    }
+
+    nonisolated static func removePickerInboxCopy(_ url: URL) {
+        if isPickerInboxCopy(url) { try? FileManager.default.removeItem(at: url) }
+    }
+
+    private nonisolated static func detachedCancellable<T: Sendable>(
+        _ work: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        let task = Task.detached(priority: .userInitiated, operation: work)
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
         }
     }
 
@@ -335,9 +482,20 @@ final class RemoteFilesModel: ObservableObject {
     }
 
     func suspendForBackground() {
+        // A folder load cut short here would leave the screen loading
+        // forever; it starts again on return (`resumeFromBackground`).
+        if phase == .loading, !isEnded { reloadPathOnForeground = loadingPath ?? currentPath }
         loadTask?.cancel()
         loadTask = nil
         cancelActiveTransfer()
+    }
+
+    func resumeFromBackground() {
+        guard let path = reloadPathOnForeground, !isEnded else { return }
+        reloadPathOnForeground = nil
+        syncCapabilities()
+        if case .unavailable = phase { return }
+        loadDirectory(at: path, userInitiatedRefresh: false)
     }
 
     func end() {
@@ -390,11 +548,13 @@ final class RemoteFilesModel: ObservableObject {
             isRefreshing = true
         } else {
             phase = .loading
+            loadingPath = path
         }
 
         do {
             let listing = try await service.listDirectory(at: path)
             guard !Task.isCancelled, !isEnded, sequence == loadSequence else { return }
+            loadingPath = nil
             currentPath = listing.path
             rawEntries = listing.entries
             totalEntryCount = listing.entries.count
@@ -407,6 +567,7 @@ final class RemoteFilesModel: ObservableObject {
             if sequence == loadSequence { isRefreshing = false }
         } catch {
             guard !isEnded, sequence == loadSequence else { return }
+            loadingPath = nil
             isRefreshing = false
             if case let RemoteFilesError.unavailable(block) = error {
                 clearEntries()
@@ -663,18 +824,44 @@ final class RemoteFilesModel: ObservableObject {
         return tiebreak
     }
 
-    private func clearTransferIfCurrent(_ file: RemoteTempFile) {
-        if activeDownloadTempFile == file {
-            activeDownloadTempFile = nil
-            transferTask = nil
-            activeTransfer = nil
-        }
-    }
-
     static func describe(_ error: Error, fallback: String) -> String {
         if let localized = (error as? LocalizedError)?.errorDescription, !localized.isEmpty {
             return localized
         }
         return fallback
+    }
+}
+
+/// Resolves once with the first decision; cancelling the waiting task
+/// resolves it as `false` so a pending confirmation never strands a transfer.
+private final class OneShotDecision: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Bool, Never>?
+    private var result: Bool?
+
+    func wait() async -> Bool {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                let ready: Bool? = lock.withLock {
+                    if let result { return result }
+                    self.continuation = continuation
+                    return nil
+                }
+                if let ready { continuation.resume(returning: ready) }
+            }
+        } onCancel: {
+            resolve(false)
+        }
+    }
+
+    func resolve(_ value: Bool) {
+        let pending: CheckedContinuation<Bool, Never>? = lock.withLock {
+            guard result == nil else { return nil }
+            result = value
+            let pending = continuation
+            continuation = nil
+            return pending
+        }
+        pending?.resume(returning: value)
     }
 }
