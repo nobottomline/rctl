@@ -1,0 +1,236 @@
+import Combine
+import Foundation
+import RctlRealtime
+import UIKit
+
+/// Session-bound state and actions for the System workspace (Packages, Tweaks,
+/// Dylibs). Each tab maintains its own sequence counter, busy flag, and error
+/// state so parallel refreshes never overwrite newer data or hide failures.
+@MainActor
+final class RemoteSystemModel: ObservableObject {
+    let services: RemoteDeviceServices
+    private let service: any RemoteSystemServicing
+
+    @Published var selectedTab: RemoteSystemTab = .packages
+    @Published var searchQuery: String = ""
+    @Published var packageFilter: RemotePackageFilter = .user
+    @Published var packageSort: RemotePackageSort = .name
+    @Published var tweakFilter: RemoteTweakFilter = .all
+    @Published var dylibFilter: RemoteDylibFilter = .all
+
+    @Published private(set) var packages: [DevicePackage]?
+    @Published private(set) var tweaks: [DeviceTweak]?
+    @Published private(set) var dylibList: DeviceDylibList?
+
+    @Published private(set) var busyTabs: Set<RemoteSystemTab> = []
+    @Published private(set) var tabErrors: [RemoteSystemTab: String] = [:]
+    @Published private(set) var packageMetaCache: [String: DevicePackageMeta] = [:]
+    @Published private(set) var needsRespring = false
+    @Published private(set) var isStopped = false
+    @Published private(set) var featureContext: RemoteFeatureContext
+
+    private var sequences: [RemoteSystemTab: Int] = [.packages: 0, .tweaks: 0, .dylibs: 0]
+    private var activeTasks: [UUID: Task<Void, Never>] = [:]
+    private var featureObserver: AnyCancellable?
+    private var backgroundObserver: AnyCancellable?
+
+    init(services: RemoteDeviceServices, service: (any RemoteSystemServicing)? = nil) {
+        self.services = services
+        self.service = service ?? (services.isDemo ? DemoRemoteSystemService() : LiveRemoteSystemService(services: services))
+        featureContext = services.featureContext
+
+        featureObserver = services.$featureContext.sink { [weak self] next in
+            self?.featureContext = next
+        }
+        backgroundObserver = NotificationCenter.default
+            .publisher(for: UIApplication.didEnterBackgroundNotification)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated { self?.cancelInFlightWork() }
+            }
+        services.onInvalidate { [weak self] in
+            self?.stop()
+        }
+    }
+
+    var deviceName: String { services.deviceName }
+
+    func availability(of capability: RemoteCapability) -> RemoteFeatureAvailability {
+        isStopped ? .unavailable(.notConnected) : services.availability(of: capability)
+    }
+
+    func count(for tab: RemoteSystemTab) -> Int? {
+        switch tab {
+        case .packages: packages?.count
+        case .tweaks: tweaks?.count
+        case .dylibs: dylibList?.dylibs.count
+        }
+    }
+
+    func isLoaded(_ tab: RemoteSystemTab) -> Bool {
+        count(for: tab) != nil
+    }
+
+    func isBusy(_ tab: RemoteSystemTab) -> Bool {
+        busyTabs.contains(tab)
+    }
+
+    func error(for tab: RemoteSystemTab) -> String? {
+        tabErrors[tab]
+    }
+
+    var visibleRows: [RemoteSystemRow] {
+        switch selectedTab {
+        case .packages:
+            guard let packages else { return [] }
+            return RemoteSystemPresentation.filterPackages(
+                packages, query: searchQuery, filter: packageFilter, sort: packageSort
+            ).map(RemoteSystemRow.package)
+        case .tweaks:
+            guard let tweaks else { return [] }
+            return RemoteSystemPresentation.filterTweaks(
+                tweaks, query: searchQuery, filter: tweakFilter
+            ).map(RemoteSystemRow.tweak)
+        case .dylibs:
+            guard let dylibs = dylibList?.dylibs else { return [] }
+            return RemoteSystemPresentation.filterDylibs(
+                dylibs, query: searchQuery, filter: dylibFilter
+            ).map(RemoteSystemRow.dylib)
+        }
+    }
+
+    func package(id: String) -> DevicePackage? {
+        packages?.first { $0.id == id }
+    }
+
+    func tweak(path: String) -> DeviceTweak? {
+        tweaks?.first { $0.path == path }
+    }
+
+    // MARK: - Lifecycle
+
+    func cancelInFlightWork() {
+        let tasks = activeTasks.values
+        activeTasks.removeAll()
+        tasks.forEach { $0.cancel() }
+        busyTabs.removeAll()
+    }
+
+    func stop() {
+        guard !isStopped else { return }
+        isStopped = true
+        cancelInFlightWork()
+    }
+
+    private func track(_ work: @escaping @MainActor () async -> Void) {
+        guard !isStopped else { return }
+        let id = UUID()
+        let task = Task { [weak self] in
+            await work()
+            self?.activeTasks.removeValue(forKey: id)
+        }
+        activeTasks[id] = task
+    }
+
+    // MARK: - Loading
+
+    func loadTab(_ tab: RemoteSystemTab, force: Bool = false) {
+        guard !isStopped else { return }
+        if !force && isLoaded(tab) { return }
+        track { [weak self] in
+            await self?.loadTabAsync(tab, force: force)
+        }
+    }
+
+    func refreshCurrentTab() async {
+        await loadTabAsync(selectedTab, force: true)
+    }
+
+    func loadTabAsync(_ tab: RemoteSystemTab, force: Bool = false) async {
+        guard !isStopped else { return }
+        if !force && isLoaded(tab) { return }
+        let seq = (sequences[tab] ?? 0) + 1
+        sequences[tab] = seq
+        busyTabs.insert(tab)
+
+        do {
+            switch tab {
+            case .packages:
+                let loaded = try await service.packages()
+                guard !Task.isCancelled, !isStopped, sequences[tab] == seq else { return }
+                packages = loaded
+            case .tweaks:
+                let loaded = try await service.tweaks()
+                guard !Task.isCancelled, !isStopped, sequences[tab] == seq else { return }
+                tweaks = loaded
+            case .dylibs:
+                let loaded = try await service.dylibs()
+                guard !Task.isCancelled, !isStopped, sequences[tab] == seq else { return }
+                dylibList = loaded
+            }
+            tabErrors[tab] = nil
+            busyTabs.remove(tab)
+        } catch is CancellationError {
+            if sequences[tab] == seq { busyTabs.remove(tab) }
+        } catch {
+            guard !Task.isCancelled, !isStopped, sequences[tab] == seq else { return }
+            tabErrors[tab] = error.localizedDescription
+            busyTabs.remove(tab)
+        }
+    }
+
+    func loadPackageMeta(id: String) async -> DevicePackageMeta? {
+        if let cached = packageMetaCache[id] { return cached }
+        guard !isStopped else { return nil }
+        do {
+            let meta = try await service.packageMeta(id: id)
+            guard !Task.isCancelled, !isStopped else { return nil }
+            packageMetaCache[id] = meta
+            return meta
+        } catch {
+            return nil
+        }
+    }
+
+    func loadPackageFiles(id: String) async throws -> [String] {
+        try await service.packageFiles(id: id)
+    }
+
+    func lookupOwner(path: String) async throws -> String? {
+        try await service.packageOwner(path: path)
+    }
+
+    // MARK: - Destructive mutations (called only after RCDialog confirmation)
+
+    @discardableResult
+    func toggleTweak(_ tweak: DeviceTweak) async throws -> DeviceTweakToggleResult {
+        let nextEnabled = !tweak.enabled
+        let result = try await service.toggleTweak(path: tweak.path, enabled: nextEnabled)
+        await loadTabAsync(.tweaks, force: true)
+        if result.ok {
+            needsRespring = true
+        }
+        return result
+    }
+
+    @discardableResult
+    func removePackage(id: String) async throws -> DevicePackageRemoveResult {
+        let result = try await service.removePackage(id: id)
+        await loadTabAsync(.packages, force: true)
+        if tweaks != nil {
+            await loadTabAsync(.tweaks, force: true)
+        }
+        if result.ok {
+            needsRespring = true
+        }
+        return result
+    }
+
+    func dismissRespringPrompt() {
+        needsRespring = false
+    }
+
+    func respring() async throws {
+        try await service.respring()
+        needsRespring = false
+    }
+}

@@ -2,6 +2,7 @@ import UIKit
 
 extension RemoteToolCoordinator {
     func openSystem() {
-        showPending(.system)
+        let model = RemoteSystemModel(services: services)
+        push(RemoteSystemViewController(model: model))
     }
 }
