@@ -239,8 +239,9 @@ export function Sheet({
           </Button>
         )}
       </header>
-      {toolbar && <div className="shrink-0 border-b border-border px-3 pb-2.5">{toolbar}</div>}
-      {flush ? children : <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">{children}</div>}
+      {toolbar && <div className="@container shrink-0 border-b border-border px-3 pb-2.5">{toolbar}</div>}
+      {/* A query container: panel content sizes to the panel, never to the window. */}
+      {flush ? children : <div className="@container min-h-0 flex-1 overflow-y-auto overscroll-contain">{children}</div>}
     </section>
   )
 }

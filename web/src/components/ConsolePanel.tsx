@@ -65,7 +65,7 @@ export default function ConsolePanel({
         <DeviceCard />
         <OrientationCard />
         <DiagnosticsCard />
-        <div className="gap-2.5 sm:columns-2 [&>*]:mb-2.5 [&>*]:break-inside-avoid">
+        <div className="gap-2.5 @xl:columns-2 [&>*]:mb-2.5 [&>*]:break-inside-avoid">
           <FxCard />
           <CameraCard transfer={transfer} />
           <ScreenshotCard onScreenshot={onScreenshot} />
@@ -165,7 +165,7 @@ function DeviceCard() {
         <div className="text-[13px] text-muted-foreground">Loading…</div>
       ) : (
         <>
-          <div className="grid grid-cols-2 gap-x-4 gap-y-2.5 sm:grid-cols-4">
+          <div className="grid grid-cols-2 gap-x-4 gap-y-2.5 @lg:grid-cols-4">
             <KV k="Name" v={info.name} />
             <KV k="Model" v={info.model} />
             <KV k="Model ID" v={info.model_id} />
@@ -240,7 +240,7 @@ function DiagnosticsCard() {
       {!data ? (
         <div className="text-[13px] text-muted-foreground">Jailbreak, performance, storage and network status, gathered on demand.</div>
       ) : (
-        <div className="grid grid-cols-1 gap-x-5 gap-y-3.5 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-x-5 gap-y-3.5 @md:grid-cols-2">
           {data.categories.map((cat) => (
             <div key={cat.title}>
               <div className="mb-1.5 text-[12px] font-semibold text-foreground">{cat.title}</div>

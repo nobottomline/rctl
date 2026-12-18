@@ -248,7 +248,7 @@ export default function MediaPanel({ transfer, onClose }: { transfer: FileTransf
   const emptyLabel = kind === 'photo' ? 'No photos found' : kind === 'video' ? 'No videos found' : 'No media found'
 
   const toolbar = (
-    <div className="flex items-center gap-2">
+    <div className="flex flex-wrap items-center gap-2">
       <Segmented<Kind>
         label="Show"
         value={kind}
@@ -256,7 +256,7 @@ export default function MediaPanel({ transfer, onClose }: { transfer: FileTransf
         className="shrink-0"
         options={[{ value: 'all', label: 'All' }, { value: 'photo', label: 'Photos' }, { value: 'video', label: 'Videos' }]}
       />
-      <div className="relative min-w-0 flex-1">
+      <div className="relative min-w-0 flex-1 basis-40">
         <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
         <Input
           value={query}
@@ -292,7 +292,7 @@ export default function MediaPanel({ transfer, onClose }: { transfer: FileTransf
         ) : items.length === 0 ? (
           <Empty><ImageIcon className="size-5" />{emptyLabel}</Empty>
         ) : (
-          <div className="grid grid-cols-3 gap-0.5 p-0.5 sm:grid-cols-5 md:grid-cols-6">
+          <div className="grid grid-cols-3 gap-0.5 p-0.5 @lg:grid-cols-4 @xl:grid-cols-5 @3xl:grid-cols-6">
             {items.map((asset) => (
               <div
                 key={asset.id}
@@ -322,7 +322,7 @@ export default function MediaPanel({ transfer, onClose }: { transfer: FileTransf
                   }}
                   aria-label={`Actions for ${asset.name}`}
                   title="Actions"
-                  className="stage-pin absolute top-1 right-1 z-10 grid size-7 place-items-center rounded-full opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:focus:opacity-100"
+                  className="stage-pin absolute top-1 right-1 z-10 grid size-7 place-items-center rounded-full opacity-100 transition-opacity pointer-fine:opacity-0 pointer-fine:group-hover:opacity-100 pointer-fine:focus-visible:opacity-100"
                 >
                   <MoreVertical className="size-4" />
                 </button>
