@@ -99,10 +99,17 @@ final class RelayAdminDeviceLocalAccessViewController: UIViewController, RCSheet
         [titleLabel, messageLabel, lanCard, relayCard, warning, notice, failure, cancelButton, applyButton].forEach(scrollView.addSubview)
         view.accessibilityElements = [titleLabel, messageLabel, lanCard, relayCard, warning, notice, failure, cancelButton, applyButton]
 
+        // A sheet reopened after a failed read does not trust the value it
+        // remembers until a read succeeds.
+        modeUncertain = detail.localAccess.state.failure != nil
         renderer.observe(detail.localAccess)
         renderer.renderNow()
         if !detail.localAccess.hasLoaded || detail.localAccess.state.failure != nil {
-            Task { [detail] in await detail.localAccess.refresh() }
+            Task { @MainActor [weak self, detail] in
+                await detail.localAccess.refresh()
+                if case .loaded = detail.localAccess.state { self?.modeUncertain = false }
+                self?.render()
+            }
         }
     }
 
@@ -262,10 +269,8 @@ final class RelayAdminDeviceLocalAccessViewController: UIViewController, RCSheet
                 await detail.localAccess.refresh()
                 guard let self else { return }
                 self.isRereading = false
-                // Only a successful read settles what the device runs now.
-                if detail.localAccess.state.failure == nil, detail.localAccess.hasLoaded {
-                    self.modeUncertain = false
-                }
+                // Only a completed successful read settles what the device runs now.
+                if case .loaded = detail.localAccess.state { self.modeUncertain = false }
                 self.render()
             }
         }
