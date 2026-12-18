@@ -130,7 +130,7 @@ struct RemoteFeatureContext: Equatable, Sendable {
                 return .unavailable(.deviceUnsupported(feature))
             }
         }
-        if let channel = rule.channel, !open(channel) {
+        for channel in rule.channels where !open(channel) {
             return .unavailable(.notConnected)
         }
         if rule.requiresPeer, !connected {
@@ -145,8 +145,17 @@ struct RemoteFeatureContext: Equatable, Sendable {
         /// Relay scopes required (ignored on LAN).
         var scopes: [String] = []
         var deviceFeature: String?
-        /// A DataChannel that must be open on the current peer.
-        var channel: String?
+        /// DataChannels that must all be open on the current peer.
+        var channels: [String] = []
+
+        init(relay: Bool = false, scopes: [String] = [], deviceFeature: String? = nil,
+             channel: String? = nil, extraChannel: String? = nil, requiresPeer: Bool = false) {
+            self.relay = relay
+            self.scopes = scopes
+            self.deviceFeature = deviceFeature
+            self.channels = [channel, extraChannel].compactMap { $0 }
+            self.requiresPeer = requiresPeer
+        }
         /// Needs the screen peer connected (not only the device HTTP API).
         var requiresPeer = false
     }
@@ -172,7 +181,7 @@ struct RemoteFeatureContext: Equatable, Sendable {
             Rule()
         case .respring, .systemDestructive: Rule(deviceFeature: "destructive.confirmation")
         case .screenshotFrame: Rule(relay: true, scopes: ["screen.view"], requiresPeer: true)
-        case .pointer: Rule(relay: true, scopes: ["device.control"], channel: "pointer")
+        case .pointer: Rule(relay: true, scopes: ["device.control"], channel: "pointer", extraChannel: "pointer-motion")
         case .macros, .hardwareButtons, .keyboard: Rule(relay: true, scopes: ["device.control"], channel: "control")
         }
     }

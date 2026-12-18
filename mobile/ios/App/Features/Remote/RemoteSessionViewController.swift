@@ -419,7 +419,7 @@ final class RemoteSessionViewController: RCViewController, AppRoutable, RemoteIn
                 scopes: local ? nil : ["screen.view", "device.control", "microphone.talk", "camera"],
                 deviceFeatures: ["screen.webrtc", "camera.live", "audio.playback", "audio.room_mic", "audio.virtual_mic",
                                  "files.streaming", "media.library", "terminal.pty", "destructive.confirmation"],
-                channels: ["control": open, "audio": open, "room-mic": open, "mic-in": open, "pointer": open, "state": open],
+                channels: ["control": open, "audio": open, "room-mic": open, "mic-in": open, "pointer": open, "pointer-motion": open, "state": open],
                 connected: demo.snapshot.state == .connected
             )
         }

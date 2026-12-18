@@ -18,6 +18,7 @@ final class RemoteFeatureContextTests: XCTestCase {
     private static let allChannelsOpen: [String: RctlRealtimeChannelState] = [
         "control": .open,
         "pointer": .open,
+        "pointer-motion": .open,
         "audio": .open,
         "room-mic": .open,
         "mic-in": .open,
@@ -82,8 +83,19 @@ final class RemoteFeatureContextTests: XCTestCase {
 
             // 4. LAN with channels closed / disconnected peer.
             for closedState in [RctlRealtimeChannelState.connecting, .closing, .closed] {
+                // Every required channel blocks on its own.
+                for requiredChannel in rule.channels {
+                    var channels = Self.allChannelsOpen
+                    channels[requiredChannel] = closedState
+                    let context = RemoteFeatureContext(
+                        isLocal: true, scopes: nil, deviceFeatures: Self.allKnownFeatures,
+                        channels: channels, connected: true
+                    )
+                    XCTAssertEqual(context.availability(of: capability), .unavailable(.notConnected),
+                                   "\(requiredChannel) in state \(closedState) must block \(capability)")
+                }
                 var channels = Self.allChannelsOpen
-                if let requiredChannel = rule.channel {
+                if let requiredChannel = rule.channels.first {
                     channels[requiredChannel] = closedState
                 }
                 let context = RemoteFeatureContext(
@@ -93,7 +105,7 @@ final class RemoteFeatureContextTests: XCTestCase {
                     channels: channels,
                     connected: true
                 )
-                if rule.channel != nil {
+                if !rule.channels.isEmpty {
                     XCTAssertEqual(
                         context.availability(of: capability),
                         .unavailable(.notConnected),
