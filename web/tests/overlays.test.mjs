@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { closeOverlays, closedFromStage, holdOverlay, openOverlays, subscribeOverlays, SwallowedPresses } from '../src/lib/overlays.ts'
+import { closeOverlays, closedFromStage, forgetStagePress, holdOverlay, openOverlays, subscribeOverlays, SwallowedPresses } from '../src/lib/overlays.ts'
+import { focusMovedOn } from '../src/lib/modality.ts'
 
 test('the guard follows what is open: an overlay that goes away releases it', () => {
   const releaseA = holdOverlay(() => {})
@@ -35,6 +36,13 @@ test('a guard left with nothing to close still clears', () => {
   holdOverlay(() => {})
   closeOverlays()
   assert.equal(openOverlays(), 0)
+})
+
+test('the stage press stops counting once something else is pressed', () => {
+  closeOverlays(true)
+  assert.equal(closedFromStage(), true)
+  forgetStagePress()
+  assert.equal(closedFromStage(), false)
 })
 
 function presses() {
@@ -88,4 +96,25 @@ test('leaving the window drops every swallowed press', () => {
   assert.equal(swallowed.swallowing, false)
   swallowed.clear()
   assert.deepEqual(changes, [true, true, false])
+})
+
+function element({ connected = true, attributes = {} } = {}) {
+  return { isConnected: connected, hasAttribute: (name) => name in attributes, getAttribute: (name) => attributes[name] ?? null }
+}
+
+test('focus that moved on outside a closing popup is left where it is', () => {
+  const body = element()
+  const field = element()
+  const inside = element()
+  const popup = { contains: (node) => node === inside }
+  assert.equal(focusMovedOn(field, body, popup), true)
+  // Nowhere else to be: the body, a removed node, or still inside the popup.
+  assert.equal(focusMovedOn(null, body, popup), false)
+  assert.equal(focusMovedOn(body, body, popup), false)
+  assert.equal(focusMovedOn(element({ connected: false }), body, popup), false)
+  assert.equal(focusMovedOn(inside, body, popup), false)
+  // A click on the overlay's own trigger, closing it, leaves focus there; that is not a move.
+  assert.equal(focusMovedOn(element({ attributes: { 'aria-haspopup': 'dialog', 'aria-expanded': 'false' } }), body, popup), false)
+  // Another overlay's open trigger is somewhere real.
+  assert.equal(focusMovedOn(element({ attributes: { 'aria-haspopup': 'menu', 'aria-expanded': 'true' } }), body, popup), true)
 })

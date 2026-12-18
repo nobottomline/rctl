@@ -38,8 +38,26 @@ export function closeOverlays(fromStage = false) {
   notify()
 }
 
-/** True for a moment after a press on the stage closed the overlays. */
+/**
+ * True after a press on the stage closed the overlays, until the next press
+ * or key anywhere else (or a second at most): the overlays closing because
+ * of that press send focus to the device screen, nothing after them does.
+ */
 export const closedFromStage = () => performance.now() - stagePressAt < 1000
+
+/** Forgets the stage press: something else was pressed since. */
+export function forgetStagePress() {
+  stagePressAt = -Infinity
+}
+
+if (typeof window !== 'undefined') {
+  // Capture phase, so this runs before the guard's own handler records a new stage press.
+  const elsewhere = (event: Event) => {
+    if (!(event.target instanceof Element && event.target.closest('[data-stage-guard]'))) forgetStagePress()
+  }
+  window.addEventListener('pointerdown', elsewhere, true)
+  window.addEventListener('keydown', forgetStagePress, true)
+}
 
 /**
  * The presses the stage guard is swallowing (components/StageLayout): the

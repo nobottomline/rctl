@@ -55,7 +55,9 @@ const STATUS_LENGTH = { right: 50, bottom: 56 }
 const ROOMY = 560
 
 // After a click or tap, focus goes to the device screen so keys keep reaching
-// the device; keyboard users get their control back.
+// the device; keyboard users get their control back. Neither happens when
+// focus has already moved on, e.g. to the sheet or picker the click opened
+// (overlayFinalFocus in hooks/useOverlay).
 const finalFocus = (type: string) => (type === 'keyboard' ? true : deviceScreen())
 
 export function Rail({

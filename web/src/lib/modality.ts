@@ -18,3 +18,13 @@ export function returnFocus(opener: HTMLElement | null) {
   if (keyboard && opener && opener !== document.body && opener.isConnected && opener.getClientRects().length > 0) opener.focus({ preventScroll: true })
   else deviceScreen()?.focus({ preventScroll: true })
 }
+
+/**
+ * True when focus sits on something real outside a closing popup: not the
+ * body, not inside the popup, and not a popup trigger that is closed (where
+ * a click on it, closing it, left focus).
+ */
+export function focusMovedOn(active: Element | null, body: Element | null, popup: Pick<Node, 'contains'> | null) {
+  if (!active || active === body || !active.isConnected || popup?.contains(active)) return false
+  return !(active.hasAttribute('aria-haspopup') && active.getAttribute('aria-expanded') !== 'true')
+}

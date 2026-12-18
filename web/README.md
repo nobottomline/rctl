@@ -102,7 +102,9 @@ dialog, menu or `data-local-ui` ancestor such as an open panel; a tap on the
 screen gives keys back to the device; the toaster's focus hotkey is off). Rail
 buttons never take focus on a click, and closing a panel or flyout with the
 pointer returns focus to the device screen; keyboard users get the control
-they came from (`lib/modality`). On touch, the terminal has a row of the keys
+they came from (`lib/modality`). Neither happens when focus has already moved
+on, to a field clicked in a panel or to the sheet or picker the overlay's item
+opened (`overlayFinalFocus` in `hooks/useOverlay`). On touch, the terminal has a row of the keys
 a soft keyboard lacks, with a sticky ctrl (`components/TerminalKeys`). Motion
 animates only opacity and transform, enters with `animate-rise`/`animate-pop`,
 and stops under reduced motion.

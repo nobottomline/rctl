@@ -1,7 +1,7 @@
 import { useRef, useState } from "react"
 import { Popover as PopoverPrimitive } from "@base-ui/react/popover"
 import { cn } from "../../lib/cn"
-import { overlayFinalFocus, useOverlay } from "../../hooks/useOverlay"
+import { overlayFinalFocus, useLastElement, useOverlay } from "../../hooks/useOverlay"
 
 // An open popover guards the stage (lib/overlays): a press on the device
 // screen closes it and never reaches the device.
@@ -38,12 +38,14 @@ function PopoverContent({
   finalFocus,
   ...props
 }: PopoverPrimitive.Popup.Props & Pick<PopoverPrimitive.Positioner.Props, "align" | "side" | "sideOffset" | "anchor">) {
+  const [popup, popupRef] = useLastElement<HTMLDivElement>()
   return (
     <PopoverPrimitive.Portal>
       <PopoverPrimitive.Positioner className="isolate z-[80]" align={align} side={side} sideOffset={sideOffset} anchor={anchor} collisionPadding={12}>
         <PopoverPrimitive.Popup
           data-slot="popover-content"
-          finalFocus={overlayFinalFocus(finalFocus)}
+          ref={popupRef}
+          finalFocus={overlayFinalFocus(finalFocus, popup)}
           className={cn(
             "glass flex max-h-(--available-height) w-72 max-w-(--available-width) origin-(--transform-origin) flex-col gap-3 overflow-y-auto overscroll-contain rounded-2xl p-3 text-popover-foreground outline-none transition-[opacity,scale] duration-150 ease-out data-starting:scale-95 data-starting:opacity-0 data-ending:scale-95 data-ending:opacity-0",
             className

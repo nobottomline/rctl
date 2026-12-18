@@ -2,7 +2,7 @@ import * as React from "react"
 import { Menu as MenuPrimitive } from "@base-ui/react/menu"
 import { CheckIcon } from "lucide-react"
 import { cn } from "../../lib/cn"
-import { overlayFinalFocus, useOverlay } from "../../hooks/useOverlay"
+import { overlayFinalFocus, useLastElement, useOverlay } from "../../hooks/useOverlay"
 
 /*
  * Menus (Base UI). Non-modal: the video and the rest of the page keep
@@ -50,12 +50,14 @@ function MenuContent({
   finalFocus,
   ...props
 }: MenuPrimitive.Popup.Props & Pick<MenuPrimitive.Positioner.Props, "align" | "side" | "sideOffset">) {
+  const [popup, popupRef] = useLastElement<HTMLDivElement>()
   return (
     <MenuPrimitive.Portal>
       <MenuPrimitive.Positioner className="isolate z-[80] outline-none" align={align} side={side} sideOffset={sideOffset} collisionPadding={12}>
         <MenuPrimitive.Popup
           data-slot="menu-content"
-          finalFocus={overlayFinalFocus(finalFocus)}
+          ref={popupRef}
+          finalFocus={overlayFinalFocus(finalFocus, popup)}
           className={cn(
             menuSurface,
             "max-h-(--available-height) min-w-[max(var(--anchor-width),11rem)] max-w-[min(20rem,var(--available-width))] overflow-y-auto",
