@@ -135,7 +135,6 @@ struct RemoteFeatureContext: Equatable, Sendable {
 
     /// Advertised by devices whose camera peer also opens
     /// `controller-operations`. Operations then use whichever peer is current.
-    static let cameraOperationsFeature = "controller.operations_camera_v1"
 
     static let disconnectedLocal = RemoteFeatureContext(isLocal: true, scopes: nil, deviceFeatures: nil, channels: [:], connected: false)
 
@@ -193,8 +192,14 @@ struct RemoteFeatureContext: Equatable, Sendable {
             guard let scope = ControllerOperationsContract.scope(of: operation) else { return .localNetworkOnly }
             if !(scopes?.contains(scope) ?? false) { return .missingScope(scope) }
         }
-        if showsCamera, !(deviceFeatures?.contains(Self.cameraOperationsFeature) ?? false) { return .screenViewOnly }
-        return open(ControllerOperationsContract.operationsChannel) ? nil : .notConnected
+        let channelOpen = open(ControllerOperationsContract.operationsChannel)
+        if showsCamera {
+            // Current devices also open the channel on the camera peer (no
+            // feature is advertised: the open channel is the signal); older
+            // ones do not. Talk routing stays on the screen peer.
+            if !channelOpen || names.contains("talk.route.set") { return .screenViewOnly }
+        }
+        return channelOpen ? nil : .notConnected
     }
 
     struct Rule {

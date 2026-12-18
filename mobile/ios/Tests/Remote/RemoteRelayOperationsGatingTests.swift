@@ -101,29 +101,27 @@ final class RemoteRelayOperationsGatingTests: XCTestCase {
         var noChannel = Self.channels
         noChannel.removeValue(forKey: ControllerOperationsContract.operationsChannel)
         XCTAssertEqual(Self.relay(channels: noChannel).availability(of: RemoteCapability.clipboard), .unavailable(.notConnected))
-        // The camera peer has no operations channel at all.
+        // An older device's camera peer has no operations channel at all.
         for capability in Self.operationCapabilities {
-            XCTAssertEqual(Self.relay(showsCamera: true).availability(of: capability), .unavailable(.screenViewOnly))
+            XCTAssertEqual(Self.relay(channels: noChannel, showsCamera: true).availability(of: capability), .unavailable(.screenViewOnly))
         }
         // A missing scope still explains more than the camera view.
-        XCTAssertEqual(Self.relay(scopes: ["screen.view"], showsCamera: true).availability(of: RemoteCapability.clipboard),
+        XCTAssertEqual(Self.relay(scopes: ["screen.view"], channels: noChannel, showsCamera: true).availability(of: RemoteCapability.clipboard),
                        .unavailable(.missingScope("device.control")))
     }
 
     func testDevicesWithCameraOperationsKeepOperationsWhileShowingTheCamera() {
-        var features = Self.features
-        features.insert(RemoteFeatureContext.cameraOperationsFeature)
-        for capability in Self.operationCapabilities {
-            XCTAssertEqual(Self.relay(features: features, showsCamera: true).availability(of: capability), .available,
+        // The camera peer opened its own operations channel.
+        for capability in Self.operationCapabilities where capability != .talkRoute {
+            XCTAssertEqual(Self.relay(showsCamera: true).availability(of: capability), .available,
                            "\(capability) uses the camera peer's operations channel")
         }
-        // The camera peer's channel must still be open.
+        // Talk routing is screen-only on the device.
+        XCTAssertEqual(Self.relay(showsCamera: true).availability(of: RemoteCapability.talkRoute), .unavailable(.screenViewOnly))
+        // Older devices keep the screen-only rule.
         var channels = Self.channels
         channels.removeValue(forKey: ControllerOperationsContract.operationsChannel)
-        XCTAssertEqual(Self.relay(features: features, channels: channels, showsCamera: true).availability(of: RemoteCapability.clipboard),
-                       .unavailable(.notConnected))
-        // Older devices keep the screen-only rule.
-        XCTAssertEqual(Self.relay(showsCamera: true).availability(of: RemoteCapability.cameraSwitch), .unavailable(.screenViewOnly))
+        XCTAssertEqual(Self.relay(channels: channels, showsCamera: true).availability(of: RemoteCapability.cameraSwitch), .unavailable(.screenViewOnly))
     }
 
     func testRelayCameraLiveFailsClosedWhileTheDeviceFeaturesAreUnknown() {

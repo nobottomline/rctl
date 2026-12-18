@@ -74,13 +74,18 @@ enum RemoteRelayTestContext {
         ControllerOperationsContract.operationsFeature,
     ]
 
+    /// `operationsChannelOpen: false` models an older device whose camera
+    /// peer carries no operations channel.
     static func relay(scopes: Set<String> = allScopes,
-                      showsCamera: Bool = false) -> RemoteFeatureContext {
-        RemoteFeatureContext(
+                      showsCamera: Bool = false,
+                      operationsChannelOpen: Bool = true) -> RemoteFeatureContext {
+        var channels: [String: RctlRealtimeChannelState] = [
+            "control": .open, "audio": .open, "room-mic": .open, "mic-in": .open, "state": .open,
+        ]
+        if operationsChannelOpen { channels[ControllerOperationsContract.operationsChannel] = .open }
+        return RemoteFeatureContext(
             isLocal: false, scopes: scopes, deviceFeatures: features,
-            channels: ["control": .open, "audio": .open, "room-mic": .open, "mic-in": .open, "state": .open,
-                       ControllerOperationsContract.operationsChannel: .open],
-            connected: true, showsCamera: showsCamera
+            channels: channels, connected: true, showsCamera: showsCamera
         )
     }
 

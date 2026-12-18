@@ -277,7 +277,7 @@ final class RemoteRelayServicesTests: XCTestCase {
         // The camera peer replaces the screen peer: control and its status go.
         vm.onAppear()
         try await waitUntil { vm.status != nil }
-        services.updateFeatureContext(RemoteRelayTestContext.relay(showsCamera: true))
+        services.updateFeatureContext(RemoteRelayTestContext.relay(showsCamera: true, operationsChannelOpen: false))
         XCTAssertEqual(vm.switchAvailability, .unavailable(.screenViewOnly))
         XCTAssertNil(vm.status)
         vm.cleanup()
@@ -323,7 +323,7 @@ final class RemoteRelayServicesTests: XCTestCase {
 
     func testUnavailableCapabilitySendsNothing() async throws {
         let (client, peer) = RemoteFakeOperationsPeer.makeClient()
-        let services = RemoteRelayTestContext.services(client, context: RemoteRelayTestContext.relay(showsCamera: true))
+        let services = RemoteRelayTestContext.services(client, context: RemoteRelayTestContext.relay(showsCamera: true, operationsChannelOpen: false))
         let system = RelayRemoteSystemService(services: services, operations: client)
         do { _ = try await system.packages(); XCTFail() } catch {
             XCTAssertEqual(error as? RemoteSystemError, .unavailable(.screenViewOnly))
