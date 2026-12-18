@@ -361,4 +361,15 @@ final class RelayAdminGuestStateTests: XCTestCase {
         XCTAssertFalse(String(describing: invitation).contains("secret"))
         XCTAssertFalse(String(reflecting: invitation).contains("secret"))
     }
+
+    /// A category row is one VoiceOver element: it names its category, not
+    /// only its count.
+    @MainActor
+    func testCategoryRowsSpeakTheirTitle() {
+        let row = RelayAdminGuestCategoryRow()
+        let category = RelayAdminGuestPickerState.Category(id: "input", title: "Input", selected: 0, total: 4, summary: "None selected")
+        row.configure(category, style: .disclosure(expanded: false), animated: false)
+        XCTAssertEqual(row.accessibilityLabel, "Input")
+        XCTAssertEqual(row.accessibilityValue, "0 of 4 selected, collapsed")
+    }
 }

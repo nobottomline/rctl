@@ -176,6 +176,18 @@ final class RelayAdminFormatTests: XCTestCase {
         XCTAssertEqual(RelayAdminActivityFormat.actor(for: controller, context: .init(controllers: []))?.label, "Deleted controller ctl_abcd…")
     }
 
+    /// Name limits count runes like the relay, and never split a character.
+    func testNameLimitsCountRunesLikeTheRelay() {
+        let thumbs = String(repeating: "👍🏽", count: 50)   // two scalars each
+        XCTAssertTrue(RelayAdminChoices.exceedsNameLimit(thumbs))
+        let clamped = RelayAdminChoices.clampedName(thumbs)
+        XCTAssertEqual(clamped.unicodeScalars.count, 80)
+        XCTAssertEqual(clamped.count, 40, "Whole characters only")
+        let flags = String(repeating: "a", count: 79) + "🇩🇪"
+        XCTAssertEqual(RelayAdminChoices.clampedName(flags), String(repeating: "a", count: 79), "A flag is not cut in half")
+        XCTAssertEqual(RelayAdminChoices.clampedName("Hall iPad"), "Hall iPad")
+    }
+
     func testDetailSummaries() {
         var retention = RelayAdminAuditEntry(id: 1, event: "history_retention_applied")
         // The relay's own field names (relay/internal/relay/retention.go).

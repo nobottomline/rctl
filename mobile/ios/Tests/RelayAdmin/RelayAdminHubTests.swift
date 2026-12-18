@@ -291,6 +291,21 @@ final class RelayAdminHubTests: XCTestCase {
         XCTAssertEqual(loaded.trailing.minX, loaded.title.minX)
     }
 
+    /// The trailing slot is kept only while the title still fits beside it;
+    /// a narrow column moves the value under the title instead.
+    func testAreaRowsStackWhenTheTitleWouldNotFit() {
+        let host = ListsTraitHost(category: .extraLarge)
+        defer { host.tearDown() }
+        let row = host.host(AdminSectionRow(section: .guests))
+        row.reservedTrailing = RelayAdminViewController.reservedTrailing(for: .guests)
+        row.setTrailing(.value("2"), animated: false)
+        XCTAssertFalse(row.isStacked(width: 390))
+        XCTAssertTrue(row.isStacked(width: 200))
+        let narrow = row.makeLayout(width: 200)
+        XCTAssertGreaterThanOrEqual(narrow.trailing.minY, narrow.title.maxY, "The value sits under the title")
+        XCTAssertLessThanOrEqual(narrow.title.maxX, 200)
+    }
+
     func testAreaRowsFollowTheLayoutDirectionAndTheirGroup() {
         let host = ListsTraitHost(category: .large)
         defer { host.tearDown() }
