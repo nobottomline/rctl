@@ -1,106 +1,65 @@
 # rctl
 
-Self-hosted remote control for jailbroken iOS devices.
+Control a jailbroken iPhone or iPad from a browser — directly on your local
+network, or remotely through a self-hosted relay. Zero setup UI, account, or
+secret entry on the device.
 
-[![Latest release](https://img.shields.io/github/v/release/nobottomline/rctl)](https://github.com/nobottomline/rctl/releases/latest)
-[![CI](https://github.com/nobottomline/rctl/actions/workflows/ci.yml/badge.svg)](https://github.com/nobottomline/rctl/actions/workflows/ci.yml)
-[![APT repository](https://img.shields.io/badge/APT-package%20repository-168568)](https://nobottomline.github.io/rctl-repo/)
-[![License](https://img.shields.io/badge/license-Apache--2.0-3b4553)](LICENSE)
-[![Qualified platform](https://img.shields.io/badge/qualified-iPadOS%2014.4%20rootful-111111)](docs/PORTABILITY.md)
+[![Release](https://img.shields.io/github/v/release/nobottomline/rctl?style=flat-square&color=1f6feb)](https://github.com/nobottomline/rctl/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/nobottomline/rctl/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/nobottomline/rctl/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-555555?style=flat-square)](LICENSE)
 
-rctl streams the device screen, camera, and audio to a browser; injects touch
-and keyboard input; exposes a root terminal; and provides controlled access to
-files, Photos, applications, and system actions. It works directly over a
-trusted local network or through an authenticated relay hosted on your own VPS.
-
-**[Install the public package](https://nobottomline.github.io/rctl-repo/)** ·
-[Read the documentation](docs/README.md) ·
-[Review security](docs/SECURITY.md) ·
-[See changes](CHANGELOG.md)
+[APT Repository](https://nobottomline.github.io/rctl-repo/) ·
+[Documentation](docs/README.md) ·
+[Security](docs/SECURITY.md) ·
+[Changelog](CHANGELOG.md)
 
 > [!WARNING]
-> rctl provides root-level control of the device. The local port is
-> unauthenticated and must never be forwarded to the public internet. Use the
-> TLS relay for internet access and read the [security model](docs/SECURITY.md)
-> before deployment.
+> rctl provides root-level control of the device. Local port `8080` is
+> unauthenticated by design — keep it on a trusted LAN or USB tunnel, and use
+> the HTTPS relay for internet access. See the [security model](docs/SECURITY.md).
 
-## Project Status
+## Capabilities
 
-As of 2026-10-05, **GitHub latest is `0.4.4`**, with separate rootful and
-ordinary Dopamine rootless packages, also distributed through the **APT feed**.
-The full qualification matrix is not yet complete;
-[release notes](https://github.com/nobottomline/rctl/releases/tag/v0.4.4) identify
-the outstanding checks. Back up and retain independent recovery access before
-upgrading. Native controller work in current source is not a released app.
+| Area | Included |
+| --- | --- |
+| **Screen & input** | WebRTC H.264 screen streaming, multitouch, text and Game keyboard (held keys/WASD), captured mouse, hardware buttons, orientation lock, clipboard, app launch, and input macros |
+| **Media** | System playback audio, room microphone, Talk intercom, foreground-app virtual microphone, front/rear live camera, still capture, and on-device recording |
+| **Device access** | Root PTY terminal, bounded file transfer, Photos and video library with preview/download and confirmed deletion, and package/tweak inspection |
+| **Access & updates** | Multi-device/multi-relay enrollment, revocable sessions, temporary scoped guest invitations *(in `0.4.5` pre-release)*, signed transactional device and relay updates with watchdog rollback, and no on-device configuration UI |
 
-[`0.4.5`](https://github.com/nobottomline/rctl/releases/tag/v0.4.5) is an immutable
-**pre-release for opt-in testing**, adding temporary guest invitations and the
-scoped control workspace. Its exact-source CI, release builds, signatures and
-artifact provenance passed. Physical guest scenarios, final rootless installation
-and clean-VPS requalification remain open; see the release notes and
-[guest acceptance](docs/GUEST-ACCESS.md). It does not advance latest or APT.
+## Requirements
 
-Physical testing covers an iPad Air 3 (`iPad11,3`) on iPadOS 14.4 with rootful
-unc0ver/Substitute and an iPad Pro on iPadOS 15.5 with Dopamine/ElleKit. Both
-passed the relay-admin device update from `0.4.3` to the exact `0.4.4` candidate,
-with relay identity preserved and subsequent LAN/relay control checks. This is
-not blanket support for iOS 15/16, every device, or RootHide.
+| Component | Requirement |
+| --- | --- |
+| **Tested devices** | Rootful iPadOS 14.4 (`unc0ver` / Substitute, `iPad11,3`) and ordinary Dopamine rootless on iPadOS 15.5 (ElleKit, iPad Pro). Other hardware, iOS 16+, and RootHide are not qualified; see [PORTABILITY.md](docs/PORTABILITY.md). |
+| **Device package** | `iphoneos-arm` (rootful) or `iphoneos-arm64` (Dopamine rootless). Separate packages — not interchangeable. |
+| **Relay host** *(optional)* | Fresh Debian/Ubuntu VPS, a domain or subdomain pointing to it, and open ports `80`/`443` (plus `3478` TCP/UDP for TURN). |
+| **Controller** | Modern browser (camera, microphone, and clipboard require a secure HTTPS context via the relay). A native UIKit iOS controller lives in [`mobile/ios/`](mobile/ios/README.md) *(in development, not yet distributed)*. |
 
-| Profile | Status | Installation |
-| --- | --- | --- |
-| Local network, rootful iOS 14 | Public | [APT repository](https://nobottomline.github.io/rctl-repo/) or [GitHub release](https://github.com/nobottomline/rctl/releases/latest) |
-| Self-hosted internet relay | Available; wizard features depend on release | Private package produced by the VPS wizard |
-| Rootless Dopamine, tested on iPadOS 15.5 | Public; qualification limits apply | Same [APT repository](https://nobottomline.github.io/rctl-repo/); [rootless guide](docs/ROOTLESS.md) |
-
-See the [device release checkpoint](docs/ROOTLESS-RELEASE.md) and
-[VPS qualification record](docs/SETUP-QUALIFICATION.md) for exact versions,
-passed checks, and remaining limits. [QUALIFICATION.md](docs/QUALIFICATION.md)
-defines the publication gates; a successful test is not a published release.
-
-## Features
-
-- Low-latency H.264 screen streaming over WebRTC
-- Touch, text and Game keyboard input, captured mouse, hardware buttons,
-  clipboard, and app launching
-- Device playback audio, room microphone, intercom, and virtual microphone
-- Root PTY terminal and bounded file transfer
-- Photos and video library with preview, download, copy, and protected deletion
-- Front and rear camera streaming, still capture, and device-side recording
-- Multi-device, multi-relay enrollment with revocable browser sessions
-- Transactional signed updates with watchdog verification and rollback
-- No setup UI, account, or secret entry on the controlled device
-
-## Install
-
-Choose one deployment profile. The public repository and personalized relay
-packages intentionally remain separate.
+## Quick Start
 
 ### Local network
 
-Open the **[rctl package repository](https://nobottomline.github.io/rctl-repo/)**
-on the jailbroken device, choose Cydia, Installer, Sileo, or Zebra, and install
-`rctl`. The package manager selects the compatible architecture and offers
-updates from the same source. Direct DEB downloads are also available in the
-[latest GitHub release](https://github.com/nobottomline/rctl/releases/latest).
-Choose `iphoneos-arm` for rootful or `iphoneos-arm64` for ordinary Dopamine
-rootless; these are separate packages, not interchangeable files. Follow the
-[rootless installation guide](docs/ROOTLESS.md) for dependencies and installation.
+Open the **[rctl APT repository](https://nobottomline.github.io/rctl-repo/)** on
+your jailbroken device (Cydia, Sileo, Installer, or Zebra) and install `rctl` —
+the package manager selects the matching architecture automatically. Direct
+`.deb` downloads are also in the
+[latest GitHub release](https://github.com/nobottomline/rctl/releases/latest);
+for Dopamine prerequisites, see [docs/ROOTLESS.md](docs/ROOTLESS.md).
 
-After installation, open:
+Once installed, open:
 
 ```text
 http://<device-ip>:8080/
 ```
 
-The public package contains no relay address or credential. Repository signing,
-release synchronization, and isolation from personalized packages are described
-in [docs/APT-REPOSITORY.md](docs/APT-REPOSITORY.md).
+Public packages contain no relay address or credentials. Repository signing and
+isolation are described in [docs/APT-REPOSITORY.md](docs/APT-REPOSITORY.md).
 
 ### Self-hosted relay
 
-Use this profile for access outside the local network. You need a fresh
-Debian/Ubuntu VPS, a domain or subdomain pointing to it, and ports `80` and `443`
-available. SSH to the VPS and run:
+For remote access outside your local network, SSH to a clean Debian/Ubuntu VPS
+and run the verified release bootstrap:
 
 ```sh
 (
@@ -113,121 +72,101 @@ available. SSH to the VPS and run:
 )
 ```
 
-The verified Go wizard checks the host and DNS, installs the digest-pinned relay
-stack, obtains TLS, and verifies HTTPS and persistence. It does not require a
-repository clone or compiler.
+The Go wizard verifies host prerequisites and DNS, deploys the digest-pinned
+relay/Caddy/coturn stack, provisions HTTPS, and checks persistence — no repo
+clone or compiler needed.
 
-The `0.4.4` wizard implements searchable local domain hints, manual
-domain entry, and confirmed Docker Engine/Compose installation on a clean host.
-The `latest` command above selects the published release, never a draft.
-Older installers may require Docker Engine and Compose v2 beforehand.
-Domain hints cannot enumerate every domain pointing to a VPS;
-choose a domain you control. See [setup inputs](docs/SETUP.md#bootstrap-contract)
-for DNS, public IPv4, and optional certificate-contact email behavior.
-
-1. Open the HTTPS admin URL printed by the wizard.
-2. Sign in with the generated admin secret.
-3. Select **Pair device** and download the private `.deb`.
-4. Install the package on the jailbroken device and approve the pending device.
+1. Open the HTTPS admin URL printed by the wizard and sign in with the generated secret.
+2. Select **Pair device** and download the private personalized `.deb`.
+3. Install that `.deb` on the jailbroken device and delete the temporary file afterward.
+4. Approve the pending device in the admin page (the device stores its long-lived relay credential automatically).
 5. Open the device from the admin page.
 
-The personalized package contains a one-time enrollment credential. Keep it
-private and delete it after installation. The device stores its long-lived relay
-identity automatically; there is nothing to configure on iOS. For pinned
-releases, non-interactive installation, upgrades, backup, and recovery, read
+For non-interactive installs, relay/device updates, backups, and recovery, see
 [docs/SETUP.md](docs/SETUP.md).
 
-The `0.4.4` release includes an **Updates** section backed by a restricted host
-service: automatic release checks, confirmed relay installation, and optional
-scheduled automatic server updates. Device DEB updates require their own
-confirmation and preserve relay pairings; upgrading the server does not update
-devices automatically. Older installations need one verified bootstrap upgrade
-to enable the host service. See [update behavior and recovery](docs/SETUP.md#admin-managed-server-updates).
+## Project Status
+
+| Channel | Current | Distribution | Scope |
+| --- | --- | --- | --- |
+| **Stable** | [`0.4.4`](https://github.com/nobottomline/rctl/releases/tag/v0.4.4) | [GitHub latest](https://github.com/nobottomline/rctl/releases/latest) · [APT](https://nobottomline.github.io/rctl-repo/) | Rootful (`iphoneos-arm`) and Dopamine rootless (`iphoneos-arm64`); release notes list open qualification checks |
+| **Pre-release** | [`0.4.5`](https://github.com/nobottomline/rctl/releases/tag/v0.4.5) | [GitHub pre-release](https://github.com/nobottomline/rctl/releases/tag/v0.4.5) | Opt-in preview adding scoped guest invitations; does not advance `latest` or APT |
+| **Source** | `main` | Build from source | Includes unreleased work and the native iOS controller (`mobile/ios/`); not a published release |
+
+Version-scoped evidence and publication gates live in
+[docs/ROOTLESS-RELEASE.md](docs/ROOTLESS-RELEASE.md),
+[docs/SETUP-QUALIFICATION.md](docs/SETUP-QUALIFICATION.md), and
+[docs/QUALIFICATION.md](docs/QUALIFICATION.md).
 
 ## Network Modes
 
-Relay-enabled devices default to **LAN + Relay**, preserving direct local access
-when the VPS is unavailable. An administrator can switch an approved online
-device to **Relay only** from its action menu in the relay admin page.
-
-In Relay-only mode, `rctld` binds port `8080` to `127.0.0.1`. Relay tunneling
-continues to work, while direct LAN connections are rejected.
-The daemon refuses this mode until it has an approved persistent relay identity.
-
-**Relay login and revocation do not protect the independent LAN port.** Use
-Relay-only mode before joining shared or untrusted Wi-Fi. First approve the
-device, verify relay control, and establish an independent recovery path such
-as SSH. The policy is device-wide, survives package upgrades, and does not
-silently re-enable LAN if the relay goes offline. Installation does not change
-an existing explicit policy. See [security and recovery](docs/SECURITY.md#local-network-policy).
+Relay-enrolled devices default to **LAN + Relay**, keeping local access working
+even if the relay is unreachable. Because relay auth does not protect the
+independent LAN port, an administrator can switch an approved online device to
+**Relay only** in the admin menu before joining untrusted Wi-Fi — `rctld` then
+binds `:8080` to `127.0.0.1`, preserves the policy across upgrades, and never
+falls back to LAN silently. Establish independent recovery access (such as SSH)
+first; see [docs/SECURITY.md#local-network-policy](docs/SECURITY.md#local-network-policy).
 
 ## Architecture
 
 ```text
-Browser  <-- WebRTC / authenticated HTTPS -->  Relay (optional)
-   |                                                |
-   +--------------- HTTP / WebRTC -----------------+
-                              |
-                           rctld
-                       /       |       \
-             SpringBoard   foreground app   mediaserverd
-             screen/input   camera/vmic     playback audio
+  Browser / Native iOS App
+     │                 │
+     │ direct LAN      │ HTTPS / WSS + TURN (optional)
+     │                 ▼
+     │        Self-hosted Relay (Go + Admin UI)
+     │                 │
+     └────────┬────────┘
+              ▼
+            rctld  (root daemon: HTTP/WS, WebRTC, relay tunnels)
+         ┌────┼─────────────────┬───────────────┐
+         ▼    ▼                 ▼               ▼
+   SpringBoard   Foreground App   mediaserverd   rctl-updater
+   screen/input   camera / vmic   playback PCM   signed updates
 ```
 
-The root daemon owns network and relay transports. Small injected components
-remain in the process that owns each private iOS capability. Local and relay
-control use the same device APIs, preventing feature drift between deployment
-profiles. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for component and
-trust boundaries.
+`rctld` coordinates networking and transport while each iOS capability stays in
+the process that owns it. Local and relay sessions use the same device APIs so
+behavior does not drift between modes. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Documentation
+
+| Goal | Guide |
+| --- | --- |
+| Install, upgrade, back up, or recover a VPS relay | [docs/SETUP.md](docs/SETUP.md) |
+| Install or recover on Dopamine rootless | [docs/ROOTLESS.md](docs/ROOTLESS.md) |
+| Review trust boundaries, LAN policy, and recovery | [docs/SECURITY.md](docs/SECURITY.md) |
+| Understand process ownership and wire protocols | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [protocol/README.md](protocol/README.md) |
+| Build, test, or work on the native iOS controller | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) · [mobile/ios/README.md](mobile/ios/README.md) |
+| Release qualification and publication gates | [docs/QUALIFICATION.md](docs/QUALIFICATION.md) |
+| Full documentation index | [docs/README.md](docs/README.md) |
 
 ## Build From Source
 
-Start with the [development guide](docs/DEVELOPMENT.md) for prerequisites,
-component-specific checks, and rootful/rootless package builds. Web and relay
-work do not require a jailbroken device; native device builds require macOS,
-Theos, the appropriate iOS SDK, and pinned native dependencies.
+See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for prerequisites, component
+checks, and audited rootful/rootless package builds. Web, protocol, and relay
+changes do not require a jailbroken device; native device packages require
+macOS, Theos, pinned iOS SDKs, and `make deps`.
 
-Installation is separate from building. Use the documented deployment path,
-never `make package install`, and complete the
-[qualification gates](docs/QUALIFICATION.md) before publishing artifacts.
-
-## Repository Layout
-
-| Path | Ownership |
-| --- | --- |
-| `daemon/`, `core/` | Root API server, transports, security, and shared native code |
-| `springboard/` | Screen capture and input injection |
-| `app/`, `audio/` | Camera, microphone, and playback-audio hooks |
-| `web/` | Canonical device control client |
-| `relay/` | Go relay, VPS wizard, and separate admin client |
-| `mobile/` | Independent native controller applications |
-| `protocol/` | Versioned wire contracts and generated constants |
-| `layout/` | Public package payload and lifecycle scripts |
-| `docs/` | Architecture, protocols, operations, and qualification |
-
-Start with [docs/README.md](docs/README.md). Protocol changes must preserve iOS
-14 support, local operation, relay credential isolation, and compatibility by
-protocol major.
+Deployment is separate from building — use `scripts/deploy.sh` for an
+authorized rootful test device (never `make package install`), and follow
+[docs/ROOTLESS.md](docs/ROOTLESS.md) for rootless devices.
 
 ## Security
 
-- Never expose device port `8080` to the internet.
-- Never publish a personalized `.deb`, relay database, signing key, or config.
-- Use trusted HTTPS/WSS and a dedicated high-entropy admin secret.
-- Keep the jailbreak and VPS patched, and revoke unused sessions and devices.
-- Report vulnerabilities through
-  [GitHub private vulnerability reporting](https://github.com/nobottomline/rctl/security/advisories/new).
-
-See [SECURITY.md](SECURITY.md) for supported versions and disclosure guidance,
-and [docs/SECURITY.md](docs/SECURITY.md) for the product security model.
+Report suspected vulnerabilities privately through
+[GitHub private vulnerability reporting](https://github.com/nobottomline/rctl/security/advisories/new).
+Supported versions and disclosure rules are in [SECURITY.md](SECURITY.md); the
+product security model is in [docs/SECURITY.md](docs/SECURITY.md).
 
 ## Contributing
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. Bug reports
-must be sanitized of device identifiers, relay URLs, tokens, terminal output,
-and personal media.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) for repository layout, PR rules, and
+AI-assistance disclosure guidelines. Sanitize bug reports of device identifiers,
+relay URLs, tokens, terminal logs, and personal media.
 
 ## License
 
-Licensed under the [Apache License 2.0](LICENSE). Third-party files retain their
-respective licenses and notices.
+Licensed under the [Apache License 2.0](LICENSE). Third-party components retain
+their respective licenses and notices.
