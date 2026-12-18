@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type ComponentType, type ReactNode } from 'react'
 import { Ellipsis, PanelBottomClose, PanelRightClose, type LucideProps } from 'lucide-react'
 import { cn } from '../../lib/cn'
-import { fitRail, RAIL_GAP, RAIL_SLOT, RAIL_SLOT_TOUCH } from '../../lib/railFit'
+import { fitRail, railOpenStill, RAIL_GAP, RAIL_SLOT, RAIL_SLOT_TOUCH, type RailOpen } from '../../lib/railFit'
 import { deviceScreen } from '../../lib/modality'
 import type { LinkHealth } from '../../lib/link'
 import type { RailSide } from '../StageLayout'
@@ -19,8 +19,8 @@ import { Tooltip } from '../ui/tooltip'
 // The rail sits beside the video, never on it, so it wears the theme's glass
 // like the admin's docked inspector. Flyouts open from the rail towards the
 // stage, aligned with their button. While one is open, a press on the stage
-// only closes it (StageLayout's guard): it never reaches the device. Labels
-// show on hover with a mouse and on a long press with touch.
+// only closes it (StageLayout's guard, lib/overlays): it never reaches the
+// device. Labels show on hover with a mouse and on a long press with touch.
 
 export type RailAction = {
   id: string
@@ -48,8 +48,6 @@ export type RailIdentity = {
   content: ReactNode
 }
 
-type Open = { id: string; fromMenu: boolean } | null
-
 const SEPARATOR_LENGTH = 13 + RAIL_GAP
 /** The status block's length along the rail. */
 const STATUS_LENGTH = { right: 50, bottom: 56 }
@@ -72,7 +70,6 @@ export function Rail({
   compact = false,
   moreRef,
   identityRef,
-  onOverlayChange,
 }: {
   side: RailSide
   coarse: boolean
@@ -90,8 +87,6 @@ export function Rail({
   moreRef?: React.RefObject<HTMLButtonElement | null>
   /** The identity button, for things opened from its card (the theme picker). */
   identityRef?: React.RefObject<HTMLButtonElement | null>
-  /** A flyout, menu or card is open: the stage's guard should catch the next press. */
-  onOverlayChange?: (open: boolean) => void
 }) {
   const vertical = side === 'right'
   const slot = coarse ? RAIL_SLOT_TOUCH : RAIL_SLOT
@@ -99,8 +94,8 @@ export function Rail({
   const ownMore = useRef<HTMLButtonElement>(null)
   const overflow = moreRef ?? ownMore
   const [length, setLength] = useState(0)
-  const [open, setOpen] = useState<Open>(null)
-  const [menuOpen, setMenuOpen] = useState(false)
+  const [openState, setOpen] = useState<RailOpen>(null)
+  const [menuState, setMenuOpen] = useState(false)
   const [linkOpen, setLinkOpen] = useState(false)
 
   useLayoutEffect(() => {
@@ -119,10 +114,6 @@ export function Rail({
     return () => observer.disconnect()
   }, [vertical, compact])
 
-  const overlay = !!open || menuOpen || linkOpen
-  useEffect(() => onOverlayChange?.(overlay), [overlay, onOverlayChange])
-  useEffect(() => () => onOverlayChange?.(false), [onOverlayChange])
-
   const roomy = length >= ROOMY
   const head = identity ? slot + RAIL_GAP + SEPARATOR_LENGTH : 0
   const foot = STATUS_LENGTH[side] + RAIL_GAP + SEPARATOR_LENGTH + (roomy && onCollapse ? slot + RAIL_GAP : 0)
@@ -136,6 +127,16 @@ export function Rail({
   const visible = actions.filter((action) => shown.has(action.id))
   const hidden = actions.filter((action) => !shown.has(action.id))
   const showMore = hidden.length > 0 || !!menu || (!!onCollapse && !roomy)
+  // What is open follows what is there: a flyout whose action left its place,
+  // or the menu once it is gone, is closed, never kept as invisible state.
+  const open = railOpenStill(openState, visible, hidden, !!identity)
+  const menuOpen = menuState && showMore
+  useEffect(() => {
+    if (openState && !open) setOpen(null)
+  }, [openState, open])
+  useEffect(() => {
+    if (menuState && !showMore) setMenuOpen(false)
+  }, [menuState, showMore])
   const flyoutSide = vertical ? 'left' : 'top'
   const select = (action: RailAction, fromMenu: boolean) => {
     if (action.flyout) setOpen(open?.id === action.id ? null : { id: action.id, fromMenu })

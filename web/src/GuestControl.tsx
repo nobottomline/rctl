@@ -56,7 +56,6 @@ export default function GuestControl() {
   const [collapsed, setCollapsed] = useState(false)
   const [themeOpen, setThemeOpen] = useState(false)
   const [detailsOpen, setDetailsOpen] = useState(false)
-  const [guard, setGuard] = useState(false)
   const identityRef = useRef<HTMLButtonElement>(null)
   const panel = useRef<HTMLDivElement>(null)
   const activeTool = tools.find(tool => tool.id === view)
@@ -334,8 +333,7 @@ export default function GuestControl() {
       collapsed={collapsed && !compact}
       onExpand={() => setCollapsed(false)}
       collapsedTab={<LinkDot health={health} />}
-      guard={guard || themeOpen}
-      rail={!ended && <Rail side={side} coarse={layout.coarse} label="Guest controls" actions={actions} menu={menu} identity={identity} identityRef={identityRef} compact={compact} link={{ health, details, onOpenChange: setDetailsOpen }} onCollapse={compact ? undefined : () => setCollapsed(true)} onOverlayChange={setGuard} />}
+      rail={!ended && <Rail side={side} coarse={layout.coarse} label="Guest controls" actions={actions} menu={menu} identity={identity} identityRef={identityRef} compact={compact} link={{ health, details, onOpenChange: setDetailsOpen }} onCollapse={compact ? undefined : () => setCollapsed(true)} />}
     />
     <ThemePicker open={themeOpen} onOpenChange={setThemeOpen} anchor={identityRef} side={side === 'right' ? 'left' : 'top'} align="start" />
     <Toaster />

@@ -1,6 +1,8 @@
 import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode, type Ref } from 'react'
 import { cn } from '../lib/cn'
 import { clampSplit, detentSlot, panelMode, railSide, isPhone, settleDetent, SPLIT_DEFAULT, SPLITTER, type Detent, type PanelMode, type RailSide } from '../lib/panelLayout'
+import { closeOverlays } from '../lib/overlays'
+import { useOverlayOpen } from '../hooks/useOverlay'
 
 // The Rail layout. The live screen never has chrome on it: the control rail
 // docks beside the stage and a panel opens beside it or over it, per window
@@ -115,7 +117,6 @@ export function StageLayout({
   collapsed,
   onExpand,
   collapsedTab,
-  guard = false,
   className,
 }: {
   className?: string
@@ -142,8 +143,6 @@ export function StageLayout({
   onExpand: () => void
   /** What the collapsed rail's tab shows (the connection dot). */
   collapsedTab?: ReactNode
-  /** A rail flyout or menu is open: a press on the stage closes it and must not reach the device. */
-  guard?: boolean
 }) {
   const { side, coarse } = layout
   const mode: PanelMode | 'card' = stageVisible ? layout.mode : 'card'
@@ -157,6 +156,28 @@ export function StageLayout({
   const [width, setWidth] = useState(readSplit)
   const [detent, setDetent] = useState<Detent>('peek')
   const [dragDy, setDragDy] = useState(0)
+  // The stage guard: up while any flyout, menu or popover is open
+  // (lib/overlays), and for the rest of the press that closed them, so no
+  // part of that press (a touch's move or lift, a mouse up) reaches the device.
+  const overlayOpen = useOverlayOpen()
+  const swallowed = useRef(new Set<number>())
+  const [swallowing, setSwallowing] = useState(false)
+  const guard = overlayOpen || swallowing
+  const guardPress = (event: PointerEvent<HTMLDivElement>) => {
+    event.preventDefault()
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId)
+    } catch {
+      /* the pointer already ended */
+    }
+    swallowed.current.add(event.pointerId)
+    setSwallowing(true)
+    closeOverlays(true)
+  }
+  const guardRelease = (event: PointerEvent<HTMLDivElement>) => {
+    swallowed.current.delete(event.pointerId)
+    if (!swallowed.current.size) setSwallowing(false)
+  }
 
   // Each panel opens at peek.
   useEffect(() => {
@@ -301,8 +322,19 @@ export function StageLayout({
             {stage}
           </div>
           {overStage}
-          {/* Swallows the press that closes a flyout, so it never becomes a touch. */}
-          {guard && <div aria-hidden data-stage-guard className="absolute inset-0 z-10" onPointerDown={(event) => event.preventDefault()} />}
+          {/* Swallows the press that closes a flyout or menu, so it never becomes a touch. */}
+          {guard && (
+            <div
+              aria-hidden
+              data-stage-guard
+              className="absolute inset-0 z-10 touch-none"
+              onPointerDown={guardPress}
+              onPointerUp={guardRelease}
+              onPointerCancel={guardRelease}
+              onLostPointerCapture={guardRelease}
+              onContextMenu={(event) => event.preventDefault()}
+            />
+          )}
         </div>
         {open && mode === 'split' && (
           <div

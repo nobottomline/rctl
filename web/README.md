@@ -48,8 +48,10 @@ and the connection status at its foot (dot, LAN/Direct/Relay coloured by
 state, round trip; its card adds the numbers, the reason when the link is
 degraded, and the stream quality). When the rail is too short, actions move
 into the menu by priority (`lib/railFit`). Labels show on hover, or on a long
-press with touch; flyouts open from the rail, and a press on the stage that
-closes one never reaches the device. The rail can collapse to a tab that keeps
+press with touch; flyouts open from the rail. While any flyout, menu or
+popover is open, in the rail or in a panel, the stage is guarded: a press on
+it, by mouse or touch, closes them all and no part of it reaches the device
+(`lib/overlays`). The rail can collapse to a tab that keeps
 the connection dot.
 
 Panels open per window shape (`lib/panelLayout`, `components/StageLayout`):

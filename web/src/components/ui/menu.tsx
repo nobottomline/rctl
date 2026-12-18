@@ -2,15 +2,34 @@ import * as React from "react"
 import { Menu as MenuPrimitive } from "@base-ui/react/menu"
 import { CheckIcon } from "lucide-react"
 import { cn } from "../../lib/cn"
+import { overlayFinalFocus, useOverlay } from "../../hooks/useOverlay"
 
 /*
  * Menus (Base UI). Non-modal: the video and the rest of the page keep
  * receiving input while a menu is open, as they did before. The popup is
  * `role="menu"`, which the keyboard forwarder (hooks/useControl) treats as
- * local UI, so arrow keys and typeahead never reach the device.
+ * local UI, so arrow keys and typeahead never reach the device. An open menu
+ * guards the stage (lib/overlays): the press on the device screen that
+ * dismisses it never reaches the device.
  */
-function Menu({ modal = false, ...props }: MenuPrimitive.Root.Props) {
-  return <MenuPrimitive.Root data-slot="menu" modal={modal} {...props} />
+function Menu({ modal = false, open, defaultOpen = false, onOpenChange, ...props }: Omit<MenuPrimitive.Root.Props, "actionsRef">) {
+  const [own, setOwn] = React.useState(defaultOpen)
+  const actions = React.useRef<MenuPrimitive.Root.Actions | null>(null)
+  useOverlay(open ?? own, () => actions.current?.close())
+  return (
+    <MenuPrimitive.Root
+      data-slot="menu"
+      modal={modal}
+      open={open}
+      defaultOpen={defaultOpen}
+      actionsRef={actions}
+      onOpenChange={(next, details) => {
+        setOwn(next)
+        onOpenChange?.(next, details)
+      }}
+      {...props}
+    />
+  )
 }
 
 function MenuTrigger(props: MenuPrimitive.Trigger.Props) {
@@ -28,6 +47,7 @@ function MenuContent({
   side = "bottom",
   sideOffset = 6,
   className,
+  finalFocus,
   ...props
 }: MenuPrimitive.Popup.Props & Pick<MenuPrimitive.Positioner.Props, "align" | "side" | "sideOffset">) {
   return (
@@ -35,6 +55,7 @@ function MenuContent({
       <MenuPrimitive.Positioner className="isolate z-[80] outline-none" align={align} side={side} sideOffset={sideOffset} collisionPadding={12}>
         <MenuPrimitive.Popup
           data-slot="menu-content"
+          finalFocus={overlayFinalFocus(finalFocus)}
           className={cn(
             menuSurface,
             "max-h-(--available-height) min-w-[max(var(--anchor-width),11rem)] max-w-[min(20rem,var(--available-width))] overflow-y-auto",

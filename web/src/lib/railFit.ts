@@ -34,3 +34,24 @@ export function fitRail(items: readonly RailFitItem[], length: number, slot = RA
   }
   return chosen
 }
+
+/** A rail flyout that is open, and where it opened from: its rail button or the overflow menu. */
+export type RailOpen = { id: string; fromMenu: boolean } | null
+
+/**
+ * The open flyout, if it still has a place to open from: its action exists,
+ * has a flyout, and sits where it was opened (on the rail or in the menu).
+ * When the action goes away (a macro stopped) or moves between the rail and
+ * the menu (a resize or rotation), the flyout closes rather than linger as
+ * state nobody can see. `identity` is the guest's card at the rail's head.
+ */
+export function railOpenStill(
+  open: RailOpen,
+  shown: readonly { id: string; flyout?: unknown }[],
+  hidden: readonly { id: string; flyout?: unknown }[],
+  identity: boolean,
+): RailOpen {
+  if (!open) return null
+  if (open.id === 'identity') return identity && !open.fromMenu ? open : null
+  return (open.fromMenu ? hidden : shown).some((action) => action.id === open.id && action.flyout) ? open : null
+}

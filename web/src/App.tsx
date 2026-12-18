@@ -55,7 +55,6 @@ export default function App() {
   const ctl = useControl(stageRef, canvasRef)
   const layout = useLayout()
   const { side } = layout
-  const [guard, setGuard] = useState(false)
   const [tool, setTool] = useState<Tool | null>(null)
   const [collapsed, setCollapsed] = useState(false)
   const [quality, setQuality] = useState<QualityId>('smooth')
@@ -180,7 +179,6 @@ export default function App() {
           collapsed={collapsed}
           onExpand={() => setCollapsed(false)}
           collapsedTab={<LinkDot health={health} />}
-          guard={guard || themeOpen}
           rail={
             <Rail
               side={side}
@@ -191,7 +189,6 @@ export default function App() {
               moreRef={moreRef}
               link={{ health, details, onOpenChange: setDetailsOpen }}
               onCollapse={() => setCollapsed(true)}
-              onOverlayChange={setGuard}
             />
           }
         />
