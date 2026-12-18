@@ -206,14 +206,21 @@ Rctl
   AppEnvironment (per scene)
     ControllerAppModel        relay profiles, credentials, devices, presence
     LocalDevicesModel         saved and discovered LAN devices
+    RelayAdminModel           per-area relay administration stores
     AppRouter                 typed routes, one navigation stack
   Features
-    Devices / Pairing / LocalDevice / Remote
+    Devices / Pairing / LocalDevice / Remote / RelayAdmin
   DesignSystem
     tokens, components, menus, sheets, dialogs, RenderScheduler
   Packages
     RctlProtocol / RctlClient / RctlRealtime
 ```
+
+Relay administration is not a separate app or tab. A controller holding
+`relay.admin` reaches it from the relay section on Devices (a row with pending
+approvals as its badge, and Manage relay in the Relay menu); other controllers
+never see it. The screens, their layout and secret handling are described in
+the [iOS README](../mobile/ios/README.md#relay-administration).
 
 Keep transport and hardware decode in the upstream WebRTC Objective-C SDK. The
 pinned SDK's Metal view accepted decoded frames without presenting them during
@@ -357,7 +364,10 @@ Add a separate controller identity and session model:
 Suggested scopes are `screen.view`, `device.control`, `audio.listen`,
 `microphone.talk`, `camera`, `files.read`, `files.write`, `terminal`,
 `system.destructive`, `device.update` and `relay.admin`. The normal owner preset
-may grant all device scopes, but relay administration remains separate.
+may grant all device scopes; `relay.admin` is never part of a preset. Only the
+password-authenticated browser admin can grant or remove it, and a controller
+holding it administers its relay natively within the limits in
+[CONTROLLER-AUTH.md](CONTROLLER-AUTH.md#relay-administration).
 
 Native HTTPS and WebSocket requests can carry an `Authorization` header. Do not
 put access or refresh credentials in query strings. Continue to use Secure,
@@ -378,6 +388,13 @@ migrate from the original single-profile store without re-pairing. Selection
 clears volatile tokens/devices and cancels old refresh work; removal deletes
 only that relay's Keychain identity. Sessions pin the full originating profile,
 so identical device IDs on different relays cannot redirect a reconnect.
+
+Saved profiles and Keychain credentials record controller scopes as strings,
+including `relay.admin` and scopes a newer relay added. Builds from before
+relay administration decode scopes into a closed enum and reject a profile
+holding any scope they do not know. Downgrading the app on a phone paired with
+`relay.admin` (or with a newer relay scope) is therefore a known limitation:
+the older build cannot read that profile and the phone must be paired again.
 
 ## Relay And Direct-LAN Modes
 

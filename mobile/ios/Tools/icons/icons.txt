@@ -93,6 +93,7 @@ arrow-left-right
 repeat
 save
 download
+share
 arrow-down-to-line
 external-link
 link

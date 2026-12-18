@@ -11,7 +11,11 @@ import UIKit
 final class RCSheetPresentationController: UIPresentationController, UIGestureRecognizerDelegate {
     private weak var session: RCSheetSession?
     private let detents: [RCSheetDetent]
-    let isDismissible: Bool
+    /// Dismissible as presented (`RCSheet.present(isDismissible:)`).
+    private let presentsDismissible: Bool
+    /// The user can dismiss it now: presented dismissible, and the content
+    /// has not set `isModalInPresentation` (a request is saving).
+    var isDismissible: Bool { presentsDismissible && !presentedViewController.isModalInPresentation }
     private let interfaceStyle: UIUserInterfaceStyle
 
     private let dimmingView = UIView()
@@ -49,7 +53,7 @@ final class RCSheetPresentationController: UIPresentationController, UIGestureRe
     init(presentedViewController: UIViewController, presenting: UIViewController?, session: RCSheetSession) {
         self.session = session
         detents = session.detents
-        isDismissible = session.isDismissible
+        presentsDismissible = session.isDismissible
         interfaceStyle = session.interfaceStyle
         selectedDetent = session.detents.min { lhs, rhs in
             // Start at the smallest detent (like UISheetPresentationController).

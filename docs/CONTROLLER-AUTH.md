@@ -18,7 +18,7 @@ logs, audit details, QR analytics, fixtures, or crash metadata.
 
 ## Scopes
 
-Version 1 defines:
+Version 1 defines ten device scopes and one relay scope:
 
 ```text
 screen.view
@@ -31,12 +31,14 @@ files.write
 terminal
 system.destructive
 device.update
+relay.admin
 ```
 
-`relay.admin` is deliberately absent. Native controllers cannot create other
-controllers, approve devices, change relay configuration, or read the complete
-admin audit log. Unknown scopes are rejected when a pairing is created; a newer
-client hides features whose scopes or capabilities are absent.
+Device scopes are enforced by the relay and again by the device. `relay.admin`
+is relay authority only; see [Relay Administration](#relay-administration).
+Unknown scopes are rejected when a pairing is created; a newer client hides
+features whose scopes or capabilities are absent, and ignores scope strings it
+does not recognize instead of rejecting its profile.
 
 ## Pairing
 
@@ -175,6 +177,45 @@ with the unchanged refresh token and renewed inactivity expiry. Applications
 serialize refresh per relay profile. If a response is lost, the application may
 retry the same refresh credential with a fresh timestamp, nonce, and signature;
 the exact original request remains a rejected nonce replay.
+
+## Relay Administration
+
+A controller with `relay.admin` can administer the relay it is paired with
+through `/api/controller/admin/...`: devices, enrollment, controllers, guest
+access, browser sessions, the audit log, relay updates, and a fixed set of
+typed device operations. The wire contract is
+[controller-admin-v1](../protocol/controller-admin-v1.md); this section records
+the decisions behind it.
+
+- **The browser stays the final authority.** Only a password-authenticated
+  browser session may grant or remove `relay.admin`, at pairing or in the
+  permissions editor. A controller receives `403 relay_admin_requires_browser`
+  for either, on itself as well as on others, so a stolen admin phone cannot
+  mint a second admin phone. A phone also cannot revoke a browser session
+  signed in during the last ten minutes, so a fresh password sign-in always has
+  time to revoke a stolen phone that keeps signing browsers out; revoking
+  sessions never changes the admin secret.
+- **Removal is otherwise not restricted.** Revoking or deleting a controller and
+  revoking older browser sessions only remove access, so a phone may do them;
+  an owner can revoke a lost admin phone from another phone.
+- **One implementation per operation.** Each controller route reuses the browser
+  route's handler, registered from one table. Handlers read the caller from the
+  verified request principal (admin session or controller), never from a raw
+  cookie; a controller-admin request that carries a browser cookie is refused.
+- **Relay authority never reaches a device.** `relay.admin` is stripped from the
+  scopes in the signaling open envelope and grants no media or DataChannel.
+  There is no generic device tunnel for controllers: `/proxy`, `/stream`, `/term`
+  and `/client` stay browser-only, and device mutations go through fixed daemon
+  paths with a relay-held single-use confirmation.
+- **Administration has its own budgets.** A pre-authentication per-IP bucket
+  (`RCTL_RELAY_CONTROLLER_ADMIN`, 600/min) and per-controller read (240/min) and
+  write (`RCTL_RELAY_ADMIN`) buckets keep dashboard polling from starving token
+  refresh, signaling or another controller.
+- **Every request re-reads scopes.** Revoking, removing `relay.admin` or deleting
+  the controller ends administration on the next request.
+
+The relay advertises `controller.relay_admin_v1`. Actions are audited as the
+controller (`actor_kind: controller`, its name at write time).
 
 ## Lifecycle
 
@@ -328,7 +369,8 @@ The admin page deliberately separates device enrollment from controller
 pairing. Device enrollment creates a personalized iPad package or token;
 controller pairing authorizes an iOS or Android client. The default Everyday
 controller preset excludes terminal, update, and destructive-system scopes;
-Owner access must be selected explicitly.
+Owner access must be selected explicitly. Neither preset includes
+`relay.admin`.
 
 Bounded audit events record controller id, operation, scope, device id, result,
 and network metadata, never token material, signatures, nonces, public keys, QR

@@ -25,6 +25,13 @@ final class RCIconBitmapRenderingTests: XCTestCase {
         return TestPixels.render(size: shape.bounds.size, scale: scale) { shape.render(in: $0) }
     }
 
+    /// The platform share metaphor (box with an up arrow) for share sheets.
+    func testShareGlyphIsGenerated() {
+        XCTAssertEqual(RCIconGlyph(rawValue: "share"), .share)
+        XCTAssertFalse(RCIcon.path(.share).boundingBoxOfPath.isEmpty)
+        XCTAssertNotEqual(RCIcon.path(.share).boundingBoxOfPath, RCIcon.path(.download).boundingBoxOfPath)
+    }
+
     func testBitmapMatchesShapeLayerAt1x2x3x() throws {
         for scale: CGFloat in [1, 2, 3] {
             for (index, glyph) in glyphs.enumerated() {

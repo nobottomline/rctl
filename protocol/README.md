@@ -28,6 +28,8 @@ not a shipped authentication protocol.
 
 `controller-lifecycle-v1.md` defines signed controller self-revocation and
 foreground presence, independently of device enrollment and authorization status.
+`controller-admin-v1.md` defines relay administration by a controller with the
+`relay.admin` scope.
 
 `guest-permissions.json` owns the currently implemented browser guest vocabulary.
 The generator emits identifiers for Go, C++ and both browser clients. These are

@@ -1,5 +1,12 @@
 import UIKit
 
+/// Row views that participate in `RCListGroupView` separator hiding and height changes.
+@MainActor
+protocol RCListGroupRow: UIView {
+    var groupHighlightHandler: ((UIView, Bool) -> Void)? { get set }
+    var groupSizeHandler: ((UIView, Bool) -> Void)? { get set }
+}
+
 /// Tappable list row: leading tile, title, detail, trailing badge/accessory.
 ///
 /// Frame layout computed once per width, content size category and content
@@ -22,13 +29,15 @@ import UIKit
 /// ("192.168.1.20:8080 · rctld 0.3.0") gives way first: it truncates, then
 /// disappears, before the detail itself is shortened (`Layout.detailSplit`).
 @MainActor
-final class RCListRow: RCControl {
+final class RCListRow: RCControl, RCListGroupRow {
     enum Trailing: Equatable {
         case none
         case chevron
         case plus
         case badge(text: String, tone: RCStatusBadge.Tone, busy: Bool)
         case badgeAndChevron(text: String, tone: RCStatusBadge.Tone, busy: Bool)
+        case caption(String)
+        case captionAndChevron(String)
         case check
     }
 
@@ -45,8 +54,11 @@ final class RCListRow: RCControl {
         var trailing: Trailing = .chevron
         /// Dimmed look for unavailable items; the row still sends taps.
         var appearsEnabled = true
+        /// Lines the detail may wrap onto before it truncates. Applies to a
+        /// detail without an accessory; 1 keeps the single-line row.
+        var detailLines = 1
 
-        init(title: String, detail: String? = nil, detailAccessory: String? = nil, detailIsMonospaced: Bool = false, glyph: RCIconGlyph? = nil, tileTone: RCIconTile.Tone = .accent, trailing: Trailing = .chevron, appearsEnabled: Bool = true) {
+        init(title: String, detail: String? = nil, detailAccessory: String? = nil, detailIsMonospaced: Bool = false, glyph: RCIconGlyph? = nil, tileTone: RCIconTile.Tone = .accent, trailing: Trailing = .chevron, appearsEnabled: Bool = true, detailLines: Int = 1) {
             self.title = title
             self.detail = detail
             self.detailAccessory = detailAccessory
@@ -55,6 +67,7 @@ final class RCListRow: RCControl {
             self.tileTone = tileTone
             self.trailing = trailing
             self.appearsEnabled = appearsEnabled
+            self.detailLines = max(1, detailLines)
         }
     }
 
@@ -116,6 +129,7 @@ final class RCListRow: RCControl {
     private let detailLabel = RCLabel(style: .footnote, color: RCColor.textTertiary)
     private let detailAccessoryLabel = RCLabel(style: .footnote, color: RCColor.textTertiary)
     private let badge = RCStatusBadge()
+    private let trailingCaptionLabel = RCLabel(style: .caption, color: RCColor.textTertiary)
     private let accessoryIcon = RCIconView(pointSize: 16)
     private let highlightLayer = CALayer()
 
@@ -130,9 +144,9 @@ final class RCListRow: RCControl {
     private var storedCustomActions: [UIAccessibilityCustomAction]?
 
     /// Set by `RCListGroupView` to hide separators beside a pressed row.
-    fileprivate var groupHighlightHandler: ((RCListRow, Bool) -> Void)?
+    var groupHighlightHandler: ((UIView, Bool) -> Void)?
     /// Set by `RCListGroupView` to animate its height when a row's height changes.
-    fileprivate var groupSizeHandler: ((RCListRow, Bool) -> Void)?
+    var groupSizeHandler: ((UIView, Bool) -> Void)?
 
     init(content: Content) {
         self.content = content
@@ -149,7 +163,10 @@ final class RCListRow: RCControl {
         highlightLayer.opacity = 0
         titleLabel.lineBreakMode = .byTruncatingTail
         detailAccessoryLabel.isHidden = true
-        for view in [titleLabel, detailLabel, detailAccessoryLabel, badge, accessoryIcon] as [UIView] {
+        trailingCaptionLabel.usesMonospacedDigits = true
+        trailingCaptionLabel.isHidden = true
+        trailingCaptionLabel.isAccessibilityElement = false
+        for view in [titleLabel, detailLabel, detailAccessoryLabel, badge, trailingCaptionLabel, accessoryIcon] as [UIView] {
             view.isUserInteractionEnabled = false
             addSubview(view)
         }
@@ -180,7 +197,8 @@ final class RCListRow: RCControl {
         titleLabel.color = content.appearsEnabled ? RCColor.text : RCColor.textSecondary
         detailLabel.text = content.detail
         detailLabel.style = content.detailIsMonospaced ? .monoSmall : .footnote
-        detailLabel.lineBreakMode = content.detailIsMonospaced ? .byTruncatingMiddle : .byTruncatingTail
+        detailLabel.numberOfLines = content.detailAccessory == nil ? content.detailLines : 1
+        detailLabel.lineBreakMode = content.detailIsMonospaced && content.detailLines == 1 ? .byTruncatingMiddle : .byTruncatingTail
         detailAccessoryLabel.text = content.detailAccessory.map { Self.detailAccessorySeparator + $0 }
         detailAccessoryLabel.style = detailLabel.style
         detailAccessoryLabel.lineBreakMode = .byTruncatingTail
@@ -193,6 +211,9 @@ final class RCListRow: RCControl {
             badge.configure(text: badgeValue.text, tone: badgeValue.tone, busy: badgeValue.busy, animated: animate)
         }
         if setVisible(badge, content.trailing.badgeValue != nil, animated: animate) { appearing.append(badge) }
+        if animate, old.trailing.captionText != content.trailing.captionText { crossfade(trailingCaptionLabel) }
+        trailingCaptionLabel.text = content.trailing.captionText
+        if setVisible(trailingCaptionLabel, content.trailing.captionText != nil, animated: animate) { appearing.append(trailingCaptionLabel) }
         if let glyph = content.trailing.accessoryGlyph {
             accessoryIcon.setGlyph(glyph, animated: animate && old.trailing.accessoryGlyph != nil)
         }
@@ -210,6 +231,7 @@ final class RCListRow: RCControl {
             UIView.performWithoutAnimation {
                 if appearing.contains(tile) { tile.frame = newLayout.tileFrame }
                 if appearing.contains(badge) { badge.frame = newLayout.badgeFrame; badge.layoutIfNeeded() }
+                if appearing.contains(trailingCaptionLabel) { trailingCaptionLabel.frame = newLayout.badgeFrame }
                 if appearing.contains(accessoryIcon) { accessoryIcon.frame = newLayout.accessoryFrame }
             }
         }
@@ -286,7 +308,7 @@ final class RCListRow: RCControl {
 
     private func updateAccessibility() {
         accessibilityLabel = content.title
-        let status = content.trailing.badgeValue?.text
+        let status = content.trailing.badgeValue?.text ?? content.trailing.captionText
         // The accessory is spoken even when it does not fit on screen.
         let accessory = content.detail?.isEmpty == false ? content.detailAccessory : nil
         let value = [content.detail, accessory, status].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
@@ -373,6 +395,11 @@ final class RCListRow: RCControl {
         isFlashingHighlight = false
         guard !isHighlighted else { return }
         setHighlightVisible(false)
+    }
+
+    /// Drives the press highlight from an enclosing collection-view cell.
+    func setExternalHighlight(_ visible: Bool) {
+        setHighlightVisible(visible)
     }
 
     private func setHighlightVisible(_ visible: Bool) {
@@ -468,7 +495,19 @@ final class RCListRow: RCControl {
     static func layout(for content: Content, width: CGFloat, traits: UITraitCollection, badgeSize: CGSize = .zero, trailingViewSize: CGSize = .zero, forcesStacking: Bool = false) -> Layout {
         let width = max(0, width)
         let hasTile = content.glyph != nil
-        let hasBadge = content.trailing.badgeValue != nil
+        let captionText = content.trailing.captionText
+        let hasBadge = content.trailing.badgeValue != nil || captionText != nil
+        let resolvedBadgeSize: CGSize
+        if content.trailing.badgeValue != nil {
+            resolvedBadgeSize = badgeSize
+        } else if let captionText {
+            resolvedBadgeSize = CGSize(
+                width: ListTextMetrics.naturalWidth(captionText, style: .caption, traits: traits, monospacedDigits: true),
+                height: RCTypography.lineHeight(.caption, compatibleWith: traits)
+            )
+        } else {
+            resolvedBadgeSize = .zero
+        }
         let hasAccessory = content.trailing.accessoryGlyph != nil
         let hasTrailingView = trailingViewSize.width > 0
         let detail = content.detail.flatMap { $0.isEmpty ? nil : $0 }
@@ -511,7 +550,7 @@ final class RCListRow: RCControl {
             cursor -= RCSpace.sm
         }
         let stackedTextWidth = max(0, cursor - textX)
-        let inlineTextWidth = hasBadge ? max(0, cursor - badgeSize.width - RCSpace.sm - textX) : stackedTextWidth
+        let inlineTextWidth = hasBadge ? max(0, cursor - resolvedBadgeSize.width - RCSpace.sm - textX) : stackedTextWidth
 
         var isStacked = false
         if hasBadge {
@@ -529,9 +568,15 @@ final class RCListRow: RCControl {
         let textWidth = isStacked ? stackedTextWidth : inlineTextWidth
         let titleLines = min(2, ListTextMetrics.lineCount(content.title, style: .bodyStrong, width: textWidth, traits: traits))
         let titleHeight = CGFloat(titleLines) * titleLineHeight
-        let textHeight = titleHeight + (detail == nil ? 0 : detailSpacing + detailLineHeight)
-        let columnHeight = textHeight + (isStacked ? stackedBadgeSpacing + badgeSize.height : 0)
-        let contentHeight = max(hasTile ? tileSide : 0, columnHeight, isStacked ? 0 : badgeSize.height, trailingViewSize.height, accessorySide)
+        var detailHeight = detailLineHeight
+        if let detail, accessory == nil, content.detailLines > 1 {
+            let lines = ListTextMetrics.lineCount(detail, style: detailStyle, width: textWidth, traits: traits)
+            detailHeight = CGFloat(min(content.detailLines, lines)) * RCTypography.lineHeight(detailStyle, compatibleWith: traits)
+            detailHeight = max(detailLineHeight, detailHeight)
+        }
+        let textHeight = titleHeight + (detail == nil ? 0 : detailSpacing + detailHeight)
+        let columnHeight = textHeight + (isStacked ? stackedBadgeSpacing + resolvedBadgeSize.height : 0)
+        let contentHeight = max(hasTile ? tileSide : 0, columnHeight, isStacked ? 0 : resolvedBadgeSize.height, trailingViewSize.height, accessorySide)
         let height = ceil(contentHeight + insets.top + insets.bottom)
 
         var tileFrame = CGRect.zero
@@ -545,19 +590,19 @@ final class RCListRow: RCControl {
             titleFrame = CGRect(x: textX, y: top, width: textWidth, height: titleHeight)
             var y = titleFrame.maxY
             if detail != nil {
-                detailFrame = CGRect(x: textX, y: y + detailSpacing, width: textWidth, height: detailLineHeight)
+                detailFrame = CGRect(x: textX, y: y + detailSpacing, width: textWidth, height: detailHeight)
                 y = detailFrame.maxY
             }
-            badgeFrame = CGRect(x: textX, y: y + stackedBadgeSpacing, width: min(badgeSize.width, textWidth), height: badgeSize.height)
+            badgeFrame = CGRect(x: textX, y: y + stackedBadgeSpacing, width: min(resolvedBadgeSize.width, textWidth), height: resolvedBadgeSize.height)
         } else {
             if hasTile { tileFrame = CGRect(x: insets.left, y: (height - tileSide) / 2, width: tileSide, height: tileSide) }
             let top = ((height - textHeight) / 2).rounded()
             titleFrame = CGRect(x: textX, y: top, width: textWidth, height: titleHeight)
             if detail != nil {
-                detailFrame = CGRect(x: textX, y: titleFrame.maxY + detailSpacing, width: textWidth, height: detailLineHeight)
+                detailFrame = CGRect(x: textX, y: titleFrame.maxY + detailSpacing, width: textWidth, height: detailHeight)
             }
             if hasBadge {
-                badgeFrame = CGRect(x: cursor - badgeSize.width, y: ((height - badgeSize.height) / 2).rounded(), width: badgeSize.width, height: badgeSize.height)
+                badgeFrame = CGRect(x: cursor - resolvedBadgeSize.width, y: ((height - resolvedBadgeSize.height) / 2).rounded(), width: resolvedBadgeSize.width, height: resolvedBadgeSize.height)
             }
         }
         if detail != nil, accessory != nil {
@@ -643,6 +688,7 @@ final class RCListRow: RCControl {
         detailAccessoryLabel.isHidden = resolved.detailAccessoryFrame.width <= 0
         if !detailAccessoryLabel.isHidden { detailAccessoryLabel.frame = resolved.detailAccessoryFrame }
         if content.trailing.badgeValue != nil { badge.frame = resolved.badgeFrame }
+        if content.trailing.captionText != nil { trailingCaptionLabel.frame = resolved.badgeFrame }
         trailingView?.frame = resolved.trailingViewFrame
         if content.trailing.accessoryGlyph != nil { accessoryIcon.frame = resolved.accessoryFrame }
     }
@@ -652,30 +698,39 @@ private extension RCListRow.Trailing {
     var badgeValue: (text: String, tone: RCStatusBadge.Tone, busy: Bool)? {
         switch self {
         case let .badge(text, tone, busy), let .badgeAndChevron(text, tone, busy): (text, tone, busy)
-        case .none, .chevron, .plus, .check: nil
+        case .none, .chevron, .plus, .caption, .captionAndChevron, .check: nil
+        }
+    }
+
+    var captionText: String? {
+        switch self {
+        case let .caption(text), let .captionAndChevron(text): text.isEmpty ? nil : text
+        case .none, .chevron, .plus, .badge, .badgeAndChevron, .check: nil
         }
     }
 
     var accessoryGlyph: RCIconGlyph? {
         switch self {
-        case .chevron, .badgeAndChevron: .chevronRight
+        case .chevron, .badgeAndChevron, .captionAndChevron: .chevronRight
         case .plus: .plus
         case .check: .check
-        case .none, .badge: nil
+        case .none, .badge, .caption: nil
         }
     }
 }
 
 /// Text measurement for row layout with explicit traits (no label instances).
 @MainActor
-private enum ListTextMetrics {
-    static func naturalWidth(_ text: String, style: RCTextStyle, traits: UITraitCollection) -> CGFloat {
-        ceil(attributed(text, style: style, traits: traits).size().width)
+enum ListTextMetrics {
+    /// Width a single-line `RCLabel` needs to show `text` without truncating,
+    /// rounded up to whole points (never below the pixel-rounded ink width).
+    static func naturalWidth(_ text: String, style: RCTextStyle, traits: UITraitCollection, monospacedDigits: Bool = false) -> CGFloat {
+        ceil(attributed(text, style: style, traits: traits, monospacedDigits: monospacedDigits).size().width)
     }
 
-    static func lineCount(_ text: String, style: RCTextStyle, width: CGFloat, traits: UITraitCollection) -> Int {
+    static func lineCount(_ text: String, style: RCTextStyle, width: CGFloat, traits: UITraitCollection, lineBreakMode: NSLineBreakMode = .byWordWrapping) -> Int {
         guard !text.isEmpty, width > 0 else { return 1 }
-        let rect = attributed(text, style: style, traits: traits).boundingRect(
+        let rect = attributed(text, style: style, traits: traits, lineBreakMode: lineBreakMode).boundingRect(
             with: CGSize(width: width, height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin],
             context: nil
@@ -684,9 +739,18 @@ private enum ListTextMetrics {
         return max(1, Int((rect.height / lineHeight).rounded()))
     }
 
-    private static func attributed(_ text: String, style: RCTextStyle, traits: UITraitCollection) -> NSAttributedString {
-        let value = style.spec.uppercase ? text.uppercased() : text
-        return NSAttributedString(string: value, attributes: RCTypography.attributes(style, color: RCColor.text, lineBreakMode: .byWordWrapping, compatibleWith: traits))
+    static func wrappingHeight(_ text: String, style: RCTextStyle, width: CGFloat, traits: UITraitCollection, lineBreakMode: NSLineBreakMode = .byWordWrapping) -> CGFloat {
+        let lines = lineCount(text, style: style, width: width, traits: traits, lineBreakMode: lineBreakMode)
+        return CGFloat(lines) * RCTypography.lineHeight(style, compatibleWith: traits)
+    }
+
+    /// Exactly the string `RCLabel` renders: uppercased overlines and no
+    /// tracking after the last character. Measuring with that negative kern
+    /// left in made widths a fraction short, and a label laid out at that
+    /// width truncated ("Stat…").
+    private static func attributed(_ text: String, style: RCTextStyle, traits: UITraitCollection, lineBreakMode: NSLineBreakMode = .byWordWrapping, monospacedDigits: Bool = false) -> NSAttributedString {
+        RCTypography.attributedString(text, style: style, color: RCColor.text, lineBreakMode: lineBreakMode,
+                                      compatibleWith: traits, monospacedDigits: monospacedDigits)
     }
 }
 
@@ -1097,19 +1161,22 @@ final class RCListGroupView: RCSurfaceView {
     }
 
     private func attachHooks(to view: UIView) {
-        guard let row = view as? RCListRow else { return }
+        guard let row = view as? RCListGroupRow else { return }
         row.groupHighlightHandler = { [weak self] row, visible in self?.rowHighlightChanged(row, visible: visible) }
         row.groupSizeHandler = { [weak self] _, animated in self?.rowSizeChanged(animated: animated) }
     }
 
     private func detachHooks(from view: UIView) {
-        guard let row = view as? RCListRow else { return }
-        row.groupHighlightHandler = nil
-        row.groupSizeHandler = nil
-        row.groupStacksBadges = false
+        if let row = view as? RCListGroupRow {
+            row.groupHighlightHandler = nil
+            row.groupSizeHandler = nil
+        }
+        if let listRow = view as? RCListRow {
+            listRow.groupStacksBadges = false
+        }
     }
 
-    private func rowHighlightChanged(_ row: RCListRow, visible: Bool) {
+    private func rowHighlightChanged(_ row: UIView, visible: Bool) {
         guard let id = items.first(where: { $0.view === row })?.id else { return }
         if visible { highlightedIDs.insert(id) } else { highlightedIDs.remove(id) }
         let duration = visible ? RCMotion.pressDuration : RCMotion.releaseDuration
@@ -1290,7 +1357,7 @@ final class RCListGroupView: RCSurfaceView {
 /// for a representative device row, so loading never changes the card height
 /// (including the stacked layout at accessibility sizes).
 @MainActor
-private final class ListSkeletonRow: RCView {
+final class ListSkeletonRow: RCView {
     private let tile = RCSkeletonView()
     private let titleBar = RCSkeletonView()
     private let detailBar = RCSkeletonView()
@@ -1362,6 +1429,128 @@ private final class ListSkeletonRow: RCView {
                 bar.frame.origin.x = full.maxX - bar.frame.width
             }
         }
+    }
+}
+
+/// Shared scroll-aware press highlight for interactive list rows inside cards
+/// (`RCToggleRow`, `RCCheckRow`, `RCKeyValueRow`), matching `RCListRow`'s timing
+/// and separator-hiding contract.
+@MainActor
+final class RCRowHighlight: NSObject {
+    private weak var host: UIControl?
+    private let highlightLayer = CALayer()
+    private var touchDownTimestamp: TimeInterval?
+    private var didShowHighlightForTouch = false
+    private var isFlashingHighlight = false
+    private(set) var isVisible = false
+    var onVisibilityChange: ((Bool) -> Void)?
+
+    init(host: UIControl) {
+        self.host = host
+        super.init()
+        highlightLayer.opacity = 0
+        host.layer.insertSublayer(highlightLayer, at: 0)
+    }
+
+    func updateAppearance() {
+        guard let host else { return }
+        withoutImplicitAnimations {
+            highlightLayer.backgroundColor = RCColor.pressWash.cgColor(for: host)
+        }
+    }
+
+    func layout(in bounds: CGRect) {
+        withoutImplicitAnimations {
+            highlightLayer.frame = bounds.insetBy(dx: 4, dy: 2)
+            highlightLayer.cornerRadius = RCRadius.md
+            highlightLayer.cornerCurve = .continuous
+        }
+    }
+
+    func touchesBegan(_ touches: Set<UITouch>) {
+        touchDownTimestamp = touches.first?.timestamp
+        didShowHighlightForTouch = false
+    }
+
+    func setHighlighted(_ highlighted: Bool, enabled: Bool) {
+        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(showPendingHighlight), object: nil)
+        guard enabled else {
+            cancel()
+            return
+        }
+        if highlighted {
+            NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(hideFlashedHighlight), object: nil)
+            isFlashingHighlight = false
+            let delay = highlightDelay()
+            touchDownTimestamp = nil
+            if delay <= 0 {
+                showPendingHighlight()
+            } else {
+                perform(#selector(showPendingHighlight), with: nil, afterDelay: delay, inModes: [.common])
+            }
+        } else if !isFlashingHighlight {
+            setVisible(false)
+        }
+    }
+
+    /// Brief flash when a quick tap inside a scroll view ends before the scroll delay.
+    func flashIfNeeded() {
+        guard !didShowHighlightForTouch, !isVisible else { return }
+        didShowHighlightForTouch = true
+        isFlashingHighlight = true
+        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(showPendingHighlight), object: nil)
+        setVisible(true)
+        perform(#selector(hideFlashedHighlight), with: nil, afterDelay: RCMotion.pressDuration, inModes: [.common])
+    }
+
+    func cancel() {
+        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(showPendingHighlight), object: nil)
+        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(hideFlashedHighlight), object: nil)
+        touchDownTimestamp = nil
+        isFlashingHighlight = false
+        setVisible(false)
+    }
+
+    private func highlightDelay() -> TimeInterval {
+        guard let timestamp = touchDownTimestamp, isInsideScrollView() else { return 0 }
+        let elapsed = ProcessInfo.processInfo.systemUptime - timestamp
+        return max(0, RCListRow.scrollHighlightDelay - elapsed)
+    }
+
+    private func isInsideScrollView() -> Bool {
+        var view = host?.superview
+        while let current = view {
+            if let scrollView = current as? UIScrollView, scrollView.isScrollEnabled { return true }
+            view = current.superview
+        }
+        return false
+    }
+
+    @objc private func showPendingHighlight() {
+        guard host?.isHighlighted == true else { return }
+        didShowHighlightForTouch = true
+        setVisible(true)
+    }
+
+    @objc private func hideFlashedHighlight() {
+        isFlashingHighlight = false
+        guard host?.isHighlighted != true else { return }
+        setVisible(false)
+    }
+
+    private func setVisible(_ visible: Bool) {
+        guard visible != isVisible else { return }
+        isVisible = visible
+        let target: Float = visible ? 1 : 0
+        let current = highlightLayer.presentation()?.opacity ?? highlightLayer.opacity
+        withoutImplicitAnimations { highlightLayer.opacity = target }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = current
+        fade.toValue = target
+        fade.duration = visible ? RCMotion.pressDuration : RCMotion.releaseDuration
+        fade.timingFunction = RCMotion.easeOut
+        highlightLayer.add(fade, forKey: "opacity")
+        onVisibilityChange?(visible)
     }
 }
 

@@ -1,5 +1,14 @@
 {
   "version": 1,
+  "basic_permissions": [
+    "screen.view",
+    "input.touch",
+    "input.keyboard",
+    "input.button.home",
+    "input.button.lock",
+    "input.button.volume",
+    "input.button.system_ui"
+  ],
   "permissions": [
     {
       "id": "screen.view",

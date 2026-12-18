@@ -93,16 +93,13 @@ func (s *server) guestHash(kind, value string) string {
 	return hmacToken(s.cfg.SessionSecret, "rctl-guest-v1:"+kind+":"+value)
 }
 
+// guestAdmin wraps a browser guest-grant mutation. Grant administration is
+// registered with the other admin routes (see adminRoutes).
+func (s *server) guestAdmin(h http.HandlerFunc) http.HandlerFunc {
+	return s.withAdmin(s.guestOrigin(s.withRateLimit("guest-admin", rateLimitConfig{Max: 60, Window: time.Minute}, h)))
+}
+
 func (s *server) guestRoutes(mux *http.ServeMux) {
-	admin := func(h http.HandlerFunc) http.HandlerFunc {
-		return s.withAdmin(s.guestOrigin(s.withRateLimit("guest-admin", rateLimitConfig{Max: 60, Window: time.Minute}, h)))
-	}
-	mux.HandleFunc("POST /api/admin/guest-grants", admin(s.handleCreateGuestGrant))
-	mux.HandleFunc("GET /api/admin/guest-grants", s.withAdmin(s.handleListGuestGrants))
-	mux.HandleFunc("POST /api/admin/guest-grants/{id}/permissions", admin(s.handleGuestPermissions))
-	mux.HandleFunc("POST /api/admin/guest-grants/{id}/revoke", admin(s.handleGuestRevoke))
-	mux.HandleFunc("POST /api/admin/guest-grants/revoke-all", admin(s.handleGuestRevokeAll))
-	mux.HandleFunc("POST /api/admin/guest-grants/{id}/delete", admin(s.handleGuestDelete))
 	mux.HandleFunc("GET /share/{id}", s.withRateLimit("guest-shell", rateLimitConfig{Max: 60, Window: time.Minute}, s.handleGuestLanding))
 	mux.HandleFunc("POST /api/guest/prepare", s.guestOrigin(s.withRateLimit("guest-claim", rateLimitConfig{Max: 20, Window: time.Minute}, s.handleGuestPrepare)))
 	mux.HandleFunc("POST /api/guest/claim", s.guestOrigin(s.withRateLimit("guest-claim", rateLimitConfig{Max: 20, Window: time.Minute}, s.handleGuestClaim)))

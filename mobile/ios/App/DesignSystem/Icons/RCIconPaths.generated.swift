@@ -116,6 +116,7 @@ enum RCIconGlyph: String, CaseIterable, Sendable {
     case search = "search"
     case server = "server"
     case settings = "settings"
+    case share = "share"
     case shieldAlert = "shield-alert"
     case shieldCheck = "shield-check"
     case signal = "signal"
@@ -958,6 +959,11 @@ extension RCIconGlyph {
             p.curve(14.22, 2.8954, 13.3246, 2, 12.22, 2); p.close();
             p.move(15, 12); p.curve(15, 13.6569, 13.6569, 15, 12, 15); p.curve(10.3431, 15, 9, 13.6569, 9, 12);
             p.curve(9, 10.3431, 10.3431, 9, 12, 9); p.curve(13.6569, 9, 15, 10.3431, 15, 12); p.close();
+        case .share:
+            p.move(4, 12); p.line(4, 20); p.curve(4, 21.1046, 4.8954, 22, 6, 22); p.line(18, 22);
+            p.curve(19.1046, 22, 20, 21.1046, 20, 20); p.line(20, 12);
+            p.move(16, 6); p.line(12, 2); p.line(8, 6);
+            p.move(12, 2); p.line(12, 15);
         case .shieldAlert:
             p.move(20, 13); p.curve(20, 18, 16.5, 20.5, 12.34, 21.95);
             p.curve(12.1222, 22.0238, 11.8855, 22.0203, 11.67, 21.94); p.curve(7.5, 20.5, 4, 18, 4, 13); p.line(4, 6);

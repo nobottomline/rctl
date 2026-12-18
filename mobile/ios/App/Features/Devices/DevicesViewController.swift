@@ -75,6 +75,10 @@ final class DevicesViewController: RCViewController, UIScrollViewDelegate {
         title: "Pair with relay", detail: "Scan a one-time code from relay admin", glyph: .qrCode,
         tone: .dashed, trailing: .plus, identifier: "pair-relay"
     ) { [weak self] in self?.push(.pairRelay) }
+    private lazy var relayAdminRow = makeActionRow(
+        title: "Relay administration", detail: "Devices, controllers, guests and updates", glyph: .shieldCheck,
+        tone: .accent, trailing: .chevron, identifier: "relay-admin"
+    ) { [weak self] in self?.push(.relayAdmin(section: nil)) }
     /// One row per notice, so a notice change is a row replacement (the old
     /// notice fades out with its own text) rather than new text in the old row.
     private var nearbyNoticeRows: [DevicesViewState.NearbyNotice: DevicesStatusRowView] = [:]
@@ -112,6 +116,8 @@ final class DevicesViewController: RCViewController, UIScrollViewDelegate {
     /// Navigation chosen in the nearby sheet, performed once it has dismissed.
     private var nearbyFollowUp: AppRoute?
     private var presentingDeletionFailure = false
+    /// Keeps relay status (pending approvals) fresh while this screen is visible.
+    private var adminStatusToken: RelayAdminPollingToken?
     private var cancellables: Set<AnyCancellable> = []
 #if DEBUG
     private var appliedDebugLaunch = false
@@ -138,6 +144,9 @@ final class DevicesViewController: RCViewController, UIScrollViewDelegate {
         renderer.observe(localDevices)
         renderer.observe(environment.appearance)
         renderer.observe(environment.lifecycle)
+        renderer.observe(environment.relayAdmin)
+        renderer.observe(environment.relayAdmin.overview)
+        renderer.observe(environment.relayAdmin.updates)
         observeModels()
         renderer.renderNow()
     }
@@ -152,6 +161,11 @@ final class DevicesViewController: RCViewController, UIScrollViewDelegate {
         homeVisible = true
         updateForeground()
         presentDeletionFailureIfNeeded()
+        if !isDemo, adminStatusToken == nil {
+            // Polls only while administration is available and the scene is active.
+            adminStatusToken = environment.relayAdmin.overview.beginPolling()
+            refreshAdminUpdatesIfNeeded()
+        }
 #if DEBUG
         applyDebugLaunchOnce()
 #endif
@@ -164,6 +178,8 @@ final class DevicesViewController: RCViewController, UIScrollViewDelegate {
         homeVisible = false
         updateForeground()
         cancelNearbySelection()
+        adminStatusToken?.end()
+        adminStatusToken = nil
     }
 
     override func viewDidDisappear(_ animated: Bool) {
@@ -196,6 +212,19 @@ final class DevicesViewController: RCViewController, UIScrollViewDelegate {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in MainActor.assumeIsolated { self?.presentDeletionFailureIfNeeded() } }
             .store(in: &cancellables)
+        environment.relayAdmin.$context
+            .map { $0 != nil }
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in MainActor.assumeIsolated { self?.refreshAdminUpdatesIfNeeded() } }
+            .store(in: &cancellables)
+    }
+
+    /// Relay update availability for the administration badge; rarely changes.
+    private func refreshAdminUpdatesIfNeeded() {
+        guard !isDemo, homeVisible, environment.relayAdmin.isAvailable else { return }
+        let updates = environment.relayAdmin.updates
+        Task { await updates.refreshIfStale(maxAge: 300) }
     }
 
     /// Discovery, probes and the ambient backdrop run only while the screen
@@ -363,11 +392,21 @@ final class DevicesViewController: RCViewController, UIScrollViewDelegate {
             snapshot.relay = DevicesSnapshot.Relay(
                 selected: profile,
                 saved: appModel.savedProfiles,
-                devices: appModel.devices.map(DevicesSnapshot.RelayDevice.init)
+                devices: appModel.devices.map(DevicesSnapshot.RelayDevice.init),
+                administration: administrationSnapshot()
             )
         }
         snapshot.isBusy = appModel.isBusy
         return snapshot
+    }
+
+    private func administrationSnapshot() -> DevicesSnapshot.Relay.Administration? {
+        let admin = environment.relayAdmin
+        guard admin.isAvailable else { return nil }
+        return DevicesSnapshot.Relay.Administration(
+            pendingApprovals: admin.overview.value?.devicesPending ?? 0,
+            relayUpdateAvailable: admin.updates.value?.available == true
+        )
     }
 
     private func render() {
@@ -551,6 +590,13 @@ final class DevicesViewController: RCViewController, UIScrollViewDelegate {
                 var items = paired.rows.map { RCListGroupView.Item(id: $0.id, view: deviceRow(for: $0, animated: animated)) }
                 if paired.placeholder == .empty {
                     items.append(.init(id: "relay-placeholder", view: relayPlaceholderRow))
+                }
+                if let administration = paired.administration {
+                    var content = relayAdminRow.content
+                    content.trailing = administration.badge.map { .badgeAndChevron(text: $0, tone: .attention, busy: false) } ?? .chevron
+                    if relayAdminRow.content != content { relayAdminRow.configure(content, animated: animated) }
+                    relayAdminRow.accessibilityHintText = "Opens relay administration"
+                    items.append(.init(id: "relay-admin", view: relayAdminRow))
                 }
                 relaySection.setRows(items, transition: transition)
             }
@@ -915,7 +961,9 @@ final class DevicesViewController: RCViewController, UIScrollViewDelegate {
         }
         return [
             RCMenuSection(title: "Relays", items: choices),
-            RCMenuSection(items: [
+            RCMenuSection(items: (relay.administration == nil ? [] : [
+                RCMenuItem("Manage relay", icon: .shieldCheck) { [weak self] in self?.push(.relayAdmin(section: nil)) },
+            ]) + [
                 RCMenuItem("Add relay", icon: .plus, isEnabled: !busy) { [weak self] in self?.push(.pairRelay) },
                 RCMenuItem("Refresh", icon: .refreshCw, isEnabled: !busy) { [weak self] in
                     guard let self, !self.isDemo else { return }

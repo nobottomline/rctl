@@ -70,8 +70,18 @@ From the repository root:
 make mobile-ios-test       # protocol fixtures and the three package test suites
 make mobile-ios-build      # Debug simulator + Release device builds, no signing
 make mobile-ios-app-test   # unit, lifecycle and UI tests on a disposable simulator
+make mobile-ios-typecheck-ios13  # API availability against the iOS 13 target
 make mobile-test           # all of the above
 ```
+
+Current Xcode refuses an iOS 13 deployment target, so the builds above run at
+iOS 15 and would accept an API introduced in iOS 14 or 15 without complaint.
+`scripts/typecheck-mobile-ios13.sh` closes that gap: it builds the three
+packages for `arm64-apple-ios13.0-simulator` with `swiftc` and type-checks all
+of `App/` in Debug and Release with warnings as errors, using the WebRTC
+framework resolved in `.derivedData`. It proves that every API used without an
+`#available` check exists on iOS 13; it does not link, run SIL diagnostics, or
+show that the app behaves correctly on an iOS 13 device.
 
 `scripts/test-mobile-ios.sh` creates its own simulator, runs the shared
 scheme with ad-hoc signing (needed by Keychain; no Apple account), and deletes
@@ -211,6 +221,102 @@ The original single-profile store migrates automatically. Re-pairing an
 already saved relay is rejected before making a claim; select its profile
 instead. A session cannot reconnect through a different selected relay.
 
+## Relay Administration
+
+A controller paired with the `relay.admin` scope, on a relay that advertises
+`controller.relay_admin_v1`, administers that relay natively. The wire
+contract is [controller-admin-v1](../../protocol/controller-admin-v1.md); who
+may grant the scope, and why, is in
+[CONTROLLER-AUTH.md](../../docs/CONTROLLER-AUTH.md#relay-administration).
+Nothing changes for other controllers.
+
+**Where it lives.** Devices shows a **Relay administration** row in the relay
+section (pending approvals or an available relay update as its badge) and
+**Manage relay** in the Relay menu. Both open the hub
+(`RelayAdminViewController`, route `.relayAdmin(section:)`): the relay's
+identity, attention items and eight areas (Overview, Devices, Enrollment,
+Controllers, Guest access, Sessions, Activity, Updates). Item details are
+routes too (`.relayAdminDevice`, `.relayAdminController`,
+`.relayAdminSession`); forms and screens that hold a secret are pushed, never
+routed. Code is in `App/Features/RelayAdmin` and `App/Core/RelayAdmin`.
+
+**Layout.** Compact widths show the hub as one list and push the chosen area.
+A regular size class at least 700 pt wide turns the hub into a sidebar with
+the area embedded beside it; resizing moves that screen between the column
+and the navigation stack without rebuilding it. Drill-downs always push onto
+the app's single `RCNavigationController`, so Back and the edge swipe behave
+as everywhere else. `UISplitViewController` is not used: its column API needs
+iOS 14, and it brings navigation stacks of its own beside the app's one.
+Three bases keep screens consistent:
+
+- `AdminSectionViewController` for areas and item details: collapsing title,
+  pull to refresh, skeleton, empty and failed states with Retry, a stale-data
+  notice, polling while visible, and confirm → device-owner prompt → action →
+  toast through `perform`;
+- `AdminColumnsSectionViewController` for details that split into two columns
+  on wide windows (up to 960 pt; sections listed once in reading order);
+- `AdminPageViewController` for pushed forms and secret screens: pinned commit
+  bar, keyboard avoidance, no loading states of its own.
+
+**Data.** `RelayAdminModel` (owned by `AppEnvironment`) has one store per
+area. A store keeps its last value when a refresh fails, and screens show it
+with a notice instead of an error page. Stores poll only while a visible
+screen holds a polling token and the scene is active, and reset when the relay
+identity changes or administration is lost. Mutations refresh the areas they
+affect; nothing is retried automatically. Requests go through
+`ControllerAppModel.authorizedRequest`: shared token refresh, one retry after
+401, and results discarded after a relay switch. Every action that confirms,
+asks for the device owner or holds a draft captures the relay first and runs
+through `RelayAdminModel.run(on:)`; after a switch both the stores and the
+live service drop it before anything is sent. A screen is busy from the first
+tap until the relay answers, and leaving it cancels a pending device-owner
+prompt. Showing the screens is only a UI gate: the relay checks the scope on
+every request, and `403 insufficient_scope` re-reads `/me` so the screens
+close at once.
+
+**Device-owner authentication.** Face ID or the passcode is asked for right
+before an action that creates a secret or grants access: pairing codes,
+enrollment tokens and packages, guest links, permission changes, approving a
+device, local network access, respring, starting a device or relay update,
+turning on automatic relay updates, and moving their maintenance hour while
+they are on (a new hour can start an install within the minute). Revocation,
+deletion, signing out browser sessions, clearing history and renaming only
+confirm: an emergency removal is never slowed down, and none of them grants
+anything.
+
+**Secrets.** Pairing codes, enrollment tokens, guest links and packages are
+returned once and are presented by the screen that created them; they are
+never routed, logged or stored. A snapshot shield covers those screens while
+the scene is inactive. Copies are local-only and expire, including Copy from
+selectable secret text, which offers nothing else (no Share, Look Up or
+Translate). Share sheets leave out the system Copy, Reading List and similar
+synced destinations. Packages stream into an owner-only, app-private
+directory that is deleted after sharing, on any failure or cancellation,
+when administration closes, and at the next launch if the app died first;
+cancelling one share target keeps the file until the sheet closes. Every way
+out of a pairing code (Done, Back, the edge swipe, the VoiceOver escape)
+closes it on the relay it was created on, unless the relay already answered
+that it is closed: a controller that looks like the claimant, or the phone's
+clock, is not proof. After a relay switch or loss of administration no
+request may reach that relay, so an open code expires on its own.
+
+**Relay behaviors the app works around.** Approving a pending device while it
+is offline makes the relay store a credential it can no longer deliver, and
+the device is then refused for good, so Approve is offered only for connected
+devices and is otherwise shown disabled with the reason. Signing out a browser
+session stops new requests but does not close sockets it already opened
+(terminal, live control), so the confirmation says so instead of promising a
+disconnect.
+
+**Demo and tests.** `DemoRelayAdminService` is an in-memory relay with
+mutations behind `--rctl-demo --rctl-route=relay-admin`
+(`--rctl-admin-section=<area>`, `--rctl-device-auth=allow|deny|cancel`); it
+backs UI tests and screenshots and touches no network, Keychain or stored
+data. Unit tests use `RelayAdminModelHarness` and `ScriptedRelayAdminService`
+(`Tests/RelayAdmin/RelayAdminTestSupport.swift`) for failures, held requests
+and call counts. `make mobile-ios-typecheck-ios13` checks this code against
+the iOS 13 API surface (see [Build and test](#build-and-test)).
+
 ## Local Network
 
 Choose **Add local device**, enter its private IP (port 8080 by default), and
@@ -300,7 +406,7 @@ fresh signed nonce.
 
 ## Debug Launch Arguments
 
-Release builds ignore these; Debug handles them in
+Release builds ignore these; Debug reads them through
 `App/Application/DebugLaunch.swift`:
 
 - `--rctl-route=pair|scan|local|edit|save|replace|first-local|remote|gallery`
@@ -313,6 +419,13 @@ Release builds ignore these; Debug handles them in
 - `--rctl-remote-demo=connecting|live|control|camera|failed|reconnecting|stalled|ended|keyboard|tools|lock|source-menu|missing|cycle` with `--rctl-route=remote` (`--rctl-remote-demo-path=relay`, `--rctl-remote-demo-orientation=landscape`) — remote session states without a connection
 - `--rctl-demo=first-run|nearby-denied|nearby-searching|nearby-empty|relay-loading`, `--rctl-demo-menu=<menu or dialog>`, `--rctl-demo-sheet`, `--rctl-demo-cycle`, `--rctl-scroll=<pt>` — Devices screen fixtures, menus and states
 - `--rctl-allow-insecure-loopback` / `RCTL_CONTROLLER_ALLOW_INSECURE_LOOPBACK=1` — loopback HTTP relay for tests
+- `--rctl-devices-script=discovery` — Devices turns Nearby discovery on, restarts, stops and starts it again on a timer (no `--rctl-demo`); `--rctl-landscape` — rotates to landscape on iOS 16+
+- `--rctl-route=relay-admin` with `--rctl-demo` (`--rctl-admin-section=overview|devices|enrollment|controllers|guests|sessions|activity|updates`) — relay administration on the in-memory demo relay: synthetic profile with `relay.admin`, no network, no Keychain or stored data
+- `--rctl-device-auth=allow|deny|cancel` — device-owner prompts answer without Face ID or a passcode
+- `--rctl-admin-guests=create|search|edit|conflict|invitation|qr|ended|revoke` with `--rctl-admin-section=guests` — opens a guest access form, state or invitation once the demo relay has loaded; `--rctl-admin-guests-scroll=<pt>` scrolls a guest form
+- `--rctl-demo-pairing=claim` — the demo relay claims a new controller pairing code 4 s after it is created (shows the claimed state)
+- `--rctl-route=gallery` with `--rctl-gallery=<section id>` (`primitives`, `lists`, `admin`, …) — design-system specimens; `--rctl-gallery-part=<part>[@<skip>]` narrows primitives, `--rctl-gallery-scroll=<pt>` scrolls, `--rctl-gallery-open=<specimen>[,…]` opens menus, dialogs or `ambient`, `--rctl-gallery-cycle` steps through menus
+- `--rctl-gallery-lists-press|focus|autoplay`, `--rctl-chrome-scroll=<key>`, `--rctl-chrome-demo=pulse|pull|refreshing`, `--rctl-ambient-paused`, `--rctl-ambient-idle=<s>`, `--rctl-ambient-resize`, `--rctl-ambient-live-resize`, `--rctl-ambient-overlay` — gallery list, chrome and ambient-background poses for screenshots
 
 ## Architecture
 
@@ -324,13 +437,15 @@ Tools/           App icon renderer and the Lucide icon generator
 App/
   Application/   AppDelegate, SceneDelegate, AppEnvironment, AppRouter, RCNavigationController, DebugLaunch
   Core/          Domain models (auth, presence, LAN, sessions)
+    RelayAdmin/  Relay administration service, model, per-area stores, formatting
+    Security/    Device-owner authentication, secret pasteboard, snapshot shield, QR, share files
   DesignSystem/
     Tokens/      RCColor, RCTypography, RCSpace/RCRadius/RCLayout, RCMotion, RCShadow, RCHaptics, RCAppearance
     Foundation/  RCView/RCControl base classes, RCLabel, RenderScheduler
     Icons/       RCIconGlyph (generated), RCIcon, RCIconView
     Components/  Buttons, indicators, surfaces, lists, inputs, chrome (top bar, ambient, refresh)
     Overlays/    RCMenu, RCContextMenuInteraction, RCSheet, RCDialog, RCToast
-  Features/      Devices, Pairing, LocalDevice, Remote, Gallery (DEBUG)
+  Features/      Devices, Pairing, LocalDevice, Remote, RelayAdmin, Gallery (DEBUG)
   Resources/     Info.plist, assets, launch screen, privacy manifest
 Tests/           XCTest target (hosted)
 UITests/         XCUITest smoke tests with real taps, long presses, typing and swipes

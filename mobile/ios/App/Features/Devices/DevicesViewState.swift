@@ -69,9 +69,16 @@ struct DevicesSnapshot: Equatable {
     }
 
     struct Relay: Equatable {
+        /// Relay administration is available to this controller.
+        struct Administration: Equatable {
+            var pendingApprovals = 0
+            var relayUpdateAvailable = false
+        }
+
         var selected: ControllerProfile
         var saved: [ControllerProfile]
         var devices: [RelayDevice]
+        var administration: Administration?
     }
 
     var localDevices: [LocalDeviceProfile] = []
@@ -215,6 +222,11 @@ struct DevicesViewState: Equatable {
         case empty
     }
 
+    /// The "Relay administration" row, with an attention badge when something waits.
+    struct AdministrationRow: Equatable {
+        var badge: String?
+    }
+
     struct PairedRelay: Equatable {
         var subtitle: String?
         var choices: [RelayChoice]
@@ -222,6 +234,7 @@ struct DevicesViewState: Equatable {
         var placeholder: RelayPlaceholder?
         var footer: String
         var isBusy: Bool
+        var administration: AdministrationRow?
     }
 
     enum RelaySection: Equatable {
@@ -442,8 +455,15 @@ struct DevicesViewState: Equatable {
             rows: relay.devices.map(relayRow),
             placeholder: relay.devices.isEmpty ? (isBusy ? .loading : .empty) : nil,
             footer: "Paired as \(relay.selected.controller.name) · \(scopes == 1 ? "1 permission" : "\(scopes) permissions")",
-            isBusy: isBusy
+            isBusy: isBusy,
+            administration: relay.administration.map(administrationRow)
         )
+    }
+
+    static func administrationRow(_ administration: DevicesSnapshot.Relay.Administration) -> AdministrationRow {
+        if administration.pendingApprovals > 0 { return AdministrationRow(badge: "\(administration.pendingApprovals) pending") }
+        if administration.relayUpdateAvailable { return AdministrationRow(badge: "Update") }
+        return AdministrationRow(badge: nil)
     }
 
     static func relayRow(_ device: DevicesSnapshot.RelayDevice) -> DevicesRowState {

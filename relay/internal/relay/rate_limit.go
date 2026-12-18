@@ -48,8 +48,7 @@ func (s *server) withRateLimit(name string, cfg rateLimitConfig, next http.Handl
 	return func(w http.ResponseWriter, r *http.Request) {
 		allowed, retryAfter := s.limiter.allow(name+":"+s.clientIP(r), cfg, time.Now())
 		if !allowed {
-			w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())+1))
-			writeErr(w, http.StatusTooManyRequests, "rate_limited")
+			writeRateLimited(w, retryAfter)
 			return
 		}
 		next(w, r)

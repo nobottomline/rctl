@@ -45,12 +45,19 @@ Devices
       Terminal
       System actions
       Update
+  Relay administration (controllers holding relay.admin)
+    Overview / Devices / Enrollment / Controllers
+    Guest access / Sessions / Activity / Updates
 Settings
   Relay profiles
   Controllers and security
   Appearance and accessibility
   Diagnostics and legal
 ```
+
+Relay administration belongs to the relay, not to a device, so it hangs off
+the relay section of `Devices` and appears only for a controller the browser
+admin granted `relay.admin`.
 
 `Files`, `Photos`, and `Terminal` are destinations within the selected device,
 not global tabs. The bottom navigation must not contain features that are
@@ -130,6 +137,27 @@ error and ignores the same payload for a few seconds so an expired code cannot
 loop. Bottom controls are a white back circle, `Paste code`, and a torch toggle.
 Denied or missing camera states offer Settings and paste. Raw JSON, tokens, and
 URLs are never primary UI.
+
+### Relay Administration
+
+Administration is an operational tool, so it is calm: the front door's
+backdrop stays behind the hub, but every area is grouped lists on quiet cards,
+one status badge per row, counts in segment titles (`Active 3`, `Revoked 1`),
+and an empty segment says so in one sentence. Below its list of areas the
+hub shows `Needs attention` only for things the owner has to act on (pending
+approvals, devices that cannot connect, updates), each leading to its area;
+when nothing needs attention the group is absent, not empty. The areas stay
+in a fixed place so they never move when attention items arrive. On a phone the hub is one list; on a wide
+iPad it becomes a sidebar with the area beside it, and item details split into
+facts on the left and actions on the right.
+
+Destructive actions sit last, in a `Danger zone`, in the destructive color,
+and confirm with a dialog that names the target in full. An action that is
+offered but cannot run now stays visible, dimmed, with the reason in place
+(approving an offline device says to turn it on first). Screens that show a
+secret once (pairing codes, enrollment tokens, guest links) are a short,
+focused page: the secret, Copy and Share, what happens next, and an explicit
+close; they are covered whenever the app is inactive.
 
 ### Control
 

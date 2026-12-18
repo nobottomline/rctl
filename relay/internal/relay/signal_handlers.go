@@ -440,8 +440,9 @@ func (s *server) closeControllerSignals(controllerID string) {
 
 // An admin-authenticated browser has the legacy full-trust path and therefore
 // omits scopes from the device open envelope. A native controller must have the
-// scope that exposes the selected media track; all of its scopes are forwarded
+// scope that exposes the selected media track; its device scopes are forwarded
 // to the authenticated device so it can omit unauthorized P2P DataChannels.
+// Relay authority such as relay.admin never reaches a device.
 func controllerSignalScopes(r *http.Request, role string) ([]string, string, bool) {
 	principal, isController := controllerFromContext(r.Context())
 	if !isController {
@@ -456,7 +457,9 @@ func controllerSignalScopes(r *http.Request, role string) ([]string, string, boo
 	}
 	scopes := make([]string, 0, len(principal.Scopes))
 	for scope := range principal.Scopes {
-		scopes = append(scopes, scope)
+		if isControllerDeviceScope(scope) {
+			scopes = append(scopes, scope)
+		}
 	}
 	sort.Strings(scopes)
 	return scopes, principal.ControllerID, true

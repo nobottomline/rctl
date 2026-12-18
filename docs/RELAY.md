@@ -508,6 +508,11 @@ POST /api/admin/enrollments/clear-history
 terminal tokens automatically once they are older than the window; `0` disables
 the purge. Audit history is bounded by row count only.
 
+A controller with the `relay.admin` scope reaches the same operations under
+`/api/controller/admin/` with a signed request instead of a cookie. Login,
+logout and revoke-others stay browser-only. See
+[Relay Administration](CONTROLLER-AUTH.md#relay-administration).
+
 ## Users Without a Domain
 
 Production remote control should use a domain with trusted TLS. Browser
@@ -632,6 +637,8 @@ using an untrusted network. See [recovery for both package lanes](SECURITY.md#lo
   - `RCTL_RELAY_LOGIN_MAX` / `RCTL_RELAY_LOGIN_WINDOW`
   - `RCTL_RELAY_ADMIN_MAX` / `RCTL_RELAY_ADMIN_WINDOW`
   - `RCTL_RELAY_DEVICE_MAX` / `RCTL_RELAY_DEVICE_WINDOW`
+  - `RCTL_RELAY_CONTROLLER_ADMIN_MAX` / `RCTL_RELAY_CONTROLLER_ADMIN_WINDOW`
+    (pre-authentication budget for native relay administration, default 600/min)
 - Keep reverse-proxy or firewall rate limits as an outer layer too.
 
 ### Admin origin policy

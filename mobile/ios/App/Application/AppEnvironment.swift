@@ -9,6 +9,12 @@ final class AppEnvironment {
     let localDevices: LocalDevicesModel
     let appearance: RCAppearanceStore
     let lifecycle: AppLifecycle
+    /// Relay administration for the selected relay (empty unless allowed).
+    let relayAdmin: RelayAdminModel
+    /// Biometrics or passcode before sensitive administration actions.
+    let deviceOwnerAuthentication: DeviceOwnerAuthenticating
+    /// App-private files that exist only while a share sheet uses them.
+    let shareFiles: TemporaryShareFiles
     private(set) var router: AppRouter!
     private let presence: PresenceCoordinator
     private let alerts: AppAlertsCoordinator
@@ -17,12 +23,18 @@ final class AppEnvironment {
         appModel: ControllerAppModel = ControllerAppModel(),
         localDevices: LocalDevicesModel = LocalDevicesModel(),
         appearance: RCAppearanceStore = RCAppearanceStore(),
-        lifecycle: AppLifecycle = AppLifecycle()
+        lifecycle: AppLifecycle = AppLifecycle(),
+        relayAdmin: RelayAdminModel? = nil,
+        deviceOwnerAuthentication: DeviceOwnerAuthenticating? = nil,
+        shareFiles: TemporaryShareFiles = TemporaryShareFiles()
     ) {
         self.appModel = appModel
         self.localDevices = localDevices
         self.appearance = appearance
         self.lifecycle = lifecycle
+        self.relayAdmin = relayAdmin ?? Self.makeRelayAdmin(appModel: appModel, lifecycle: lifecycle)
+        self.deviceOwnerAuthentication = deviceOwnerAuthentication ?? Self.makeDeviceOwnerAuthentication()
+        self.shareFiles = shareFiles
         presence = PresenceCoordinator(appModel: appModel, lifecycle: lifecycle)
         alerts = AppAlertsCoordinator(appModel: appModel, localDevices: localDevices)
         router = AppRouter(environment: self)
@@ -31,8 +43,44 @@ final class AppEnvironment {
     func start(in window: UIWindow) {
         alerts.window = window
         router.startObservingPairing()
+        router.startObservingRelayAdmin()
         Task { await appModel.restore() }
+        // Share files from a run that ended mid-share; file I/O stays off the main thread.
+        let shareFiles = shareFiles
+        Task.detached(priority: .utility) { shareFiles.sweep() }
         DebugLaunch.apply(to: self)
+    }
+
+    /// Live administration follows the selected profile and its relay's
+    /// capabilities; `--rctl-demo` uses the in-memory relay instead.
+    private static func makeRelayAdmin(appModel: ControllerAppModel, lifecycle: AppLifecycle) -> RelayAdminModel {
+#if DEBUG
+        if DebugLaunch.isDemo {
+            return RelayAdminModel(service: DemoRelayAdminService(), context: Just(DemoRelayAdminService.context).eraseToAnyPublisher(),
+                                   sceneActive: lifecycle.$isActive.eraseToAnyPublisher())
+        }
+#endif
+        let context = appModel.$profile.combineLatest(appModel.$relayCapabilities)
+            .map { profile, capabilities -> RelayAdminContext? in
+                guard let profile, profile.controller.scopes.contains(.relayAdmin),
+                      capabilities?.supportsRelayAdministration == true else { return nil }
+                return RelayAdminContext(profile: profile)
+            }
+            .eraseToAnyPublisher()
+        return RelayAdminModel(service: LiveRelayAdminService(appModel: appModel), context: context,
+                               sceneActive: lifecycle.$isActive.eraseToAnyPublisher())
+    }
+
+    private static func makeDeviceOwnerAuthentication() -> DeviceOwnerAuthenticating {
+#if DEBUG
+        switch DebugLaunch.argument("rctl-device-auth") {
+        case "allow": return StubDeviceOwnerAuthentication(result: .authorized)
+        case "deny": return StubDeviceOwnerAuthentication(result: .failed("This phone could not confirm it is you. Try again."))
+        case "cancel": return StubDeviceOwnerAuthentication(result: .cancelled)
+        default: break
+        }
+#endif
+        return LocalDeviceOwnerAuthentication()
     }
 }
 

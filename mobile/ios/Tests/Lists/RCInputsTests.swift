@@ -81,6 +81,28 @@ final class RCSegmentedControlTests: XCTestCase {
         XCTAssertEqual(control.selectedIndex, 1)
         XCTAssertEqual(changes, [1])
     }
+
+    /// Counts in segment titles ("Active 3") change in place: same label
+    /// views, same selection, thumb where it was, spoken label updated.
+    func testSetTitleUpdatesASegmentInPlace() {
+        let control = host.host(RCSegmentedControl(items: [.init(title: "Active 3"), .init(title: "History 5")], selectedIndex: 1))
+        control.frame = CGRect(x: 0, y: 0, width: 300, height: 40)
+        control.layoutIfNeeded()
+        let labels = control.segmentLabelsForTesting
+        let thumb = control.thumbFrameForTesting
+        control.setTitle("Active 4", forSegmentAt: 0, accessibilityLabel: "Active, 4 tokens")
+        control.setTitle("History 12", forSegmentAt: 1)
+        control.layoutIfNeeded()
+        XCTAssertTrue(control.segmentLabelsForTesting.elementsEqual(labels, by: ===), "No views rebuilt")
+        XCTAssertEqual(control.segmentLabelsForTesting.map(\.text), ["Active 4", "History 12"])
+        XCTAssertEqual(control.selectedIndex, 1)
+        XCTAssertEqual(control.thumbFrameForTesting, thumb, "The thumb did not move")
+        let elements = control.accessibilityElements as? [UIAccessibilityElement] ?? []
+        XCTAssertEqual(elements.map { $0.accessibilityLabel ?? "" }, ["Active, 4 tokens", "History 12"])
+        XCTAssertTrue(elements[1].accessibilityTraits.contains(.selected))
+        control.setTitle("Ignored", forSegmentAt: 5)
+        XCTAssertEqual(control.items.count, 2)
+    }
 }
 
 @MainActor

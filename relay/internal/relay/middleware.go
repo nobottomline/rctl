@@ -1,19 +1,31 @@
 package relay
 
 import (
+	"context"
 	"crypto/subtle"
 	"net/http"
 	"strings"
 	"time"
 )
 
+type adminSessionContextKey struct{}
+
+// adminSessionFromContext returns the browser admin session withAdmin verified
+// for this request. Handlers and audit read the session from here, never from
+// the raw cookie, which any client can attach to any route.
+func adminSessionFromContext(ctx context.Context) (string, bool) {
+	sessionID, ok := ctx.Value(adminSessionContextKey{}).(string)
+	return sessionID, ok && sessionID != ""
+}
+
 func (s *server) withAdmin(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !s.validSession(r) {
+		sessionID, ok := s.verifiedSession(r)
+		if !ok {
 			writeErr(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
-		next(w, r)
+		next(w, r.WithContext(context.WithValue(r.Context(), adminSessionContextKey{}, sessionID)))
 	}
 }
 
@@ -92,12 +104,12 @@ func (s *server) adminTunnel(next http.HandlerFunc) http.HandlerFunc {
 	return s.withTunnelOrigin(s.withAdmin(s.withRateLimit("tunnel", s.cfg.TunnelLimit, next)))
 }
 
-func (s *server) validSession(r *http.Request) bool {
+func (s *server) verifiedSession(r *http.Request) (string, bool) {
 	sessionID, secret, ok := parseSessionCookie(r)
-	if !ok {
-		return false
+	if !ok || !s.validSessionToken(r, sessionID, secret) {
+		return "", false
 	}
-	return s.validSessionToken(r, sessionID, secret)
+	return sessionID, true
 }
 
 func parseSessionCookie(r *http.Request) (string, string, bool) {

@@ -111,6 +111,45 @@ final class RCDialogQueueTests: XCTestCase {
         XCTAssertTrue(late, "Dismissing a finished handle completes immediately")
     }
 
+    /// A download's progress card offers Cancel: it stops the work at once,
+    /// keeps the minimum display time, and a tap outside does nothing.
+    func testCancellableProgressStopsTheWorkAndIgnoresOutsideTaps() async throws {
+        let clock = ManualModalClock()
+        var cancels = 0
+        let handle = RCDialog.presentProgress(title: "Building package", message: nil, cancelTitle: "Cancel",
+                                              onCancel: { cancels += 1 }, from: host.root, clock: clock)
+        _ = await waitUntil { (RCModalQueue.shared.active as? RCProgressRequest)?.state == .visible }
+        let card = try XCTUnwrap(host.root.presentedViewController as? RCProgressViewController)
+        card.handleScrimTap()
+        XCTAssertTrue(handle.isActive, "Not dismissible from outside")
+        let button = try XCTUnwrap(card.cancelButtonForTesting)
+        XCTAssertEqual(button.accessibilityIdentifier, "progress-cancel")
+        XCTAssertTrue(card.view.accessibilityElements?.contains { ($0 as AnyObject) === button } == true, "VoiceOver reaches Cancel")
+
+        button.sendActions(for: .touchUpInside)
+        button.onTap?()
+        XCTAssertEqual(cancels, 1, "Runs once, right away")
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertTrue(host.root.presentedViewController is RCProgressViewController, "Still inside the minimum display time")
+        clock.advance(by: 0.5)
+        let gone = await waitUntil { self.host.root.presentedViewController == nil }
+        XCTAssertTrue(gone)
+        XCTAssertFalse(handle.isActive)
+    }
+
+    func testProgressWithoutCancelHasNoButton() async throws {
+        let clock = ManualModalClock()
+        let handle = RCDialog.presentProgress(title: "Saving", message: nil, from: host.root, clock: clock)
+        _ = await waitUntil { (RCModalQueue.shared.active as? RCProgressRequest)?.state == .visible }
+        let card = try XCTUnwrap(host.root.presentedViewController as? RCProgressViewController)
+        XCTAssertNil(card.cancelButtonForTesting)
+        XCTAssertFalse(card.handleEscape())
+        clock.advance(by: 0.5)
+        handle.dismiss()
+        clock.advance(by: 0.5)
+        _ = await waitUntil { self.host.root.presentedViewController == nil }
+    }
+
     func testQueuedProgressDismissedBeforeShowingNeverAppears() async throws {
         let clock = ManualModalClock()
         RCDialog.present(title: "Blocking", actions: [RCDialogAction("OK")], from: host.root)

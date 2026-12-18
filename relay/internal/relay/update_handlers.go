@@ -11,11 +11,26 @@ import (
 	debversion "github.com/knqyf263/go-deb-version"
 )
 
-func (s *server) deviceHTTP(ctx context.Context, dc *deviceConn, method, path string, body []byte, dst any) error {
+var (
+	errDeviceBusy             = errors.New("device busy")
+	errDeviceTimeout          = errors.New("device timeout")
+	errDeviceResponseTooLarge = errors.New("device response too large")
+	errDeviceResponseInvalid  = errors.New("device response invalid")
+)
+
+// deviceReply is a device HTTP response received over the device connection.
+type deviceReply struct {
+	Status int
+	Body   []byte
+}
+
+// deviceHTTPRaw sends one fixed request over the authenticated device
+// connection and returns the device's status and body, whatever the status.
+func (s *server) deviceHTTPRaw(ctx context.Context, dc *deviceConn, method, path string, body []byte) (deviceReply, error) {
 	requestID := "http_" + randomHex(12)
 	responseCh := make(chan httpTunnelResponse, 1)
 	if !dc.registerHTTP(requestID, responseCh) {
-		return errors.New("device busy")
+		return deviceReply{}, errDeviceBusy
 	}
 	// The byte charge is held until this defer runs: the response is decoded
 	// below while the handler still owns it, so the connection budget covers
@@ -30,33 +45,40 @@ func (s *server) deviceHTTP(ctx context.Context, dc *deviceConn, method, path st
 	err := dc.writeJSON(writeCtx, request)
 	cancel()
 	if err != nil {
-		return err
+		return deviceReply{}, err
 	}
 	select {
 	case response := <-responseCh:
+		if response.Error == "device_response_too_large" {
+			return deviceReply{}, errDeviceResponseTooLarge
+		}
 		if response.Error != "" {
-			return errors.New(response.Error)
+			return deviceReply{}, errors.New(response.Error)
 		}
-		if dst != nil && decodeDeviceJSON(response, dst) != nil {
-			return errors.New("device reply was not valid JSON")
+		raw, err := base64.StdEncoding.DecodeString(response.Body)
+		if err != nil {
+			return deviceReply{}, errDeviceResponseInvalid
 		}
-		return nil
+		return deviceReply{Status: response.Status, Body: raw}, nil
 	case <-time.After(s.cfg.TunnelTimeout):
-		return errors.New("device timeout")
+		return deviceReply{}, errDeviceTimeout
 	case <-ctx.Done():
-		return ctx.Err()
+		return deviceReply{}, ctx.Err()
 	}
 }
 
-func decodeDeviceJSON(response httpTunnelResponse, destination any) error {
-	if response.Status < 200 || response.Status >= 300 {
-		return errors.New("device rejected request")
-	}
-	raw, err := base64.StdEncoding.DecodeString(response.Body)
+func (s *server) deviceHTTP(ctx context.Context, dc *deviceConn, method, path string, body []byte, dst any) error {
+	reply, err := s.deviceHTTPRaw(ctx, dc, method, path, body)
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal(raw, destination)
+	if reply.Status < 200 || reply.Status >= 300 {
+		return errors.New("device rejected request")
+	}
+	if dst != nil && json.Unmarshal(reply.Body, dst) != nil {
+		return errors.New("device reply was not valid JSON")
+	}
+	return nil
 }
 
 func (s *server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
