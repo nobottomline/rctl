@@ -133,6 +133,29 @@ final class RelayAdminGuestScreenTests: XCTestCase {
         XCTAssertTrue(find("admin-guest-gst_demo_neighbor", in: section.view) === before, "Refreshes diff into the same row")
     }
 
+    func testLongNamesWrapInsideNarrowRows() throws {
+        let label = String(repeating: "Weekend visitor ", count: 5).trimmingCharacters(in: .whitespaces)
+        let device = String(repeating: "Living room iPad ", count: 5).trimmingCharacters(in: .whitespaces)
+        var grant = RelayAdminGuestGrant(id: "gst_long", status: .invited)
+        grant.label = String(label.prefix(80))
+        grant.deviceName = String(device.prefix(80))
+        grant.permissions = ["screen.view"]
+        grant.expiresAt = Int64(Date().timeIntervalSince1970) + 3_600
+        grant.claimDeadline = Int64(Date().timeIntervalSince1970) + 600
+        let row = RelayAdminGuestGrantRow()
+        row.configure(RelayAdminGuestListState.row(grant, now: Date()), busy: false, animated: false)
+        for width: CGFloat in [280, 320, 390] {
+            let height = row.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+            row.frame = CGRect(x: 0, y: 0, width: width, height: height)
+            row.layoutIfNeeded()
+            for subview in row.subviews where !subview.isHidden {
+                XCTAssertLessThanOrEqual(subview.frame.maxX, width + 0.5, "Nothing runs off a \(width) pt row")
+                XCTAssertLessThanOrEqual(subview.frame.maxY, height + 0.5)
+                XCTAssertGreaterThanOrEqual(subview.frame.minX, -0.5)
+            }
+        }
+    }
+
     // MARK: Create
 
     func testCreatingALinkAsksForTheOwnerAndReplacesTheFormWithTheInvitation() async throws {

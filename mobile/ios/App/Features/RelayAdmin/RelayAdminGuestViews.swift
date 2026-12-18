@@ -29,8 +29,9 @@ final class RelayAdminGuestGrantRow: RCControl, RCListGroupRow {
     private let tile = RCIconTile(glyph: .link, tone: .accent, side: RCListRow.tileSide)
     private let titleLabel = RCLabel(style: .bodyStrong, lines: 2)
     private let badge = RCStatusBadge()
-    private let detailLabel = RCLabel(style: .footnote, color: RCColor.textTertiary, lines: 2)
-    private let timingLabel = RCLabel(style: .footnote, color: RCColor.textSecondary, lines: 1)
+    // Long device names and accessibility sizes wrap instead of hiding the expiry.
+    private let detailLabel = RCLabel(style: .footnote, color: RCColor.textTertiary, lines: 3)
+    private let timingLabel = RCLabel(style: .footnote, color: RCColor.textSecondary, lines: 2)
     private let moreIcon = RCIconView(.ellipsis, pointSize: 16)
     private var highlight: RCRowHighlight?
     private var isBusy = false

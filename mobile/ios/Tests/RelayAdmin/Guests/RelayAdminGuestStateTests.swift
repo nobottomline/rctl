@@ -293,8 +293,8 @@ final class RelayAdminGuestStateTests: XCTestCase {
         let full = device("full", operations: true)
         XCTAssertEqual(RelayAdminGuestCreateRules.device(preferring: "full", among: [basic, full])?.id, "full")
         XCTAssertEqual(RelayAdminGuestCreateRules.device(preferring: "gone", among: [basic, full])?.id, "basic")
-        XCTAssertEqual(RelayAdminGuestCreateRules.deviceDetail(basic), "Basic guest access only")
-        XCTAssertEqual(RelayAdminGuestCreateRules.deviceDetail(full), "All guest permissions")
+        XCTAssertEqual(RelayAdminGuestCreateRules.deviceDetail(basic), "Basic access only")
+        XCTAssertEqual(RelayAdminGuestCreateRules.deviceDetail(full), "All permissions")
 
         XCTAssertEqual(RelayAdminGuestCreateRules.deviceBlocker(chosen: nil, eligible: [], devicesLoaded: false), .info("Loading devices…"))
         XCTAssertEqual(RelayAdminGuestCreateRules.deviceBlocker(chosen: nil, eligible: [], devicesLoaded: true)?.message, RelayAdminGuestCopy.noEligibleDevice)

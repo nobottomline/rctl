@@ -553,7 +553,7 @@ enum RelayAdminGuestCreateRules {
     }
 
     static func deviceDetail(_ device: RelayAdminDevice) -> String {
-        device.supports(RelayAdminDevice.guestOperationsFeature) ? "All guest permissions" : "Basic guest access only"
+        device.supports(RelayAdminDevice.guestOperationsFeature) ? "All permissions" : "Basic access only"
     }
 
     static func request(device: String, label: String, permissions: Set<String>, lifetime: Int, allowDirect: Bool) -> RelayAdminGuestRequest {
