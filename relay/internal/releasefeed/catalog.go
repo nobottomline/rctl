@@ -16,9 +16,9 @@ import (
 	"fmt"
 	"io"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -59,13 +59,34 @@ type envelope struct {
 	Signature string `json:"signature"`
 }
 
+var (
+	publicKeyOnce sync.Once
+	publicKeyVal  *ecdsa.PublicKey
+)
+
 func PublicKey() *ecdsa.PublicKey {
-	block, _ := pem.Decode([]byte(PublicKeyPEM))
-	key, err := x509.ParsePKIXPublicKey(block.Bytes)
-	if err != nil {
-		panic("invalid compiled release pin")
+	publicKeyOnce.Do(func() {
+		block, _ := pem.Decode([]byte(PublicKeyPEM))
+		key, err := x509.ParsePKIXPublicKey(block.Bytes)
+		if err != nil {
+			panic("invalid compiled release pin")
+		}
+		publicKeyVal = key.(*ecdsa.PublicKey)
+	})
+	return publicKeyVal
+}
+
+func isLowerHex64(s string) bool {
+	if len(s) != 64 {
+		return false
 	}
-	return key.(*ecdsa.PublicKey)
+	for i := 0; i < 64; i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func Names(version string) []string {
@@ -110,7 +131,7 @@ func (c Catalog) Validate(now time.Time) error {
 	}
 	for _, name := range Names(c.Version) {
 		a, ok := c.Artifacts[name]
-		if !ok || !regexp.MustCompile(`^[a-f0-9]{64}$`).MatchString(a.SHA256) || a.Size <= 0 || a.Size > MaxArtifact {
+		if !ok || !isLowerHex64(a.SHA256) || a.Size <= 0 || a.Size > MaxArtifact {
 			return errors.New("invalid host release artifact")
 		}
 	}

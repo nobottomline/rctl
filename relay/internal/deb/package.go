@@ -60,7 +60,7 @@ func Personalize(publicPackage []byte, values Personalization) ([]byte, Info, er
 	if err != nil {
 		return nil, Info{}, err
 	}
-	info, dataIndex, err := inspect(members)
+	info, dataIndex, err := inspectEnvelopeAndControl(members)
 	if err != nil {
 		return nil, Info{}, err
 	}
@@ -68,7 +68,9 @@ func Personalize(publicPackage []byte, values Personalization) ([]byte, Info, er
 	if err != nil {
 		return nil, Info{}, err
 	}
-	data, err := appendTarFile(members[dataIndex].name, members[dataIndex].data, relayConfigPath, plist)
+	// Validate the public data archive and append the plist in a single
+	// decompression pass instead of decompressing the full payload twice.
+	data, err := validateAndAppendTarFile(members[dataIndex].name, members[dataIndex].data, info.Architecture, relayConfigPath, plist)
 	if err != nil {
 		return nil, Info{}, fmt.Errorf("personalize data archive: %w", err)
 	}
@@ -113,7 +115,7 @@ func (p Personalization) Validate() error {
 	return nil
 }
 
-func inspect(members []member) (Info, int, error) {
+func inspectEnvelopeAndControl(members []member) (Info, int, error) {
 	if len(members) != 3 || members[0].name != "debian-binary" || string(members[0].data) != "2.0\n" {
 		return Info{}, 0, errors.New("unsupported Debian package envelope")
 	}
@@ -143,6 +145,14 @@ func inspect(members []member) (Info, int, error) {
 	info := Info{Package: fields["Package"], Version: fields["Version"], Architecture: fields["Architecture"], DataFormat: members[dataIndex].name}
 	if info.Package != "com.greatlove.rctl" || info.Version == "" || (info.Architecture != "iphoneos-arm" && info.Architecture != "iphoneos-arm64") {
 		return Info{}, 0, errors.New("base package is not a supported public rctl package")
+	}
+	return info, dataIndex, nil
+}
+
+func inspect(members []member) (Info, int, error) {
+	info, dataIndex, err := inspectEnvelopeAndControl(members)
+	if err != nil {
+		return Info{}, 0, err
 	}
 	if err := validatePublicData(members[dataIndex].name, members[dataIndex].data, info.Architecture); err != nil {
 		return Info{}, 0, fmt.Errorf("inspect data archive: %w", err)
@@ -240,7 +250,7 @@ func parseAR(raw []byte) ([]member, error) {
 		if err != nil || size < 0 || size > MaxPackageBytes || size > int64(len(raw)-offset) {
 			return nil, errors.New("invalid ar member size")
 		}
-		data := append([]byte(nil), raw[offset:offset+int(size)]...)
+		data := raw[offset : offset+int(size)]
 		offset += int(size)
 		if size%2 != 0 {
 			if offset >= len(raw) || raw[offset] != '\n' {
@@ -257,22 +267,19 @@ func parseAR(raw []byte) ([]member, error) {
 }
 
 func writeAR(items []member) ([]byte, error) {
-	var out bytes.Buffer
-	out.Write(arMagic)
+	total := len(arMagic)
 	for _, item := range items {
 		if len(item.data) > MaxPackageBytes {
 			return nil, errors.New("ar member exceeds size limit")
 		}
-		header := item.header
-		size := fmt.Sprintf("%-10d", len(item.data))
-		if len(size) != 10 {
-			return nil, errors.New("ar member size cannot be encoded")
-		}
-		copy(header[48:58], size)
-		out.Write(header[:])
-		out.Write(item.data)
-		if len(item.data)%2 != 0 {
-			out.WriteByte('\n')
+		total += 60 + len(item.data) + (len(item.data) & 1)
+	}
+	var out bytes.Buffer
+	out.Grow(total)
+	out.Write(arMagic)
+	for _, item := range items {
+		if err := writeARMember(&out, item); err != nil {
+			return nil, err
 		}
 	}
 	return out.Bytes(), nil
@@ -353,21 +360,43 @@ func tarContains(name string, data []byte, wanted string) (bool, error) {
 	return false, errors.New("archive has too many entries")
 }
 
+func validateAndAppendTarFile(archiveName string, data []byte, architecture, fileName string, content []byte) ([]byte, error) {
+	return rewriteTarFile(archiveName, data, architecture, true, fileName, content)
+}
+
 func appendTarFile(archiveName string, data []byte, fileName string, content []byte) ([]byte, error) {
+	return rewriteTarFile(archiveName, data, "", false, fileName, content)
+}
+
+func rewriteTarFile(archiveName string, data []byte, architecture string, validatePublic bool, fileName string, content []byte) ([]byte, error) {
 	reader, closeReader, err := compressedReader(archiveName, data)
 	if err != nil {
 		return nil, err
 	}
 	defer closeReader()
 	var compressed bytes.Buffer
+	compressed.Grow(len(data) + len(content) + 1024)
 	writer, closeWriter, err := compressedWriter(archiveName, &compressed)
 	if err != nil {
 		return nil, err
 	}
+	daemon := "usr/local/bin/rctld"
+	otherDaemon := "var/jb/" + daemon
+	if architecture == "iphoneos-arm64" {
+		daemon, otherDaemon = otherDaemon, daemon
+	}
+	protected := [3]string{relayConfigPath, "var/jb/" + relayConfigPath, daemon}
+
 	tw := tar.NewWriter(writer)
 	tr := tar.NewReader(reader)
-	directories := make(map[string]bool)
+	seen := make(map[string]struct{}, 64)
+	directories := make(map[string]struct{}, 32)
+	copyBufPtr := tarCopyBufPool.Get().(*[]byte)
+	defer tarCopyBufPool.Put(copyBufPtr)
+	copyBuf := *copyBufPtr
+
 	var total int64
+	foundDaemon := false
 	count := 0
 	for ; count < maxArchiveEntries; count++ {
 		header, nextErr := tr.Next()
@@ -381,9 +410,6 @@ func appendTarFile(archiveName string, data []byte, fileName string, content []b
 		if err != nil {
 			return nil, err
 		}
-		if clean == fileName {
-			return nil, errors.New("relay configuration already exists")
-		}
 		if header.Size < 0 || header.Size > maxArchiveEntryBytes {
 			return nil, errors.New("archive entry exceeds size limit")
 		}
@@ -391,22 +417,56 @@ func appendTarFile(archiveName string, data []byte, fileName string, content []b
 		if total > maxArchiveBytes {
 			return nil, errors.New("archive exceeds uncompressed size limit")
 		}
+		if validatePublic {
+			if _, dup := seen[clean]; dup {
+				return nil, errors.New("duplicate archive path")
+			}
+			seen[clean] = struct{}{}
+			if clean == relayConfigPath || clean == "var/jb/"+relayConfigPath || clean == fileName {
+				return nil, errors.New("base package already contains relay configuration")
+			}
+			for _, target := range protected {
+				if len(clean) < len(target) && strings.HasPrefix(target, clean) && target[len(clean)] == '/' && header.Typeflag != tar.TypeDir {
+					return nil, errors.New("package contains a non-directory runtime or identity ancestor")
+				}
+			}
+			if clean == otherDaemon {
+				return nil, errors.New("package runtime does not match architecture")
+			}
+			if clean == daemon {
+				if !header.FileInfo().Mode().IsRegular() || header.Size == 0 {
+					return nil, errors.New("package daemon must be a non-empty regular file")
+				}
+				foundDaemon = true
+			}
+		} else if clean == fileName {
+			return nil, errors.New("relay configuration already exists")
+		}
 		if header.Typeflag == tar.TypeDir {
-			directories[strings.TrimSuffix(clean, "/")] = true
+			directories[strings.TrimSuffix(clean, "/")] = struct{}{}
 		}
 		cloned := *header
 		if err := tw.WriteHeader(&cloned); err != nil {
 			return nil, err
 		}
-		if _, err := io.CopyN(tw, tr, header.Size); err != nil {
-			return nil, err
+		if header.Size > 0 {
+			n, err := io.CopyBuffer(tw, io.LimitReader(tr, header.Size), copyBuf)
+			if err != nil {
+				return nil, err
+			}
+			if n != header.Size {
+				return nil, io.ErrUnexpectedEOF
+			}
 		}
 	}
 	if count == maxArchiveEntries {
 		return nil, errors.New("archive has too many entries")
 	}
+	if validatePublic && !foundDaemon {
+		return nil, errors.New("package runtime does not match architecture")
+	}
 	for _, directory := range parentDirectories(fileName) {
-		if directories[directory] {
+		if _, ok := directories[directory]; ok {
 			continue
 		}
 		if err := tw.WriteHeader(&tar.Header{Name: directory + "/", Typeflag: tar.TypeDir, Mode: 0o755, Uid: 0, Gid: 0}); err != nil {
@@ -496,33 +556,14 @@ func parentDirectories(name string) []string {
 }
 
 func renderRelayPlist(values Personalization) ([]byte, error) {
-	escape := func(value string) string {
-		var out bytes.Buffer
-		_ = xml.EscapeText(&out, []byte(value))
-		return out.String()
-	}
-	return []byte(fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>Enabled</key>
-	<true/>
-	<key>DeviceName</key>
-	<string>%s</string>
-	<key>LocalAccessEnabled</key>
-	<true/>
-	<key>Relays</key>
-	<array>
-		<dict>
-			<key>Enabled</key>
-			<true/>
-			<key>RelayURL</key>
-			<string>%s</string>
-			<key>EnrollToken</key>
-			<string>%s</string>
-		</dict>
-	</array>
-</dict>
-</plist>
-`, escape(strings.TrimSpace(values.DeviceName)), escape(values.RelayURL), escape(values.Token))), nil
+	var out bytes.Buffer
+	out.Grow(512 + len(values.DeviceName) + len(values.RelayURL) + len(values.Token))
+	out.WriteString("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Enabled</key>\n\t<true/>\n\t<key>DeviceName</key>\n\t<string>")
+	_ = xml.EscapeText(&out, []byte(strings.TrimSpace(values.DeviceName)))
+	out.WriteString("</string>\n\t<key>LocalAccessEnabled</key>\n\t<true/>\n\t<key>Relays</key>\n\t<array>\n\t\t<dict>\n\t\t\t<key>Enabled</key>\n\t\t\t<true/>\n\t\t\t<key>RelayURL</key>\n\t\t\t<string>")
+	_ = xml.EscapeText(&out, []byte(values.RelayURL))
+	out.WriteString("</string>\n\t\t\t<key>EnrollToken</key>\n\t\t\t<string>")
+	_ = xml.EscapeText(&out, []byte(values.Token))
+	out.WriteString("</string>\n\t\t</dict>\n\t</array>\n</dict>\n</plist>\n")
+	return out.Bytes(), nil
 }
