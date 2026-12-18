@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import muxjs from 'mux.js'
+import mp4Transmuxer from 'mux.js/lib/mp4/transmuxer.js'
 import { cameraRecordingToMp4 } from '../src/lib/cameraRecording.ts'
 
 test('camera recording rejects empty input', async () => {
@@ -12,9 +12,9 @@ test('camera recording rejects input without complete frames', async () => {
 })
 
 test('camera recording copies segment views before muxer buffers are reused', async t => {
-  const original = muxjs.mp4.Transmuxer
-  t.after(() => { muxjs.mp4.Transmuxer = original })
-  muxjs.mp4.Transmuxer = class {
+  const original = mp4Transmuxer.Transmuxer
+  t.after(() => { mp4Transmuxer.Transmuxer = original })
+  mp4Transmuxer.Transmuxer = class {
     on(event, callback) { assert.equal(event, 'data'); this.emit = callback }
     push(source) { assert.deepEqual([...source], [7]) }
     flush() {

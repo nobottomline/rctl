@@ -15,6 +15,24 @@ You do not need a jailbroken device or a VPS for every contribution. Web,
 protocol, and many relay changes can be tested locally. Be explicit when a
 change still needs physical-device qualification.
 
+## Repository Layout
+
+| Path | Contents |
+| --- | --- |
+| `springboard/` | Screen capture, input injection, and SpringBoard-only actions |
+| `daemon/`, `core/` | Root HTTP/WebSocket server, IPC, WebRTC transport, and shared native code |
+| `app/`, `audio/` | Foreground-app camera and virtual-mic hooks; opt-in playback capture |
+| `updater/` | Detached transactional device updater |
+| `layout/` | Public package payload and maintainer scripts |
+| `web/` | Device control client for LAN and relay |
+| `relay/` | Go relay, setup wizard, and separate admin client in `relay/web-admin/` |
+| `mobile/` | Independent native controllers, not part of the device package |
+| `protocol/` | Versioned wire contracts, fixtures, and generated constants |
+| `scripts/` | Build, deploy, audit, and release tooling; see [scripts/README.md](scripts/README.md) |
+| `tests/` | Native host tests and benchmarks run through the Makefile |
+| `tools/` | Development and diagnostics utilities that are not shipped |
+| `docs/` | Architecture, feature contracts, operations, and qualification records |
+
 ## Propose One Change
 
 Search existing issues before starting. For a new feature, ownership change,
@@ -50,15 +68,10 @@ from the project owner by default; it does not grant permissions or require an
 additional owner-only approval. The owner can appoint other maintainers to
 review and merge contributions without granting them a direct-push exception.
 
-The `Main contribution checks` ruleset has a personal bypass for `@nobottomline`.
-The owner may push ordinary commits directly to `main` or merge without the PR
-gates; other users and bots do not have that exception. Direct owner pushes
-still trigger CI, but checks run after the push rather than blocking it.
-
-The separate `Protect main history` ruleset prohibits force-push and deletion
-of `main` with no bypass. Keep these rulesets separate: the owner's contribution
-bypass must not weaken history protection. Changing the list of CI jobs also
-requires updating the ruleset's exact check names and their GitHub Actions source.
+Only the project owner may push directly to `main`; CI then runs after the push
+instead of gating it. Force-push and deletion of `main` are prohibited for
+everyone. Renaming or adding required CI jobs also requires updating the
+branch ruleset's check names.
 
 ## Protect Users
 

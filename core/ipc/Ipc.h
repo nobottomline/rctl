@@ -77,8 +77,14 @@ bool rctl_ipc_send_prefixed(rctl_ipc *c, uint8_t type, uint8_t prefix,
 // Receive one framed message; *out is malloc'd (caller frees), NULL if len==0.
 // Blocks. false => EOF/error.
 bool rctl_ipc_recv(rctl_ipc *c, uint8_t *type, uint8_t **out, uint32_t *len);
+// Receive one framed message into a caller-owned reusable growable buffer
+// (*buf, *cap). Avoids per-frame malloc/free on hot video/audio loops.
+// Caller owns *buf and frees it once when done.
+bool rctl_ipc_recv_into(rctl_ipc *c, uint8_t *type, uint8_t **buf,
+                        uint32_t *cap, uint32_t *len);
 
 void rctl_ipc_close(rctl_ipc *c);
+void rctl_ipc_server_close(rctl_ipc_server *s);
 
 #ifdef __cplusplus
 }

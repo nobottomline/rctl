@@ -109,7 +109,7 @@ func NewHostUpdater(paths Paths, stateDir, version string) (*HostUpdater, error)
 	}
 	u.check = func(ctx context.Context) (releasefeed.Catalog, error) {
 		var buf bytes.Buffer
-		if err := releasefeed.Fetch(ctx, releasefeed.Client(), feedURL, releasefeed.MaxCatalog, &buf); err != nil {
+		if err := releasefeed.Fetch(ctx, u.client, feedURL, releasefeed.MaxCatalog, &buf); err != nil {
 			return releasefeed.Catalog{}, err
 		}
 		return releasefeed.Decode(buf.Bytes(), releasefeed.PublicKey(), time.Now())

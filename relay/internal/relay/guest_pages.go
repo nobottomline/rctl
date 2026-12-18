@@ -6,10 +6,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"html"
+	"io"
 	"net/http"
-	"os"
-	"path/filepath"
-	"strings"
 )
 
 //go:embed guest_landing.css
@@ -52,12 +50,12 @@ func (s *server) handleGuestControl(w http.ResponseWriter, r *http.Request) {
 		guestErrorPage(w, 409, "The device or relay connection is unavailable. Retry while your access is valid, or contact the owner.")
 		return
 	}
-	raw, e := os.ReadFile(filepath.Join(s.cfg.WebDir, "index.html"))
+	page, e := s.loadControlPageIndex()
 	if e != nil {
 		guestErrorPage(w, 503, "The device control client is unavailable. Contact the owner.")
 		return
 	}
-	if !strings.Contains(string(raw), `name="rctl-guest-client" content="1"`) {
+	if !page.hasGuestMeta {
 		guestErrorPage(w, 409, "The relay needs an updated control client before it can accept guests.")
 		return
 	}
@@ -65,7 +63,33 @@ func (s *server) handleGuestControl(w http.ResponseWriter, r *http.Request) {
 	nonce := guestNonce()
 	guestPageHeaders(w, nonce)
 	script := `<script nonce="` + nonce + `">window.RCTL_GUEST_BOOTSTRAP=` + string(bootstrap) + `;window.RCTL_WEBRTC=1;</script>`
-	page := strings.Replace(string(raw), "<script ", `<script nonce="`+nonce+`" `, 1)
-	page = strings.Replace(page, "<head>", "<head>"+script, 1)
-	writeText(w, 200, "text/html; charset=utf-8", page)
+	scriptRepl := `<script nonce="` + nonce + `" `
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(200)
+	raw := page.raw
+	switch {
+	case page.headEnd >= 0 && page.scriptIdx >= 0 && page.headEnd <= page.scriptIdx:
+		_, _ = w.Write(raw[:page.headEnd])
+		_, _ = io.WriteString(w, script)
+		_, _ = w.Write(raw[page.headEnd:page.scriptIdx])
+		_, _ = io.WriteString(w, scriptRepl)
+		_, _ = w.Write(raw[page.scriptIdx+len(htmlScriptTag):])
+	case page.headEnd >= 0 && page.scriptIdx >= 0 && page.scriptIdx < page.headEnd:
+		_, _ = w.Write(raw[:page.scriptIdx])
+		_, _ = io.WriteString(w, scriptRepl)
+		_, _ = w.Write(raw[page.scriptIdx+len(htmlScriptTag) : page.headEnd])
+		_, _ = io.WriteString(w, script)
+		_, _ = w.Write(raw[page.headEnd:])
+	case page.headEnd >= 0:
+		_, _ = w.Write(raw[:page.headEnd])
+		_, _ = io.WriteString(w, script)
+		_, _ = w.Write(raw[page.headEnd:])
+	case page.scriptIdx >= 0:
+		_, _ = w.Write(raw[:page.scriptIdx])
+		_, _ = io.WriteString(w, scriptRepl)
+		_, _ = w.Write(raw[page.scriptIdx+len(htmlScriptTag):])
+	default:
+		_, _ = w.Write(raw)
+	}
 }

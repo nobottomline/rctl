@@ -3,9 +3,12 @@
 #import "protocol/Capabilities.h"
 #import "config/LocalAccess.h"
 #import <Foundation/Foundation.h>
-#import <stdlib.h>
-#import <time.h>
+#import <fcntl.h>
 #import <pthread.h>
+#import <stdlib.h>
+#import <string.h>
+#import <time.h>
+#import <unistd.h>
 
 // IOPMAssertion (IOKit power management) — declared locally with C linkage; the
 // header isn't in the iOS SDK. Used to keep the device awake ONLY while
@@ -19,10 +22,16 @@ int IOPMAssertionRelease(RCTLPMAssertionID assertionID);
 #define RCTL_RELAY_CONFIG_PLIST @"/var/mobile/Library/Preferences/com.greatlove.rctl.relay.plist"
 
 static void relay_log(NSString *line) {
-    FILE *f = fopen("/tmp/rctld.log", "a");
-    if (!f) return;
-    fprintf(f, "[%ld pid=%d] [relay] %s\n", (long)time(NULL), getpid(), [line UTF8String]);
-    fclose(f);
+    int fd = open("/tmp/rctld.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    char buf[512];
+    int n = snprintf(buf, sizeof(buf), "[%ld pid=%d] [relay] %s\n",
+                     (long)time(NULL), getpid(), line ? line.UTF8String : "");
+    if (n > 0) {
+        size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
+        (void)write(fd, buf, len);
+    }
+    close(fd);
 }
 
 static NSString *relay_random_hex(NSUInteger bytes) {
@@ -60,7 +69,7 @@ static NSMutableArray *g_relay_clients;
 @property(nonatomic, copy) NSString *relayURL;
 @property(nonatomic, copy) NSString *routePrefix;
 @property(nonatomic, assign) BOOL running;
-@property(nonatomic, assign) BOOL connected;
+@property(atomic, assign) BOOL connected;
 @property(nonatomic, assign) BOOL reconnectScheduled;
 @property(nonatomic, assign) NSInteger reconnectDelay;
 @property(nonatomic, assign) NSInteger connGen;
@@ -178,7 +187,7 @@ static NSMutableArray *g_relay_clients;
         root[@"DeviceID"] = self.deviceID ?: @"";
         NSString *dir = [RCTL_RELAY_CONFIG_PLIST stringByDeletingLastPathComponent];
         [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-        if (![root writeToFile:RCTL_RELAY_CONFIG_PLIST atomically:YES]) {
+        if (!rctl_write_private_plist(root, RCTL_RELAY_CONFIG_PLIST)) {
             relay_log(@"failed to save relay config");
         }
     } @finally {
@@ -196,7 +205,13 @@ static NSMutableArray *g_relay_clients;
     }
     if (@available(iOS 13.0, *)) {
         NSString *urlString = self.config[@"RelayURL"];
-        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlString]];
+        NSURL *relayURL = urlString.length ? [NSURL URLWithString:urlString] : nil;
+        if (!relayURL) {
+            relay_log(@"disabled: malformed RelayURL");
+            self.running = NO;
+            return;
+        }
+        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:relayURL];
         NSString *token = [self tokenFromConfig:self.config];
         [request setValue:[@"Bearer " stringByAppendingString:token] forHTTPHeaderField:@"Authorization"];
         request.timeoutInterval = 20;
@@ -887,12 +902,12 @@ didReceiveResponse:(NSURLResponse *)response
         [self releaseWakeAssertion];
         return;
     }
-    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
     if (self.wakeAssertion != 0 && now - self.wakeAssertionAt > 90.0) {
         [self releaseWakeAssertion];   // cap: don't stay awake through a long outage
     }
     if (self.task) {
-        if (NSProcessInfo.processInfo.systemUptime - self.lastActivityAt > 40.0) {
+        if (now - self.lastActivityAt > 40.0) {
             relay_log(@"supervisor: link stale, reconnecting");
             [self scheduleReconnect];
             return;
@@ -934,7 +949,7 @@ didReceiveResponse:(NSURLResponse *)response
                                          CFSTR("com.greatlove.rctl.relay.reconnect"), &aid);
     if (rc == 0 && aid != 0) {
         self.wakeAssertion = aid;
-        self.wakeAssertionAt = [NSDate timeIntervalSinceReferenceDate];
+        self.wakeAssertionAt = NSProcessInfo.processInfo.systemUptime;
         relay_log(@"wake assertion held for reconnect");
     }
 }
@@ -955,7 +970,7 @@ didReceiveResponse:(NSURLResponse *)response
     NSInteger delay = self.reconnectDelay;
     self.reconnectDelay = MIN(self.reconnectDelay * 2, 60);
     uint32_t jitterMs = arc4random_uniform(1000);
-    self.reconnectAt = [NSDate timeIntervalSinceReferenceDate] + (NSTimeInterval)delay + (NSTimeInterval)jitterMs / 1000.0;
+    self.reconnectAt = NSProcessInfo.processInfo.systemUptime + (NSTimeInterval)delay + (NSTimeInterval)jitterMs / 1000.0;
     relay_log([NSString stringWithFormat:@"reconnect in %lds + %ums jitter", (long)delay, jitterMs]);
     [self ensureSupervisor];
 }
@@ -990,22 +1005,37 @@ static void relay_webrtc_send_routed(void *ctx, const char *json) {
 }
 
 void rctl_relay_start(void) {
-    NSDictionary *raw = [NSDictionary dictionaryWithContentsOfFile:RCTL_RELAY_CONFIG_PLIST];
-    if (![raw isKindOfClass:[NSDictionary class]] ||
-        ![raw[@"Enabled"] respondsToSelector:@selector(boolValue)] || ![raw[@"Enabled"] boolValue]) {
+    NSMutableDictionary *root = nil;
+    NSString *deviceID = nil;
+    BOOL persistFailed = NO;
+    // Read and conditionally persist DeviceID under the shared config lock so
+    // concurrent LocalAccessEnabled updates can never be clobbered.
+    rctl_relay_config_lock();
+    @try {
+        NSDictionary *raw = [NSDictionary dictionaryWithContentsOfFile:RCTL_RELAY_CONFIG_PLIST];
+        if ([raw isKindOfClass:[NSDictionary class]] &&
+            [raw[@"Enabled"] respondsToSelector:@selector(boolValue)] &&
+            [raw[@"Enabled"] boolValue]) {
+            root = [raw mutableCopy];
+            deviceID = [root[@"DeviceID"] isKindOfClass:[NSString class]] ? root[@"DeviceID"] : nil;
+            if (deviceID.length < 16) {
+                deviceID = relay_random_hex(16);
+                root[@"DeviceID"] = deviceID;
+                if (!rctl_write_private_plist(root, RCTL_RELAY_CONFIG_PLIST)) {
+                    persistFailed = YES;
+                }
+            }
+        }
+    } @finally {
+        rctl_relay_config_unlock();
+    }
+    if (!root) {
         relay_log(@"disabled: config plist missing or Enabled=false");
         return;
     }
-
-    NSMutableDictionary *root = [raw mutableCopy];
-    NSString *deviceID = [root[@"DeviceID"] isKindOfClass:[NSString class]] ? root[@"DeviceID"] : nil;
-    if (deviceID.length < 16) {
-        deviceID = relay_random_hex(16);
-        root[@"DeviceID"] = deviceID;
-        if (![root writeToFile:RCTL_RELAY_CONFIG_PLIST atomically:YES]) {
-            relay_log(@"disabled: failed to persist DeviceID");
-            return;
-        }
+    if (persistFailed) {
+        relay_log(@"disabled: failed to persist DeviceID");
+        return;
     }
 
     NSArray *configured = [root[@"Relays"] isKindOfClass:[NSArray class]] ? root[@"Relays"] : nil;
@@ -1060,7 +1090,9 @@ char *rctl_relay_status_json(void) {
     NSData *data = [NSJSONSerialization dataWithJSONObject:@{
         @"configured": @(clients.count), @"connected": @(connected), @"relays": entries,
     } options:0 error:nil];
+    if (!data) return strdup("{\"configured\":0,\"connected\":0,\"relays\":[]}");
     char *result = (char *)malloc(data.length + 1);
+    if (!result) return NULL;
     memcpy(result, data.bytes, data.length); result[data.length] = 0;
     return result;
 }

@@ -5,9 +5,47 @@ determined by GitHub Releases, not by the presence of a changelog entry.
 
 ## Unreleased
 
+Changes since `0.4.5`:
+
+### Added
+
+- Native iOS relay administration for controllers with the `relay.admin` scope:
+  devices, enrollment and pairing, controllers, guest access, browser sessions,
+  activity, and relay updates. The relay advertises `controller.relay_admin_v1`;
+  only a browser admin session can grant or remove the scope.
+- Basic guest permission presets in the protocol registry and a generated Swift
+  permission catalog.
+- `scripts/release.sh` for release preflight, preparation, tagging, draft
+  verification, preview and stable publication, and relay candidates, with
+  `docs/RELEASING.md` as the single release runbook.
+- `scripts/deploy-relay.sh` for verified relay deployment to an unmanaged
+  systemd host, with backup, acceptance checks, and automatic rollback.
+
+### Changed
+
+- Performance and reliability work across the device runtime (capture, encode,
+  audio, input, IPC, HTTP worker pool, WebRTC), the relay (WebSocket, tunnels,
+  SQLite, authentication), both web clients, and the native iOS modules.
+- Release workflows validate rollback tags up front, separate preview from
+  stable publication, and publish in resumable stages.
+
+### Fixed
+
+- The local device service rejects cross-origin WebSocket handshakes on
+  `/ws/term` and `/ws/signal`, and WebRTC file channels are isolated per session.
+- Every relay admin route enforces the same-origin check; admin actions are
+  attributed only to verified sessions; fresh browser sign-ins cannot be revoked
+  by a controller.
+- Bounded relay tunnel response buffers, segmented HTTP request parsing on the
+  device, and connection-thread limits.
+- The rootful iOS 14 build under Xcode 27 libc++.
+
+The native iOS controller is in development and is not distributed. Device
+packages, update catalogs and APT are unchanged until a release is published.
+
 ## 0.4.5
 
-Release candidate pending version-scoped device and fresh-host qualification.
+Published pre-release for opt-in testing; not GitHub latest and not in APT.
 Changes since stable `0.4.4`:
 
 ### Added

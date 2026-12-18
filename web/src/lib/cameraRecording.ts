@@ -1,4 +1,4 @@
-import muxjs from 'mux.js'
+import mp4Transmuxer from 'mux.js/lib/mp4/transmuxer.js'
 
 interface TransmuxedSegment {
   initSegment: Uint8Array
@@ -10,7 +10,7 @@ export async function cameraRecordingToMp4(recording: Blob): Promise<Blob> {
   if (source.byteLength === 0) throw new Error('Camera recording is empty')
 
   const parts: BlobPart[] = []
-  const transmuxer = new muxjs.mp4.Transmuxer({ keepOriginalTimestamps: false })
+  const transmuxer = new mp4Transmuxer.Transmuxer({ keepOriginalTimestamps: false })
   transmuxer.on('data', (segment: TransmuxedSegment) => {
     parts.push(new Uint8Array(segment.initSegment), new Uint8Array(segment.data))
   })

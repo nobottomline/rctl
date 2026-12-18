@@ -121,7 +121,9 @@ public enum SignalingMessage: ValidatedWireMessage, Encodable {
             guard servers.count <= 16 else {
                 throw WireValidationError.invalidField("ready.iceServers")
             }
-            _ = try servers.map { try $0.validated() }
+            for server in servers {
+                _ = try server.validated()
+            }
         case let .offer(sdp), let .answer(sdp):
             guard !sdp.isEmpty, sdp.utf8.count <= WireLimits.signalingJSONBytes else {
                 throw WireValidationError.invalidField("sessionDescription.sdp")
@@ -135,5 +137,159 @@ public enum SignalingMessage: ValidatedWireMessage, Encodable {
             }
         }
         return self
+    }
+
+    func encodeFast() throws -> Data? {
+        _ = try validated()
+        switch self {
+        case .ready:
+            return nil
+        case let .offer(sdp):
+            var data = Data()
+            data.reserveCapacity(sdp.utf8.count + 48)
+            FastWireJSON.appendStatic(#"{"kind":"offer","payload":{"sdp":"#, to: &data)
+            FastWireJSON.appendJSONEscaped(sdp, to: &data)
+            FastWireJSON.appendStatic("}}", to: &data)
+            return data
+        case let .answer(sdp):
+            var data = Data()
+            data.reserveCapacity(sdp.utf8.count + 48)
+            FastWireJSON.appendStatic(#"{"kind":"answer","payload":{"sdp":"#, to: &data)
+            FastWireJSON.appendJSONEscaped(sdp, to: &data)
+            FastWireJSON.appendStatic("}}", to: &data)
+            return data
+        case let .candidate(candidate, mid):
+            var data = Data()
+            data.reserveCapacity(candidate.utf8.count + mid.utf8.count + 64)
+            FastWireJSON.appendStatic(#"{"kind":"candidate","payload":{"candidate":"#, to: &data)
+            FastWireJSON.appendJSONEscaped(candidate, to: &data)
+            FastWireJSON.appendStatic(#","mid":"#, to: &data)
+            FastWireJSON.appendJSONEscaped(mid, to: &data)
+            FastWireJSON.appendStatic("}}", to: &data)
+            return data
+        }
+    }
+
+    static func decodeFast(from data: Data) throws -> SignalingMessage? {
+        data.withUnsafeBytes { buf in
+            var i = 0
+            FastWireJSON.skipWhitespace(buf, &i)
+            guard i < buf.count, buf[i] == 0x7B else { return nil }
+            i &+= 1
+            FastWireJSON.skipWhitespace(buf, &i)
+            if i < buf.count, buf[i] == 0x7D { return nil }
+
+            enum Kind { case candidate, offer, answer }
+            var kind: Kind?
+            var candidateRange: Range<Int>?
+            var midRange: Range<Int>?
+            var sdpRange: Range<Int>?
+            var sawPayload = false
+
+            @inline(__always)
+            func matches(_ range: Range<Int>, _ literal: StaticString) -> Bool {
+                guard range.count == literal.utf8CodeUnitCount else { return false }
+                let start = literal.utf8Start
+                var k = 0
+                while k < range.count {
+                    if buf[range.lowerBound &+ k] != start[k] { return false }
+                    k &+= 1
+                }
+                return true
+            }
+
+            while true {
+                guard let keyRange = FastWireJSON.readPlainStringRange(buf, &i) else { return nil }
+                FastWireJSON.skipWhitespace(buf, &i)
+                guard i < buf.count, buf[i] == 0x3A else { return nil }
+                i &+= 1
+                FastWireJSON.skipWhitespace(buf, &i)
+
+                if matches(keyRange, "kind") {
+                    guard kind == nil, let val = FastWireJSON.readPlainStringRange(buf, &i) else { return nil }
+                    if matches(val, "candidate") { kind = .candidate }
+                    else if matches(val, "offer") { kind = .offer }
+                    else if matches(val, "answer") { kind = .answer }
+                    else { return nil }
+                } else if matches(keyRange, "payload") {
+                    guard !sawPayload, i < buf.count, buf[i] == 0x7B else { return nil }
+                    sawPayload = true
+                    i &+= 1
+                    FastWireJSON.skipWhitespace(buf, &i)
+                    if i < buf.count, buf[i] == 0x7D { return nil }
+                    while true {
+                        guard let subKey = FastWireJSON.readPlainStringRange(buf, &i) else { return nil }
+                        FastWireJSON.skipWhitespace(buf, &i)
+                        guard i < buf.count, buf[i] == 0x3A else { return nil }
+                        i &+= 1
+                        FastWireJSON.skipWhitespace(buf, &i)
+
+                        if matches(subKey, "candidate") {
+                            guard candidateRange == nil, let v = FastWireJSON.readPlainStringRange(buf, &i) else { return nil }
+                            candidateRange = v
+                        } else if matches(subKey, "mid") {
+                            guard midRange == nil, let v = FastWireJSON.readPlainStringRange(buf, &i) else { return nil }
+                            midRange = v
+                        } else if matches(subKey, "sdp") {
+                            guard sdpRange == nil, let v = FastWireJSON.readPlainStringRange(buf, &i) else { return nil }
+                            sdpRange = v
+                        } else {
+                            guard FastWireJSON.skipSimpleValue(buf, &i) else { return nil }
+                        }
+
+                        FastWireJSON.skipWhitespace(buf, &i)
+                        guard i < buf.count else { return nil }
+                        if buf[i] == 0x2C {
+                            i &+= 1
+                            FastWireJSON.skipWhitespace(buf, &i)
+                            continue
+                        }
+                        if buf[i] == 0x7D {
+                            i &+= 1
+                            break
+                        }
+                        return nil
+                    }
+                } else {
+                    guard FastWireJSON.skipSimpleValue(buf, &i) else { return nil }
+                }
+
+                FastWireJSON.skipWhitespace(buf, &i)
+                guard i < buf.count else { return nil }
+                if buf[i] == 0x2C {
+                    i &+= 1
+                    FastWireJSON.skipWhitespace(buf, &i)
+                    continue
+                }
+                if buf[i] == 0x7D {
+                    i &+= 1
+                    break
+                }
+                return nil
+            }
+
+            FastWireJSON.skipWhitespace(buf, &i)
+            guard i == buf.count, sawPayload, let kind else { return nil }
+
+            func makeString(_ range: Range<Int>) -> String {
+                let slice = UnsafeBufferPointer(
+                    start: buf.baseAddress!.advanced(by: range.lowerBound).assumingMemoryBound(to: UInt8.self),
+                    count: range.count
+                )
+                return String(decoding: slice, as: UTF8.self)
+            }
+
+            switch kind {
+            case .candidate:
+                guard let candidateRange, let midRange else { return nil }
+                return .candidate(candidate: makeString(candidateRange), mid: makeString(midRange))
+            case .offer:
+                guard let sdpRange else { return nil }
+                return .offer(sdp: makeString(sdpRange))
+            case .answer:
+                guard let sdpRange else { return nil }
+                return .answer(sdp: makeString(sdpRange))
+            }
+        }
     }
 }

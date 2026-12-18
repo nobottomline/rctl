@@ -31,7 +31,7 @@ func (s *server) handleControllerPresence(w http.ResponseWriter, r *http.Request
 		return
 	}
 	now := time.Now()
-	if allowed, _ := s.limiter.allow("controller-heartbeat:"+principal.ControllerID,
+	if allowed, _ := s.limiter.allowBucket("controller-heartbeat", principal.ControllerID,
 		rateLimitConfig{Max: 6, Window: time.Minute}, now); !allowed {
 		w.Header().Set("Retry-After", "30")
 		writeErr(w, http.StatusTooManyRequests, "rate_limited")

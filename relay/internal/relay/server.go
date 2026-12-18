@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -23,16 +24,38 @@ import (
 // Version is the build version, overridable via -ldflags "-X ...relay.Version=...".
 var Version = "dev"
 
+type cachedPublicOrigin struct {
+	raw       string
+	canonical string
+}
+
 type server struct {
-	cfg config
-	db  *sql.DB
-	log *slog.Logger
+	cfg    config
+	db     *sql.DB
+	readDB *sql.DB
+	log    *slog.Logger
 
 	startedAt time.Time
 
 	mu      sync.RWMutex
 	devices map[string]*deviceConn
 	limiter *rateLimiter
+
+	publicOrigin   atomic.Pointer[cachedPublicOrigin]
+	lastNoncePrune atomic.Int64
+
+	stmtMu sync.Mutex
+	stmts  [stmtCount]atomic.Pointer[cachedStmt]
+
+	deviceSecrets  deviceSecretCache
+	controllerKeys controllerKeyCache
+
+	hostUpdateMu     sync.Mutex
+	hostUpdateSocket string
+	hostUpdateClient *http.Client
+
+	controlPageMu    sync.RWMutex
+	controlPageCache cachedControlPage
 
 	controllerSignalsMu sync.Mutex
 	controllerGrantsMu  sync.Mutex
@@ -45,8 +68,27 @@ type server struct {
 	packageMu           sync.Mutex
 	publicPackage       []byte
 	publicPackageInfo   deb.Info
+	publicPrepared      *deb.Prepared
 	rootlessPackage     []byte
 	rootlessPackageInfo deb.Info
+	rootlessPrepared    *deb.Prepared
+}
+
+func (s *server) readerDB() *sql.DB {
+	if s.readDB != nil {
+		return s.readDB
+	}
+	return s.db
+}
+
+func (s *server) close() {
+	s.closePreparedStmts()
+	if s.readDB != nil {
+		_ = s.readDB.Close()
+	}
+	if s.db != nil {
+		_ = s.db.Close()
+	}
 }
 
 func Run() {
@@ -62,39 +104,41 @@ func Run() {
 		os.Exit(1)
 	}
 
-	db, err := sql.Open("sqlite", cfg.DatabasePath)
+	db, readDB, err := openRelayDB(cfg.DatabasePath)
 	if err != nil {
 		logger.Error("open database", "error", err)
 		os.Exit(1)
 	}
-	db.SetMaxOpenConns(1)
 
 	s := &server{
 		cfg:       cfg,
 		db:        db,
+		readDB:    readDB,
 		log:       logger,
 		startedAt: time.Now(),
 		devices:   make(map[string]*deviceConn),
 		limiter:   newRateLimiter(5 * time.Minute),
 	}
 	if cfg.PublicPackagePath != "" {
-		packageData, packageInfo, err := loadPublicPackage(cfg.PublicPackagePath)
+		packageData, packageInfo, prepared, err := loadPublicPackagePrepared(cfg.PublicPackagePath)
 		if err != nil || packageInfo.Architecture != "iphoneos-arm" {
 			logger.Error("load public device package", "error", err)
 			os.Exit(1)
 		}
 		s.publicPackage = packageData
 		s.publicPackageInfo = packageInfo
+		s.publicPrepared = prepared
 		logger.Info("public device package ready", "version", packageInfo.Version, "format", packageInfo.DataFormat)
 	}
 	if cfg.RootlessPackagePath != "" {
-		packageData, packageInfo, err := loadPublicPackage(cfg.RootlessPackagePath)
+		packageData, packageInfo, prepared, err := loadPublicPackagePrepared(cfg.RootlessPackagePath)
 		if err != nil || packageInfo.Architecture != "iphoneos-arm64" {
 			logger.Error("load rootless device package (expected iphoneos-arm64)", "error", err)
 			os.Exit(1)
 		}
 		s.rootlessPackage = packageData
 		s.rootlessPackageInfo = packageInfo
+		s.rootlessPrepared = prepared
 		logger.Info("rootless device package ready", "version", packageInfo.Version)
 	}
 	if err := s.migrate(context.Background()); err != nil {
@@ -133,7 +177,7 @@ func Run() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = httpServer.Shutdown(ctx)
-	_ = db.Close()
+	s.close()
 }
 
 func (s *server) routes(mux *http.ServeMux) {

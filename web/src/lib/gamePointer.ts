@@ -15,6 +15,8 @@ export function pointerCaptureUnavailable(recording: boolean, keyboard: string, 
 }
 type State = { dx: number; dy: number; wheel: number; buttons: number; time: number }
 type Pending = { resolve: (value: Record<string, unknown>) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }
+// DOM: left/middle/right/back/forward; HID: left/right/middle/back/forward.
+const BUTTON_MASK = [1, 4, 2, 8, 16] as const
 
 // Movement is relative and never replayed after a reconnect. Button transitions
 // keep their order, while movement between transitions is summed at 60 Hz.
@@ -42,10 +44,12 @@ export class GamePointer {
   constructor(changed: (status: PointerStatus) => void) { this.changed = changed }
   get active() { return this.status.mode === 'active' }
   private update(mode: PointerStatus['mode'], error?: string) {
-    this.status = { mode, error, available: this.channel?.readyState === 'open' && this.motionChannel?.readyState === 'open' }
+    const available = this.channel?.readyState === 'open' && this.motionChannel?.readyState === 'open'
+    if (this.status.mode === mode && this.status.error === error && this.status.available === available) return
+    this.status = { mode, error, available }
     this.changed(this.status)
   }
-  private onOpen = () => this.update('idle')
+  private onOpen = () => this.update(this.status.mode === 'error' ? 'idle' : this.status.mode)
   private onClose = () => {
     this.stop('Pointer connection lost')
     for (const p of this.requests.values()) { clearTimeout(p.timer); p.reject(new Error('Pointer connection lost')) }
@@ -148,15 +152,14 @@ export class GamePointer {
   }
   move(dx: number, dy: number, wheel = 0) {
     if (!this.active) return
-    if (![dx, dy, wheel].every(Number.isFinite)) return
+    if (!Number.isFinite(dx) || !Number.isFinite(dy) || !Number.isFinite(wheel)) return
     if (!this.motionAt) this.motionAt = performance.now()
     this.dx += dx; this.dy += dy; this.wheel += wheel
     if (Math.abs(this.dx) > 2048 || Math.abs(this.dy) > 2048 || Math.abs(this.wheel) > 120) this.stop('Pointer input exceeded the safe buffer')
   }
   button(button: number, down: boolean) {
     if (!this.active || !Number.isInteger(button) || button < 0 || button > 4) return
-    // DOM: left/middle/right; HID: left/right/middle.
-    const mask = [1, 4, 2, 8, 16][button]
+    const mask = BUTTON_MASK[button]
     const next = down ? this.buttons | mask : this.buttons & ~mask
     if (next === this.buttons) return
     this.flushMotion()

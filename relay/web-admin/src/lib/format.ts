@@ -1,13 +1,29 @@
 // Relative + absolute time helpers. Relay timestamps are unix seconds.
 
+const ABS_DATE_FMT = new Intl.DateTimeFormat(undefined, {
+  month: 'short',
+  day: 'numeric',
+  hour: '2-digit',
+  minute: '2-digit',
+})
+
+const MAX_MEMO = 256
+const uaCacheNoTouch = new Map<string, string>()
+const uaCacheTouch = new Map<string, string>()
+const clientCacheNoTouch = new Map<string, Map<string, string>>()
+const clientCacheTouch = new Map<string, Map<string, string>>()
+let clientCacheSize = 0
+const eventCache = new Map<string, string>()
+
+function memoSet(cache: Map<string, string>, key: string, value: string): string {
+  if (cache.size >= MAX_MEMO) cache.clear()
+  cache.set(key, value)
+  return value
+}
+
 export function fmtAbs(sec?: number): string {
   if (!sec) return '—'
-  return new Date(sec * 1000).toLocaleString(undefined, {
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  })
+  return ABS_DATE_FMT.format(sec * 1000)
 }
 
 export function fmtRel(sec?: number): string {
@@ -30,43 +46,44 @@ export function shortId(id: string, head = 8, tail = 4): string {
   return `${id.slice(0, head)}…${end}`
 }
 
+function osFromUserAgent(ua: string, isMultiTouch: boolean): string {
+  if (ua.includes('iPhone')) return 'iPhone'
+  if (ua.includes('iPad')) return 'iPad'
+  if (ua.includes('Android')) return 'Android'
+  if (ua.includes('Mac OS X') || ua.includes('Macintosh')) {
+    // iPadOS Safari sends a macOS UA in desktop mode; touch tells it from a Mac
+    return isMultiTouch ? 'iPad' : 'macOS'
+  }
+  if (ua.includes('Windows')) return 'Windows'
+  if (ua.includes('Linux')) return 'Linux'
+  return ''
+}
+
+function browserFromUserAgent(ua: string): string {
+  if (ua.includes('Edg/')) return 'Edge'
+  if (ua.includes('OPR/') || ua.includes('Opera')) return 'Opera'
+  if (ua.includes('Firefox/')) return 'Firefox'
+  if (ua.includes('Chrome/')) return 'Chrome'
+  if (ua.includes('Safari/')) return 'Safari'
+  if (ua.includes('curl/')) return 'curl'
+  return ''
+}
+
 // Best-effort "Browser · OS" label from a User-Agent string. `touch` is the
 // client's navigator.maxTouchPoints: iPadOS Safari sends a macOS User-Agent in its
 // default desktop mode, so touch capability is the only way to tell an iPad apart.
 export function describeUserAgent(ua?: string, touch?: number): string {
   if (!ua) return 'Unknown client'
-  const browser = /Edg\//.test(ua)
-    ? 'Edge'
-    : /OPR\/|Opera/.test(ua)
-      ? 'Opera'
-      : /Firefox\//.test(ua)
-        ? 'Firefox'
-        : /Chrome\//.test(ua)
-          ? 'Chrome'
-          : /Safari\//.test(ua)
-            ? 'Safari'
-            : /curl\//.test(ua)
-              ? 'curl'
-              : ''
-  const os = /iPhone/.test(ua)
-    ? 'iPhone'
-    : /iPad/.test(ua)
-      ? 'iPad'
-      : /Android/.test(ua)
-        ? 'Android'
-        : /Mac OS X|Macintosh/.test(ua)
-          ? (touch ?? 0) > 1
-            ? 'iPad' // iPadOS Safari sends a macOS UA in desktop mode; touch tells it from a Mac
-            : 'macOS'
-          : /Windows/.test(ua)
-            ? 'Windows'
-            : /Linux/.test(ua)
-              ? 'Linux'
-              : ''
-  if (browser && os) return `${browser} · ${os}`
-  if (browser) return browser
-  if (os) return os
-  return ua.length > 28 ? ua.slice(0, 28) + '…' : ua
+  const isMultiTouch = (touch ?? 0) > 1
+  const cache = isMultiTouch ? uaCacheTouch : uaCacheNoTouch
+  const cached = cache.get(ua)
+  if (cached !== undefined) return cached
+  const browser = browserFromUserAgent(ua)
+  const os = osFromUserAgent(ua, isMultiTouch)
+  const result = browser && os
+    ? `${browser} · ${os}`
+    : browser || os || (ua.length > 28 ? ua.slice(0, 28) + '…' : ua)
+  return memoSet(cache, ua, result)
 }
 
 // Browser brand from Sec-CH-UA client hints. Brave/Edge/Opera all ship Chrome's
@@ -74,22 +91,55 @@ export function describeUserAgent(ua?: string, touch?: number): string {
 // hints carry the real brand. Empty for non-Chromium browsers (Firefox/Safari).
 function brandFromHints(hints?: string): string {
   if (!hints) return ''
-  const brands = [...hints.matchAll(/"([^"]+)"/g)].map((m) => m[1])
-  if (brands.some((b) => /Brave/i.test(b))) return 'Brave'
-  if (brands.some((b) => /Edge/i.test(b))) return 'Edge'
-  if (brands.some((b) => /OPR|Opera/i.test(b))) return 'Opera'
-  if (brands.some((b) => /Google Chrome/i.test(b))) return 'Chrome'
-  return ''
+  let rank = 0 // 4=Brave, 3=Edge, 2=Opera, 1=Chrome (preserves exact priority)
+  let pos = 0
+  while (pos < hints.length) {
+    const start = hints.indexOf('"', pos)
+    if (start < 0) break
+    const end = hints.indexOf('"', start + 1)
+    if (end < 0) break
+    const brand = hints.slice(start + 1, end).toLowerCase()
+    if (brand.includes('brave')) return 'Brave'
+    if (rank < 3 && brand.includes('edge')) rank = 3
+    else if (rank < 2 && (brand.includes('opr') || brand.includes('opera'))) rank = 2
+    else if (rank < 1 && brand.includes('google chrome')) rank = 1
+    pos = end + 1
+  }
+  return rank === 3 ? 'Edge' : rank === 2 ? 'Opera' : rank === 1 ? 'Chrome' : ''
 }
 
 // "Browser · OS", preferring the client-hint brand so e.g. Brave isn't mislabeled
 // as Chrome. Falls back to the User-Agent for the browser and always for the OS.
 export function describeClient(ua?: string, hints?: string, touch?: number): string {
+  if (!hints) return describeUserAgent(ua, touch)
+  const isMultiTouch = (touch ?? 0) > 1
+  const outer = isMultiTouch ? clientCacheTouch : clientCacheNoTouch
+  const uaKey = ua || ''
+  let inner = outer.get(uaKey)
+  if (inner) {
+    const cached = inner.get(hints)
+    if (cached !== undefined) return cached
+  }
   const brand = brandFromHints(hints)
-  if (!brand) return describeUserAgent(ua, touch)
-  const full = describeUserAgent(ua, touch)
-  const os = full.includes(' · ') ? full.split(' · ')[1] : ''
-  return os ? `${brand} · ${os}` : brand
+  const result = !brand
+    ? describeUserAgent(ua, touch)
+    : (() => {
+        const os = ua ? osFromUserAgent(ua, isMultiTouch) : ''
+        return os ? `${brand} · ${os}` : brand
+      })()
+  if (clientCacheSize >= MAX_MEMO) {
+    clientCacheNoTouch.clear()
+    clientCacheTouch.clear()
+    clientCacheSize = 0
+    inner = undefined
+  }
+  if (!inner) {
+    inner = new Map<string, string>()
+    outer.set(uaKey, inner)
+  }
+  inner.set(hints, result)
+  clientCacheSize++
+  return result
 }
 
 // "in 29d" / "in 5h" — for a future timestamp (e.g. when a session auto-expires).
@@ -149,8 +199,10 @@ export function fmtDurationLong(sec?: number): string {
 // Turns a snake_case audit event into a readable sentence: "controller_renamed"
 // -> "Controller renamed". Only a fallback for events without a curated label.
 export function humanizeEvent(event: string): string {
+  const cached = eventCache.get(event)
+  if (cached !== undefined) return cached
   const words = event.split('_').filter(Boolean)
-  if (words.length === 0) return event
+  if (words.length === 0) return memoSet(eventCache, event, event)
   const text = words.join(' ')
-  return text.charAt(0).toUpperCase() + text.slice(1)
+  return memoSet(eventCache, event, text.charAt(0).toUpperCase() + text.slice(1))
 }

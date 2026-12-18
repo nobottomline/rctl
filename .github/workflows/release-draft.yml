@@ -4,16 +4,16 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing v-prefixed release tag
+        description: Existing v-prefixed release tag (dispatch with --ref TAG)
         required: true
         type: string
       rollback_tags:
-        description: Comma-separated immutable stable tags accepted as rollback sources
+        description: Comma-separated immutable published tags for rootful rollback (iphoneos-arm)
         required: true
         type: string
       rootless_rollback_tags:
-        description: Immutable tags with rootless rollback packages (empty only for the first rootless release)
-        required: false
+        description: Comma-separated immutable published tags for rootless rollback (iphoneos-arm64)
+        required: true
         type: string
 
 concurrency:
@@ -21,10 +21,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
-  packages: write
-  id-token: write
-  attestations: write
+  contents: read
 
 env:
   REGISTRY: ghcr.io
@@ -33,6 +30,9 @@ env:
 jobs:
   validate:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      attestations: read
     outputs:
       version: ${{ steps.version.outputs.version }}
       source_sha: ${{ steps.version.outputs.source_sha }}
@@ -41,11 +41,14 @@ jobs:
         with:
           ref: ${{ inputs.tag }}
           fetch-depth: 0
+          persist-credentials: false
       - id: version
-        name: Validate immutable release source
+        name: Validate immutable release source and rollback tags
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
+          ROLLBACK_TAGS: ${{ inputs.rollback_tags }}
+          ROOTLESS_ROLLBACK_TAGS: ${{ inputs.rootless_rollback_tags }}
         run: |
           printf '%s\n' "$TAG" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' || {
             echo "tag must be vMAJOR.MINOR.PATCH" >&2
@@ -58,27 +61,98 @@ jobs:
             exit 1
           }
           test "$GITHUB_SHA" = "$source_sha"
-          git fetch origin main --depth=1
-          git merge-base --is-ancestor "$source_sha" origin/main || {
-            echo "release tag must point to a commit reachable from main" >&2
-            exit 1
-          }
+          compare_status="$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$source_sha" --jq .status)"
+          case "$compare_status" in
+            identical|behind) ;;
+            *)
+              echo "release tag must point to a commit reachable from main (compare status: $compare_status)" >&2
+              exit 1
+              ;;
+          esac
           test -z "$(gh release view "$TAG" --json id --jq .id 2>/dev/null || true)" || {
             echo "release already exists" >&2
             exit 1
           }
           version="${TAG#v}"
-          test "$(sed -n 's/^Version: //p' control)" = "$version"
-          grep -Fxq -- "## $version" CHANGELOG.md || {
-            echo "changelog must contain an exact version heading before building" >&2
+          test "$(sed -n 's/^Version: //p' control)" = "$version" || {
+            echo "control Version does not match $version" >&2
             exit 1
           }
+          awk -v heading="## $version" '
+            $0 == heading { found=1; next }
+            found && /^## / { exit }
+            found && /[^[:space:]]/ { non_empty=1 }
+            END { if (!found || !non_empty) exit 1 }
+          ' CHANGELOG.md || {
+            echo "CHANGELOG.md must contain a non-empty '## $version' section before building" >&2
+            exit 1
+          }
+
+          validate_rollback_lane() {
+            local lane_name=$1
+            local arch=$2
+            local raw_tags=$3
+            local count=0
+            declare -A seen=()
+            IFS=',' read -r -a tags <<< "$raw_tags"
+            for rt in "${tags[@]}"; do
+              rt="${rt#"${rt%%[![:space:]]*}"}"
+              rt="${rt%"${rt##*[![:space:]]}"}"
+              [[ -n "$rt" ]] || continue
+              printf '%s\n' "$rt" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' || {
+                echo "invalid $lane_name rollback tag: $rt" >&2
+                exit 1
+              }
+              [[ "$rt" != "$TAG" ]] || {
+                echo "$lane_name rollback tag must differ from target $TAG" >&2
+                exit 1
+              }
+              [[ -z "${seen[$rt]:-}" ]] || {
+                echo "duplicate $lane_name rollback tag: $rt" >&2
+                exit 1
+              }
+              seen[$rt]=1
+              local rel_meta
+              rel_meta="$(gh release view "$rt" --json isDraft,isPrerelease,assets)" || {
+                echo "$lane_name rollback release not found: $rt" >&2
+                exit 1
+              }
+              [[ "$(printf '%s' "$rel_meta" | jq -r '.isDraft == false')" == true ]] || {
+                echo "$lane_name rollback tag must be a published release (not a draft): $rt" >&2
+                exit 1
+              }
+              gh release verify "$rt" >/dev/null || {
+                echo "$lane_name rollback tag is not a verified immutable release: $rt" >&2
+                exit 1
+              }
+              local rv="${rt#v}"
+              local asset="rctl_${rv}_${arch}.deb"
+              printf '%s' "$rel_meta" | jq -r '.assets[].name' | grep -Fxq "$asset" || {
+                echo "$lane_name rollback release $rt is missing required asset $asset" >&2
+                exit 1
+              }
+              count=$((count + 1))
+            done
+            [[ "$count" -ge 1 ]] || {
+              echo "$lane_name requires at least one verified immutable rollback tag" >&2
+              exit 1
+            }
+          }
+
+          validate_rollback_lane "rootful" "iphoneos-arm" "$ROLLBACK_TAGS"
+          validate_rollback_lane "rootless" "iphoneos-arm64" "$ROOTLESS_ROLLBACK_TAGS"
+
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "source_sha=$source_sha" >> "$GITHUB_OUTPUT"
 
   image:
     needs: validate
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
     outputs:
       digest: ${{ steps.build.outputs.digest }}
       image: ${{ steps.name.outputs.image }}
@@ -86,6 +160,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.validate.outputs.source_sha }}
+          persist-credentials: false
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
@@ -124,9 +199,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.validate.outputs.source_sha }}
+          persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: 1.26.12
+          go-version-file: relay/go.mod
           cache-dependency-path: relay/go.sum
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -170,6 +246,7 @@ jobs:
         with:
           ref: ${{ needs.validate.outputs.source_sha }}
           submodules: recursive
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
@@ -213,6 +290,9 @@ jobs:
     needs: [validate, ios-package]
     runs-on: ubuntu-24.04
     environment: release-signing
+    permissions:
+      contents: read
+      attestations: read
     strategy:
       matrix:
         architecture: [iphoneos-arm, iphoneos-arm64]
@@ -221,9 +301,10 @@ jobs:
         with:
           ref: ${{ needs.validate.outputs.source_sha }}
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: 1.26.12
+          go-version-file: relay/go.mod
           cache-dependency-path: relay/go.sum
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -249,14 +330,17 @@ jobs:
           test -f "packages/$target_package"
 
           IFS=',' read -r -a rollback_tags <<< "$ROLLBACK_TAGS"
-          [[ "$ARCHITECTURE" == iphoneos-arm64 ]] || test "${#rollback_tags[@]}" -ge 1
           declare -A seen_versions=()
           packages=("packages/$target_package")
           artifact_urls=("$TARGET_VERSION=https://github.com/$GITHUB_REPOSITORY/releases/download/$TARGET_TAG/$target_package")
+          rollback_count=0
           for rollback_tag in "${rollback_tags[@]}"; do
+            rollback_tag="${rollback_tag#"${rollback_tag%%[![:space:]]*}"}"
+            rollback_tag="${rollback_tag%"${rollback_tag##*[![:space:]]}"}"
             [[ -n "$rollback_tag" ]] || continue
             printf '%s\n' "$rollback_tag" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
             test "$rollback_tag" != "$TARGET_TAG"
+            test "$(gh release view "$rollback_tag" --json isDraft --jq '.isDraft == false')" = true
             rollback_version="${rollback_tag#v}"
             test -z "${seen_versions[$rollback_version]:-}"
             seen_versions[$rollback_version]=1
@@ -268,7 +352,12 @@ jobs:
             test "$(dpkg-deb -f "packages/$rollback_package" Version)" = "$rollback_version"
             packages+=("packages/$rollback_package")
             artifact_urls+=("$rollback_version=https://github.com/$GITHUB_REPOSITORY/releases/download/$rollback_tag/$rollback_package")
+            rollback_count=$((rollback_count + 1))
           done
+          test "$rollback_count" -ge 1 || {
+            echo "at least one verified rollback tag is required for $ARCHITECTURE" >&2
+            exit 1
+          }
 
           key="$RUNNER_TEMP/rctl-update-signing-key.pem"
           trap 'rm -f "$key"' EXIT
@@ -306,9 +395,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.validate.outputs.source_sha }}
+          persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: 1.26.12
+          go-version-file: relay/go.mod
           cache-dependency-path: relay/go.sum
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -344,11 +434,16 @@ jobs:
   draft:
     needs: [validate, image, linux-artifacts, ios-package, update-catalog, host-catalog]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.validate.outputs.source_sha }}
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: '*-artifacts'

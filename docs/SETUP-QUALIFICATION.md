@@ -2,6 +2,7 @@
 
 This record distinguishes implemented behavior from release qualification. It
 contains no private hostname, address, credential, device identity, or package.
+Newest first; version-scoped evidence.
 
 ## 2026-09-17: Exact 0.4.4 Candidate
 
@@ -11,7 +12,7 @@ release files passed checksums and repository/workflow/tag/source-bound GitHub
 provenance verification before transfer. The pinned image is
 `ghcr.io/nobottomline/rctl-relay@sha256:2d935a096ba6ae2b42f35c5eba439f687159bf93a1f54be12bca5969244004e8`.
 The draft's checksum-set digest and device acceptance are recorded in
-[ROOTLESS-RELEASE.md](ROOTLESS-RELEASE.md#current-checkpoint-2026-09-17).
+[ROOTLESS-RELEASE.md](ROOTLESS-RELEASE.md#044-candidate-checkpoint-2026-09-17).
 
 On the operator-authorized temporary Ubuntu amd64 VPS:
 

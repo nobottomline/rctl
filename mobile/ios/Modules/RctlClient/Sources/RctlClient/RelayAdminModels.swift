@@ -372,13 +372,21 @@ public struct RelayAdminAuditEntry: Decodable, Equatable, Identifiable, Sendable
     public var method: String = ""
     public var path: String = ""
     /// JSON object text with event-specific details, when present.
-    public var detail: String?
+    public var detail: String? {
+        didSet {
+            if detail != oldValue {
+                detailCache = detail != nil ? AuditDetailFieldsCache() : nil
+            }
+        }
+    }
     public var actorKind: RelayAdminActorKind?
     public var actorID: String?
     public var actorLabel: String?
     public var actorUserAgent: String?
     public var actorHints: String?
     public var actorTouchPoints: Int?
+
+    private var detailCache: AuditDetailFieldsCache?
 
     public init(id: Int64, event: String) {
         self.id = id
@@ -394,13 +402,32 @@ public struct RelayAdminAuditEntry: Decodable, Equatable, Identifiable, Sendable
         sessionID = c.lenientText(.sessionID)
         method = c.lenient(.method, "")
         path = c.lenient(.path, "")
-        detail = c.lenientText(.detail)
+        let decodedDetail = c.lenientText(.detail)
+        detail = decodedDetail
+        detailCache = decodedDetail != nil ? AuditDetailFieldsCache() : nil
         actorKind = c.lenient(.actorKind)
         actorID = c.lenientText(.actorID)
         actorLabel = c.lenientText(.actorLabel)
         actorUserAgent = c.lenientText(.actorUserAgent)
         actorHints = c.lenientText(.actorHints)
         actorTouchPoints = c.lenient(.actorTouchPoints)
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id == rhs.id &&
+            lhs.timestamp == rhs.timestamp &&
+            lhs.event == rhs.event &&
+            lhs.ip == rhs.ip &&
+            lhs.sessionID == rhs.sessionID &&
+            lhs.method == rhs.method &&
+            lhs.path == rhs.path &&
+            lhs.detail == rhs.detail &&
+            lhs.actorKind == rhs.actorKind &&
+            lhs.actorID == rhs.actorID &&
+            lhs.actorLabel == rhs.actorLabel &&
+            lhs.actorUserAgent == rhs.actorUserAgent &&
+            lhs.actorHints == rhs.actorHints &&
+            lhs.actorTouchPoints == rhs.actorTouchPoints
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -420,9 +447,21 @@ public struct RelayAdminAuditEntry: Decodable, Equatable, Identifiable, Sendable
     /// The detail object as string values (numbers and booleans rendered as
     /// text, nested values dropped). Empty when there is no valid detail.
     public var detailFields: [String: String] {
-        guard let detail, let data = detail.data(using: .utf8),
+        guard let detail, !detail.isEmpty else { return [:] }
+        if let detailCache {
+            return detailCache.fields(for: detail)
+        }
+        return Self.parseDetailFields(detail)
+    }
+
+    fileprivate static func parseDetailFields(_ detail: String) -> [String: String] {
+        if let fast = parseDetailFieldsFast(detail) {
+            return fast
+        }
+        guard let data = detail.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
         var fields: [String: String] = [:]
+        fields.reserveCapacity(object.count)
         for (key, value) in object {
             switch value {
             case let string as String: fields[key] = string
@@ -432,6 +471,260 @@ public struct RelayAdminAuditEntry: Decodable, Equatable, Identifiable, Sendable
             }
         }
         return fields
+    }
+
+    private static func parseDetailFieldsFast(_ detail: String) -> [String: String]? {
+        var copy = detail
+        return copy.withUTF8 { utf8 in
+            let len = utf8.count
+            var i = 0
+
+            @inline(__always)
+            func skipWS() {
+                while i < len {
+                    let b = utf8[i]
+                    if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D { i &+= 1 }
+                    else { break }
+                }
+            }
+
+            @inline(__always)
+            func readPlainASCIIString() -> Range<Int>? {
+                guard i < len, utf8[i] == 0x22 else { return nil }
+                i &+= 1
+                let start = i
+                while i < len {
+                    let b = utf8[i]
+                    if b == 0x22 {
+                        let end = i
+                        i &+= 1
+                        return start..<end
+                    }
+                    if b == 0x5C || b < 0x20 || b >= 0x80 { return nil }
+                    i &+= 1
+                }
+                return nil
+            }
+
+            @inline(__always)
+            func makeString(_ range: Range<Int>) -> String {
+                guard !range.isEmpty, let base = utf8.baseAddress else { return "" }
+                return String(decoding: UnsafeBufferPointer(start: base.advanced(by: range.lowerBound), count: range.count), as: UTF8.self)
+            }
+
+            /// Validates and skips any nested JSON value (object, array, primitive).
+            func skipValue(depth: Int) -> Bool {
+                guard depth <= 16 else { return false }
+                skipWS()
+                guard i < len else { return false }
+                let b = utf8[i]
+                switch b {
+                case 0x22: // string
+                    return readPlainASCIIString() != nil
+                case 0x7B: // object
+                    i &+= 1
+                    skipWS()
+                    if i < len, utf8[i] == 0x7D { i &+= 1; return true }
+                    while true {
+                        guard readPlainASCIIString() != nil else { return false }
+                        skipWS()
+                        guard i < len, utf8[i] == 0x3A else { return false }
+                        i &+= 1
+                        guard skipValue(depth: depth &+ 1) else { return false }
+                        skipWS()
+                        guard i < len else { return false }
+                        if utf8[i] == 0x2C { i &+= 1; skipWS(); continue }
+                        if utf8[i] == 0x7D { i &+= 1; return true }
+                        return false
+                    }
+                case 0x5B: // array
+                    i &+= 1
+                    skipWS()
+                    if i < len, utf8[i] == 0x5D { i &+= 1; return true }
+                    while true {
+                        guard skipValue(depth: depth &+ 1) else { return false }
+                        skipWS()
+                        guard i < len else { return false }
+                        if utf8[i] == 0x2C { i &+= 1; continue }
+                        if utf8[i] == 0x5D { i &+= 1; return true }
+                        return false
+                    }
+                case 0x74: // true
+                    guard i &+ 4 <= len, utf8[i &+ 1] == 0x72, utf8[i &+ 2] == 0x75, utf8[i &+ 3] == 0x65 else { return false }
+                    i &+= 4; return true
+                case 0x66: // false
+                    guard i &+ 5 <= len, utf8[i &+ 1] == 0x61, utf8[i &+ 2] == 0x6C, utf8[i &+ 3] == 0x73, utf8[i &+ 4] == 0x65 else { return false }
+                    i &+= 5; return true
+                case 0x6E: // null
+                    guard i &+ 4 <= len, utf8[i &+ 1] == 0x75, utf8[i &+ 2] == 0x6C, utf8[i &+ 3] == 0x6C else { return false }
+                    i &+= 4; return true
+                case 0x2D, 0x30...0x39:
+                    if b == 0x2D { i &+= 1; guard i < len else { return false } }
+                    let d0 = utf8[i]
+                    guard d0 >= 0x30, d0 <= 0x39 else { return false }
+                    i &+= 1
+                    var digits = 1
+                    if d0 == 0x30 {
+                        if i < len, utf8[i] >= 0x30, utf8[i] <= 0x39 { return false }
+                    } else {
+                        while i < len, utf8[i] >= 0x30, utf8[i] <= 0x39 {
+                            digits &+= 1
+                            if digits > 18 { return false }
+                            i &+= 1
+                        }
+                    }
+                    if i < len, utf8[i] == 0x2E {
+                        i &+= 1
+                        guard i < len, utf8[i] >= 0x30, utf8[i] <= 0x39 else { return false }
+                        while i < len, utf8[i] >= 0x30, utf8[i] <= 0x39 {
+                            digits &+= 1
+                            if digits > 18 { return false }
+                            i &+= 1
+                        }
+                    }
+                    // Fall back to JSONSerialization for exponents (e.g. overflow validation).
+                    if i < len, (utf8[i] == 0x65 || utf8[i] == 0x45) { return false }
+                    return true
+                default:
+                    return false
+                }
+            }
+
+            skipWS()
+            guard i < len, utf8[i] == 0x7B else { return nil }
+            i &+= 1
+            skipWS()
+            if i < len, utf8[i] == 0x7D {
+                i &+= 1
+                skipWS()
+                return i == len ? [:] : nil
+            }
+
+            var fields: [String: String] = [:]
+            var droppedKeys: Set<String>?
+
+            @inline(__always)
+            func recordField(_ key: String, _ value: String) -> Bool {
+                if let droppedKeys, droppedKeys.contains(key) { return false }
+                return fields.updateValue(value, forKey: key) == nil
+            }
+
+            @inline(__always)
+            func recordDropped(_ key: String) -> Bool {
+                if !fields.isEmpty, fields[key] != nil { return false }
+                if droppedKeys == nil {
+                    droppedKeys = [key]
+                    return true
+                }
+                return droppedKeys!.insert(key).inserted
+            }
+
+            while true {
+                guard let keyRange = readPlainASCIIString() else { return nil }
+                skipWS()
+                guard i < len, utf8[i] == 0x3A else { return nil }
+                i &+= 1
+                skipWS()
+                guard i < len else { return nil }
+
+                let key = makeString(keyRange)
+                let b = utf8[i]
+                if b == 0x22 {
+                    guard let valRange = readPlainASCIIString(),
+                          recordField(key, makeString(valRange)) else { return nil }
+                } else if b == 0x74 { // true
+                    guard i &+ 4 <= len, utf8[i &+ 1] == 0x72, utf8[i &+ 2] == 0x75, utf8[i &+ 3] == 0x65,
+                          recordField(key, "true") else { return nil }
+                    i &+= 4
+                } else if b == 0x66 { // false
+                    guard i &+ 5 <= len, utf8[i &+ 1] == 0x61, utf8[i &+ 2] == 0x6C, utf8[i &+ 3] == 0x73, utf8[i &+ 4] == 0x65,
+                          recordField(key, "false") else { return nil }
+                    i &+= 5
+                } else if b == 0x6E { // null -> dropped
+                    guard i &+ 4 <= len, utf8[i &+ 1] == 0x75, utf8[i &+ 2] == 0x6C, utf8[i &+ 3] == 0x6C,
+                          recordDropped(key) else { return nil }
+                    i &+= 4
+                } else if b == 0x7B || b == 0x5B { // nested object or array -> validated & dropped
+                    guard skipValue(depth: 0), recordDropped(key) else { return nil }
+                } else if b == 0x2D || (b >= 0x30 && b <= 0x39) {
+                    let numStart = i
+                    var isNeg = false
+                    if b == 0x2D {
+                        isNeg = true
+                        i &+= 1
+                        guard i < len else { return nil }
+                    }
+                    let d0 = utf8[i]
+                    guard d0 >= 0x30, d0 <= 0x39 else { return nil }
+                    i &+= 1
+                    if d0 == 0x30 {
+                        // Reject "-0", leading zeros, or floats (let JSONSerialization handle)
+                        if isNeg { return nil }
+                        if i < len {
+                            let next = utf8[i]
+                            if (next >= 0x30 && next <= 0x39) || next == 0x2E || next == 0x65 || next == 0x45 { return nil }
+                        }
+                    } else {
+                        var digits = 1
+                        while i < len {
+                            let c = utf8[i]
+                            if c >= 0x30 && c <= 0x39 {
+                                digits &+= 1
+                                if digits > 18 { return nil }
+                                i &+= 1
+                            } else if c == 0x2E || c == 0x65 || c == 0x45 {
+                                return nil // float/exponent -> fall back for exact NSNumber formatting
+                            } else {
+                                break
+                            }
+                        }
+                    }
+                    guard recordField(key, makeString(numStart..<i)) else { return nil }
+                } else {
+                    return nil
+                }
+
+                skipWS()
+                guard i < len else { return nil }
+                let sep = utf8[i]
+                if sep == 0x2C {
+                    i &+= 1
+                    skipWS()
+                    continue
+                }
+                if sep == 0x7D {
+                    i &+= 1
+                    break
+                }
+                return nil
+            }
+            skipWS()
+            return i == len ? fields : nil
+        }
+    }
+}
+
+private final class AuditDetailFieldsCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cached: [String: String]?
+
+    func fields(for detail: String) -> [String: String] {
+        lock.lock()
+        if let cached {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let parsed = RelayAdminAuditEntry.parseDetailFields(detail)
+        lock.lock()
+        if let existing = cached {
+            lock.unlock()
+            return existing
+        }
+        cached = parsed
+        lock.unlock()
+        return parsed
     }
 }
 
@@ -1277,11 +1570,100 @@ public struct RelayAdminGuestDisconnect: Decodable, Equatable, Sendable {
 // MARK: - Time
 
 enum RelayAdminTime {
+    /// Strict zero-allocation RFC 3339 parser for `YYYY-MM-DD[T|t]HH:MM:SS(.frac)?(Z|z|[+-]HH:MM)`.
+    /// Uses Howard Hinnant's proleptic Gregorian civil-to-days formula.
     static func date(rfc3339 value: String) -> Date? {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime]
-        if let date = formatter.date(from: value) { return date }
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter.date(from: value)
+        var copy = value
+        return copy.withUTF8 { utf8 in
+            let len = utf8.count
+            // Minimum valid RFC 3339: "2026-12-18T10:30:00Z" (20 bytes)
+            guard len >= 20 else { return nil }
+
+            @inline(__always)
+            func digit(_ index: Int) -> Int? {
+                let b = utf8[index]
+                guard b >= 0x30, b <= 0x39 else { return nil }
+                return Int(b &- 0x30)
+            }
+
+            @inline(__always)
+            func twoDigits(_ index: Int) -> Int? {
+                guard let a = digit(index), let b = digit(index &+ 1) else { return nil }
+                return a &* 10 &+ b
+            }
+
+            guard utf8[4] == 0x2D, utf8[7] == 0x2D, // '-'
+                  utf8[10] == 0x54 || utf8[10] == 0x74, // 'T' or 't'
+                  utf8[13] == 0x3A, utf8[16] == 0x3A, // ':'
+                  let y0 = twoDigits(0), let y1 = twoDigits(2),
+                  let month = twoDigits(5), let day = twoDigits(8),
+                  let hour = twoDigits(11), let minute = twoDigits(14),
+                  let second = twoDigits(17) else {
+                return nil
+            }
+            let year = y0 &* 100 &+ y1
+            guard (1...12).contains(month), (0...23).contains(hour),
+                  (0...59).contains(minute), (0...59).contains(second) else {
+                return nil
+            }
+            let maxDay: Int
+            switch month {
+            case 2:
+                let isLeap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+                maxDay = isLeap ? 29 : 28
+            case 4, 6, 9, 11:
+                maxDay = 30
+            default:
+                maxDay = 31
+            }
+            guard day >= 1, day <= maxDay else { return nil }
+
+            var idx = 19
+            var fraction: Double = 0
+            if idx < len, utf8[idx] == 0x2E { // '.'
+                idx &+= 1
+                guard idx < len, digit(idx) != nil else { return nil }
+                var fracInt: UInt64 = 0
+                var scale: Double = 1
+                var fracDigits = 0
+                while idx < len, let d = digit(idx) {
+                    if fracDigits < 9 {
+                        fracInt = fracInt &* 10 &+ UInt64(d)
+                        scale *= 10
+                        fracDigits &+= 1
+                    }
+                    idx &+= 1
+                }
+                fraction = Double(fracInt) / scale
+            }
+
+            guard idx < len else { return nil }
+            let tzByte = utf8[idx]
+            let offsetSeconds: Int64
+            if tzByte == 0x5A || tzByte == 0x7A { // 'Z' or 'z'
+                guard idx &+ 1 == len else { return nil }
+                offsetSeconds = 0
+            } else if tzByte == 0x2B || tzByte == 0x2D { // '+' or '-'
+                guard idx &+ 6 == len, utf8[idx &+ 3] == 0x3A,
+                      let tzHour = twoDigits(idx &+ 1), let tzMin = twoDigits(idx &+ 4),
+                      (0...23).contains(tzHour), (0...59).contains(tzMin) else {
+                    return nil
+                }
+                let mag = Int64(tzHour &* 3600 &+ tzMin &* 60)
+                offsetSeconds = tzByte == 0x2B ? mag : -mag
+            } else {
+                return nil
+            }
+
+            let y = Int64(month <= 2 ? year &- 1 : year)
+            let era = (y >= 0 ? y : y - 399) / 400
+            let yoe = y - era * 400
+            let mAdj = Int64(month + (month > 2 ? -3 : 9))
+            let doy = (153 * mAdj + 2) / 5 + Int64(day) - 1
+            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+            let days = era * 146097 + doe - 719468
+            let epochSeconds = days * 86400 + Int64(hour &* 3600 &+ minute &* 60 &+ second) - offsetSeconds
+            return Date(timeIntervalSince1970: Double(epochSeconds) + fraction)
+        }
     }
 }

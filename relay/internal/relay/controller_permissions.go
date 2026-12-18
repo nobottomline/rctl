@@ -26,23 +26,26 @@ func (s *server) handleUpdateControllerPermissions(w http.ResponseWriter, r *htt
 	}
 	id := r.PathValue("id")
 	s.controllerGrantsMu.Lock()
-	defer s.controllerGrantsMu.Unlock()
 	var status, previous string
 	var revision int64
 	err = s.db.QueryRowContext(r.Context(), `SELECT status,scopes_json,authorization_revision FROM controllers WHERE id=?`, id).Scan(&status, &previous, &revision)
 	if errors.Is(err, sql.ErrNoRows) {
+		s.controllerGrantsMu.Unlock()
 		writeErr(w, http.StatusNotFound, "controller_not_found")
 		return
 	}
 	if err != nil {
+		s.controllerGrantsMu.Unlock()
 		writeErr(w, http.StatusInternalServerError, "controller_permissions_failed")
 		return
 	}
 	if status != "active" {
+		s.controllerGrantsMu.Unlock()
 		writeErr(w, http.StatusConflict, "controller_revoked")
 		return
 	}
 	if revision != req.ExpectedRevision {
+		s.controllerGrantsMu.Unlock()
 		writeErr(w, http.StatusConflict, "controller_permissions_changed")
 		return
 	}
@@ -52,6 +55,7 @@ func (s *server) handleUpdateControllerPermissions(w http.ResponseWriter, r *htt
 		// Without a readable grant a controller cannot prove it keeps
 		// relay.admin membership; the browser may still overwrite the record.
 		if _, browser := adminSessionFromContext(r.Context()); !browser {
+			s.controllerGrantsMu.Unlock()
 			writeErr(w, http.StatusInternalServerError, "controller_scopes_unreadable")
 			return
 		}
@@ -67,22 +71,31 @@ func (s *server) handleUpdateControllerPermissions(w http.ResponseWriter, r *htt
 	// told it touched a membership it never saw change. Membership comes from
 	// the stored list itself: normalization drops a list holding a scope this
 	// build does not know, which must not read as "not an administrator".
-	if containsRelayAdmin(oldScopes) != containsRelayAdmin(scopes) && !requireBrowserForRelayAdmin(w, r) {
-		return
+	if containsRelayAdmin(oldScopes) != containsRelayAdmin(scopes) {
+		if _, browser := adminSessionFromContext(r.Context()); !browser {
+			s.controllerGrantsMu.Unlock()
+			requireBrowserForRelayAdmin(w, r)
+			return
+		}
 	}
 	changed := string(oldJSON) != string(encoded)
 	if changed {
 		res, err := s.db.ExecContext(r.Context(), `UPDATE controllers SET scopes_json=?,authorization_revision=authorization_revision+1 WHERE id=? AND status='active' AND authorization_revision=?`, string(encoded), id, revision)
 		if err != nil {
+			s.controllerGrantsMu.Unlock()
 			writeErr(w, http.StatusInternalServerError, "controller_permissions_failed")
 			return
 		}
 		if n, _ := res.RowsAffected(); n != 1 {
+			s.controllerGrantsMu.Unlock()
 			writeErr(w, http.StatusConflict, "controller_permissions_changed")
 			return
 		}
 		revision++
 		s.closeControllerSignals(id)
+	}
+	s.controllerGrantsMu.Unlock()
+	if changed {
 		s.audit(r, "controller_permissions_changed", "controller_id", id, "previous_scopes", normalizedOld, "scopes", scopes, "authorization_revision", revision)
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -92,6 +105,10 @@ func (s *server) handleUpdateControllerPermissions(w http.ResponseWriter, r *htt
 func (s *server) controllerGrantCurrent(ctx context.Context, id string, revision int64) bool {
 	var current int64
 	var status string
-	err := s.db.QueryRowContext(ctx, `SELECT authorization_revision,status FROM controllers WHERE id=?`, id).Scan(&current, &status)
+	stmt, err := s.cachedStmt(s.readerDB(), stmtControllerGrantCurrent, `SELECT authorization_revision,status FROM controllers WHERE id=?`)
+	if err != nil {
+		return false
+	}
+	err = stmt.QueryRowContext(ctx, id).Scan(&current, &status)
 	return err == nil && status == "active" && revision > 0 && current == revision
 }

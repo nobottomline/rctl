@@ -9,13 +9,17 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
+#import <errno.h>
 #import <notify.h>
 #import <sys/socket.h>
+#import <sys/uio.h>
 #import <netinet/in.h>
+#import <netinet/tcp.h>
 #import <unistd.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <substrate.h>
 #include <stdatomic.h>
+#include <string.h>
 
 typedef OSStatus (*rctl_virtual_mic_process_fn)(AudioUnit, AudioUnitRenderActionFlags *,
                                                 const AudioTimeStamp *, UInt32, UInt32,
@@ -68,25 +72,30 @@ static void vmic_cb(CFNotificationCenterRef center, void *observer, CFStringRef 
 // in that brief window so the shutter is caught whatever its sound id. (typedef so
 // the block-typed completion parameter parses in %hookf.)
 typedef void (^RctlSoundDone)(void);
-static BOOL gRctlSnapping = NO;
-// Force the camera TCC check to "granted" ONLY during our snap, so the capture
-// works in any app (even one whose camera permission is notDetermined/denied)
-// without the system "<App> wants to access the Camera" prompt. Gated by
-// gRctlCapturing, so the host app's own camera-permission behaviour is untouched
-// the rest of the time. TCCAccessPreflight/Request live in the private TCC
-// framework, so we resolve + hook them via dlsym/MSHookFunction (see %ctor).
-static _Atomic bool gRctlCapturing = false;
-void rctl_camera_tcc_set_active(BOOL active) { atomic_store(&gRctlCapturing, active); }
+static _Atomic int gRctlSnapping = 0;
+// Force the camera TCC check to "granted" ONLY during our snap or active live
+// camera session, so the capture works in any app without the system prompt.
+// Still snaps and live camera track independent states so a still snap's
+// timeout or cancellation can never clear live-camera TCC gating.
+static _Atomic bool gRctlLiveCapturing = false;
+static _Atomic int gRctlStillCapturing = 0;
+static inline bool rctl_tcc_capture_active(void) {
+    return atomic_load_explicit(&gRctlLiveCapturing, memory_order_acquire) ||
+           atomic_load_explicit(&gRctlStillCapturing, memory_order_acquire) > 0;
+}
+void rctl_camera_tcc_set_active(BOOL active) {
+    atomic_store_explicit(&gRctlLiveCapturing, active ? true : false, memory_order_release);
+}
 
 static int (*orig_TCCAccessPreflight)(CFStringRef, CFDictionaryRef);
 static void (*orig_TCCAccessRequest)(CFStringRef, CFDictionaryRef, void (^)(BOOL));
 static int rctl_TCCAccessPreflight(CFStringRef service, CFDictionaryRef options) {
-    if (atomic_load(&gRctlCapturing) && service && CFStringCompare(service, CFSTR("kTCCServiceCamera"), 0) == kCFCompareEqualTo)
+    if (rctl_tcc_capture_active() && service && CFStringCompare(service, CFSTR("kTCCServiceCamera"), 0) == kCFCompareEqualTo)
         return 0; // kTCCAccessPreflightGranted
     return orig_TCCAccessPreflight ? orig_TCCAccessPreflight(service, options) : 2;
 }
 static void rctl_TCCAccessRequest(CFStringRef service, CFDictionaryRef options, void (^completion)(BOOL)) {
-    if (atomic_load(&gRctlCapturing) && service && CFStringCompare(service, CFSTR("kTCCServiceCamera"), 0) == kCFCompareEqualTo) {
+    if (rctl_tcc_capture_active() && service && CFStringCompare(service, CFSTR("kTCCServiceCamera"), 0) == kCFCompareEqualTo) {
         if (completion) completion(YES);
         return;
     }
@@ -95,46 +104,91 @@ static void rctl_TCCAccessRequest(CFStringRef service, CFDictionaryRef options, 
 }
 %hookf(void, AudioServicesPlaySystemSound, SystemSoundID sid) {
     (void)sid;
-    if (gRctlSnapping) return;
+    if (atomic_load_explicit(&gRctlSnapping, memory_order_acquire) > 0) return;
     %orig;
 }
 %hookf(void, AudioServicesPlaySystemSoundWithCompletion, SystemSoundID sid, RctlSoundDone block) {
     (void)sid;
-    if (gRctlSnapping) { if (block) block(); return; }
+    if (atomic_load_explicit(&gRctlSnapping, memory_order_acquire) > 0) { if (block) block(); return; }
     %orig;
+}
+
+static bool rctl_writev_all(int fd, const void *a, size_t alen, const void *b, size_t blen) {
+    struct iovec iov[2] = { { (void *)a, alen }, { (void *)b, blen } };
+    int cnt = (blen > 0) ? 2 : 1;
+    int idx = 0;
+    while (idx < cnt) {
+        ssize_t n = writev(fd, iov + idx, cnt - idx);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        size_t sent = (size_t)n;
+        while (idx < cnt && sent >= iov[idx].iov_len) {
+            sent -= iov[idx].iov_len;
+            idx++;
+        }
+        if (idx < cnt && sent > 0) {
+            iov[idx].iov_base = (uint8_t *)iov[idx].iov_base + sent;
+            iov[idx].iov_len -= sent;
+        }
+    }
+    return true;
 }
 
 // Guest capture has its own ticket and cancellation generation. Neither a late
 // completion nor a queued start may publish into a replacement session.
-static _Atomic(unsigned) gGuestCameraGeneration=0;
+static _Atomic(unsigned) gGuestCameraGeneration = 0;
 static id gGuestStillSession = nil;
 static NSString *gGuestStillTicket = nil;
 static double guest_camera_now() {
-    static mach_timebase_info_data_t base=[] {mach_timebase_info_data_t b;mach_timebase_info(&b);return b;}();
-    return (double)mach_continuous_time()*base.numer/base.denom/1e9;
+    static mach_timebase_info_data_t base = [] { mach_timebase_info_data_t b; mach_timebase_info(&b); return b; }();
+    return (double)mach_continuous_time() * base.numer / base.denom / 1e9;
 }
 static NSData *guest_camera_http(NSString *path, NSData *body) {
-    int fd=socket(AF_INET,SOCK_STREAM,0);if(fd<0)return nil;
-    struct timeval timeout={1,0};setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof timeout);setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof timeout);
-    struct sockaddr_in address={};address.sin_family=AF_INET;address.sin_port=htons(8080);address.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
-    NSMutableData *response=[NSMutableData data];
-    if(connect(fd,(struct sockaddr*)&address,sizeof address)==0) {
-        NSString *header=[NSString stringWithFormat:@"%@ %@ HTTP/1.1\r\nHost: localhost\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",body?@"POST":@"GET",path,(unsigned long)body.length];
-        NSData *head=[header dataUsingEncoding:NSUTF8StringEncoding];NSMutableData *request=[head mutableCopy];if(body)[request appendData:body];
-        const uint8_t *bytes=(const uint8_t*)request.bytes;size_t left=request.length;
-        while(left){ssize_t count=write(fd,bytes,left);if(count<=0)break;bytes+=count;left-=count;}
-        char chunk[1024];ssize_t count;while(response.length<8192&&(count=read(fd,chunk,sizeof chunk))>0)[response appendBytes:chunk length:count];
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return nil;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    struct timeval timeout = {2, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    struct sockaddr_in address = {};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(8080);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    uint8_t raw[8192];
+    size_t total = 0;
+    if (connect(fd, (struct sockaddr *)&address, sizeof(address)) == 0) {
+        NSString *header = [NSString stringWithFormat:@"%@ %@ HTTP/1.1\r\nHost: localhost\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",
+                            body ? @"POST" : @"GET", path, (unsigned long)body.length];
+        NSData *head = [header dataUsingEncoding:NSUTF8StringEncoding];
+        if (head && rctl_writev_all(fd, head.bytes, head.length, body.bytes, body.length)) {
+            while (total < sizeof(raw)) {
+                ssize_t count = read(fd, raw + total, sizeof(raw) - total);
+                if (count < 0) { if (errno == EINTR) continue; break; }
+                if (count == 0) break;
+                total += (size_t)count;
+            }
+        }
     }
-    close(fd);NSString *raw=[[NSString alloc]initWithData:response encoding:NSUTF8StringEncoding];NSRange split=[raw rangeOfString:@"\r\n\r\n"];
-    if(!raw||![raw hasPrefix:@"HTTP/1.1 200"]||split.location==NSNotFound)return nil;
-    return [[raw substringFromIndex:split.location+4] dataUsingEncoding:NSUTF8StringEncoding];
+    close(fd);
+    if (total < 12 || memcmp(raw, "HTTP/1.1 200", 12) != 0) return nil;
+    const uint8_t *split = (const uint8_t *)memmem(raw, total, "\r\n\r\n", 4);
+    if (!split) return nil;
+    const uint8_t *bodyPtr = split + 4;
+    return [NSData dataWithBytes:bodyPtr length:total - (size_t)(bodyPtr - raw)];
 }
 static void guest_camera_cancel() {
-    atomic_fetch_add(&gGuestCameraGeneration,1);
-    if(gGuestStillSession){((void(*)(id,SEL))objc_msgSend)(gGuestStillSession,NSSelectorFromString(@"stopRunning"));gGuestStillSession=nil;}
-    if(gGuestStillTicket){atomic_store(&gRctlCapturing,false);gRctlSnapping=NO;}
-    NSString *ticket=gGuestStillTicket;gGuestStillTicket=nil;
-    if(ticket)dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{guest_camera_http([@"/v1/guest_camera_stopped?ticket=" stringByAppendingString:ticket],[NSData data]);});
+    atomic_fetch_add(&gGuestCameraGeneration, 1);
+    if (gGuestStillSession) { ((void(*)(id, SEL))objc_msgSend)(gGuestStillSession, NSSelectorFromString(@"stopRunning")); gGuestStillSession = nil; }
+    NSString *ticket = gGuestStillTicket;
+    gGuestStillTicket = nil;
+    if (ticket) dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        guest_camera_http([@"/v1/guest_camera_stopped?ticket=" stringByAppendingString:ticket], [NSData data]);
+    });
 }
 
 // Send the JPEG to the root daemon over a RAW loopback socket. A sandboxed App
@@ -144,6 +198,11 @@ static void rctl_upload(NSData *jpeg) {
     if (!jpeg.length) return;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    struct timeval timeout = {5, 0};
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
     struct sockaddr_in a; memset(&a, 0, sizeof a);
     a.sin_family = AF_INET; a.sin_port = htons(8080); a.sin_addr.s_addr = htonl(0x7f000001);
     if (connect(fd, (struct sockaddr *)&a, sizeof a) == 0) {
@@ -151,9 +210,9 @@ static void rctl_upload(NSData *jpeg) {
         int hn = snprintf(hdr, sizeof hdr,
             "POST /v1/cam_upload HTTP/1.1\r\nHost: x\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",
             (unsigned long)jpeg.length);
-        write(fd, hdr, hn);
-        const uint8_t *p = (const uint8_t *)jpeg.bytes; size_t left = jpeg.length;
-        while (left > 0) { ssize_t w = write(fd, p, left); if (w <= 0) break; p += (size_t)w; left -= (size_t)w; }
+        if (hn > 0 && (size_t)hn < sizeof(hdr)) {
+            (void)rctl_writev_all(fd, hdr, (size_t)hn, jpeg.bytes, jpeg.length);
+        }
     }
     close(fd);
 }
@@ -162,8 +221,15 @@ static void caplog(NSString *s) { (void)s; }   // diagnostics off for production
 
 static void rctl_capture(int position, NSString *guestTicket = nil, double guestDeadline = 0, unsigned guestGeneration = 0) {
     dispatch_async(dispatch_get_main_queue(), ^{
+      __block bool tccHeld = false;
+      void (^releaseTcc)(void) = ^{
+          if (tccHeld) {
+              tccHeld = false;
+              atomic_fetch_sub_explicit(&gRctlStillCapturing, 1, memory_order_acq_rel);
+          }
+      };
       @try {
-        if(guestTicket && (guestGeneration!=atomic_load(&gGuestCameraGeneration)||guest_camera_now()>=guestDeadline))return;
+        if (guestTicket && (guestGeneration != atomic_load(&gGuestCameraGeneration) || guest_camera_now() >= guestDeadline)) return;
         NSString *pn = [[NSProcessInfo processInfo] processName];
         UIApplication *app = [UIApplication sharedApplication];
         long st = app ? [app applicationState] : -1;
@@ -173,14 +239,18 @@ static void rctl_capture(int position, NSString *guestTicket = nil, double guest
         if ([pn isEqualToString:@"SpringBoard"]) return;
         if (!app || st != UIApplicationStateActive) { return; }   // only the frontmost app acts
         caplog([NSString stringWithFormat:@"FIRE pos=%d state=%ld", position, st]);
-        atomic_store(&gRctlCapturing, true);   // force-grant camera TCC just for this snap
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ atomic_store(&gRctlCapturing, false); });
-        dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", RTLD_LAZY);
+        atomic_fetch_add_explicit(&gRctlStillCapturing, 1, memory_order_acq_rel);
+        tccHeld = true;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), releaseTcc);
+        static dispatch_once_t avfOnce;
+        dispatch_once(&avfOnce, ^{
+            dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", RTLD_LAZY);
+        });
         Class CDev = NSClassFromString(@"AVCaptureDevice");
         Class CInput = NSClassFromString(@"AVCaptureDeviceInput");
         Class CSession = NSClassFromString(@"AVCaptureSession");
         Class CStill = NSClassFromString(@"AVCaptureStillImageOutput");
-        if (!CDev || !CInput || !CSession || !CStill) { caplog(@"no AVF classes"); return; }
+        if (!CDev || !CInput || !CSession || !CStill) { caplog(@"no AVF classes"); releaseTcc(); return; }
         long auth = ((long (*)(id, SEL, id))objc_msgSend)((id)CDev, NSSelectorFromString(@"authorizationStatusForMediaType:"), @"vide");
         caplog([NSString stringWithFormat:@"authStatus=%ld", auth]);
 
@@ -188,30 +258,35 @@ static void rctl_capture(int position, NSString *guestTicket = nil, double guest
         NSArray *devs = ((id (*)(id, SEL, id))objc_msgSend)((id)CDev, NSSelectorFromString(@"devicesWithMediaType:"), @"vide");
         for (id d in devs) { long p = ((long (*)(id, SEL))objc_msgSend)(d, NSSelectorFromString(@"position")); if (p == position) { chosen = d; break; } }
         if (!chosen) chosen = ((id (*)(id, SEL, id))objc_msgSend)((id)CDev, NSSelectorFromString(@"defaultDeviceWithMediaType:"), @"vide");
-        if (!chosen) { caplog(@"no device"); return; }
+        if (!chosen) { caplog(@"no device"); releaseTcc(); return; }
 
         NSError *err = nil;
         id input = ((id (*)(id, SEL, id, NSError **))objc_msgSend)((id)CInput, NSSelectorFromString(@"deviceInputWithDevice:error:"), chosen, &err);
-        if (!input) { caplog([NSString stringWithFormat:@"no input: %@", err]); return; }
+        if (!input) { caplog([NSString stringWithFormat:@"no input: %@", err]); releaseTcc(); return; }
         id session = ((id (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)((id)CSession, NSSelectorFromString(@"alloc")), NSSelectorFromString(@"init"));
         ((void (*)(id, SEL, id))objc_msgSend)(session, NSSelectorFromString(@"setSessionPreset:"), @"AVCaptureSessionPresetPhoto");
-        if (!((BOOL (*)(id, SEL, id))objc_msgSend)(session, NSSelectorFromString(@"canAddInput:"), input)) return;
+        if (!((BOOL (*)(id, SEL, id))objc_msgSend)(session, NSSelectorFromString(@"canAddInput:"), input)) { releaseTcc(); return; }
         ((void (*)(id, SEL, id))objc_msgSend)(session, NSSelectorFromString(@"addInput:"), input);
         id out = ((id (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)((id)CStill, NSSelectorFromString(@"alloc")), NSSelectorFromString(@"init"));
         ((void (*)(id, SEL, id))objc_msgSend)(out, NSSelectorFromString(@"setOutputSettings:"), @{ @"AVVideoCodecKey": @"jpeg" });
-        if (!((BOOL (*)(id, SEL, id))objc_msgSend)(session, NSSelectorFromString(@"canAddOutput:"), out)) return;
+        if (!((BOOL (*)(id, SEL, id))objc_msgSend)(session, NSSelectorFromString(@"canAddOutput:"), out)) { releaseTcc(); return; }
         ((void (*)(id, SEL, id))objc_msgSend)(session, NSSelectorFromString(@"addOutput:"), out);
-        if(guestTicket){gGuestStillSession=session;gGuestStillTicket=guestTicket;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(MAX(0.0,guestDeadline-guest_camera_now())*NSEC_PER_SEC)),dispatch_get_main_queue(),^{if(guestGeneration==atomic_load(&gGuestCameraGeneration))guest_camera_cancel();});}
+        if (guestTicket) {
+            gGuestStillSession = session;
+            gGuestStillTicket = guestTicket;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MAX(0.0, guestDeadline - guest_camera_now()) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (guestGeneration == atomic_load(&gGuestCameraGeneration)) { guest_camera_cancel(); releaseTcc(); }
+            });
+        }
         ((void (*)(id, SEL))objc_msgSend)(session, NSSelectorFromString(@"startRunning"));
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
           @try {
-            if(guestTicket&&(guestGeneration!=atomic_load(&gGuestCameraGeneration)||guest_camera_now()>=guestDeadline))return;
+            if (guestTicket && (guestGeneration != atomic_load(&gGuestCameraGeneration) || guest_camera_now() >= guestDeadline)) { releaseTcc(); return; }
             BOOL run = ((BOOL (*)(id, SEL))objc_msgSend)(session, NSSelectorFromString(@"isRunning"));
             id conn = ((id (*)(id, SEL, id))objc_msgSend)(out, NSSelectorFromString(@"connectionWithMediaType:"), @"vide");
             caplog([NSString stringWithFormat:@"running=%d conn=%d", run, conn != nil]);
-            if (!conn) { ((void (*)(id, SEL))objc_msgSend)(session, NSSelectorFromString(@"stopRunning")); return; }
+            if (!conn) { ((void (*)(id, SEL))objc_msgSend)(session, NSSelectorFromString(@"stopRunning")); releaseTcc(); return; }
             // Match the photo to the device/app orientation (else it's sideways in
             // landscape). UIInterfaceOrientation 1..4 maps 1:1 to AVCaptureVideoOrientation.
             long io = ((long (*)(id, SEL))objc_msgSend)([UIApplication sharedApplication], NSSelectorFromString(@"statusBarOrientation"));
@@ -221,22 +296,27 @@ static void rctl_capture(int position, NSString *guestTicket = nil, double guest
               @try {
                 NSData *jpeg = sbuf ? ((id (*)(id, SEL, void *))objc_msgSend)((id)CStill, NSSelectorFromString(@"jpegStillImageNSDataRepresentation:"), sbuf) : nil;
                 caplog([NSString stringWithFormat:@"completion jpeg=%lu err=%@", (unsigned long)jpeg.length, e]);
-                if(jpeg.length) {
-                    if(!guestTicket)rctl_upload(jpeg);
-                    else if(guestGeneration==atomic_load(&gGuestCameraGeneration)&&guest_camera_now()<guestDeadline)
-                        guest_camera_http([@"/v1/guest_camera_upload?ticket=" stringByAppendingString:guestTicket],jpeg);
+                if (jpeg.length) {
+                    if (!guestTicket) rctl_upload(jpeg);
+                    else if (guestGeneration == atomic_load(&gGuestCameraGeneration) && guest_camera_now() < guestDeadline)
+                        guest_camera_http([@"/v1/guest_camera_upload?ticket=" stringByAppendingString:guestTicket], jpeg);
                 }   // raw-socket loopback POST to the daemon
               } @catch (id e) {}
               ((void (*)(id, SEL))objc_msgSend)(session, NSSelectorFromString(@"stopRunning"));
-              if(guestTicket)dispatch_async(dispatch_get_main_queue(),^{if(guestGeneration==atomic_load(&gGuestCameraGeneration))guest_camera_cancel();});
+              dispatch_async(dispatch_get_main_queue(), ^{
+                  releaseTcc();
+                  if (guestTicket && guestGeneration == atomic_load(&gGuestCameraGeneration)) guest_camera_cancel();
+              });
             };
-            gRctlSnapping = YES;   // mute the shutter for this snap
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ gRctlSnapping = NO; });
+            atomic_fetch_add_explicit(&gRctlSnapping, 1, memory_order_acq_rel);   // mute the shutter for this snap
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                atomic_fetch_sub_explicit(&gRctlSnapping, 1, memory_order_acq_rel);
+            });
             @try { ((void (*)(id, SEL, id, id))objc_msgSend)(out, NSSelectorFromString(@"captureStillImageAsynchronouslyFromConnection:completionHandler:"), conn, done); }
-            @catch (NSException *ex) { caplog([NSString stringWithFormat:@"capture threw %@", ex.reason]); ((void (*)(id, SEL))objc_msgSend)(session, NSSelectorFromString(@"stopRunning")); }
-          } @catch (id e) {}
+            @catch (NSException *ex) { caplog([NSString stringWithFormat:@"capture threw %@", ex.reason]); ((void (*)(id, SEL))objc_msgSend)(session, NSSelectorFromString(@"stopRunning")); releaseTcc(); }
+          } @catch (id e) { releaseTcc(); }
         });
-      } @catch (id e) {}
+      } @catch (id e) { releaseTcc(); }
     });
 }
 

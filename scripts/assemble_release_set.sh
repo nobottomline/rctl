@@ -2,19 +2,65 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: $0 RELEASE_DIR VERSION SOURCE_SHA" >&2
+  cat >&2 <<EOF
+usage: $0 RELEASE_DIR VERSION SOURCE_SHA
+       $0 --list VERSION
+EOF
   exit 2
 }
+
+validate_version() {
+  [[ $1 =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || {
+    echo "invalid release version: $1" >&2
+    exit 1
+  }
+}
+
+build_expected_list() {
+  local version=$1
+  local release_dir=${2:-}
+  local require_host=$3
+  local require_catalog=$4
+  local require_rootless=$5
+
+  local package="rctl_${version}_iphoneos-arm.deb"
+  local rootless_package="rctl_${version}_iphoneos-arm64.deb"
+  local items=(
+    install.sh
+    rctl-relay_linux_amd64
+    rctl-relay_linux_arm64
+    rctl-setup_linux_amd64
+    rctl-setup_linux_arm64
+    "$package"
+  )
+  if [[ $require_host == 1 ]] || { [[ -n $release_dir ]] && [[ -e "$release_dir/rctl-host-stable.json" ]]; }; then
+    items+=(rctl-host-stable.json)
+  fi
+  if [[ $require_catalog == 1 ]] || { [[ -n $release_dir ]] && [[ -e "$release_dir/rctl-update-stable.json" ]]; }; then
+    items+=(rctl-update-stable.json)
+  fi
+  if [[ $require_rootless == 1 ]] || { [[ -n $release_dir ]] && [[ -e "$release_dir/$rootless_package" ]]; }; then
+    items+=("$rootless_package" rctl-update-rootless-stable.json)
+  fi
+  printf '%s\n' "${items[@]}" | LC_ALL=C sort
+}
+
+if [[ ${1:-} == --list ]]; then
+  [[ $# -eq 2 ]] || usage
+  validate_version "$2"
+  build_expected_list "$2" "" \
+    "${RCTL_REQUIRE_HOST_CATALOG:-1}" \
+    "${RCTL_REQUIRE_UPDATE_CATALOG:-1}" \
+    "${RCTL_REQUIRE_ROOTLESS:-1}"
+  exit 0
+fi
 
 [[ $# -eq 3 ]] || usage
 release_dir=$1
 version=$2
 source_sha=$3
 
-[[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || {
-  echo "invalid release version: $version" >&2
-  exit 1
-}
+validate_version "$version"
 [[ $source_sha =~ ^[0-9a-f]{40}$ ]] || {
   echo "invalid source commit: $source_sha" >&2
   exit 1
@@ -25,27 +71,15 @@ source_sha=$3
 }
 
 package="rctl_${version}_iphoneos-arm.deb"
-expected=(
-  install.sh
-  rctl-relay_linux_amd64
-  rctl-relay_linux_arm64
-  rctl-setup_linux_amd64
-  rctl-setup_linux_arm64
-  "$package"
-)
-catalog=rctl-update-stable.json
-if [[ -e "$release_dir/rctl-host-stable.json" || ${RCTL_REQUIRE_HOST_CATALOG:-0} == 1 ]]; then
-  expected+=(rctl-host-stable.json)
-fi
-if [[ -e "$release_dir/$catalog" || ${RCTL_REQUIRE_UPDATE_CATALOG:-0} == 1 ]]; then
-  expected+=("$catalog")
-fi
 rootless_package="rctl_${version}_iphoneos-arm64.deb"
-if [[ -e "$release_dir/$rootless_package" || ${RCTL_REQUIRE_ROOTLESS:-0} == 1 ]]; then
-  expected+=("$rootless_package" rctl-update-rootless-stable.json)
-fi
 
-mapfile -t expected < <(printf '%s\n' "${expected[@]}" | LC_ALL=C sort)
+expected=()
+while IFS= read -r name; do
+  expected+=("$name")
+done < <(build_expected_list "$version" "$release_dir" \
+  "${RCTL_REQUIRE_HOST_CATALOG:-0}" \
+  "${RCTL_REQUIRE_UPDATE_CATALOG:-0}" \
+  "${RCTL_REQUIRE_ROOTLESS:-0}")
 
 actual=()
 while IFS= read -r name; do
@@ -127,6 +161,11 @@ fi
 (
   cd "$release_dir"
   rm -f SHA256SUMS
-  LC_ALL=C sha256sum -- "${expected[@]}" > SHA256SUMS
-  sha256sum --check --strict SHA256SUMS
+  if command -v sha256sum >/dev/null 2>&1; then
+    LC_ALL=C sha256sum -- "${expected[@]}" > SHA256SUMS
+    sha256sum --check --strict SHA256SUMS
+  else
+    LC_ALL=C shasum -a 256 -- "${expected[@]}" > SHA256SUMS
+    shasum -a 256 --check --strict SHA256SUMS
+  fi
 )

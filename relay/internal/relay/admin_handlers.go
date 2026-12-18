@@ -101,7 +101,7 @@ func (s *server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	currentID, _ := adminSessionFromContext(r.Context())
 	now := time.Now().Unix()
 	_, _ = s.db.ExecContext(r.Context(), `DELETE FROM sessions WHERE expires_at<?`, now)
-	rows, err := s.db.QueryContext(r.Context(), `
+	rows, err := s.readerDB().QueryContext(r.Context(), `
 SELECT id, expires_at, created_at, last_seen_at, ip, user_agent, client_hints, touch_points
 FROM sessions
 WHERE expires_at>=?
@@ -139,6 +139,10 @@ ORDER BY last_seen_at DESC`, now)
 		item.Current = currentID != "" && item.ID == currentID
 		out = append(out, item)
 	}
+	if err := rows.Err(); err != nil {
+		writeErr(w, http.StatusInternalServerError, "session_list_failed")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": out})
 }
 
@@ -168,7 +172,7 @@ func (s *server) handleListAudit(w http.ResponseWriter, r *http.Request) {
 		}
 		where, args = "WHERE id<?\n", append(args, beforeID)
 	}
-	rows, err := s.db.QueryContext(r.Context(), `
+	rows, err := s.readerDB().QueryContext(r.Context(), `
 SELECT id, ts, event, ip, session_id, method, path, detail,
        actor_kind, actor_id, actor_label, actor_ua, actor_hints, actor_touch
 FROM audit_log
@@ -197,7 +201,7 @@ LIMIT ?`, append(args, limit)...)
 		ActorHints string `json:"actor_hints,omitempty"`
 		ActorTouch *int   `json:"actor_touch,omitempty"`
 	}
-	out := []entry{}
+	out := make([]entry, 0, min(limit, 256))
 	for rows.Next() {
 		var item entry
 		var ip, sid, method, path, detail, actorKind, actorID, actorLabel, actorUA, actorHints sql.NullString
@@ -222,6 +226,10 @@ LIMIT ?`, append(args, limit)...)
 			item.ActorTouch = &touch
 		}
 		out = append(out, item)
+	}
+	if err := rows.Err(); err != nil {
+		writeErr(w, http.StatusInternalServerError, "audit_list_failed")
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"audit": out})
 }
@@ -401,7 +409,7 @@ func enrollmentStatus(now int64, expiresAt int64, usedAt, revokedAt sql.NullInt6
 
 func (s *server) handleListEnrollments(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().Unix()
-	rows, err := s.db.QueryContext(r.Context(), `
+	rows, err := s.readerDB().QueryContext(r.Context(), `
 SELECT id, label, expires_at, used_at, revoked_at, created_at
 FROM enrollments
 ORDER BY created_at DESC`)
@@ -438,6 +446,10 @@ ORDER BY created_at DESC`)
 			e.RevokedAt = &revoked.Int64
 		}
 		out = append(out, e)
+	}
+	if err := rows.Err(); err != nil {
+		writeErr(w, http.StatusInternalServerError, "enrollment_list_failed")
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"enrollments": out})
 }
@@ -517,7 +529,7 @@ FROM devices
 		query += "WHERE status='approved'\n"
 	}
 	query += "ORDER BY updated_at DESC"
-	rows, err := s.db.QueryContext(r.Context(), query)
+	rows, err := s.readerDB().QueryContext(r.Context(), query)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "device_list_failed")
 		return
@@ -591,6 +603,10 @@ FROM devices
 		}
 		out = append(out, d)
 	}
+	if err := rows.Err(); err != nil {
+		writeErr(w, http.StatusInternalServerError, "device_list_failed")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"devices": out})
 }
 
@@ -602,9 +618,11 @@ func (s *server) handleApproveDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().Unix()
+	fullSecret := deviceSecretID + "." + deviceSecret
+	secretHash := hashToken(fullSecret)
 	res, err := s.db.ExecContext(r.Context(),
 		`UPDATE devices SET status='approved', device_secret_hash=?, updated_at=?, approved_at=?, revoked_at=NULL WHERE id=? AND status='pending'`,
-		hashToken(deviceSecretID+"."+deviceSecret), now, now, id)
+		secretHash, now, now, id)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "device_approve_failed")
 		return
@@ -613,8 +631,9 @@ func (s *server) handleApproveDevice(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "pending_device_not_found")
 		return
 	}
+	s.deviceSecrets.put(s.deviceSecrets.key(fullSecret), id, secretHash)
 	s.audit(r, "admin_device_approved", "device_id", id)
-	s.sendDeviceControl(id, map[string]any{"type": "approved", "device_secret": deviceSecretID + "." + deviceSecret})
+	s.sendDeviceControl(id, map[string]any{"type": "approved", "device_secret": fullSecret})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -628,6 +647,7 @@ func (s *server) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "device_revoke_failed")
 		return
 	}
+	s.deviceSecrets.deleteDevice(id)
 	s.audit(r, "admin_device_revoked", "device_id", id)
 	s.closeDevice(id, websocket.StatusPolicyViolation, "device revoked")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -644,6 +664,7 @@ func (s *server) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "device_not_found")
 		return
 	}
+	s.deviceSecrets.deleteDevice(id)
 	s.audit(r, "admin_device_deleted", "device_id", id)
 	s.closeDevice(id, websocket.StatusPolicyViolation, "device deleted")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})

@@ -93,5 +93,61 @@ int main() {
     // The origin in the body or request target never counts.
     const char *wsBodyOrigin = "GET /ws/term?Origin:x HTTP/1.1\r\nHost: d:8080\r\n\r\nOrigin: http://evil\r\n";
     assert(rctl_http_ws_origin_allowed(wsBodyOrigin, strstr(wsBodyOrigin, "\r\n\r\n")));
+    assert(!rctl_http_ws_origin_allowed(NULL, end));
+    assert(!rctl_http_ws_origin_allowed(wsSame, NULL));
+
+    // rctl_http_next_crlf: finds CRLF inside [p, end], stops at end's CRLF,
+    // skips bare CR, and rejects non-CRLF terminators without over-reading.
+    const char *crlfReq = "A\rB\r\nC: 1\r\n\r\nBODY\r\n";
+    const char *crlfEnd = strstr(crlfReq, "\r\n\r\n");
+    const char *firstCrlf = rctl_http_next_crlf(crlfReq, crlfEnd);
+    assert(firstCrlf == crlfReq + 3);
+    const char *lastCrlf = rctl_http_next_crlf(firstCrlf + 2, crlfEnd);
+    assert(lastCrlf == crlfEnd);
+    const char badTerm[] = "A: 1XX";
+    assert(rctl_http_next_crlf(badTerm, badTerm + 4) == NULL);
+
+    // rctl_http_parse_post_headers: single-pass framing validation + extraction.
+    rctl_http_post_headers ph;
+    assert(!rctl_http_parse_post_headers(NULL, end, &ph));
+    assert(!rctl_http_parse_post_headers(request, NULL, &ph));
+    assert(!rctl_http_parse_post_headers(request, end, NULL));
+
+    assert(rctl_http_parse_post_headers(request, end, &ph));
+    assert(ph.valid == 1);
+    assert(ph.content_type_count == 1 && ph.content_type_len == 16 &&
+           !memcmp(ph.content_type, "application/json", 16));
+    assert(ph.content_length_count == 1 && ph.content_length_len == 2 &&
+           !memcmp(ph.content_length, "12", 2));
+    assert(ph.transfer_encoding_count == 0);
+
+    // Request with no header fields is valid with zero counts.
+    assert(rctl_http_parse_post_headers(noFields, strstr(noFields, "\r\n\r\n"), &ph));
+    assert(ph.valid == 1 && ph.content_type_count == 0 &&
+           ph.content_length_count == 0 && ph.transfer_encoding_count == 0);
+
+    // Duplicate Content-Length / Content-Type clears pointer and reports count > 1.
+    const char *dupPost = "POST /v1/push HTTP/1.1\r\nContent-Type: a/b\r\ncontent-type: c/d\r\n"
+                          "Content-Length: 4\r\nCONTENT-LENGTH: 9\r\nTransfer-Encoding: chunked\r\n\r\n";
+    assert(rctl_http_parse_post_headers(dupPost, strstr(dupPost, "\r\n\r\n"), &ph));
+    assert(ph.valid == 1);
+    assert(ph.content_type_count == 2 && ph.content_type == NULL && ph.content_type_len == 0);
+    assert(ph.content_length_count == 2 && ph.content_length == NULL && ph.content_length_len == 0);
+    assert(ph.transfer_encoding_count == 1);
+
+    // Malformed field syntax, bare CR/LF, and embedded NUL bytes fail closed.
+    assert(!rctl_http_parse_post_headers(lastBad, strstr(lastBad, "\r\n\r\n"), &ph));
+    assert(!rctl_http_parse_post_headers(emptyName, strstr(emptyName, "\r\n\r\n"), &ph));
+    assert(!rctl_http_parse_post_headers(mixedLF, strstr(mixedLF, "\r\n\r\n"), &ph));
+    assert(!rctl_http_parse_post_headers(bareCR, strstr(bareCR, "\r\n\r\n"), &ph));
+    assert(!rctl_http_parse_post_headers(loneLF, strstr(loneLF, "\r\n\r\n"), &ph));
+    const char nulReqLine[] = "POST /v1/x\0 HTTP/1.1\r\nContent-Length: 1\r\n\r\n";
+    assert(!rctl_http_parse_post_headers(nulReqLine, nulReqLine + sizeof(nulReqLine) - 5, &ph));
+    const char nulName[] = "POST /v1/x HTTP/1.1\r\nX-A\0B: 1\r\n\r\n";
+    assert(!rctl_http_parse_post_headers(nulName, nulName + sizeof(nulName) - 5, &ph));
+    const char nulVal[] = "POST /v1/x HTTP/1.1\r\nContent-Length: 1\0\r\n\r\n";
+    assert(!rctl_http_parse_post_headers(nulVal, nulVal + sizeof(nulVal) - 5, &ph));
+    assert(!rctl_http_fields_valid(nulVal, nulVal + sizeof(nulVal) - 5));
+
     puts("HTTP header tests passed");
 }

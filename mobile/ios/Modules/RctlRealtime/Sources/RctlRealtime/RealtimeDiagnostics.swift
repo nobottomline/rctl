@@ -46,9 +46,16 @@ struct VideoStatisticsSample: Sendable {
 
     init(report: LKRTCStatisticsReport) {
         let all = report.statistics
-        let video = all.values.first {
-            $0.type == "inbound-rtp" &&
-                (($0.values["kind"] as? String ?? $0.values["mediaType"] as? String) == "video")
+        var video: LKRTCStatistics?
+        var fallbackTransport: LKRTCStatistics?
+        for stat in all.values {
+            if video == nil, stat.type == "inbound-rtp",
+               ((stat.values["kind"] as? String ?? stat.values["mediaType"] as? String) == "video") {
+                video = stat
+            } else if fallbackTransport == nil, stat.type == "transport" {
+                fallbackTransport = stat
+            }
+            if video != nil && fallbackTransport != nil { break }
         }
         source = video?.id
         timestamp = (video?.timestamp_us ?? report.timestamp_us) / 1_000_000
@@ -58,15 +65,18 @@ struct VideoStatisticsSample: Sendable {
         received = Self.number(values["packetsReceived"])
         lost = Self.number(values["packetsLost"])
         // Follow the selected transport, never an arbitrary succeeded pair.
-        let transport = (values["transportId"] as? String).flatMap { all[$0] }
-            ?? all.values.first { $0.type == "transport" }
+        let transport = (values["transportId"] as? String).flatMap { all[$0] } ?? fallbackTransport
         let pair = (transport?.values["selectedCandidatePairId"] as? String).flatMap { all[$0] }
         rtt = Self.number(pair?.values["currentRoundTripTime"])
         let local = (pair?.values["localCandidateId"] as? String).flatMap { all[$0] }
         let remote = (pair?.values["remoteCandidateId"] as? String).flatMap { all[$0] }
-        let types = [local?.values["candidateType"] as? String, remote?.values["candidateType"] as? String]
-        if types.contains("relay") { route = .turn }
-        else if types.allSatisfy({ $0 != nil }), pair != nil { route = .direct }
+        let localType = local?.values["candidateType"] as? String
+        let remoteType = remote?.values["candidateType"] as? String
+        if localType == "relay" || remoteType == "relay" {
+            route = .turn
+        } else if localType != nil && remoteType != nil && pair != nil {
+            route = .direct
+        }
     }
 
     init(source: String?, timestamp: TimeInterval, frames: Double?, bytes: Double?,

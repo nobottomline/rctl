@@ -29,6 +29,7 @@
 #import <sys/socket.h>
 #import <sys/wait.h>
 #import <netinet/in.h>
+#import <netinet/tcp.h>
 #import <arpa/inet.h>
 #import <errno.h>
 #import <notify.h>
@@ -49,6 +50,7 @@
 #include "input/PointerLease.h"
 #import "net/WebRTCBridge.h"
 #import "net/GuestDispatcher.h"
+#include <streambuf>
 #include <nlohmann/json.hpp>
 #include <mutex>
 #include <map>
@@ -63,6 +65,8 @@
 #import "update/UpdateLauncher.h"
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <vector>
 
 extern char **environ;
 extern "C" int memorystatus_control(uint32_t command, pid_t pid, uint32_t flags,
@@ -84,14 +88,58 @@ static constexpr uint32_t kRctldMemoryLimitMB = 128;
 #define RCTL_AUDIO_TONE_MARKER "/tmp/rctl-audio-tone"
 #define RCTL_AUDIO_LOG "/tmp/rctl-audio.log"
 static void respring_device(void) {
-    pid_t pid;
+    pid_t pid = -1;
     char *argv[] = { (char *)"killall", (char *)"SpringBoard", NULL };
-    posix_spawn(&pid, RCTL_ROOT_PATH("/usr/bin/killall"), NULL, NULL, argv, environ);
+    posix_spawn_file_actions_t actions;
+    bool hasActions = (posix_spawn_file_actions_init(&actions) == 0);
+    if (hasActions) {
+        posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+        posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+        posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO);
+    }
+    posix_spawnattr_t attr;
+    bool hasAttr = (posix_spawnattr_init(&attr) == 0);
+    if (hasAttr) {
+        short flags = 0;
+        posix_spawnattr_getflags(&attr, &flags);
+#ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
+        posix_spawnattr_setflags(&attr, (short)(flags | POSIX_SPAWN_CLOEXEC_DEFAULT));
+#endif
+    }
+    int rc = posix_spawn(&pid, RCTL_ROOT_PATH("/usr/bin/killall"),
+                         hasActions ? &actions : NULL, hasAttr ? &attr : NULL, argv, environ);
+    if (hasAttr) posix_spawnattr_destroy(&attr);
+    if (hasActions) posix_spawn_file_actions_destroy(&actions);
+    if (rc == 0 && pid > 0) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            int st = 0;
+            while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        });
+    }
 }
 
 static void dlog(const char *msg) {
-    FILE *f = fopen("/tmp/rctld.log", "a");
-    if (f) { fprintf(f, "[%ld pid=%d] %s\n", (long)time(NULL), getpid(), msg); fclose(f); }
+    if (!msg) return;
+    int fd = open("/tmp/rctld.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    char buf[512];
+    int n = snprintf(buf, sizeof(buf), "[%ld pid=%d] %.*s\n",
+                     (long)time(NULL), (int)getpid(), 460, msg);
+    if (n > 0) {
+        size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
+        ssize_t ignored = write(fd, buf, len);
+        (void)ignored;
+    }
+    close(fd);
+}
+
+static char *copy_nsdata_cstr(NSData *data, const char *fallback) {
+    if (!data) return fallback ? strdup(fallback) : NULL;
+    char *out = (char *)malloc(data.length + 1);
+    if (!out) return fallback ? strdup(fallback) : NULL;
+    if (data.length) memcpy(out, data.bytes, data.length);
+    out[data.length] = '\0';
+    return out;
 }
 
 static void configure_memory_limit(void) {
@@ -120,7 +168,7 @@ static uint32_t read_be32(const uint8_t *p) {
 static uint16_t read_be16(const uint8_t *p) {
     return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
 }
-static int16_t read_le16s(const uint8_t *p) {
+[[maybe_unused]] static int16_t read_le16s(const uint8_t *p) {
     uint16_t u = (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
     return (int16_t)u;
 }
@@ -130,26 +178,39 @@ static rctl_http_server *gHttp = NULL;
 // --- Network-driven bitrate adaptation (AIMD over /stream egress backpressure) ---
 #define RCTL_BITRATE_FLOOR 600000
 static pthread_mutex_t gAdaptLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  gAdaptCond = PTHREAD_COND_INITIALIZER;
 static int gBitrateCeiling = 20000000;   // ceiling from the last /config preset
 static int gBitrateCurrent = 20000000;   // live adapted bitrate sent to SB
 static rctl_ipc        *gSB    = NULL;                       // current SB connection
 static pthread_mutex_t  gSBLock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t  gAudioCtlLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t   gAudioCtlCond = PTHREAD_COND_INITIALIZER;
 static bool             gAudioCaptureDesired = false;
 static pthread_mutex_t  gAudioOutputLock = PTHREAD_MUTEX_INITIALIZER;
 static bool             gDeviceAudioEnabled = true;
 static double           gSavedDeviceVolume = 0.5;
+static std::mutex       gCamUploadMutex;
+static std::condition_variable gCamUploadCond;
+static uint64_t         gCamUploadGen = 0;
+
+static bool audio_capture_desired(void) {
+    pthread_mutex_lock(&gAudioCtlLock);
+    bool desired = gAudioCaptureDesired;
+    pthread_mutex_unlock(&gAudioCtlLock);
+    return desired;
+}
 
 // Forward an HTTP-side command to the SpringBoard agent (drops if SB is away).
-static void send_to_sb(uint8_t type, const void *data, uint32_t len) {
+static bool send_to_sb(uint8_t type, const void *data, uint32_t len) {
     pthread_mutex_lock(&gSBLock);
-    if (gSB) (void)rctl_ipc_send(gSB, type, data, len);
+    bool ok = gSB ? rctl_ipc_send(gSB, type, data, len) : false;
     pthread_mutex_unlock(&gSBLock);
+    return ok;
 }
 
 // ---- request/response: send a query to SB and block for its reply ----
 #define RCTL_MAX_PENDING 16
-typedef struct { uint32_t reqid; dispatch_semaphore_t sem; char *result; bool used; } pending_t;
+typedef struct { uint32_t reqid; dispatch_semaphore_t sem; char *result; bool used; bool failed; } pending_t;
 static pending_t gPending[RCTL_MAX_PENDING];
 static pthread_mutex_t gPendLock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t gNextReqid = 1;
@@ -158,11 +219,22 @@ static uint32_t gNextReqid = 1;
 static void deliver_reply(uint32_t reqid, const uint8_t *payload, uint32_t len) {
     pthread_mutex_lock(&gPendLock);
     for (int i = 0; i < RCTL_MAX_PENDING; i++) {
-        if (gPending[i].used && gPending[i].reqid == reqid && !gPending[i].result) {
+        if (gPending[i].used && gPending[i].reqid == reqid && !gPending[i].result && !gPending[i].failed) {
             gPending[i].result = (char *)malloc(len + 1);
             if (gPending[i].result) { memcpy(gPending[i].result, payload, len); gPending[i].result[len] = 0; }
             dispatch_semaphore_signal(gPending[i].sem);
             break;
+        }
+    }
+    pthread_mutex_unlock(&gPendLock);
+}
+
+static void fail_all_pending_replies(void) {
+    pthread_mutex_lock(&gPendLock);
+    for (int i = 0; i < RCTL_MAX_PENDING; i++) {
+        if (gPending[i].used && !gPending[i].result && !gPending[i].failed) {
+            gPending[i].failed = true;
+            dispatch_semaphore_signal(gPending[i].sem);
         }
     }
     pthread_mutex_unlock(&gPendLock);
@@ -177,30 +249,40 @@ static char *sb_query(uint8_t qtype, const char *payload, uint32_t plen, double 
     if (slot < 0) { pthread_mutex_unlock(&gPendLock); return NULL; }
     uint32_t reqid = gNextReqid++;
     gPending[slot].used = true; gPending[slot].reqid = reqid;
-    gPending[slot].sem = dispatch_semaphore_create(0); gPending[slot].result = NULL;
+    gPending[slot].sem = dispatch_semaphore_create(0);
+    gPending[slot].result = NULL;
+    gPending[slot].failed = false;
     pthread_mutex_unlock(&gPendLock);
 
     uint32_t blen = 5 + plen;
-    uint8_t *buf = (uint8_t *)malloc(blen);
+    uint8_t stackBuf[2048];
+    uint8_t *buf = (blen <= sizeof(stackBuf)) ? stackBuf : (uint8_t *)malloc(blen);
     if (!buf) {
         // The slot was reserved before the allocation; release it so the
         // query path stays usable after the allocation pressure passes.
         pthread_mutex_lock(&gPendLock);
-        gPending[slot].used = false; gPending[slot].result = NULL; gPending[slot].sem = NULL;
+        gPending[slot].used = false; gPending[slot].result = NULL; gPending[slot].sem = NULL; gPending[slot].failed = false;
         pthread_mutex_unlock(&gPendLock);
         return NULL;
     }
     buf[0] = reqid >> 24; buf[1] = reqid >> 16; buf[2] = reqid >> 8; buf[3] = (uint8_t)reqid; buf[4] = qtype;
     if (plen) memcpy(buf + 5, payload, plen);
-    send_to_sb(RCTL_MSG_QUERY, buf, blen);
-    free(buf);
+    bool sent = send_to_sb(RCTL_MSG_QUERY, buf, blen);
+    if (buf != stackBuf) free(buf);
+    if (!sent) {
+        pthread_mutex_lock(&gPendLock);
+        if (gPending[slot].result) free(gPending[slot].result);
+        gPending[slot].used = false; gPending[slot].result = NULL; gPending[slot].sem = NULL; gPending[slot].failed = false;
+        pthread_mutex_unlock(&gPendLock);
+        return NULL;
+    }
 
     long timedout = dispatch_semaphore_wait(gPending[slot].sem,
                         dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC)));
     pthread_mutex_lock(&gPendLock);
-    char *result = timedout == 0 ? gPending[slot].result : NULL;
-    if (timedout != 0 && gPending[slot].result) free(gPending[slot].result);
-    gPending[slot].used = false; gPending[slot].result = NULL; gPending[slot].sem = NULL;
+    char *result = (timedout == 0 && !gPending[slot].failed) ? gPending[slot].result : NULL;
+    if ((timedout != 0 || gPending[slot].failed) && gPending[slot].result) free(gPending[slot].result);
+    gPending[slot].used = false; gPending[slot].result = NULL; gPending[slot].sem = NULL; gPending[slot].failed = false;
     pthread_mutex_unlock(&gPendLock);
     return result;
 }
@@ -249,8 +331,8 @@ static void on_webrtc_pointer(const char *body, size_t len, rctl_pointer_reply r
             result[@"id"] = requestID;
             result[@"processing_ms"] = @(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - received).count());
             NSData *data = [NSJSONSerialization dataWithJSONObject:result options:0 error:nil];
-            NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-            reply(ctx, json.UTF8String);
+            NSString *json = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
+            reply(ctx, json ? json.UTF8String : "{\"error\":\"pointer_encode_failed\"}");
         };
         if (pending.fetch_add(1) >= 4) {
             pending.fetch_sub(1); respond(@"{\"error\":\"pointer_overloaded\"}"); return;
@@ -546,6 +628,12 @@ static void apply_active(void) {
     });
 }
 static void on_session(void *ctx, bool active) {
+    // Wake the AIMD adaptation thread immediately when /stream viewers arrive.
+    if (active) {
+        pthread_mutex_lock(&gAdaptLock);
+        pthread_cond_signal(&gAdaptCond);
+        pthread_mutex_unlock(&gAdaptLock);
+    }
     // Debounce idle so a page refresh or brief Wi-Fi blip doesn't thrash capture.
     dispatch_async(gAuto, ^{ gStreamViewers = active; apply_active(); });
 }
@@ -611,8 +699,10 @@ static void on_webrtc_viewers(bool any) {
             // recreates the encoder; gate on !gStreamViewers so a LAN viewer (which
             // sends its own /config) always keeps full resolution.
             rctl_ipc_config m = { 60, 0.5, 5000000 };
+            pthread_mutex_lock(&gAdaptLock);
             gBitrateCeiling = 5000000;
             gBitrateCurrent = 5000000;
+            pthread_mutex_unlock(&gAdaptLock);
             send_to_sb(RCTL_MSG_CONFIG, &m, sizeof m);
             send_to_sb(RCTL_MSG_KEYFRAME, NULL, 0);
         }
@@ -733,16 +823,13 @@ static char *rctl_diagnostics_json(void) {
     }
 
     NSData *jd = [NSJSONSerialization dataWithJSONObject:@{@"categories": cats} options:0 error:nil];
-    if (!jd) return strdup("{\"categories\":[]}");
-    char *out = (char *)malloc(jd.length + 1);
-    memcpy(out, jd.bytes, jd.length); out[jd.length] = 0;
-    return out;
+    return copy_nsdata_cstr(jd, "{\"categories\":[]}");
 }
 
 static bool copy_file(const char *src, const char *dst, mode_t mode) {
-    int in = open(src, O_RDONLY);
+    int in = open(src, O_RDONLY | O_CLOEXEC);
     if (in < 0) return false;
-    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, mode);
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
     if (out < 0) { close(in); return false; }
     uint8_t buf[65536];
     bool ok = true;
@@ -799,7 +886,7 @@ static void resume_video_after_media_restart(bool resume) {
 }
 
 static bool touch_file(const char *path) {
-    int fd = open(path, O_WRONLY | O_CREAT, 0644);
+    int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0) return false;
     close(fd);
     return true;
@@ -842,6 +929,7 @@ static bool audio_capture_set(bool on, char *err, size_t errsz, const char *gues
                     restart_mediaserverd();
                     resume_video_after_media_restart(resumeVideo);
                     gAudioCaptureDesired = true;
+                    pthread_cond_signal(&gAudioCtlCond);
                     dlog("audio capture enabled");
                 }
             }
@@ -859,6 +947,7 @@ static bool audio_capture_set(bool on, char *err, size_t errsz, const char *gues
             resume_video_after_media_restart(resumeVideo);
         }
         gAudioCaptureDesired = false;
+        pthread_cond_signal(&gAudioCtlCond);
         dlog("audio capture disabled");
     }
     pthread_mutex_unlock(&gAudioCtlLock);
@@ -893,41 +982,75 @@ static void handle_audio_packet(const uint8_t *buf, uint32_t len) {
     if (sample_rate == 0 || bytes_per_sample != 2 || channels == 0 || channels > 2 || frames == 0) return;
     size_t sample_count = (size_t)frames * (size_t)channels;
     size_t pcm_len = sample_count * 2;
-    if (len < 16 || pcm_len > (size_t)len - 16) return;
-    int16_t *samples = (int16_t *)malloc(sample_count * sizeof(int16_t));
+    if (pcm_len > (size_t)len - 16) return;
+    int16_t stack_samples[8192];
+    int16_t *samples = (sample_count <= 8192) ? stack_samples
+                                              : (int16_t *)malloc(sample_count * sizeof(int16_t));
     if (!samples) return;
     const uint8_t *pcm = buf + 16;
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    memcpy(samples, pcm, pcm_len);
+#else
     for (size_t i = 0; i < sample_count; i++) samples[i] = read_le16s(pcm + i * 2);
+#endif
     rctl_http_push_pcm_s16le(gHttp, samples, frames, channels, sample_rate, pts_us);
     rctl_webrtc_push_audio(samples, frames, channels, sample_rate, pts_us);
-    free(samples);
+    if (samples != stack_samples) free(samples);
 }
 
-static bool read_full_fd(int fd, void *buf, size_t n) {
-    uint8_t *p = (uint8_t *)buf;
-    size_t off = 0;
-    while (off < n) {
-        ssize_t k = read(fd, p + off, n - off);
-        if (k == 0) return false;
-        if (k < 0) { if (errno == EINTR) continue; return false; }
-        off += (size_t)k;
+struct AudioBufReader {
+    int fd;
+    size_t pos = 0;
+    size_t end = 0;
+    uint8_t buf[32768];
+    explicit AudioBufReader(int f) : fd(f) {}
+
+    bool read_exact(void *dst, size_t n) {
+        uint8_t *out = (uint8_t *)dst;
+        while (n > 0) {
+            size_t avail = end - pos;
+            if (avail > 0) {
+                size_t take = avail < n ? avail : n;
+                memcpy(out, buf + pos, take);
+                pos += take;
+                out += take;
+                n -= take;
+                continue;
+            }
+            if (n >= sizeof(buf)) {
+                ssize_t k = read(fd, out, n);
+                if (k == 0) return false;
+                if (k < 0) { if (errno == EINTR) continue; return false; }
+                out += (size_t)k;
+                n -= (size_t)k;
+                continue;
+            }
+            ssize_t k = read(fd, buf, sizeof(buf));
+            if (k == 0) return false;
+            if (k < 0) { if (errno == EINTR) continue; return false; }
+            pos = 0;
+            end = (size_t)k;
+        }
+        return true;
     }
-    return true;
-}
+};
 
 static void pump_audio_frames_fd(int fd) {
+    AudioBufReader reader{fd};
+    std::vector<uint8_t> payload;
+    payload.reserve(8192);
     for (;;) {
         uint8_t hdr[5];
-        if (!read_full_fd(fd, hdr, sizeof(hdr))) return;
+        if (!reader.read_exact(hdr, sizeof(hdr))) return;
         uint8_t type = hdr[0];
         uint32_t len = ((uint32_t)hdr[1] << 24) | ((uint32_t)hdr[2] << 16) |
                        ((uint32_t)hdr[3] << 8)  |  (uint32_t)hdr[4];
         if (len > (4u << 20)) return;
-        uint8_t *buf = len ? (uint8_t *)malloc(len) : NULL;
-        if (len && !buf) return;
-        if (len && !read_full_fd(fd, buf, len)) { free(buf); return; }
-        if (type == RCTL_MSG_AUDIO) handle_audio_packet(buf, len);
-        free(buf);
+        if (len > 0) {
+            payload.resize(len);
+            if (!reader.read_exact(payload.data(), len)) return;
+            if (type == RCTL_MSG_AUDIO) handle_audio_packet(payload.data(), len);
+        }
     }
 }
 
@@ -1104,8 +1227,9 @@ static char *run_script(const char *body, int *status) {
         else if ([type isEqual:@"key"])   { int p = a[@"p"] ? [a[@"p"] intValue] : 7, u = [a[@"u"] intValue],
                                             dn = a[@"d"] ? [a[@"d"] intValue] : 2; AFTER(t, ^{ ipc_key(p, u, dn); }); t += 0.05; }
         else if ([type isEqual:@"launch"]){ NSString *b = a[@"bundle"];
-                                            if (b) { const char *bs = strdup([b UTF8String]);
-                                                     AFTER(t, ^{ send_to_sb(RCTL_MSG_LAUNCH, bs, (uint32_t)strlen(bs)); free((void*)bs); }); }
+                                            const char *utf8 = [b isKindOfClass:[NSString class]] ? [b UTF8String] : NULL;
+                                            if (utf8) { const char *bs = strdup(utf8);
+                                                     if (bs) AFTER(t, ^{ send_to_sb(RCTL_MSG_LAUNCH, bs, (uint32_t)strlen(bs)); free((void*)bs); }); }
                                             t += 0.8; }
     }
     return strdup("{\"ok\":true}");
@@ -1134,24 +1258,28 @@ static char *list_dir(const char *dir, int *status) {
     }];
     NSDictionary *obj = @{ @"path": ([NSString stringWithUTF8String:dir] ?: @""), @"entries": entries };
     NSData *jd = [NSJSONSerialization dataWithJSONObject:obj options:0 error:nil];
-    char *out = (char *)malloc(jd.length + 1); memcpy(out, jd.bytes, jd.length); out[jd.length] = 0;
-    return out;
+    return copy_nsdata_cstr(jd, "{\"path\":\"\",\"entries\":[]}");
 }
 
+static pthread_mutex_t g_micCtlLock = PTHREAD_MUTEX_INITIALIZER;
 static AudioUnit g_micUnit = NULL;
 static bool g_micCapturing = false;
 static bool g_micListenWant = false;   // browser is listening to the mic
 static bool g_micRecordWant = false;   // a recording is armed
 static ExtAudioFileRef g_recFile = NULL;
-static bool g_recording = false;
+static std::atomic<bool> g_recording{false};
 static uint64_t g_recFrames = 0;       // mono frames @ 48k written so far
 static pthread_mutex_t g_recLock = PTHREAD_MUTEX_INITIALIZER;
 #define RCTL_MIC_REC_PATH "/var/mobile/rctl/mic-recording.m4a"
-static bool rctl_mic_capture_start(void);
-static void rctl_mic_capture_stop(void);
-static void rctl_mic_refresh(void);
+static bool rctl_mic_capture_start_locked(void);
+static void rctl_mic_capture_stop_locked(void);
+static void rctl_mic_refresh_locked(void);
 static bool rctl_mic_record_start(void);
 static void rctl_mic_record_stop(void);
+static bool rctl_mic_set_listen(bool on);
+static bool rctl_mic_set_record(bool on, bool discard_file);
+static bool rctl_mic_listen_wanted(void);
+static bool rctl_mic_record_wanted(void);
 
 // ---- System Inspector --------------------------------------------------------
 // All read-only. JSON is built via NSJSONSerialization (handles escaping) and
@@ -1226,9 +1354,7 @@ static char *rctl_packages_json(void) {
         return [a[@"name"] caseInsensitiveCompare:b[@"name"]];
     }];
     NSData *jd = [NSJSONSerialization dataWithJSONObject:@{ @"count": @(pkgs.count), @"packages": pkgs } options:0 error:nil];
-    if (!jd) return strdup("{\"count\":0,\"packages\":[]}");
-    char *out = (char *)malloc(jd.length + 1); memcpy(out, jd.bytes, jd.length); out[jd.length] = 0;
-    return out;
+    return copy_nsdata_cstr(jd, "{\"count\":0,\"packages\":[]}");
 }
 
 // MobileSubstrate tweaks: each .dylib with its filter (which bundles/executables
@@ -1275,9 +1401,7 @@ static char *rctl_tweaks_json(void) {
         return [a[@"name"] caseInsensitiveCompare:b[@"name"]];
     }];
     NSData *jd = [NSJSONSerialization dataWithJSONObject:@{ @"count": @(tweaks.count), @"tweaks": tweaks } options:0 error:nil];
-    if (!jd) return strdup("{\"count\":0,\"tweaks\":[]}");
-    char *out = (char *)malloc(jd.length + 1); memcpy(out, jd.bytes, jd.length); out[jd.length] = 0;
-    return out;
+    return copy_nsdata_cstr(jd, "{\"count\":0,\"tweaks\":[]}");
 }
 
 // Dynamic libraries currently mapped into this process (rctld). Anything not an OS
@@ -1303,9 +1427,7 @@ static char *rctl_dylibs_json(void) {
         return [a[@"name"] caseInsensitiveCompare:b[@"name"]];
     }];
     NSData *jd = [NSJSONSerialization dataWithJSONObject:@{ @"count": @(libs.count), @"process": @"rctld", @"dylibs": libs } options:0 error:nil];
-    if (!jd) return strdup("{\"count\":0,\"dylibs\":[]}");
-    char *out = (char *)malloc(jd.length + 1); memcpy(out, jd.bytes, jd.length); out[jd.length] = 0;
-    return out;
+    return copy_nsdata_cstr(jd, "{\"count\":0,\"dylibs\":[]}");
 }
 
 // dpkg package ids are a tight charset; reject anything else so it can never reach
@@ -1341,29 +1463,81 @@ static char *rctl_tweak_toggle(const char *cpath, int on) {
         if ([fm fileExistsAtPath:pl]) [fm moveItemAtPath:pl toPath:plD error:nil];
     }
     NSData *jd = [NSJSONSerialization dataWithJSONObject:@{ @"ok": @YES, @"enabled": @(on != 0) } options:0 error:nil];
-    char *r = (char *)malloc(jd.length + 1); memcpy(r, jd.bytes, jd.length); r[jd.length] = 0;
-    return r;
+    return copy_nsdata_cstr(jd, "{\"ok\":true}");
 }
 
 // Which installed package owns a file (dpkg's .list DB). Used to turn "remove this
 // tweak" into "uninstall its package". Strips a .disabled suffix first.
-static char *rctl_owner_json(const char *cpath) {
-    NSString *target = [NSString stringWithUTF8String:cpath] ?: @"";
-    if ([target hasSuffix:@".disabled"]) target = [target substringToIndex:target.length - @".disabled".length];
-    NSString *found = @"";
-    NSFileManager *fm = [NSFileManager defaultManager];
-    for (NSString *info in @[ RCTL_ROOT_PATH_NS(@"/var/lib/dpkg/info") ]) {
-        for (NSString *f in ([fm contentsOfDirectoryAtPath:info error:nil] ?: @[])) {
-            if (![f hasSuffix:@".list"]) continue;
-            NSString *content = [NSString stringWithContentsOfFile:[info stringByAppendingPathComponent:f] encoding:NSUTF8StringEncoding error:nil];
-            if (!content) continue;
-            if ([[content componentsSeparatedByString:@"\n"] containsObject:target]) { found = [f stringByDeletingPathExtension]; break; }
+static bool list_file_contains_line(int dirfd, const char *filename, const char *target, size_t targetLen) {
+    int fd = openat(dirfd, filename, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char buf[16384];
+    size_t carry = 0;
+    bool match = false;
+    for (;;) {
+        ssize_t n;
+        do { n = read(fd, buf + carry, sizeof(buf) - carry); } while (n < 0 && errno == EINTR);
+        if (n <= 0) {
+            if (carry == targetLen && memcmp(buf, target, targetLen) == 0) match = true;
+            break;
         }
-        if (found.length) break;
+        size_t total = carry + (size_t)n;
+        const char *p = buf;
+        const char *end = buf + total;
+        while (p < end) {
+            const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+            if (!nl) break;
+            if ((size_t)(nl - p) == targetLen && memcmp(p, target, targetLen) == 0) {
+                match = true;
+                break;
+            }
+            p = nl + 1;
+        }
+        if (match) break;
+        carry = (size_t)(end - p);
+        if (carry == sizeof(buf)) {
+            // Single line longer than buffer cannot match a bounded path.
+            carry = 0;
+        } else if (carry > 0 && p != buf) {
+            memmove(buf, p, carry);
+        }
+    }
+    close(fd);
+    return match;
+}
+
+static char *rctl_owner_json(const char *cpath) {
+    const char *target = cpath ? cpath : "";
+    size_t targetLen = strlen(target);
+    static const char kDisabled[] = ".disabled";
+    if (targetLen >= sizeof(kDisabled) - 1 &&
+        memcmp(target + targetLen - (sizeof(kDisabled) - 1), kDisabled, sizeof(kDisabled) - 1) == 0) {
+        targetLen -= sizeof(kDisabled) - 1;
+    }
+    NSString *found = @"";
+    if (targetLen > 0) {
+        const char *infoDir = RCTL_ROOT_PATH("/var/lib/dpkg/info");
+        int dirfd = open(infoDir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dirfd >= 0) {
+            DIR *d = fdopendir(dirfd);
+            if (!d) {
+                close(dirfd);
+            } else {
+                struct dirent *e;
+                while ((e = readdir(d))) {
+                    size_t nlen = strlen(e->d_name);
+                    if (nlen <= 5 || memcmp(e->d_name + nlen - 5, ".list", 5) != 0) continue;
+                    if (list_file_contains_line(dirfd, e->d_name, target, targetLen)) {
+                        found = [[NSString alloc] initWithBytes:e->d_name length:nlen - 5 encoding:NSUTF8StringEncoding] ?: @"";
+                        break;
+                    }
+                }
+                closedir(d);
+            }
+        }
     }
     NSData *jd = [NSJSONSerialization dataWithJSONObject:@{ @"package": found } options:0 error:nil];
-    char *r = (char *)malloc(jd.length + 1); memcpy(r, jd.bytes, jd.length); r[jd.length] = 0;
-    return r;
+    return copy_nsdata_cstr(jd, "{\"package\":\"\"}");
 }
 
 // The files a package installed (dpkg .list).
@@ -1377,8 +1551,7 @@ static char *rctl_pkg_files_json(const char *id) {
         break;
     }
     NSData *jd = [NSJSONSerialization dataWithJSONObject:@{ @"count": @(files.count), @"files": files } options:0 error:nil];
-    char *r = (char *)malloc(jd.length + 1); memcpy(r, jd.bytes, jd.length); r[jd.length] = 0;
-    return r;
+    return copy_nsdata_cstr(jd, "{\"count\":0,\"files\":[]}");
 }
 
 // Uninstall a package via dpkg -r (id is pre-validated by rctl_safe_id). Captures
@@ -1386,6 +1559,8 @@ static char *rctl_pkg_files_json(const char *id) {
 static char *rctl_pkg_remove(const char *id) {
     int pipes[2];
     if (pipe(pipes) != 0) return strdup("{\"ok\":false,\"output\":\"could not create output pipe\"}");
+    fcntl(pipes[0], F_SETFD, FD_CLOEXEC);
+    fcntl(pipes[1], F_SETFD, FD_CLOEXEC);
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
     posix_spawn_file_actions_adddup2(&actions, pipes[1], STDOUT_FILENO);
@@ -1403,11 +1578,18 @@ static char *rctl_pkg_remove(const char *id) {
         return strdup("{\"ok\":false,\"output\":\"could not run dpkg\"}");
     }
     NSMutableData *buf = [NSMutableData data];
-    char chunk[1024]; size_t n;
-    while ((n = read(pipes[0], chunk, sizeof chunk)) > 0) {
+    char chunk[1024];
+    for (;;) {
+        ssize_t n = read(pipes[0], chunk, sizeof chunk);
+        if (n == 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
         if (buf.length < (1 << 20)) {
             size_t remaining = (1 << 20) - buf.length;
-            [buf appendBytes:chunk length:MIN(n, remaining)];
+            size_t take = (size_t)n < remaining ? (size_t)n : remaining;
+            [buf appendBytes:chunk length:take];
         }
     }
     close(pipes[0]);
@@ -1416,8 +1598,7 @@ static char *rctl_pkg_remove(const char *id) {
     bool ok = WIFEXITED(wait_status) && WEXITSTATUS(wait_status) == 0;
     NSString *outs = [[NSString alloc] initWithData:buf encoding:NSUTF8StringEncoding] ?: @"";
     NSData *jd = [NSJSONSerialization dataWithJSONObject:@{ @"ok": @(ok), @"output": outs } options:0 error:nil];
-    char *r = (char *)malloc(jd.length + 1); memcpy(r, jd.bytes, jd.length); r[jd.length] = 0;
-    return r;
+    return copy_nsdata_cstr(jd, ok ? "{\"ok\":true,\"output\":\"\"}" : "{\"ok\":false,\"output\":\"\"}");
 }
 
 static NSDictionary *rctl_json_object(const char *body, int body_len) {
@@ -1430,9 +1611,7 @@ static NSDictionary *rctl_json_object(const char *body, int body_len) {
 static char *rctl_json_error(const char *message) {
     NSString *value = [NSString stringWithUTF8String:message ?: "request_rejected"] ?: @"request_rejected";
     NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"error": value} options:0 error:nil];
-    char *result = (char *)malloc(data.length + 1);
-    memcpy(result, data.bytes, data.length); result[data.length] = 0;
-    return result;
+    return copy_nsdata_cstr(data, "{\"error\":\"request_rejected\"}");
 }
 
 static char *rctl_local_access_json(bool restarting) {
@@ -1446,9 +1625,7 @@ static char *rctl_local_access_json(bool restarting) {
         @"discovery": @(rctl_discovery_status()),
     };
     NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
-    char *result = (char *)malloc(data.length + 1);
-    memcpy(result, data.bytes, data.length); result[data.length] = 0;
-    return result;
+    return copy_nsdata_cstr(data, "{\"ok\":true}");
 }
 
 static bool rctl_require_destructive_post(const char *method, const char *content_type,
@@ -1520,9 +1697,7 @@ static char *rctl_pkg_meta_json(const char *cid) {
         }
     }
     NSData *jd = [NSJSONSerialization dataWithJSONObject:meta options:0 error:nil];
-    if (!jd) return strdup("{}");
-    char *out = (char *)malloc(jd.length + 1); memcpy(out, jd.bytes, jd.length); out[jd.length] = 0;
-    return out;
+    return copy_nsdata_cstr(jd, "{}");
 }
 
 #include "GuestCameraTicket.inc"
@@ -1563,9 +1738,7 @@ static char *rest_handler(void *ctx, const char *method, const char *content_typ
     if (media) return media;
     if (!strcmp(path, "/v1/capabilities")) {
         NSData *data = [NSJSONSerialization dataWithJSONObject:rctl_device_capabilities() options:0 error:nil];
-        char *result = (char *)malloc(data.length + 1);
-        memcpy(result, data.bytes, data.length); result[data.length] = 0;
-        return result;
+        return copy_nsdata_cstr(data, "{}");
     } else if (!strcmp(path, "/v1/local_access")) {
         if (!strcmp(method, "GET")) return rctl_local_access_json(false);
         char *error = NULL;
@@ -1810,8 +1983,9 @@ static char *rest_handler(void *ctx, const char *method, const char *content_typ
         if (st.st_size > (64 << 20)) { *status = 400; return strdup("{\"error\":\"too large (>64MB)\"}"); }
         FILE *f = fopen(file, "rb");
         if (!f) { *status = 500; return strdup("{\"error\":\"cannot open\"}"); }
-        long sz = st.st_size; char *buf = (char *)malloc(sz > 0 ? sz : 1);
-        size_t rd = fread(buf, 1, sz, f); fclose(f);
+        long sz = st.st_size; char *buf = (char *)malloc(sz > 0 ? (size_t)sz : 1);
+        if (!buf) { fclose(f); *status = 500; return strdup("{\"error\":\"out_of_memory\"}"); }
+        size_t rd = fread(buf, 1, (size_t)sz, f); fclose(f);
         *out_len = (int)rd; *out_ctype = "application/octet-stream";
         return buf;
     } else if (!strcmp(path, "/v1/push")) {       // upload: POST body bytes -> file
@@ -1820,8 +1994,11 @@ static char *rest_handler(void *ctx, const char *method, const char *content_typ
         url_decode(raw, file, sizeof file);
         FILE *f = fopen(file, "wb");
         if (!f) { *status = 500; return strdup("{\"error\":\"cannot write\"}"); }
-        if (body_len > 0) fwrite(body, 1, body_len, f);
-        fclose(f);
+        bool write_ok = true;
+        if (body_len > 0) {
+            write_ok = (fwrite(body, 1, (size_t)body_len, f) == (size_t)body_len) && (ferror(f) == 0);
+        }
+        if (fclose(f) != 0 || !write_ok) { *status = 500; return strdup("{\"error\":\"write failed\"}"); }
         char out[96]; snprintf(out, sizeof out, "{\"ok\":true,\"bytes\":%d}", body_len);
         return strdup(out);
     } else if (!strcmp(path, "/v1/rm")) {
@@ -1837,7 +2014,7 @@ static char *rest_handler(void *ctx, const char *method, const char *content_typ
         NSString *normalized = [NSString stringWithUTF8String:target];
         NSString *parent = normalized.stringByDeletingLastPathComponent;
         NSString *name = normalized.lastPathComponent;
-        int parent_fd = open(parent.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+        int parent_fd = open(parent.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         struct stat st = {};
         int rc = -1;
         if (parent_fd >= 0 && fstatat(parent_fd, name.fileSystemRepresentation, &st, AT_SYMLINK_NOFOLLOW) == 0) {
@@ -1850,8 +2027,9 @@ static char *rest_handler(void *ctx, const char *method, const char *content_typ
         if (!get_param(query, "text", raw, sizeof raw)) { *status = 400; return strdup("{\"error\":\"text required\"}"); }
         url_decode(raw, text, sizeof text);
         float pitch = (float)get_d(query, "pitch", 0), rate = (float)get_d(query, "rate", 0);
-        int tl = (int)strlen(text); char *buf = (char *)malloc(9 + tl);
-        buf[0] = 1; memcpy(buf + 1, &pitch, 4); memcpy(buf + 5, &rate, 4); memcpy(buf + 9, text, tl);
+        int tl = (int)strlen(text); char *buf = (char *)malloc(9 + (size_t)tl);
+        if (!buf) { *status = 500; return strdup("{\"error\":\"out_of_memory\"}"); }
+        buf[0] = 1; memcpy(buf + 1, &pitch, 4); memcpy(buf + 5, &rate, 4); memcpy(buf + 9, text, (size_t)tl);
         send_to_sb(RCTL_MSG_FX, buf, (uint32_t)(9 + tl)); free(buf);
     } else if (!strcmp(path, "/v1/sound")) {          // FX: play a system sound id
         uint32_t id = (uint32_t)get_i(query, "id", 1007);
@@ -1868,22 +2046,27 @@ static char *rest_handler(void *ctx, const char *method, const char *content_typ
         if (!get_param(query, "text", raw, sizeof raw)) { *status = 400; return strdup("{\"error\":\"text required\"}"); }
         url_decode(raw, text, sizeof text);
         float secs = (float)get_d(query, "secs", 3);
-        int tl = (int)strlen(text); char *buf = (char *)malloc(5 + tl);
-        buf[0] = 4; memcpy(buf + 1, &secs, 4); memcpy(buf + 5, text, tl);
+        int tl = (int)strlen(text); char *buf = (char *)malloc(5 + (size_t)tl);
+        if (!buf) { *status = 500; return strdup("{\"error\":\"out_of_memory\"}"); }
+        buf[0] = 4; memcpy(buf + 1, &secs, 4); memcpy(buf + 5, text, (size_t)tl);
         send_to_sb(RCTL_MSG_FX, buf, (uint32_t)(5 + tl)); free(buf);
     } else if (!strcmp(path, "/v1/spook")) {          // FX combo: banner + strobe + creepy voice
         char raw[2048], text[2048];
         if (get_param(query, "text", raw, sizeof raw)) url_decode(raw, text, sizeof text);
         else strncpy(text, "I SEE YOU", sizeof text);
         int tl = (int)strlen(text);
-        float secs = 4.0f; char *bn = (char *)malloc(5 + tl);
-        bn[0] = 4; memcpy(bn + 1, &secs, 4); memcpy(bn + 5, text, tl);
-        send_to_sb(RCTL_MSG_FX, bn, (uint32_t)(5 + tl)); free(bn);
+        float secs = 4.0f; char *bn = (char *)malloc(5 + (size_t)tl);
+        if (bn) {
+            bn[0] = 4; memcpy(bn + 1, &secs, 4); memcpy(bn + 5, text, (size_t)tl);
+            send_to_sb(RCTL_MSG_FX, bn, (uint32_t)(5 + tl)); free(bn);
+        }
         uint8_t fl[5] = { 3, 6, 255, 0, 0 };
         send_to_sb(RCTL_MSG_FX, fl, 5);
-        float pitch = 0.45f, rate = 0.38f; char *sy = (char *)malloc(9 + tl);
-        sy[0] = 1; memcpy(sy + 1, &pitch, 4); memcpy(sy + 5, &rate, 4); memcpy(sy + 9, text, tl);
-        send_to_sb(RCTL_MSG_FX, sy, (uint32_t)(9 + tl)); free(sy);
+        float pitch = 0.45f, rate = 0.38f; char *sy = (char *)malloc(9 + (size_t)tl);
+        if (sy) {
+            sy[0] = 1; memcpy(sy + 1, &pitch, 4); memcpy(sy + 5, &rate, 4); memcpy(sy + 9, text, (size_t)tl);
+            send_to_sb(RCTL_MSG_FX, sy, (uint32_t)(9 + tl)); free(sy);
+        }
     } else if (!strcmp(path, "/v1/cam_live")) {
         char onp[8];
         if (!get_param(query, "on", onp, sizeof(onp)))
@@ -1936,42 +2119,54 @@ static char *rest_handler(void *ctx, const char *method, const char *content_typ
         return rctl_camera_agent_state_json();
     } else if (!strcmp(path, "/v1/cam_upload")) {     // the in-app capturer POSTs its JPEG here
         if (body_len > 0) {
-            FILE *f = fopen("/tmp/rctl_cam.jpg", "wb");
-            if (f) { fwrite(body, 1, body_len, f); fclose(f); }
+            char tmp[] = "/tmp/rctl_cam.jpg.tmp.XXXXXX";
+            int fd = mkstemp(tmp);
+            if (fd >= 0) {
+                fcntl(fd, F_SETFD, FD_CLOEXEC);
+                const uint8_t *p = (const uint8_t *)body;
+                size_t left = (size_t)body_len;
+                bool ok = true;
+                while (left > 0) {
+                    ssize_t w = write(fd, p, left);
+                    if (w < 0) { if (errno == EINTR) continue; ok = false; break; }
+                    p += w; left -= (size_t)w;
+                }
+                close(fd);
+                if (ok && rename(tmp, "/tmp/rctl_cam.jpg") == 0) {
+                    std::lock_guard<std::mutex> lk(gCamUploadMutex);
+                    gCamUploadGen++;
+                    gCamUploadCond.notify_all();
+                } else {
+                    unlink(tmp);
+                }
+            }
         }
         // -> default {"ok":true}
     } else if (!strcmp(path, "/v1/mic_capture")) {    // listen to the iPad mic ANYTIME (daemon-side RemoteIO capture)
         char onp[8]; int on = 0;
         if (get_param(query, "on", onp, sizeof onp) && onp[0] == '1') on = 1;
-        g_micListenWant = on;
-        rctl_mic_refresh();
-        if (on && !g_micCapturing) { *status = 500; return strdup("{\"error\":\"mic capture failed (see /tmp/rctld.log)\"}"); }
+        bool active = rctl_mic_set_listen(on != 0);
+        if (on && !active) { *status = 500; return strdup("{\"error\":\"mic capture failed (see /tmp/rctld.log)\"}"); }
         // -> default {"ok":true}
     } else if (!strcmp(path, "/v1/mic_record")) {     // record the iPad mic to a file; download later via the files channel
         char onp[8], dp[8];
         if (get_param(query, "discard", dp, sizeof dp) && dp[0] == '1') {
-            rctl_mic_record_stop();
-            g_micRecordWant = false;
-            unlink(RCTL_MIC_REC_PATH);
-            rctl_mic_refresh();
+            rctl_mic_set_record(false, true);
             // -> default {"ok":true}
         } else if (get_param(query, "on", onp, sizeof onp)) {
             if (onp[0] == '1') {
-                g_micRecordWant = true;
-                rctl_mic_refresh();
-                if (!g_micCapturing || !rctl_mic_record_start()) { g_micRecordWant = false; rctl_mic_refresh(); *status = 500; return strdup("{\"error\":\"record start failed\"}"); }
+                if (!rctl_mic_set_record(true, false)) { *status = 500; return strdup("{\"error\":\"record start failed\"}"); }
             } else {
-                rctl_mic_record_stop();
-                g_micRecordWant = false;
-                rctl_mic_refresh();
+                rctl_mic_set_record(false, false);
             }
             // -> default {"ok":true}
         } else {
             pthread_mutex_lock(&g_recLock);
-            bool rec = g_recording; long fr = (long)g_recFrames;
+            bool rec = g_recording.load(std::memory_order_acquire); long fr = (long)g_recFrames;
             pthread_mutex_unlock(&g_recLock);
             struct stat stt; long bytes = (stat(RCTL_MIC_REC_PATH, &stt) == 0) ? (long)stt.st_size : 0;
             char *j = (char *)malloc(208);
+            if (!j) { *status = 500; return strdup("{\"error\":\"out_of_memory\"}"); }
             snprintf(j, 208, "{\"recording\":%s,\"seconds\":%d,\"bytes\":%ld,\"path\":\"%s\"}",
                      rec ? "true" : "false", (int)(fr / 48000), bytes, RCTL_MIC_REC_PATH);
             return j;
@@ -1986,6 +2181,11 @@ static char *rest_handler(void *ctx, const char *method, const char *content_typ
         if (get_param(query, "pos", posp, sizeof posp) && (!strcmp(posp, "front") || !strcmp(posp, "2"))) pos = 2;
         const char *out = "/tmp/rctl_cam.jpg";
         unlink(out);
+        uint64_t startGen = 0;
+        {
+            std::lock_guard<std::mutex> lk(gCamUploadMutex);
+            startGen = gCamUploadGen;
+        }
         // A snap spins up the foreground app's camera (AVFoundation + mediaserverd) --
         // the same service the screen H.264 encoder uses. Running both at once starves
         // the encoder and spikes CPU/memory, which on this device cascades into a frozen
@@ -1994,11 +2194,28 @@ static char *rest_handler(void *ctx, const char *method, const char *content_typ
         send_media_state(false, true);
         usleep(200000);                               // let the encoder + capture surface tear down
         notify_post(pos == 2 ? "com.greatlove.rctl.cam.front" : "com.greatlove.rctl.cam.back");
-        struct stat st; int ready = 0;                // wait for the active app to produce the JPEG
-        for (int i = 0; i < 70; i++) { usleep(50000); if (stat(out, &st) == 0 && st.st_size > 0) { ready = 1; break; } }
+        struct stat st; int ready = 0; bool atomicUpload = false;
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3500);
+        {
+            std::unique_lock<std::mutex> lk(gCamUploadMutex);
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (gCamUploadGen != startGen && stat(out, &st) == 0 && st.st_size > 0) {
+                    ready = 1; atomicUpload = true; break;
+                }
+                gCamUploadCond.wait_for(lk, std::chrono::milliseconds(100), [&] {
+                    return gCamUploadGen != startGen;
+                });
+                if (gCamUploadGen != startGen && stat(out, &st) == 0 && st.st_size > 0) {
+                    ready = 1; atomicUpload = true; break;
+                }
+                if (stat(out, &st) == 0 && st.st_size > 0) {
+                    ready = 1; break;
+                }
+            }
+        }
         dispatch_async(gAuto, ^{ apply_active(); });  // restore the actual viewer state
         if (!ready) { *status = 500; return strdup("{\"error\":\"no foreground app captured (open an app, grant camera)\"}"); }
-        usleep(120000);                               // let the write settle before it's read
+        if (!atomicUpload) usleep(120000);            // fallback settle only for non-atomic direct writes
         char ndp[8];
         if (get_param(query, "nodata", ndp, sizeof ndp) && ndp[0] == '1') {
             // Relay path: a multi-MB body tears down the device's relay WebSocket, so
@@ -2011,7 +2228,9 @@ static char *rest_handler(void *ctx, const char *method, const char *content_typ
         if (!f) { *status = 500; return strdup("{\"error\":\"no image file\"}"); }
         fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
         if (sz <= 0 || sz > (32 << 20)) { fclose(f); *status = 500; return strdup("{\"error\":\"bad image\"}"); }
-        char *buf = (char *)malloc(sz); size_t rd = fread(buf, 1, sz, f); fclose(f);
+        char *buf = (char *)malloc((size_t)sz);
+        if (!buf) { fclose(f); *status = 500; return strdup("{\"error\":\"out_of_memory\"}"); }
+        size_t rd = fread(buf, 1, (size_t)sz, f); fclose(f);
         *out_len = (int)rd; *out_ctype = "image/jpeg";
         return buf;
     } else if (!strcmp(path, "/v1/screenshot")) {   // full-res lossless PNG (no stream downscale/H.264)
@@ -2026,7 +2245,9 @@ static char *rest_handler(void *ctx, const char *method, const char *content_typ
         if (!f) { *status = 500; return strdup("{\"error\":\"no image file\"}"); }
         fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
         if (sz <= 0 || sz > (64 << 20)) { fclose(f); *status = 500; return strdup("{\"error\":\"bad image\"}"); }
-        char *buf = (char *)malloc(sz); size_t rd = fread(buf, 1, sz, f); fclose(f);
+        char *buf = (char *)malloc((size_t)sz);
+        if (!buf) { fclose(f); *status = 500; return strdup("{\"error\":\"out_of_memory\"}"); }
+        size_t rd = fread(buf, 1, (size_t)sz, f); fclose(f);
         *out_len = (int)rd; *out_ctype = "image/png";
         return buf;
     } else {
@@ -2039,28 +2260,33 @@ static char *rest_handler(void *ctx, const char *method, const char *content_typ
 
 // Accept the SB agent, pump its messages to the HTTP server, re-accept on drop.
 static void *audio_ipc_thread(void *unused) {
+    (void)unused;
     rctl_ipc_server *srv = rctl_ipc_listen(RCTL_AUDIO_IPC_SOCK_PATH);
     if (!srv) { dlog("audio ipc listen FAILED"); return NULL; }
     dlog("audio ipc listening");
+    uint8_t *buf = NULL;
+    uint32_t cap = 0;
     for (;;) {
         rctl_ipc *peer = rctl_ipc_accept(srv);
         if (!peer) { usleep(100000); continue; }
         dlog("audio source connected");
 
-        uint8_t type; uint8_t *buf; uint32_t len;
-        while (rctl_ipc_recv(peer, &type, &buf, &len)) {
+        uint8_t type; uint32_t len;
+        while (rctl_ipc_recv_into(peer, &type, &buf, &cap, &len)) {
             if (type == RCTL_MSG_AUDIO) handle_audio_packet(buf, len);
-            free(buf);
         }
 
         dlog("audio source disconnected");
         rctl_ipc_close(peer);
+        if (cap > (256u << 10)) { free(buf); buf = NULL; cap = 0; }
     }
 }
 
 static void *audio_tcp_thread(void *unused) {
+    (void)unused;
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
     if (lfd < 0) { dlog("audio tcp socket FAILED"); return NULL; }
+    fcntl(lfd, F_SETFD, FD_CLOEXEC);
     int one = 1;
     setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in addr; memset(&addr, 0, sizeof(addr));
@@ -2080,7 +2306,11 @@ static void *audio_tcp_thread(void *unused) {
     dlog("audio tcp listening on 127.0.0.1:8079");
     for (;;) {
         int fd = accept(lfd, NULL, NULL);
-        if (fd < 0) { usleep(100000); continue; }
+        if (fd < 0) { if (errno == EINTR) continue; usleep(100000); continue; }
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        int rcvbuf = 256 * 1024;
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
         dlog("audio tcp source connected");
         pump_audio_frames_fd(fd);
         dlog("audio tcp source disconnected");
@@ -2093,17 +2323,30 @@ static void *audio_tcp_thread(void *unused) {
 // hard and force a keyframe so laggers resync fast; when the send queue fully
 // drains, probe the bitrate back up toward the preset ceiling.
 static void *adapt_thread(void *unused) {
+    (void)unused;
     int prev_clients = 0;
     for (;;) {
-        usleep(400000);
         int has = (gHttp && rctl_http_has_clients(gHttp)) ? 1 : 0;
-        if (has && !prev_clients) {   // new viewing session: probe from the ceiling
+        if (!has) {
+            prev_clients = 0;
+            pthread_mutex_lock(&gAdaptLock);
+            while (!gHttp || !rctl_http_has_clients(gHttp)) {
+                // Bounded monotonic wait recovers from coalesced 1->0->1 viewer
+                // reload races while avoiding idle polling churn.
+                struct timespec rel = { 2, 0 };
+                pthread_cond_timedwait_relative_np(&gAdaptCond, &gAdaptLock, &rel);
+            }
+            pthread_mutex_unlock(&gAdaptLock);
+            continue;
+        }
+        if (!prev_clients) {   // new viewing session: probe from the ceiling
             pthread_mutex_lock(&gAdaptLock);
             gBitrateCurrent = gBitrateCeiling;
             pthread_mutex_unlock(&gAdaptLock);
+            prev_clients = 1;
         }
-        prev_clients = has;
-        if (!has) continue;
+        usleep(400000);
+        if (!gHttp || !rctl_http_has_clients(gHttp)) { prev_clients = 0; continue; }
 
         int maxq = 0, lagged = 0;
         rctl_http_egress_sample(gHttp, &maxq, &lagged);
@@ -2129,9 +2372,12 @@ static void *adapt_thread(void *unused) {
 }
 
 static void *ipc_thread(void *unused) {
+    (void)unused;
     rctl_ipc_server *srv = rctl_ipc_listen(RCTL_IPC_SOCK_PATH);
     if (!srv) { dlog("ipc listen FAILED"); return NULL; }
     dlog("ipc listening");
+    uint8_t *buf = NULL;
+    uint32_t cap = 0;
     for (;;) {
         rctl_ipc *peer = rctl_ipc_accept(srv);
         if (!peer) { usleep(100000); continue; }
@@ -2141,11 +2387,12 @@ static void *ipc_thread(void *unused) {
         // This includes WebRTC-only and camera sessions, not just /stream users.
         dispatch_async(gAuto, ^{ apply_active(); });
 
-        uint8_t type; uint8_t *buf; uint32_t len;
-        while (rctl_ipc_recv(peer, &type, &buf, &len)) {
+        uint8_t type; uint32_t len;
+        while (rctl_ipc_recv_into(peer, &type, &buf, &cap, &len)) {
             if (type == RCTL_MSG_VIDEO && len >= 9) {
-                rctl_http_push_au(gHttp, buf + 9, len - 9, buf[0] != 0, read_be64(buf + 1));
-                rctl_webrtc_push_au(buf + 9, len - 9, buf[0] != 0, read_be64(buf + 1));
+                uint64_t pts = read_be64(buf + 1);
+                rctl_http_push_au(gHttp, buf + 9, len - 9, buf[0] != 0, pts);
+                rctl_webrtc_push_au(buf + 9, len - 9, buf[0] != 0, pts);
             } else if (type == RCTL_MSG_ORIENT && len >= 1) {
                 rctl_http_set_orientation(gHttp, buf[0]);
                 rctl_webrtc_set_orientation(buf[0]);
@@ -2153,15 +2400,16 @@ static void *ipc_thread(void *unused) {
                 uint32_t reqid = ((uint32_t)buf[0] << 24) | ((uint32_t)buf[1] << 16) | ((uint32_t)buf[2] << 8) | buf[3];
                 deliver_reply(reqid, buf + 4, len - 4);
             }
-            free(buf);
         }
 
         dlog("SB disconnected");
         pthread_mutex_lock(&gSBLock);
         if (gSB == peer) gSB = NULL;
         pthread_mutex_unlock(&gSBLock);
+        fail_all_pending_replies();
         rctl_webrtc_guest_input_unavailable();
         rctl_ipc_close(peer);
+        if (cap > (2u << 20)) { free(buf); buf = NULL; cap = 0; }
     }
 }
 
@@ -2171,15 +2419,19 @@ static void *ipc_thread(void *unused) {
 // the tap shuts itself down within the lease window -- it never lingers unattended.
 static void *audio_lease_thread(void *arg) {
     (void)arg;
+    pthread_mutex_lock(&gAudioCtlLock);
     for (;;) {
-        sleep(60);
-        pthread_mutex_lock(&gAudioCtlLock);
+        while (!gAudioCaptureDesired) {
+            pthread_cond_wait(&gAudioCtlCond, &gAudioCtlLock);
+        }
+        struct timespec rel = { 60, 0 };
+        pthread_cond_timedwait_relative_np(&gAudioCtlCond, &gAudioCtlLock, &rel);
         // utimes() bumps mtime even on an existing file (open(O_CREAT) does NOT), so
         // the rctlaudio lease watchdog sees a fresh marker and keeps capture alive.
         if (gAudioCaptureDesired && utimes(RCTL_AUDIO_CAPTURE_MARKER, NULL) != 0)
             touch_file(RCTL_AUDIO_CAPTURE_MARKER);
-        pthread_mutex_unlock(&gAudioCtlLock);
     }
+    pthread_mutex_unlock(&gAudioCtlLock);
     return NULL;
 }
 
@@ -2336,9 +2588,9 @@ static OSStatus rctl_mic_input_cb(void *ref, AudioUnitRenderActionFlags *flags, 
         return st;
     }
     rctl_webrtc_push_mic(buf, (int)want, 1, 48000);   // -> room-mic channel (live listen)
-    if (g_recording) {
+    if (g_recording.load(std::memory_order_acquire)) {
         pthread_mutex_lock(&g_recLock);
-        if (g_recording && g_recFile) {
+        if (g_recording.load(std::memory_order_relaxed) && g_recFile) {
             AudioBufferList rabl;
             rabl.mNumberBuffers = 1;
             rabl.mBuffers[0].mNumberChannels = 1;
@@ -2351,7 +2603,7 @@ static OSStatus rctl_mic_input_cb(void *ref, AudioUnitRenderActionFlags *flags, 
     return noErr;
 }
 
-static bool rctl_mic_capture_start(void) {
+static bool rctl_mic_capture_start_locked(void) {
     if (g_micCapturing) return true;
     rctl_mic_session_record();
     AudioComponentDescription d; memset(&d, 0, sizeof d);
@@ -2380,7 +2632,7 @@ static bool rctl_mic_capture_start(void) {
     return true;
 }
 
-static void rctl_mic_capture_stop(void) {
+static void rctl_mic_capture_stop_locked(void) {
     if (!g_micCapturing) return;
     if (g_micUnit) {
         AudioOutputUnitStop(g_micUnit);
@@ -2394,17 +2646,61 @@ static void rctl_mic_capture_stop(void) {
 
 // Capture runs while EITHER the browser is listening OR a recording is armed, so a
 // recording keeps going after the listener walks away / the page disconnects.
-static void rctl_mic_refresh(void) {
+static void rctl_mic_refresh_locked(void) {
     bool want = g_micListenWant || g_micRecordWant;
-    if (want && !g_micCapturing) rctl_mic_capture_start();
-    else if (!want && g_micCapturing) rctl_mic_capture_stop();
+    if (want && !g_micCapturing) rctl_mic_capture_start_locked();
+    else if (!want && g_micCapturing) rctl_mic_capture_stop_locked();
+}
+
+static bool rctl_mic_set_listen(bool on) {
+    pthread_mutex_lock(&g_micCtlLock);
+    g_micListenWant = on;
+    rctl_mic_refresh_locked();
+    bool active = g_micCapturing;
+    pthread_mutex_unlock(&g_micCtlLock);
+    return active;
+}
+
+static bool rctl_mic_set_record(bool on, bool discard_file) {
+    pthread_mutex_lock(&g_micCtlLock);
+    bool ok = true;
+    if (on) {
+        g_micRecordWant = true;
+        rctl_mic_refresh_locked();
+        if (!g_micCapturing || !rctl_mic_record_start()) {
+            g_micRecordWant = false;
+            rctl_mic_refresh_locked();
+            ok = false;
+        }
+    } else {
+        rctl_mic_record_stop();
+        g_micRecordWant = false;
+        if (discard_file) unlink(RCTL_MIC_REC_PATH);
+        rctl_mic_refresh_locked();
+    }
+    pthread_mutex_unlock(&g_micCtlLock);
+    return ok;
+}
+
+static bool rctl_mic_listen_wanted(void) {
+    pthread_mutex_lock(&g_micCtlLock);
+    bool want = g_micListenWant;
+    pthread_mutex_unlock(&g_micCtlLock);
+    return want;
+}
+
+static bool rctl_mic_record_wanted(void) {
+    pthread_mutex_lock(&g_micCtlLock);
+    bool want = g_micRecordWant;
+    pthread_mutex_unlock(&g_micCtlLock);
+    return want;
 }
 
 // Record the captured mic to an AAC .m4a via ExtAudioFile: hours fit in tens of MB
 // and it plays everywhere. The file finalizes (moov atom) on stop/dispose.
 static bool rctl_mic_record_start(void) {
     pthread_mutex_lock(&g_recLock);
-    if (g_recording) { pthread_mutex_unlock(&g_recLock); return true; }
+    if (g_recording.load(std::memory_order_relaxed)) { pthread_mutex_unlock(&g_recLock); return true; }
     // Rootless packages do not install the web client in this data directory.
     NSString *directory = [@RCTL_MIC_REC_PATH stringByDeletingLastPathComponent];
     if (![[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES
@@ -2439,7 +2735,7 @@ static bool rctl_mic_record_start(void) {
         pthread_mutex_unlock(&g_recLock); return false;
     }
     g_recFrames = 0;
-    g_recording = true;
+    g_recording.store(true, std::memory_order_release);
     pthread_mutex_unlock(&g_recLock);
     dlog("micrec: started");
     return true;
@@ -2447,8 +2743,8 @@ static bool rctl_mic_record_start(void) {
 
 static void rctl_mic_record_stop(void) {
     pthread_mutex_lock(&g_recLock);
-    if (g_recording && g_recFile) {
-        g_recording = false;
+    if (g_recording.load(std::memory_order_relaxed) && g_recFile) {
+        g_recording.store(false, std::memory_order_release);
         ExtAudioFileDispose(g_recFile);
         g_recFile = NULL;
         dlog("micrec: stopped");

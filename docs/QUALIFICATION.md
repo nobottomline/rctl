@@ -2,23 +2,26 @@
 
 This document defines the enforced transition from a release candidate to a
 public immutable stable rctl release. It contains no production hostname, address,
-credential, device identifier, or private test result.
+credential, device identifier, or private test result. The step-by-step operator
+procedure and its helper commands are in [RELEASING.md](RELEASING.md).
 
 ## Owner deployment candidates
 
 `relay-candidate.yml` is a separate, manually dispatched path for an authorized
-owner deployment of a reviewed relay commit. It requires the exact workflow
-commit on `main`, runs protocol/browser/relay checks, and creates a draft
-prerelease containing the Linux amd64 relay, control client, source commit and
-SHA-256 checksums. All files receive repository-bound GitHub build provenance.
+owner deployment of a reviewed relay commit. It builds `main` HEAD, or an exact
+`source_sha` on `main`, runs protocol/browser/relay checks, and creates the
+draft prerelease `relay-candidate-<sha12>` with version
+`<base>-candidate.<sha12>`. The draft contains the Linux amd64 relay, control
+client, source commit and SHA-256 checksums. All files receive repository-bound GitHub build provenance.
 It does not change public stable packages, update catalogs, APT or installer
 assets, and does not qualify native device builds.
 
-Before deployment, download that exact draft set privately and verify its
-checksums and `gh attestation verify` with the repository, signer workflow,
-`refs/heads/main`, source digest and hosted-runner policy. Then follow the
-unmanaged-host backup, atomic replacement, runtime acceptance and rollback
-procedure. A draft deployment candidate cannot enter the stable publication
+`scripts/deploy-relay.sh --candidate TAG` downloads that exact draft set
+privately and verifies its checksums and `gh attestation verify` with the
+repository, signer workflow, `refs/heads/main`, source digest and hosted-runner
+policy before it contacts the host. It then performs the unmanaged-host backup,
+atomic replacement, runtime acceptance and automatic rollback. It refuses
+wizard-managed hosts, which upgrade through `rctl-setup upgrade`. A draft deployment candidate cannot enter the stable publication
 path below or substitute for a complete release qualification report.
 
 ## Owner-authorized preview releases
@@ -32,17 +35,23 @@ digest access, and linked SBOMs for both image architectures.
 
 Release notes must identify the exact source and artifact set and disclose the
 unqualified device and host scenarios. Missing runtime evidence must remain
-missing; do not create an all-passed report or relabel old evidence. Keep the
-GitHub release marked prerelease, explicitly exclude it from latest, retain the
-candidate image digest, and leave stable OCI tags, catalogs and APT selection
-unchanged. The catalog filenames retain the release-set contract; they do not
-make a preview eligible for the default stable update channel.
+missing; do not create an all-passed report or relabel old evidence. The draft
+must not contain a qualification report. A preview stays marked prerelease, is
+excluded from latest, retains the candidate image digest, and leaves stable OCI
+tags, catalogs and APT selection unchanged. The catalog filenames retain the
+release-set contract; they do not make a preview eligible for the default stable
+update channel.
 
-After the checks and owner authorization, publish the inspected draft with:
+After the checks and owner authorization, publish through the same workflow
+with `channel: preview`, an empty `qualification_sha256`, and
+`confirm: preview-TAG`. `scripts/release.sh preview TAG` checks the draft,
+dispatches the run, and verifies the immutable release afterward:
 
 ```sh
-gh release edit "$TAG" --verify-tag --prerelease --latest=false \
-  --draft=false --notes-file "$NOTES"
+gh workflow run release-publish.yml --ref "$TAG" \
+  -f tag="$TAG" -f channel=preview \
+  -f image_digest="sha256:<candidate-digest>" \
+  -f qualification_sha256= -f confirm="preview-$TAG"
 ```
 
 Verify immutable-release attestation and anonymous asset downloads afterward.
@@ -68,7 +77,9 @@ It does not create the stable GHCR version tag. The setup binaries embed the
 immutable candidate digest, so a qualified draft can be exercised without a
 mutable image reference.
 
-The draft's update-catalog jobs use the protected `release-signing`
+The draft takes required `rollback_tags` and `rootless_rollback_tags` lists of
+prior immutable published tags and validates them before building. The draft's
+update-catalog jobs use the protected `release-signing`
 environment. When it requires a reviewer, approving it grants those jobs access
 to the update-signing key; it does not publish the release. This is a deliberate
 project policy, not a requirement of GitHub Releases. Keep it separate from the
@@ -83,7 +94,9 @@ GitHub or registry credential, and pulls the candidate image anonymously. A
 private-GHCR rehearsal using a temporary package token is useful engineering
 evidence but cannot satisfy `bootstrap` or replace the final clean-VPS run.
 
-Publication refuses to proceed unless all of these are true:
+Stable publication (`channel: stable`) refuses to proceed unless all of these
+are true. Preview publication applies the same checks except the report
+(items 4, 8 and 9), and requires that no report is attached:
 
 1. The repository is public and the release still exists as a draft.
 2. The candidate image digest is anonymously readable before any registry
@@ -270,6 +283,10 @@ gh release upload "$TAG" "rctl-qualification_${VERSION}.json"
 report_sha256="$(sha256sum "rctl-qualification_${VERSION}.json" | awk '{print $1}')"
 ```
 
+`scripts/release.sh publish TAG --report FILE` validates the report locally with
+`rctl-verify-qualification`, performs this upload when the draft does not yet
+carry it, and passes the digest to the workflow.
+
 The report contains conclusions, not secrets or raw diagnostics. Keep detailed
 command logs in the maintainer's access-controlled qualification record. Never
 include a hostname, IP address, admin cookie, token, device identity, database
@@ -282,13 +299,15 @@ publication workflow from the same tag:
 
 ```sh
 gh workflow run release-publish.yml --ref "$TAG" \
-  -f tag="$TAG" \
+  -f tag="$TAG" -f channel=stable \
   -f image_digest="sha256:<qualified-digest>" \
   -f qualification_sha256="$report_sha256" \
   -f confirm="publish-$TAG"
 ```
 
-After success, independently download the public assets and run
+The workflow runs as resumable jobs: `verify`, `publish`, `post-verify`, then
+`apt`. A failed later job can be re-run without repeating publication. After
+success, independently download the public assets and run
 `gh release verify "$TAG"` plus `gh release verify-asset "$TAG" <path>` for
 each file. Confirm that `ghcr.io/nobottomline/rctl-relay:<version>` and the
 digest recorded in the immutable release notes resolve to the same OCI index.

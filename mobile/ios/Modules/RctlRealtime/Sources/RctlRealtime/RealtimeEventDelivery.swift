@@ -29,6 +29,7 @@ final class RealtimeEventDelivery: @unchecked Sendable {
     }
 
     func emit(_ event: RctlRealtimeEvent, revision: UInt64) {
+        guard isCurrent(revision) else { return }
         DispatchQueue.main.async { [self] in
             guard isCurrent(revision) else { return }
             handler(event)

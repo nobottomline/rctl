@@ -4,19 +4,27 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Qualified v-prefixed draft release tag
+        description: Qualified v-prefixed draft release tag (dispatch with --ref TAG)
         required: true
         type: string
+      channel:
+        description: Publication channel (stable promotes latest/GHCR/APT; preview publishes prerelease only)
+        required: true
+        default: stable
+        type: choice
+        options:
+          - stable
+          - preview
       image_digest:
-        description: Qualified relay image digest (sha256:...)
+        description: Candidate relay image digest (sha256:...)
         required: true
         type: string
       qualification_sha256:
-        description: SHA-256 of the uploaded qualification report
-        required: true
+        description: SHA-256 of uploaded qualification report (required for stable; must be empty for preview)
+        required: false
         type: string
       confirm:
-        description: Type publish-TAG, for example publish-v1.2.3
+        description: Type publish-TAG (stable) or preview-TAG (preview)
         required: true
         type: string
 
@@ -25,33 +33,42 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
-  packages: write
-  attestations: read
+  contents: read
 
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository_owner }}/rctl-relay
 
 jobs:
-  publish:
+  verify:
     runs-on: ubuntu-24.04
-    environment: apt-repository-publish
+    permissions:
+      contents: write
+      attestations: read
+      actions: read
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      source_sha: ${{ steps.release.outputs.source_sha }}
+      image_name: ${{ steps.release.outputs.image_name }}
+      image: ${{ steps.release.outputs.image }}
+      checksums_sha256: ${{ steps.draft.outputs.checksums_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag }}
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: 1.26.12
+          go-version-file: relay/go.mod
           cache-dependency-path: relay/go.sum
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - id: release
-        name: Validate qualified draft identity
+        name: Validate draft identity and channel rules
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
+          CHANNEL: ${{ inputs.channel }}
           IMAGE_DIGEST: ${{ inputs.image_digest }}
           QUALIFICATION_SHA256: ${{ inputs.qualification_sha256 }}
           CONFIRM: ${{ inputs.confirm }}
@@ -59,8 +76,26 @@ jobs:
         run: |
           printf '%s\n' "$TAG" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
           printf '%s\n' "$IMAGE_DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$'
-          printf '%s\n' "$QUALIFICATION_SHA256" | grep -Eq '^[0-9a-f]{64}$'
-          test "$CONFIRM" = "publish-$TAG"
+          case "$CHANNEL" in
+            stable)
+              test "$CONFIRM" = "publish-$TAG" || { echo "confirm must be publish-$TAG for stable" >&2; exit 1; }
+              printf '%s\n' "$QUALIFICATION_SHA256" | grep -Eq '^[0-9a-f]{64}$' || {
+                echo "stable publication requires qualification_sha256" >&2
+                exit 1
+              }
+              ;;
+            preview)
+              test "$CONFIRM" = "preview-$TAG" || { echo "confirm must be preview-$TAG for preview" >&2; exit 1; }
+              test -z "$QUALIFICATION_SHA256" || {
+                echo "preview publication must not supply qualification_sha256" >&2
+                exit 1
+              }
+              ;;
+            *)
+              echo "unsupported channel: $CHANNEL" >&2
+              exit 1
+              ;;
+          esac
           source_sha="$(git rev-parse HEAD)"
           test "$GITHUB_REF" = "refs/tags/$TAG" || {
             echo "dispatch this workflow with --ref $TAG" >&2
@@ -73,7 +108,10 @@ jobs:
             echo "immutable publication is disabled while the repository is private" >&2
             exit 1
           }
-          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true || {
+            echo "release $TAG is not a draft" >&2
+            exit 1
+          }
           successful_ci="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$source_sha&status=success&per_page=1" --jq .total_count)"
           test "$successful_ci" -ge 1 || {
             echo "the exact release commit has no successful CI run" >&2
@@ -81,133 +119,78 @@ jobs:
           }
           image="${RAW_IMAGE,,}@$IMAGE_DIGEST"
           body="$(gh release view "$TAG" --json body --jq .body)"
-          printf '%s\n' "$body" | grep -F "Relay candidate image: \`$image\`" >/dev/null
+          printf '%s\n' "$body" | grep -F "Relay candidate image: \`$image\`" >/dev/null || {
+            echo "draft notes do not match supplied image digest" >&2
+            exit 1
+          }
           {
             echo "version=${TAG#v}"
             echo "source_sha=$source_sha"
             echo "image_name=${RAW_IMAGE,,}"
             echo "image=$image"
           } >> "$GITHUB_OUTPUT"
-      - name: Verify anonymous candidate image access
-        env:
-          IMAGE: ${{ steps.release.outputs.image }}
-        run: docker buildx imagetools inspect "$IMAGE" >/dev/null
-      - name: Download and verify the exact draft release set
+      - id: draft
+        name: Verify draft artifacts, catalogs, OCI SBOM, and provenance
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
-          VERSION: ${{ steps.release.outputs.version }}
+          CHANNEL: ${{ inputs.channel }}
+          IMAGE_DIGEST: ${{ inputs.image_digest }}
           SOURCE_SHA: ${{ steps.release.outputs.source_sha }}
-          IMAGE: ${{ steps.release.outputs.image }}
-          REPORT_SHA256: ${{ inputs.qualification_sha256 }}
+          QUALIFICATION_SHA256: ${{ inputs.qualification_sha256 }}
         run: |
-          report="rctl-qualification_${VERSION}.json"
-          mkdir -p downloaded assembled
-          gh release download "$TAG" --dir downloaded
-          expected=(
-            SHA256SUMS
-            install.sh
-            rctl-relay_linux_amd64
-            rctl-relay_linux_arm64
-            rctl-setup_linux_amd64
-            rctl-setup_linux_arm64
-            "rctl_${VERSION}_iphoneos-arm.deb"
-            "rctl_${VERSION}_iphoneos-arm64.deb"
-            rctl-update-stable.json
-            rctl-update-rootless-stable.json
-            rctl-host-stable.json
-            "$report"
+          args=(
+            --tag "$TAG"
+            --image-digest "$IMAGE_DIGEST"
+            --source-sha "$SOURCE_SHA"
+            --repo "$GITHUB_REPOSITORY"
+            --require-exec-check
           )
-          mapfile -t actual < <(find downloaded -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)
-          mapfile -t wanted < <(printf '%s\n' "${expected[@]}" | LC_ALL=C sort)
-          test "${#actual[@]}" -eq "${#wanted[@]}"
-          test "$(printf '%s\n' "${actual[@]}")" = "$(printf '%s\n' "${wanted[@]}")"
-          for name in install.sh rctl-relay_linux_amd64 rctl-relay_linux_arm64 rctl-setup_linux_amd64 rctl-setup_linux_arm64 "rctl_${VERSION}_iphoneos-arm.deb" "rctl_${VERSION}_iphoneos-arm64.deb" rctl-update-stable.json rctl-update-rootless-stable.json rctl-host-stable.json; do
-            cp "downloaded/$name" "assembled/$name"
-          done
-          chmod 0755 assembled/install.sh assembled/rctl-relay_linux_* assembled/rctl-setup_linux_*
-          RCTL_REQUIRE_EXECUTABLE_CHECK=1 RCTL_REQUIRE_UPDATE_CATALOG=1 RCTL_REQUIRE_ROOTLESS=1 RCTL_REQUIRE_HOST_CATALOG=1 \
-            scripts/assemble_release_set.sh assembled "$VERSION" "$SOURCE_SHA"
-          cmp assembled/SHA256SUMS downloaded/SHA256SUMS
-          checksums_sha256="$(sha256sum downloaded/SHA256SUMS | awk '{print $1}')"
-          (
-            cd downloaded
-            sha256sum --check --strict SHA256SUMS
-          )
-          scripts/verify_update_catalog.sh \
-            downloaded/rctl-update-stable.json \
-            "downloaded/rctl_${VERSION}_iphoneos-arm.deb"
-          scripts/verify_update_catalog.sh \
-            downloaded/rctl-update-rootless-stable.json \
-            "downloaded/rctl_${VERSION}_iphoneos-arm64.deb"
-          (
-            cd relay
-            go run ./cmd/rctl-host-manifest -dir ../downloaded -version "$VERSION" -verify ../downloaded/rctl-host-stable.json
-            go run ./cmd/rctl-verify-qualification \
-              --file "../downloaded/$report" \
-              --tag "$TAG" \
-              --source-sha "$SOURCE_SHA" \
-              --relay-image "$IMAGE" \
-              --checksums-sha256 "$checksums_sha256" \
-              --report-sha256 "$REPORT_SHA256"
-          )
-      - name: Verify repository-bound artifact and image provenance
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.tag }}
-          SOURCE_SHA: ${{ steps.release.outputs.source_sha }}
-          IMAGE: ${{ steps.release.outputs.image }}
-        run: |
-          signer="$GITHUB_REPOSITORY/.github/workflows/release-draft.yml"
-          while IFS= read -r artifact; do
-            gh attestation verify "$artifact" \
-              --repo "$GITHUB_REPOSITORY" \
-              --signer-workflow "$signer" \
-              --signer-digest "$SOURCE_SHA" \
-              --source-ref "refs/tags/$TAG" \
-              --source-digest "$SOURCE_SHA" \
-              --deny-self-hosted-runners >/dev/null
-          done < <(find downloaded -mindepth 1 -maxdepth 1 -type f ! -name 'rctl-qualification_*.json' -print | LC_ALL=C sort)
-          gh attestation verify "oci://$IMAGE" \
-            --repo "$GITHUB_REPOSITORY" \
-            --signer-workflow "$signer" \
-            --signer-digest "$SOURCE_SHA" \
-            --source-ref "refs/tags/$TAG" \
-            --source-digest "$SOURCE_SHA" \
-            --deny-self-hosted-runners >/dev/null
-          docker buildx imagetools inspect "$IMAGE" --format '{{ json .SBOM }}' | jq -e 'type == "object" and length > 0' >/dev/null
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+          if [[ "$CHANNEL" == stable ]]; then
+            args+=(--report-sha256 "$QUALIFICATION_SHA256")
+          fi
+          out="$(scripts/verify_release_draft.sh "${args[@]}")"
+          printf '%s\n' "$out"
+          checksums_sha256="$(printf '%s\n' "$out" | sed -n 's/^CHECKSUMS_SHA256=//p')"
+          printf '%s\n' "$checksums_sha256" | grep -Eq '^[0-9a-f]{64}$'
+          echo "checksums_sha256=$checksums_sha256" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: [verify]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+      - if: inputs.channel == 'stable'
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - if: inputs.channel == 'stable'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Promote the qualified image and publish immutable release
+      - name: Promote image (stable) and publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
-          VERSION: ${{ steps.release.outputs.version }}
-          SOURCE_SHA: ${{ steps.release.outputs.source_sha }}
-          IMAGE_NAME: ${{ steps.release.outputs.image_name }}
-          IMAGE: ${{ steps.release.outputs.image }}
+          CHANNEL: ${{ inputs.channel }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          SOURCE_SHA: ${{ needs.verify.outputs.source_sha }}
+          IMAGE_NAME: ${{ needs.verify.outputs.image_name }}
+          IMAGE: ${{ needs.verify.outputs.image }}
           IMAGE_DIGEST: ${{ inputs.image_digest }}
           REPORT_SHA256: ${{ inputs.qualification_sha256 }}
         run: |
-          inspect_digest() {
-            docker buildx imagetools inspect "$1" | awk '$1 == "Digest:" { print $2; exit }'
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true || {
+            echo "release $TAG is no longer a draft; refusing to overwrite a published release" >&2
+            exit 1
           }
-          candidate="$IMAGE_NAME:candidate-$SOURCE_SHA"
-          test "$(inspect_digest "$candidate")" = "$IMAGE_DIGEST"
-          versioned="$IMAGE_NAME:$VERSION"
-          existing="$(inspect_digest "$versioned" 2>/dev/null || true)"
-          if test -n "$existing"; then
-            test "$existing" = "$IMAGE_DIGEST" || {
-              echo "version image tag already points to a different digest" >&2
-              exit 1
-            }
-          else
-            docker buildx imagetools create --tag "$versioned" "$IMAGE"
-          fi
-          test "$(inspect_digest "$versioned")" = "$IMAGE_DIGEST"
           awk -v heading="## $VERSION" '
             $0 == heading { found=1; next }
             found && /^## / { exit }
@@ -215,7 +198,26 @@ jobs:
             END { if (!found) exit 1 }
           ' CHANGELOG.md > changelog.md
           test -s changelog.md
-          cat > release-notes.md <<EOF
+
+          if [[ "$CHANNEL" == stable ]]; then
+            inspect_digest() {
+              docker buildx imagetools inspect "$1" | awk '$1 == "Digest:" { print $2; exit }'
+            }
+            candidate="$IMAGE_NAME:candidate-$SOURCE_SHA"
+            test "$(inspect_digest "$candidate")" = "$IMAGE_DIGEST"
+            versioned="$IMAGE_NAME:$VERSION"
+            existing="$(inspect_digest "$versioned" 2>/dev/null || true)"
+            if test -n "$existing"; then
+              test "$existing" = "$IMAGE_DIGEST" || {
+                echo "version image tag already points to a different digest" >&2
+                exit 1
+              }
+            else
+              docker buildx imagetools create --tag "$versioned" "$IMAGE"
+            fi
+            test "$(inspect_digest "$versioned")" = "$IMAGE_DIGEST"
+
+            cat > release-notes.md <<EOF
           Relay image: \`$versioned\`
 
           Relay digest: \`$IMAGE\`
@@ -225,8 +227,45 @@ jobs:
           Fresh-host qualification report SHA-256: \`$REPORT_SHA256\`
 
           EOF
-          cat changelog.md >> release-notes.md
-          gh release edit "$TAG" --verify-tag --latest --draft=false --notes-file release-notes.md
+            cat changelog.md >> release-notes.md
+            gh release edit "$TAG" --verify-tag --latest --draft=false --notes-file release-notes.md
+          else
+            cat > release-notes.md <<EOF
+          Immutable opt-in pre-release. Runtime qualification is deferred; stable \`latest\`, the stable GHCR version tag, and the public APT feed are unchanged.
+
+          Relay candidate image: \`$IMAGE\`
+
+          Source commit: \`$SOURCE_SHA\`
+
+          EOF
+            cat changelog.md >> release-notes.md
+            gh release edit "$TAG" --verify-tag --prerelease --latest=false --draft=false --notes-file release-notes.md
+          fi
+
+  post-verify:
+    needs: [verify, publish]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - if: inputs.channel == 'stable'
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Verify immutable release attestation and anonymous asset downloads
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          CHANNEL: ${{ inputs.channel }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          IMAGE_NAME: ${{ needs.verify.outputs.image_name }}
+          IMAGE_DIGEST: ${{ inputs.image_digest }}
+          CHECKSUMS_SHA256: ${{ needs.verify.outputs.checksums_sha256 }}
+          REPORT_SHA256: ${{ inputs.qualification_sha256 }}
+        run: |
           release_attested=false
           for _ in $(seq 1 60); do
             if gh release verify "$TAG" >/dev/null 2>&1; then
@@ -241,16 +280,80 @@ jobs:
           }
           gh release verify "$TAG"
 
+          pub_state="$(gh release view "$TAG" --json isDraft,isPrerelease)"
+          latest_tag="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
+          if [[ "$CHANNEL" == stable ]]; then
+            test "$(printf '%s' "$pub_state" | jq -r '.isDraft == false and .isPrerelease == false')" = true || {
+              echo "published stable release metadata mismatch: $pub_state" >&2
+              exit 1
+            }
+            test "$latest_tag" = "$TAG" || {
+              echo "published stable release is not latest (latest=$latest_tag, expected=$TAG)" >&2
+              exit 1
+            }
+          else
+            test "$(printf '%s' "$pub_state" | jq -r '.isDraft == false and .isPrerelease == true')" = true || {
+              echo "published preview release metadata mismatch: $pub_state" >&2
+              exit 1
+            }
+            test "$latest_tag" != "$TAG" || {
+              echo "published preview release unexpectedly became latest: $TAG" >&2
+              exit 1
+            }
+          fi
+
+          expected=()
+          while IFS= read -r name; do
+            expected+=("$name")
+          done < <(RCTL_REQUIRE_HOST_CATALOG=1 RCTL_REQUIRE_UPDATE_CATALOG=1 RCTL_REQUIRE_ROOTLESS=1 \
+            scripts/assemble_release_set.sh --list "$VERSION")
+          expected+=(SHA256SUMS)
+          if [[ "$CHANNEL" == stable ]]; then
+            expected+=("rctl-qualification_${VERSION}.json")
+          fi
+
           anonymous="$(mktemp -d)"
           trap 'rm -rf "$anonymous"' EXIT
           base="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
-          while IFS= read -r artifact; do
-            name="$(basename "$artifact")"
+          for name in "${expected[@]}"; do
             env -u GH_TOKEN curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error \
               --retry 3 --connect-timeout 15 --max-time 300 "$base/$name" --output "$anonymous/$name"
-            cmp "$artifact" "$anonymous/$name"
             gh release verify-asset "$TAG" "$anonymous/$name"
-          done < <(find downloaded -mindepth 1 -maxdepth 1 -type f -print | LC_ALL=C sort)
+          done
+
+          test "$(sha256sum "$anonymous/SHA256SUMS" | awk '{print $1}')" = "$CHECKSUMS_SHA256" || {
+            echo "published SHA256SUMS digest does not match verified draft" >&2
+            exit 1
+          }
+          (
+            cd "$anonymous"
+            sha256sum --check --strict SHA256SUMS
+          )
+          if [[ "$CHANNEL" == stable ]]; then
+            test "$(sha256sum "$anonymous/rctl-qualification_${VERSION}.json" | awk '{print $1}')" = "$REPORT_SHA256"
+            actual_digest="$(docker buildx imagetools inspect "$IMAGE_NAME:$VERSION" | awk '$1 == "Digest:" { print $2; exit }')"
+            test "$actual_digest" = "$IMAGE_DIGEST" || {
+              echo "published OCI version tag digest mismatch: $actual_digest" >&2
+              exit 1
+            }
+          fi
+
+  apt:
+    needs: [verify, publish, post-verify]
+    if: inputs.channel == 'stable'
+    runs-on: ubuntu-24.04
+    environment: apt-repository-publish
+    concurrency:
+      group: apt-release-sync
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
       - name: Publish release to the APT repository ledger
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -3,6 +3,7 @@
 #import "net/WebRTCBridge.h"
 #import "platform/Paths.h"
 #include "security/GuestFiles.h"
+#include <streambuf>
 #include <nlohmann/json.hpp>
 #include <mach/mach_time.h>
 #include <util.h>
@@ -19,6 +20,9 @@
 #include <chrono>
 #include <thread>
 #include <algorithm>
+#include <cstring>
+#include <unordered_map>
+#include <vector>
 using json = nlohmann::json;
 namespace {
 constexpr size_t chunkBytes = 24576;
@@ -36,6 +40,7 @@ struct Context {
     std::atomic<double> deadline{0};
     std::atomic<unsigned> pending{0};
     std::mutex gate;
+    std::mutex drainMutex;
     std::condition_variable drained;
     double lastRequest=0;
     unsigned requests=0;
@@ -76,6 +81,38 @@ struct Context {
 };
 std::mutex contextsMutex;
 std::map<std::string,std::shared_ptr<Context>> contexts;
+static dispatch_source_t gCleanupTimer = nil;
+static bool gCleanupTimerActive = false;
+static void update_cleanup_timer_locked() {
+    if (!gCleanupTimer) return;
+    if (!contexts.empty() && !gCleanupTimerActive) {
+        gCleanupTimerActive = true;
+        dispatch_resume(gCleanupTimer);
+    } else if (contexts.empty() && gCleanupTimerActive) {
+        gCleanupTimerActive = false;
+        dispatch_suspend(gCleanupTimer);
+    }
+}
+static bool write_all_fd(int fd, const void *buf, size_t len) {
+    const uint8_t *p = static_cast<const uint8_t *>(buf);
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, p + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (w == 0) return false;
+        off += (size_t)w;
+    }
+    return true;
+}
+static bool constant_time_equal(const std::string &a, const std::string &b) {
+    if (a.size() != b.size() || a.empty()) return false;
+    unsigned char diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) diff |= (unsigned char)(a[i] ^ b[i]);
+    return diff == 0;
+}
 std::string text(const json &args, const char *key, size_t limit=1024, bool optional=false) {
     if(!args.contains(key)) { if(optional) return ""; throw std::runtime_error("missing_argument"); }
     if(!args[key].is_string()) throw std::runtime_error("invalid_argument");
@@ -90,29 +127,123 @@ uint64_t integer(const json &args,const char *key,uint64_t maximum,uint64_t fall
     uint64_t v=args[key].get<uint64_t>(); if(v>maximum) throw std::runtime_error("invalid_argument"); return v;
 }
 std::string encode(const void *bytes,size_t length) {
-    NSData *data=[NSData dataWithBytes:bytes length:length];
-    return [[data base64EncodedStringWithOptions:0] UTF8String];
+    if (!length) return {};
+    static const char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const uint8_t *src = static_cast<const uint8_t *>(bytes);
+    std::string out(((length + 2) / 3) * 4, '=');
+    size_t i = 0, o = 0;
+    while (i + 3 <= length) {
+        uint32_t v = ((uint32_t)src[i] << 16) | ((uint32_t)src[i + 1] << 8) | src[i + 2];
+        out[o++] = kB64[(v >> 18) & 0x3F];
+        out[o++] = kB64[(v >> 12) & 0x3F];
+        out[o++] = kB64[(v >> 6) & 0x3F];
+        out[o++] = kB64[v & 0x3F];
+        i += 3;
+    }
+    size_t rem = length - i;
+    if (rem == 1) {
+        uint32_t v = (uint32_t)src[i] << 16;
+        out[o++] = kB64[(v >> 18) & 0x3F];
+        out[o++] = kB64[(v >> 12) & 0x3F];
+    } else if (rem == 2) {
+        uint32_t v = ((uint32_t)src[i] << 16) | ((uint32_t)src[i + 1] << 8);
+        out[o++] = kB64[(v >> 18) & 0x3F];
+        out[o++] = kB64[(v >> 12) & 0x3F];
+        out[o++] = kB64[(v >> 6) & 0x3F];
+    }
+    return out;
 }
-NSData *decode(const std::string &value) {
+std::vector<uint8_t> decode(const std::string &value) {
     if(value.size()>32768) throw std::runtime_error("chunk_too_large");
-    NSData *data=[[NSData alloc] initWithBase64EncodedString:@(value.c_str()) options:0];
-    if(!data || data.length>chunkBytes) throw std::runtime_error("invalid_chunk"); return data;
+    if(value.empty()) return {};
+    if((value.size() & 3u) != 0) throw std::runtime_error("invalid_chunk");
+    static const int8_t kDec[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    };
+    size_t len = value.size();
+    size_t pad = 0;
+    if (value[len - 1] == '=') {
+        pad = 1;
+        if (value[len - 2] == '=') pad = 2;
+    }
+    size_t out_len = (len / 4) * 3 - pad;
+    if (out_len > chunkBytes) throw std::runtime_error("invalid_chunk");
+    std::vector<uint8_t> out(out_len);
+    const uint8_t *s = reinterpret_cast<const uint8_t *>(value.data());
+    size_t full_quads = (pad ? len - 4 : len);
+    size_t o = 0;
+    for (size_t i = 0; i < full_quads; i += 4) {
+        int8_t a = kDec[s[i]], b = kDec[s[i + 1]], c = kDec[s[i + 2]], d = kDec[s[i + 3]];
+        if ((a | b | c | d) < 0) throw std::runtime_error("invalid_chunk");
+        uint32_t v = ((uint32_t)a << 18) | ((uint32_t)b << 12) | ((uint32_t)c << 6) | (uint32_t)d;
+        out[o++] = (uint8_t)(v >> 16);
+        out[o++] = (uint8_t)(v >> 8);
+        out[o++] = (uint8_t)v;
+    }
+    if (pad == 1) {
+        int8_t a = kDec[s[len - 4]], b = kDec[s[len - 3]], c = kDec[s[len - 2]];
+        if ((a | b | c) < 0) throw std::runtime_error("invalid_chunk");
+        uint32_t v = ((uint32_t)a << 18) | ((uint32_t)b << 12) | ((uint32_t)c << 6);
+        out[o++] = (uint8_t)(v >> 16);
+        out[o++] = (uint8_t)(v >> 8);
+    } else if (pad == 2) {
+        int8_t a = kDec[s[len - 4]], b = kDec[s[len - 3]];
+        if ((a | b) < 0) throw std::runtime_error("invalid_chunk");
+        uint32_t v = ((uint32_t)a << 18) | ((uint32_t)b << 12);
+        out[o++] = (uint8_t)(v >> 16);
+    }
+    return out;
 }
-std::string resourceID() { return [NSUUID UUID].UUIDString.UTF8String; }
+std::string resourceID() {
+    uint8_t b[16];
+    arc4random_buf(b, sizeof(b));
+    b[6] = (uint8_t)((b[6] & 0x0F) | 0x40);
+    b[8] = (uint8_t)((b[8] & 0x3F) | 0x80);
+    static const char kHex[] = "0123456789ABCDEF";
+    char buf[37];
+    int o = 0;
+    for (int i = 0; i < 16; ++i) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) buf[o++] = '-';
+        buf[o++] = kHex[b[i] >> 4];
+        buf[o++] = kHex[b[i] & 0x0F];
+    }
+    buf[36] = '\0';
+    return std::string(buf, 36);
+}
 // Remove owner-only paths/identities from all nested metadata, not only tiles.
-json sanitize(json value) {
+void sanitize_in_place(json &value) {
     if(value.is_object()) {
         const bool deviceIdentity=value.contains("udid");
         for(auto it=value.begin();it!=value.end();) {
             const auto &key=it.key();
             if(key=="path" || key=="motion_path" || key=="uuid" || key=="udid" || key=="imei" || (key=="name" && deviceIdentity) || key=="serial" || key=="device_id" || key=="relay_url") it=value.erase(it);
-            else { it.value()=sanitize(it.value()); ++it; }
+            else { sanitize_in_place(it.value()); ++it; }
         }
-    } else if(value.is_array()) for(auto &v:value) v=sanitize(v);
+    } else if(value.is_array()) {
+        for(auto &v:value) sanitize_in_place(v);
+    }
+}
+[[maybe_unused]] json sanitize(json value) {
+    sanitize_in_place(value);
     return value;
 }
 const char *permission(const std::string &op) {
-    static const std::map<std::string,const char *> operations={
+    static const std::unordered_map<std::string,const char *> operations={
         {"input.pointer","input.pointer"},{"input.text","input.text"},{"device.info","device.info"},{"device.diagnostics","device.diagnostics"},
         {"device.brightness","device.brightness"},{"device.orientation","device.orientation"},
         {"clipboard.read","clipboard.read"},{"clipboard.write","clipboard.write"},
@@ -168,9 +299,11 @@ json run(Context &context,const std::string &op,const json &args) {
         auto it=context.reads.find(id); if(it==context.reads.end()) throw std::runtime_error("transfer_not_found");
         context.require(context.readPermission.at(id).c_str());
         uint64_t offset=integer(args,"offset",INT64_MAX);
-        char buffer[chunkBytes]; ssize_t size=pread(it->second->fd,buffer,sizeof buffer,(off_t)offset);
+        char buffer[chunkBytes];
+        ssize_t size;
+        do { size=pread(it->second->fd,buffer,sizeof buffer,(off_t)offset); } while(size<0 && errno==EINTR);
         if(size<0) throw std::runtime_error("read_failed");
-        return {{"data",encode(buffer,size)},{"offset",offset},{"eof",size==0}};
+        return {{"data",encode(buffer,(size_t)size)},{"offset",offset},{"eof",size==0}};
     }
     if(op=="files.upload.cancel") { context.abortUpload(); return {{"ok",true}}; }
     const char *right=permission(op);if(!right) throw std::runtime_error("unknown_operation");
@@ -183,7 +316,7 @@ json run(Context &context,const std::string &op,const json &args) {
     json effectiveArgs=args;
     if(op=="media.delete"||op=="files.delete"||op=="system.tweak_toggle"||op=="system.package_remove"||op=="system.respring") {
         auto token=text(args,"token",64);effectiveArgs.erase("token");
-        if(token!=context.confirmation||op!=context.confirmationOperation||effectiveArgs.dump()!=context.confirmationArguments||now()>=context.confirmationDeadline)throw std::runtime_error("invalid_or_expired_confirmation");
+        if(!constant_time_equal(token,context.confirmation)||op!=context.confirmationOperation||effectiveArgs.dump()!=context.confirmationArguments||now()>=context.confirmationDeadline)throw std::runtime_error("invalid_or_expired_confirmation");
         context.confirmation.clear();context.confirmationArguments.clear();
     }
     if(op.rfind("files.",0)==0) {
@@ -201,16 +334,19 @@ json run(Context &context,const std::string &op,const json &args) {
         }
         if(op=="files.list") {
             FD fd(context.exchange->open(text(args,"path",1024,true),true));
-            DIR *dir=fdopendir(dup(fd.fd));if(!dir) throw std::runtime_error("directory_unavailable");
+            int dirFd=fcntl(fd.fd,F_DUPFD_CLOEXEC,0);
+            if(dirFd<0) throw std::runtime_error("directory_unavailable");
+            std::unique_ptr<DIR,decltype(&closedir)> dir(fdopendir(dirFd),closedir);
+            if(!dir) { close(dirFd); throw std::runtime_error("directory_unavailable"); }
             json items=json::array();
-            while(auto *entry=readdir(dir)) {
+            while(auto *entry=readdir(dir.get())) {
                 if(entry->d_name[0]=='.') continue;
                 struct stat st={};
                 if(fstatat(fd.fd,entry->d_name,&st,AT_SYMLINK_NOFOLLOW) || (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)) || (S_ISREG(st.st_mode)&&st.st_nlink!=1))continue;
-                if(items.size()>=500) {closedir(dir);throw std::runtime_error("directory_too_large");}
+                if(items.size()>=500) throw std::runtime_error("directory_too_large");
                 items.push_back({{"name",entry->d_name},{"directory",bool(S_ISDIR(st.st_mode))},{"size",st.st_size}});
             }
-            closedir(dir); return {{"items",items}};
+            return {{"items",std::move(items)}};
         }
         if(op=="files.open" || op=="files.preview") {
             auto path=text(args,"path");auto file=std::make_shared<FD>(context.exchange->open(path));
@@ -236,14 +372,17 @@ json run(Context &context,const std::string &op,const json &args) {
             struct statfs disk={};
             if(fstatfs(context.upload->fd,&disk) || (uint64_t)disk.f_bavail*disk.f_bsize<(64ULL<<20)){context.abortUpload();throw std::runtime_error("insufficient_exchange_space");}
             if(integer(args,"offset",uploadLimit)!=context.uploadWritten) throw std::runtime_error("invalid_offset");
-            NSData *data=decode(text(args,"data",32768));
-            if(context.uploadWritten+data.length>context.uploadSize) throw std::runtime_error("upload_size_exceeded");
-            if(write(context.upload->fd,data.bytes,data.length)!=(ssize_t)data.length) {context.abortUpload();throw std::runtime_error("upload_write_failed");}
-            context.uploadWritten+=data.length;return {{"written",context.uploadWritten}};
+            auto data=decode(text(args,"data",32768));
+            if(context.uploadWritten+data.size()>context.uploadSize) throw std::runtime_error("upload_size_exceeded");
+            if(!write_all_fd(context.upload->fd,data.data(),data.size())) {context.abortUpload();throw std::runtime_error("upload_write_failed");}
+            context.uploadWritten+=data.size();return {{"written",context.uploadWritten}};
         }
         if(op=="files.upload.commit") {
             if(!context.upload || context.uploadWritten!=context.uploadSize) throw std::runtime_error("incomplete_upload");
-            context.current(); if(fsync(context.upload->fd)) throw std::runtime_error("upload_sync_failed");
+            context.current();
+            int syncRc;
+            do { syncRc=fsync(context.upload->fd); } while(syncRc<0 && errno==EINTR);
+            if(syncRc) throw std::runtime_error("upload_sync_failed");
             context.current();
             auto dir=context.uploadDir;
             int result;
@@ -293,8 +432,8 @@ json run(Context &context,const std::string &op,const json &args) {
             return {{"data",encode(buffer,std::max<ssize_t>(0,count))},{"eof",count==0}};
         }
         if(op=="terminal.write") {
-            NSData *data=decode(text(args,"data",32768));
-            ssize_t count=write(context.pty->fd,data.bytes,data.length);
+            auto data=decode(text(args,"data",32768));
+            ssize_t count=data.empty() ? 0 : write(context.pty->fd,data.data(),data.size());
             if(count<0 && errno!=EAGAIN && errno!=EINTR)throw std::runtime_error("terminal_write_failed");
             return {{"written",std::max<ssize_t>(0,count)}};
         }
@@ -319,7 +458,8 @@ json run(Context &context,const std::string &op,const json &args) {
             return readMetadata(context,file,right,result.value("name",std::string("download")));
         }
         context.current();
-        return sanitize(result);
+        sanitize_in_place(result);
+        return result;
     }
     context.current();
     if(status>=400||length<=0||length>(64<<20))throw std::runtime_error("capture_failed");
@@ -328,7 +468,7 @@ json run(Context &context,const std::string &op,const json &args) {
     char path[]="/tmp/rctl-guest-capture.XXXXXX";int fd=mkstemp(path);
     if(fd<0)throw std::runtime_error("capture_failed");unlink(path);fcntl(fd,F_SETFD,FD_CLOEXEC);
     auto file=std::make_shared<FD>(fd);
-    if(write(fd,output.get(),length)!=length)throw std::runtime_error("capture_failed");
+    if(!write_all_fd(fd,output.get(),(size_t)length))throw std::runtime_error("capture_failed");
     // Snapshot/preview authority permits displaying its bounded rendition;
     // exporting it is a separate UI action (a viewer can always retain pixels).
     return readMetadata(context,file,right,contentType&&std::string(contentType)=="image/png"?"capture.png":"capture.jpg");
@@ -355,11 +495,23 @@ void request(const char *owner,double deadline,const char *rights,const char *bo
             slot=std::make_shared<Context>();slot->owner=owner;
             for(auto &right:json::parse(rights))slot->rights.insert(right.get<std::string>());
             slot->deadline=deadline;
+            update_cleanup_timer_locked();
         }
+        if(slot->ended.load()) throw std::runtime_error("access_ended");
         context=slot;
     } catch (...) {reply(raw,"{\"error\":\"operation_unavailable\"}");return;}
     auto payload=std::make_shared<std::string>(body,length);
-    if(context->pending.fetch_add(1)>=2) {context->pending.fetch_sub(1);reply(raw,"{\"error\":\"busy\"}");return;}
+    unsigned curPending=context->pending.load(std::memory_order_seq_cst);
+    for(;;) {
+        if(curPending>=2) {reply(raw,"{\"error\":\"busy\"}");return;}
+        if(context->pending.compare_exchange_weak(curPending,curPending+1,std::memory_order_seq_cst,std::memory_order_seq_cst)) break;
+    }
+    if(context->ended.load()) {
+        {std::lock_guard<std::mutex> dlk(context->drainMutex);context->pending.fetch_sub(1);}
+        context->drained.notify_all();
+        reply(raw,"{\"error\":\"access_ended\"}");
+        return;
+    }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
         @autoreleasepool {
             json result; uint64_t id=0;
@@ -376,7 +528,8 @@ void request(const char *owner,double deadline,const char *rights,const char *bo
                 } catch(const json::exception &) {result={{"id",id},{"error","invalid_request"}};}
                   catch(const std::exception &error) {result={{"id",id},{"error",error.what()}};}
             }
-            context->pending.fetch_sub(1);context->drained.notify_all();
+            {std::lock_guard<std::mutex> dlk(context->drainMutex);context->pending.fetch_sub(1);}
+            context->drained.notify_all();
             auto value=serializeResponse(result,id);
             reply(raw,value.c_str());
         }
@@ -389,15 +542,18 @@ bool end(const char *owner) {
     if(deviceAction){int status=200,length=0;const char *type=nullptr;free(deviceAction(owner,0,"session.cancel","{}",&status,&length,&type));}
     // Do not hold the bridge mutex while draining native work. A failed drain
     // stays pending and cannot produce a device retirement acknowledgement.
-    auto until=std::chrono::steady_clock::now()+std::chrono::milliseconds(1500);
-    while(first && context->pending && std::chrono::steady_clock::now()<until)std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    if(context->pending)return false;
+    if(first) {
+        auto until=std::chrono::steady_clock::now()+std::chrono::milliseconds(1500);
+        std::unique_lock<std::mutex> dlk(context->drainMutex);
+        context->drained.wait_until(dlk,until,[&]{return context->pending.load()==0;});
+    }
+    if(context->pending.load()!=0)return false;
     {
         std::lock_guard<std::mutex> gate(context->gate);
         context->abortUpload();context->closeTerminal();context->reads.clear();context->readPermission.clear();
         if(deviceAction){int status=200,length=0;const char *type=nullptr;free(deviceAction(owner,0,"session.end","{}",&status,&length,&type));if(status>=400)return false;}
     }
-    {std::lock_guard<std::mutex> lock(contextsMutex);contexts.erase(owner);}return true;
+    {std::lock_guard<std::mutex> lock(contextsMutex);contexts.erase(owner);update_cleanup_timer_locked();}return true;
 }
 void renew(const char *owner,double deadline) {
     std::lock_guard<std::mutex> lock(contextsMutex);
@@ -407,12 +563,15 @@ void renew(const char *owner,double deadline) {
 }
 void rctl_guest_dispatcher_init(rctl_guest_device_action action) {
     deviceAction=action;rctl_webrtc_set_guest_operations(request,end,renew);
-    static dispatch_source_t timer;
-    timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,dispatch_get_global_queue(QOS_CLASS_UTILITY,0));
-    dispatch_source_set_timer(timer,dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC),NSEC_PER_SEC,NSEC_PER_SEC/10);
-    dispatch_source_set_event_handler(timer, ^{
-        std::vector<std::string> expired;
-        {std::lock_guard<std::mutex> lock(contextsMutex);for(auto &entry:contexts)if(entry.second->ended||now()>=entry.second->deadline)expired.push_back(entry.first);}
-        for(auto &owner:expired)end(owner.c_str());
-    });dispatch_resume(timer);
+    std::lock_guard<std::mutex> lock(contextsMutex);
+    if (!gCleanupTimer) {
+        gCleanupTimer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,dispatch_get_global_queue(QOS_CLASS_UTILITY,0));
+        dispatch_source_set_timer(gCleanupTimer,dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC),NSEC_PER_SEC,NSEC_PER_SEC/10);
+        dispatch_source_set_event_handler(gCleanupTimer, ^{
+            std::vector<std::string> expired;
+            {std::lock_guard<std::mutex> lk(contextsMutex);for(auto &entry:contexts)if(entry.second->ended||now()>=entry.second->deadline)expired.push_back(entry.first);}
+            for(auto &owner:expired)end(owner.c_str());
+        });
+    }
+    update_cleanup_timer_locked();
 }

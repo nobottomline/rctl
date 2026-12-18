@@ -13,16 +13,21 @@
 #import <sys/socket.h>
 #import <sys/un.h>
 #import <netinet/in.h>
+#import <netinet/tcp.h>
 #import <arpa/inet.h>
 #import <unistd.h>
 #import <time.h>
 #import <sys/stat.h>
 #import <errno.h>
+#import <stdlib.h>
 #import <string.h>
 #import <math.h>
 #import <dlfcn.h>
+#include <atomic>
+#include <new>
 #import "ipc/Ipc.h"
 #import "audio/CapturePCM.h"
+#import "audio/AudioCaptureRing.h"
 
 #define RCTL_AUDIO_SOURCE_LOG "/tmp/rctl-audio.log"
 #define RCTL_AUDIO_SOURCE_MARKER "/tmp/rctl-audio-tone"
@@ -30,8 +35,6 @@
 #define RCTL_AUDIO_PROBE_MARKER "/tmp/rctl-audio-probe"
 #define RCTL_AUDIO_SOURCE_RATE 48000
 #define RCTL_AUDIO_SOURCE_FRAMES 960
-#define RCTL_CAPTURE_MAX_QUEUE 64
-#define RCTL_CAPTURE_TTL_SEC 180
 #define RCTL_CAPTURE_LEASE_SEC 150  // self-disable if the marker isn't re-touched within this window
 
 static FILE *as_log_open(void) {
@@ -62,10 +65,12 @@ static void put_be16(uint8_t *p, uint16_t v) {
     p[1] = (uint8_t)v;
 }
 
+#if !defined(__BYTE_ORDER__) || !defined(__ORDER_LITTLE_ENDIAN__) || (__BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__)
 static void put_le16(uint8_t *p, int16_t v) {
     p[0] = (uint8_t)(v & 0xff);
     p[1] = (uint8_t)(((uint16_t)v >> 8) & 0xff);
 }
+#endif
 
 static bool write_all(int fd, const void *buf, size_t n) {
     const uint8_t *p = (const uint8_t *)buf;
@@ -81,6 +86,8 @@ static bool write_all(int fd, const void *buf, size_t n) {
 static int connect_unix_audio(void) {
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return -1;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
     struct sockaddr_un a; memset(&a, 0, sizeof(a));
     a.sun_family = AF_UNIX;
     strncpy(a.sun_path, RCTL_AUDIO_IPC_SOCK_PATH, sizeof(a.sun_path) - 1);
@@ -98,6 +105,11 @@ static int connect_unix_audio(void) {
 static int connect_tcp_audio(void) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    struct timeval sndto = {.tv_sec = 2, .tv_usec = 0};
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndto, sizeof(sndto));
     struct sockaddr_in a; memset(&a, 0, sizeof(a));
     a.sin_family = AF_INET;
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -113,32 +125,29 @@ static int connect_tcp_audio(void) {
     return -1;
 }
 
-static bool send_audio_frame(int fd, const uint8_t *payload, uint32_t len) {
-    uint8_t hdr[5];
-    hdr[0] = RCTL_MSG_AUDIO;
-    hdr[1] = (uint8_t)(len >> 24);
-    hdr[2] = (uint8_t)(len >> 16);
-    hdr[3] = (uint8_t)(len >> 8);
-    hdr[4] = (uint8_t)len;
-    return write_all(fd, hdr, sizeof(hdr)) && write_all(fd, payload, len);
-}
-
 static bool send_pcm_packet(int fd, uint64_t pts_us, uint32_t rate, uint8_t channels,
                             const int16_t *samples, uint16_t frames) {
-    if (channels == 0 || channels > 2 || frames == 0) return false;
-    uint8_t payload[16 + 4096 * 2 * 2];
+    if (channels == 0 || channels > 2 || frames == 0 || frames > 4096) return false;
+    uint8_t wire[5 + 16 + 4096 * 2 * 2];
     size_t sample_count = (size_t)frames * channels;
-    if (frames > 4096) return false;
-    put_be64(payload, pts_us);
-    put_be32(payload + 8, rate);
-    payload[12] = channels;
-    payload[13] = 2;
-    put_be16(payload + 14, frames);
-    for (size_t i = 0; i < sample_count; i++) put_le16(payload + 16 + i * 2, samples[i]);
-    return send_audio_frame(fd, payload, (uint32_t)(16 + sample_count * 2));
+    uint32_t payload_len = (uint32_t)(16 + sample_count * 2);
+    wire[0] = RCTL_MSG_AUDIO;
+    put_be32(wire + 1, payload_len);
+    put_be64(wire + 5, pts_us);
+    put_be32(wire + 13, rate);
+    wire[17] = channels;
+    wire[18] = 2;
+    put_be16(wire + 19, frames);
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    memcpy(wire + 21, samples, sample_count * sizeof(int16_t));
+#else
+    for (size_t i = 0; i < sample_count; i++) put_le16(wire + 21 + i * 2, samples[i]);
+#endif
+    return write_all(fd, wire, 5 + payload_len);
 }
 
 static void *tone_thread(void *arg) {
+    (void)arg;
     as_log("tone thread starting");
     int fd = connect_unix_audio();
     for (int i = 0; i < 30 && fd < 0; i++) {
@@ -173,27 +182,16 @@ static void *tone_thread(void *arg) {
     return NULL;
 }
 
-typedef struct capture_packet {
-    struct capture_packet *next;
-    uint64_t pts_us;
-    uint32_t rate;
-    uint8_t channels;
-    uint16_t frames;
-    int16_t *samples;
-} capture_packet;
-
-static pthread_mutex_t gCaptureLock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t gCaptureCond = PTHREAD_COND_INITIALIZER;
-static capture_packet *gCaptureHead = NULL;
-static capture_packet *gCaptureTail = NULL;
-static int gCaptureQueued = 0;
-static uint64_t gCapturePtsUs = 0;
-static bool gCaptureEnabled = false;
+static std::atomic<rctl::AudioCaptureRing *> gCaptureRing{nullptr};
+static dispatch_semaphore_t gCaptureWake = nil;
+static std::atomic<bool> gCaptureEnabled{false};
+static std::atomic<bool> gConsumerWaiting{false};
+static std::atomic<int> gCaptureProducers{0};
 static bool gProbe = false;   // Phase 0: verbose input-path logging, gated by RCTL_AUDIO_PROBE_MARKER
 static bool gCaptureWorkerStarted = false;
-static time_t gCaptureDeadline = 0;
-static int gCaptureLoggedFormats = 0;
-static int gCaptureDropped = 0;
+static std::atomic<int64_t> gCaptureDeadline{0};
+static std::atomic<uint64_t> gCaptureSkippedFormats{0};
+static std::atomic<bool> gCaptureTtlExpired{false};
 static OSStatus (*orig_AudioQueueEnqueueBuffer)(AudioQueueRef, AudioQueueBufferRef,
                                                 UInt32, const AudioStreamPacketDescription *) = NULL;
 static OSStatus (*orig_AudioQueueEnqueueBufferWithParameters)(AudioQueueRef, AudioQueueBufferRef,
@@ -205,96 +203,156 @@ static OSStatus (*orig_AudioUnitRender)(AudioUnit, AudioUnitRenderActionFlags *,
                                         const AudioTimeStamp *, UInt32, UInt32,
                                         AudioBufferList *) = NULL;
 
-static void enqueue_capture_packet(capture_packet *pkt) {
-    pthread_mutex_lock(&gCaptureLock);
-    if (gCaptureQueued >= RCTL_CAPTURE_MAX_QUEUE) {
-        gCaptureDropped++;
-        pthread_mutex_unlock(&gCaptureLock);
-        free(pkt->samples);
-        free(pkt);
-        return;
-    }
-    if (gCaptureTail) gCaptureTail->next = pkt;
-    else gCaptureHead = pkt;
-    gCaptureTail = pkt;
-    gCaptureQueued++;
-    pthread_cond_signal(&gCaptureCond);
-    pthread_mutex_unlock(&gCaptureLock);
+static rctl::AudioCaptureRing *alloc_capture_ring(void) {
+    static_assert(alignof(rctl::AudioCaptureRing) <= 64, "AudioCaptureRing alignment exceeds 64B");
+    void *raw = nullptr;
+    if (posix_memalign(&raw, 64, sizeof(rctl::AudioCaptureRing)) != 0 || !raw) return nullptr;
+    return new (raw) rctl::AudioCaptureRing();
 }
 
-static capture_packet *dequeue_capture_packet(void) {
-    pthread_mutex_lock(&gCaptureLock);
-    while (!gCaptureHead && gCaptureEnabled) pthread_cond_wait(&gCaptureCond, &gCaptureLock);
-    if (!gCaptureHead) {
-        pthread_mutex_unlock(&gCaptureLock);
-        return NULL;
+static void free_capture_ring(rctl::AudioCaptureRing *ring) {
+    if (!ring) return;
+    ring->~AudioCaptureRing();
+    free(ring);
+}
+
+// Wait-free producer guard so capture_worker can safely free the ~1 MB ring
+// after capture disables (Idle means idle) without racing realtime audio threads.
+struct CaptureProducerGuard {
+    bool active = false;
+    rctl::AudioCaptureRing *ring = nullptr;
+    CaptureProducerGuard() noexcept {
+        if (!gCaptureEnabled.load(std::memory_order_acquire)) return;
+        gCaptureProducers.fetch_add(1, std::memory_order_seq_cst);
+        rctl::AudioCaptureRing *r = gCaptureRing.load(std::memory_order_acquire);
+        if (!gCaptureEnabled.load(std::memory_order_seq_cst) || !r) {
+            gCaptureProducers.fetch_sub(1, std::memory_order_release);
+            return;
+        }
+        ring = r;
+        active = true;
     }
-    capture_packet *pkt = gCaptureHead;
-    gCaptureHead = pkt->next;
-    if (!gCaptureHead) gCaptureTail = NULL;
-    gCaptureQueued--;
-    pthread_mutex_unlock(&gCaptureLock);
-    pkt->next = NULL;
-    return pkt;
+    ~CaptureProducerGuard() noexcept {
+        if (active) gCaptureProducers.fetch_sub(1, std::memory_order_release);
+    }
+};
+
+static inline void wake_capture_worker(void) {
+    // Formal C++11 Dekker fence paired with capture_worker's seq_cst fence after
+    // gConsumerWaiting.store(true) so publish/disable vs sleep cannot lose a wake.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (gCaptureWake &&
+        gConsumerWaiting.load(std::memory_order_relaxed) &&
+        gConsumerWaiting.exchange(false, std::memory_order_acq_rel)) {
+        dispatch_semaphore_signal(gCaptureWake);
+    }
+}
+
+static void drain_stale_slots(rctl::AudioCaptureRing *ring) {
+    if (!ring) return;
+    rctl::AudioCaptureRing::Slot *stale = nullptr;
+    uint64_t stalePos = 0;
+    for (size_t i = 0; i < rctl::AudioCaptureRing::kSlots && ring->try_pop(&stale, &stalePos); ++i) {
+        ring->release(stale, stalePos);
+    }
 }
 
 static void *capture_worker(void *arg) {
+    (void)arg;
     as_log("capture worker starting");
+    rctl::AudioCaptureRing *ring = gCaptureRing.load(std::memory_order_acquire);
     int fd = -1;
-    while (fd < 0) {
+    while (fd < 0 && gCaptureEnabled.load(std::memory_order_acquire)) {
+        drain_stale_slots(ring);
         fd = connect_tcp_audio();
         if (fd < 0) usleep(250000);
     }
+    if (fd >= 0) drain_stale_slots(ring);
     int sent = 0;
     for (;;) {
-        capture_packet *pkt = dequeue_capture_packet();
-        if (!pkt) break;
-        if (fd < 0 || !send_pcm_packet(fd, pkt->pts_us, pkt->rate, pkt->channels,
-                                       pkt->samples, pkt->frames)) {
+        rctl::AudioCaptureRing::Slot *slot = nullptr;
+        uint64_t pos = 0;
+        if (!ring || !ring->try_pop(&slot, &pos)) {
+            if (!gCaptureEnabled.load(std::memory_order_acquire)) break;
+            gConsumerWaiting.store(true, std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (!ring || !ring->try_pop(&slot, &pos)) {
+                if (!gCaptureEnabled.load(std::memory_order_acquire)) {
+                    gConsumerWaiting.store(false, std::memory_order_relaxed);
+                    break;
+                }
+                dispatch_semaphore_wait(gCaptureWake, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC));
+                gConsumerWaiting.store(false, std::memory_order_relaxed);
+                continue;
+            }
+            gConsumerWaiting.store(false, std::memory_order_relaxed);
+        }
+
+        if (fd < 0 || !write_all(fd, slot->wireData(), slot->totalBytes)) {
+            ring->release(slot, pos);
             if (fd >= 0) close(fd);
             fd = -1;
-            while (fd < 0) {
+            while (fd < 0 && gCaptureEnabled.load(std::memory_order_acquire)) {
+                drain_stale_slots(ring);
                 fd = connect_tcp_audio();
                 if (fd < 0) usleep(250000);
             }
-            (void)send_pcm_packet(fd, pkt->pts_us, pkt->rate, pkt->channels,
-                                  pkt->samples, pkt->frames);
+            if (fd >= 0) drain_stale_slots(ring);
+            continue;
         }
+        ring->release(slot, pos);
         sent++;
         if ((sent % 250) == 0) {
-            char line[128];
-            snprintf(line, sizeof(line), "capture packets sent=%d dropped=%d", sent, gCaptureDropped);
+            char line[160];
+            snprintf(line, sizeof(line), "capture packets sent=%d dropped=%llu skipped=%llu",
+                     sent,
+                     (unsigned long long)ring->dropped.load(std::memory_order_relaxed),
+                     (unsigned long long)gCaptureSkippedFormats.load(std::memory_order_relaxed));
             as_log(line);
         }
-        free(pkt->samples);
-        free(pkt);
     }
     if (fd >= 0) close(fd);
-    char line[128];
-    snprintf(line, sizeof(line), "capture worker stopped sent=%d dropped=%d", sent, gCaptureDropped);
+    // Quiesce any active audio callback before freeing the ~1 MB capture ring.
+    gCaptureRing.store(nullptr, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    while (gCaptureProducers.load(std::memory_order_acquire) != 0) {
+        usleep(1000);
+    }
+    uint64_t dropped = 0;
+    if (ring) {
+        dropped = ring->dropped.load(std::memory_order_relaxed);
+        free_capture_ring(ring);
+    }
+    if (gCaptureTtlExpired.exchange(false, std::memory_order_relaxed)) {
+        as_log("capture TTL expired; disabled capture");
+    }
+    char line[160];
+    snprintf(line, sizeof(line), "capture worker stopped sent=%d dropped=%llu skipped=%llu",
+             sent,
+             (unsigned long long)dropped,
+             (unsigned long long)gCaptureSkippedFormats.load(std::memory_order_relaxed));
     as_log(line);
     return NULL;
 }
 
 static void *capture_watchdog(void *arg) {
+    (void)arg;
     // Lease, not a one-shot TTL: rctld re-touches RCTL_AUDIO_CAPTURE_MARKER every ~60s
     // while a viewer is listening, so the deadline keeps sliding forward and audio
     // stays up. If rctld stops (viewer gone / daemon died), the marker goes stale and
     // capture self-disables -- the mediaserverd tap never lingers unattended.
     for (;;) {
         sleep(20);
-        pthread_mutex_lock(&gCaptureLock);
-        if (!gCaptureEnabled) { pthread_mutex_unlock(&gCaptureLock); break; }
+        if (!gCaptureEnabled.load(std::memory_order_acquire)) break;
         struct stat stbuf;
+        time_t now = time(NULL);
         bool fresh = (stat(RCTL_AUDIO_CAPTURE_MARKER, &stbuf) == 0) &&
-                     ((time(NULL) - stbuf.st_mtime) <= RCTL_CAPTURE_LEASE_SEC);
+                     ((now - stbuf.st_mtime) <= RCTL_CAPTURE_LEASE_SEC);
         if (fresh) {
-            gCaptureDeadline = time(NULL) + RCTL_CAPTURE_LEASE_SEC; // renew
-            pthread_mutex_unlock(&gCaptureLock);
+            gCaptureDeadline.store((int64_t)now + RCTL_CAPTURE_LEASE_SEC, std::memory_order_release);
         } else {
-            gCaptureEnabled = false;
-            pthread_cond_signal(&gCaptureCond);
-            pthread_mutex_unlock(&gCaptureLock);
+            gCaptureEnabled.store(false, std::memory_order_seq_cst);
+            if (gCaptureWake) dispatch_semaphore_signal(gCaptureWake);
             as_log("capture lease expired (marker stale); disabled capture");
             break;
         }
@@ -306,28 +364,22 @@ static bool capture_format_supported(const AudioStreamBasicDescription *asbd) {
     return asbd && rctl_capture_pcm_supported(*asbd);
 }
 
-static void log_skipped_format(const char *source, const AudioStreamBasicDescription *asbd) {
-    if (gCaptureLoggedFormats >= 20) return;
-    char line[224];
-    snprintf(line, sizeof(line), "skip %s fmt id=0x%08x flags=0x%08x rate=%.0f ch=%u bits=%u bpf=%u",
-             source, (unsigned)asbd->mFormatID, (unsigned)asbd->mFormatFlags, asbd->mSampleRate,
-             (unsigned)asbd->mChannelsPerFrame, (unsigned)asbd->mBitsPerChannel,
-             (unsigned)asbd->mBytesPerFrame);
-    as_log(line);
-    gCaptureLoggedFormats++;
-}
-
+// Ring enqueue performs zero allocations, zero locks, and zero disk/socket I/O
+// (CoreAudio property queries remain pre-existing in the hook entrypoints).
 static void enqueue_interleaved_samples(const AudioStreamBasicDescription *asbd,
                                         const void *data, uint32_t byte_size) {
-    if (!gCaptureEnabled || !data || byte_size == 0) return;
-    if (gCaptureDeadline && time(NULL) >= gCaptureDeadline) {
-        gCaptureEnabled = false;
-        pthread_cond_signal(&gCaptureCond);
-        as_log("capture TTL expired; disabling capture");
+    if (!data || byte_size == 0) return;
+    CaptureProducerGuard guard;
+    if (!guard.active) return;
+    int64_t deadline = gCaptureDeadline.load(std::memory_order_relaxed);
+    if (deadline && (int64_t)time(NULL) >= deadline) {
+        gCaptureTtlExpired.store(true, std::memory_order_relaxed);
+        gCaptureEnabled.store(false, std::memory_order_seq_cst);
+        wake_capture_worker();
         return;
     }
     if (!capture_format_supported(asbd)) {
-        log_skipped_format("pcm", asbd);
+        gCaptureSkippedFormats.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     if ((asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) && asbd->mChannelsPerFrame > 1) return;
@@ -336,53 +388,44 @@ static void enqueue_interleaved_samples(const AudioStreamBasicDescription *asbd,
     uint32_t bytes_per_frame = asbd->mBytesPerFrame;
     uint32_t frames_total = byte_size / bytes_per_frame;
     if (frames_total == 0) return;
-    uint32_t frames = frames_total > 4096 ? 4096 : frames_total;
+    uint32_t frames = frames_total > rctl::AudioCaptureRing::kMaxFrames ? rctl::AudioCaptureRing::kMaxFrames : frames_total;
     size_t sample_count = (size_t)frames * channels;
-    int16_t *samples = (int16_t *)malloc(sample_count * sizeof(int16_t));
-    if (!samples) return;
 
-    const uint8_t *src = (const uint8_t *)data;
+    rctl::AudioCaptureRing::Slot *slot = nullptr;
+    uint64_t pos = 0;
+    if (!guard.ring->try_claim(&slot, &pos)) return;
+
+    int16_t *dst = slot->samples();
     if (asbd->mBitsPerChannel == 16) {
-        memcpy(samples, src, sample_count * sizeof(int16_t));
+        memcpy(dst, data, sample_count * sizeof(int16_t));
     } else {
-        const float *f = (const float *)src;
-        for (size_t i = 0; i < sample_count; i++) {
-            samples[i] = rctl_capture_float_s16(f[i]);
-        }
+        rctl_capture_float_to_s16((const float *)data, dst, sample_count);
     }
 
-    capture_packet *pkt = (capture_packet *)calloc(1, sizeof(*pkt));
-    if (!pkt) { free(samples); return; }
-    pkt->rate = (uint32_t)(asbd->mSampleRate + 0.5);
-    pkt->channels = (uint8_t)channels;
-    pkt->frames = (uint16_t)frames;
-    pkt->samples = samples;
-
-    pthread_mutex_lock(&gCaptureLock);
-    pkt->pts_us = gCapturePtsUs;
-    gCapturePtsUs += (uint64_t)((double)frames * 1000000.0 / asbd->mSampleRate);
-    pthread_mutex_unlock(&gCaptureLock);
-
-    enqueue_capture_packet(pkt);
+    uint64_t dur_us = (uint64_t)((double)frames * 1000000.0 / asbd->mSampleRate);
+    uint64_t pts = guard.ring->ptsUs.fetch_add(dur_us, std::memory_order_relaxed);
+    uint32_t rate = (uint32_t)(asbd->mSampleRate + 0.5);
+    rctl::AudioCaptureRing::write_header(slot, RCTL_MSG_AUDIO, pts, rate, (uint8_t)channels, (uint16_t)frames);
+    guard.ring->publish(slot, pos);
+    wake_capture_worker();
 }
 
 static void maybe_capture_audioqueue(AudioQueueRef aq, AudioQueueBufferRef buffer) {
-    if (!gCaptureEnabled || !aq || !buffer || !buffer->mAudioData || buffer->mAudioDataByteSize == 0) return;
+    if (!gCaptureEnabled.load(std::memory_order_acquire) || !aq || !buffer ||
+        !buffer->mAudioData || buffer->mAudioDataByteSize == 0) return;
 
     AudioStreamBasicDescription asbd;
     UInt32 sz = sizeof(asbd);
     if (AudioQueueGetProperty(aq, kAudioQueueProperty_StreamDescription, &asbd, &sz) != noErr) return;
     if (sz < sizeof(asbd) || !capture_format_supported(&asbd)) {
-        if (gCaptureLoggedFormats < 12) {
-            log_skipped_format("aq", &asbd);
-        }
+        gCaptureSkippedFormats.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     enqueue_interleaved_samples(&asbd, buffer->mAudioData, buffer->mAudioDataByteSize);
 }
 
 static void maybe_capture_audiounit(AudioUnit unit, UInt32 bus, UInt32 frames, AudioBufferList *ioData) {
-    if (!gCaptureEnabled || !unit || !ioData || frames == 0) return;
+    if (!gCaptureEnabled.load(std::memory_order_acquire) || !unit || !ioData || frames == 0) return;
     AudioStreamBasicDescription asbd;
     UInt32 sz = sizeof(asbd);
     OSStatus st = AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat,
@@ -395,7 +438,7 @@ static void maybe_capture_audiounit(AudioUnit unit, UInt32 bus, UInt32 frames, A
 
     if (ioData->mNumberBuffers == 1) {
         AudioBuffer *b = &ioData->mBuffers[0];
-        if (!capture_format_supported(&asbd) || b->mNumberChannels != asbd.mChannelsPerFrame) return;
+        if (!b->mData || !capture_format_supported(&asbd) || b->mNumberChannels != asbd.mChannelsPerFrame) return;
         uint32_t count = MIN(frames, b->mDataByteSize / asbd.mBytesPerFrame);
         enqueue_interleaved_samples(&asbd, b->mData, count * asbd.mBytesPerFrame);
         return;
@@ -403,36 +446,57 @@ static void maybe_capture_audiounit(AudioUnit unit, UInt32 bus, UInt32 frames, A
 
     if (!capture_format_supported(&asbd) || !(asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) ||
         asbd.mChannelsPerFrame != ioData->mNumberBuffers) {
-        log_skipped_format("au", &asbd);
+        gCaptureSkippedFormats.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
+    CaptureProducerGuard guard;
+    if (!guard.active) return;
+
+    int64_t deadline = gCaptureDeadline.load(std::memory_order_relaxed);
+    if (deadline && (int64_t)time(NULL) >= deadline) {
+        gCaptureTtlExpired.store(true, std::memory_order_relaxed);
+        gCaptureEnabled.store(false, std::memory_order_seq_cst);
+        wake_capture_worker();
         return;
     }
 
     uint32_t channels = ioData->mNumberBuffers;
-    uint32_t frames_avail = frames > 4096 ? 4096 : frames;
-    int16_t *samples = (int16_t *)malloc((size_t)frames_avail * channels * sizeof(int16_t));
-    if (!samples) return;
-
+    uint32_t frames_avail = frames > rctl::AudioCaptureRing::kMaxFrames ? rctl::AudioCaptureRing::kMaxFrames : frames;
+    unsigned bytesPerSample = asbd.mBitsPerChannel / 8;
     for (uint32_t c = 0; c < channels; c++) {
-        AudioBuffer *b = &ioData->mBuffers[c];
-        if (!rctl_capture_plane_fits(*b, frames_avail, asbd.mBitsPerChannel / 8)) { free(samples); return; }
+        if (!rctl_capture_plane_fits(ioData->mBuffers[c], frames_avail, bytesPerSample)) return;
+    }
+
+    rctl::AudioCaptureRing::Slot *slot = nullptr;
+    uint64_t pos = 0;
+    if (!guard.ring->try_claim(&slot, &pos)) return;
+
+    int16_t *dst = slot->samples();
+    if (channels == 2) {
         if (asbd.mBitsPerChannel == 16) {
-            const int16_t *src = (const int16_t *)b->mData;
-            for (uint32_t i = 0; i < frames_avail; i++) samples[i * channels + c] = src[i];
+            rctl_capture_planar_s16_to_s16_stereo((const int16_t *)ioData->mBuffers[0].mData,
+                                                  (const int16_t *)ioData->mBuffers[1].mData,
+                                                  dst, frames_avail);
         } else {
-            const float *src = (const float *)b->mData;
-            for (uint32_t i = 0; i < frames_avail; i++) {
-                samples[i * channels + c] = rctl_capture_float_s16(src[i]);
-            }
+            rctl_capture_planar_float_to_s16_stereo((const float *)ioData->mBuffers[0].mData,
+                                                    (const float *)ioData->mBuffers[1].mData,
+                                                    dst, frames_avail);
+        }
+    } else {
+        if (asbd.mBitsPerChannel == 16) {
+            memcpy(dst, ioData->mBuffers[0].mData, (size_t)frames_avail * sizeof(int16_t));
+        } else {
+            rctl_capture_float_to_s16((const float *)ioData->mBuffers[0].mData, dst, frames_avail);
         }
     }
 
-    AudioStreamBasicDescription interleaved = asbd;
-    interleaved.mChannelsPerFrame = channels;
-    interleaved.mBytesPerFrame = channels * 2;
-    interleaved.mBitsPerChannel = 16;
-    interleaved.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
-    enqueue_interleaved_samples(&interleaved, samples, frames_avail * channels * sizeof(int16_t));
-    free(samples);
+    uint64_t dur_us = (uint64_t)((double)frames_avail * 1000000.0 / asbd.mSampleRate);
+    uint64_t pts = guard.ring->ptsUs.fetch_add(dur_us, std::memory_order_relaxed);
+    uint32_t rate = (uint32_t)(asbd.mSampleRate + 0.5);
+    rctl::AudioCaptureRing::write_header(slot, RCTL_MSG_AUDIO, pts, rate, (uint8_t)channels, (uint16_t)frames_avail);
+    guard.ring->publish(slot, pos);
+    wake_capture_worker();
 }
 
 static OSStatus hook_AudioQueueEnqueueBuffer(AudioQueueRef inAQ, AudioQueueBufferRef inBuffer,
@@ -478,7 +542,11 @@ static void probe_log_au(AudioUnit unit, UInt32 bus, UInt32 frames, AudioBufferL
             for (uint32_t i = 0; i < n; i++) { int v = s[i] < 0 ? -s[i] : s[i]; if (v > peak) peak = v; }
         } else if (a.mBitsPerChannel == 32) {
             const float *f = (const float *)b->mData; uint32_t n = b->mDataByteSize / 4;
-            for (uint32_t i = 0; i < n; i++) { float v = f[i] < 0 ? -f[i] : f[i]; long iv = (long)(v * 32767.0f); if (iv > peak) peak = iv; }
+            for (uint32_t i = 0; i < n; i++) {
+                int16_t sv = rctl_capture_float_s16(f[i]);
+                long iv = sv < 0 ? -(long)sv : (long)sv;
+                if (iv > peak) peak = iv;
+            }
         }
     }
     char line[224];
@@ -505,15 +573,30 @@ static OSStatus hook_AudioUnitRender(AudioUnit inUnit, AudioUnitRenderActionFlag
 
 static void start_capture_hook(void) {
     if (gCaptureWorkerStarted) return;
-    gCaptureEnabled = true;
-    gCaptureDeadline = time(NULL) + RCTL_CAPTURE_LEASE_SEC;
+    rctl::AudioCaptureRing *ring = alloc_capture_ring();
+    if (!ring) {
+        as_log("capture ring allocation failed");
+        return;
+    }
+    gCaptureWake = dispatch_semaphore_create(0);
+    if (!gCaptureWake) {
+        free_capture_ring(ring);
+        as_log("capture semaphore create failed");
+        return;
+    }
+    gCaptureRing.store(ring, std::memory_order_release);
+    gCaptureEnabled.store(true, std::memory_order_release);
+    gCaptureDeadline.store((int64_t)time(NULL) + RCTL_CAPTURE_LEASE_SEC, std::memory_order_release);
     pthread_t t;
     if (pthread_create(&t, NULL, capture_worker, NULL) == 0) {
         pthread_detach(t);
         gCaptureWorkerStarted = true;
     } else {
         as_log("capture worker create failed");
-        gCaptureEnabled = false;
+        gCaptureEnabled.store(false, std::memory_order_release);
+        gCaptureRing.store(nullptr, std::memory_order_release);
+        gCaptureWake = nil;
+        free_capture_ring(ring);
         return;
     }
     pthread_t wt;

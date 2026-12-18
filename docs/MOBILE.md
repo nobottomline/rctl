@@ -160,40 +160,17 @@ semantics without assuming that the controller and iPad keyboard layouts match.
 
 ## Repository Layout
 
-Add mobile clients without moving established directories:
+Native clients live under `mobile/` without moving established directories:
+`mobile/ios/` holds the UIKit application and its local Swift packages
+(`RctlProtocol`, `RctlClient`, `RctlRealtime`); `mobile/android/` is reserved for
+the planned Kotlin/Compose application. The full tree and planned Android
+modules are in the [implementation plan](MOBILE-PLAN.md#monorepo-layout).
 
-```text
-rctl/
-  mobile/
-    README.md
-    ios/
-      Rctl.xcodeproj
-      App/                    # Application, Core, DesignSystem, Features
-      Config/                 # reviewed xcconfigs; ignored Local.xcconfig
-      Modules/                # RctlProtocol, RctlClient, RctlRealtime
-      Tests/
-      UITests/
-      Tools/                  # app icon renderer, Lucide icon generator
-    android/
-      app/
-      core/
-      feature/
-      realtime/
-  protocol/
-    openapi/
-    signaling/
-    datachannel/
-    fixtures/
-    generated/
-  web/                  # remains where it is
-  relay/                # remains Go
-  core/                 # remains device-runtime native code
-```
-
-`protocol/` is the source of truth. Generation should produce Swift, Kotlin and
-TypeScript value types where it produces maintainable output. Hand-written
-network clients remain thin and platform-native. Generated code is checked for
-reproducibility and never contains relay origins, credentials or personal data.
+[`protocol/`](../protocol/README.md) is the source of truth for wire contracts:
+versioned schemas, DataChannel framing, fixtures, and deterministic generation
+of constants and value types. Hand-written network clients remain thin and
+platform-native. Generated code is checked for reproducibility and never
+contains relay origins, credentials or personal data.
 
 ## iOS Architecture
 

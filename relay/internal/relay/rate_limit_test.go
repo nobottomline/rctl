@@ -1,10 +1,23 @@
 package relay
 
 import (
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
 )
+
+func sameShardKeys(anchor string, count int) []string {
+	want := rateShardIndex(rateKey{id: anchor})
+	out := make([]string, 0, count)
+	for i := 1; len(out) < count; i++ {
+		cand := fmt.Sprintf("ip:198.51.100.%d", i)
+		if cand != anchor && rateShardIndex(rateKey{id: cand}) == want {
+			out = append(out, cand)
+		}
+	}
+	return out
+}
 
 func TestClientIPIgnoresForwardedHeadersByDefault(t *testing.T) {
 	s := &server{}
@@ -113,24 +126,26 @@ func TestRateLimitKeyBudgetExpiresWithTTL(t *testing.T) {
 	l := newRateLimiter(5 * time.Minute)
 	cfg := rateLimitConfig{Max: 1, Window: 10 * time.Minute} // window longer than ttl
 	t0 := time.Unix(1000, 0)
+	target := "ip:203.0.113.1"
+	peer := sameShardKeys(target, 1)[0]
 
-	if allowed, _ := l.allow("ip:203.0.113.1", cfg, t0); !allowed {
+	if allowed, _ := l.allow(target, cfg, t0); !allowed {
 		t.Fatal("first request was rejected below the max")
 	}
-	if allowed, _ := l.allow("ip:203.0.113.1", cfg, t0); allowed {
+	if allowed, _ := l.allow(target, cfg, t0); allowed {
 		t.Fatal("excess request within the window was allowed")
 	}
-	// A sweep on another key at exactly the ttl must keep the entry (the
-	// expiry comparison is strict), leaving the key throttled.
-	if allowed, _ := l.allow("ip:203.0.113.2", cfg, t0.Add(5*time.Minute)); !allowed {
+	// A sweep on another key in the same shard at exactly the ttl must keep the
+	// entry (the expiry comparison is strict), leaving the key throttled.
+	if allowed, _ := l.allow(peer, cfg, t0.Add(5*time.Minute)); !allowed {
 		t.Fatal("sweep call was rejected below the max")
 	}
-	if got := l.entries["ip:203.0.113.1"]; got.Count != 2 {
-		t.Fatalf("swept or recreated the throttled entry at the ttl boundary: %+v", got)
+	if got, ok := l.getEntry(target); !ok || got.Count != 2 {
+		t.Fatalf("swept or recreated the throttled entry at the ttl boundary: ok=%v %+v", ok, got)
 	}
 	// Past the ttl by the smallest step, with no sweep in between (the sweep
 	// interval just reset), the key's own budget must reset.
-	if allowed, _ := l.allow("ip:203.0.113.1", cfg, t0.Add(5*time.Minute+time.Nanosecond)); !allowed {
+	if allowed, _ := l.allow(target, cfg, t0.Add(5*time.Minute+time.Nanosecond)); !allowed {
 		t.Fatal("key stayed throttled after its ttl expired")
 	}
 }
@@ -141,40 +156,57 @@ func TestRateLimitSweepIsAmortized(t *testing.T) {
 	l := newRateLimiter(30 * time.Second)
 	cfg := rateLimitConfig{Max: 10, Window: time.Minute}
 	t0 := time.Unix(1000, 0)
+	anchor := "ip:203.0.113.1"
+	peers := sameShardKeys(anchor, 3)
+	staleKey, liveKey, sweepKey := peers[0], peers[1], peers[2]
 
-	// The first allow anchors the sweep clock.
-	if allowed, _ := l.allow("ip:203.0.113.1", cfg, t0); !allowed {
+	// The first allow anchors the shard's sweep clock.
+	if allowed, _ := l.allow(anchor, cfg, t0); !allowed {
 		t.Fatal("first request was rejected below the max")
 	}
 	// An entry that is already TTL-expired is seeded directly; the next call
 	// inside the quarter-TTL sweep interval must not sweep it away.
-	l.entries["ip:203.0.113.9"] = rateEntry{
+	l.setEntry(staleKey, rateEntry{
 		Count:     1,
 		ResetAt:   t0.Add(time.Minute),
 		UpdatedAt: t0.Add(-40 * time.Second),
-	}
+	})
 	// A seeded live entry (fresh UpdatedAt) must survive a sweep unchanged:
 	// asserting on a key the sweeping call itself re-creates would pass even
 	// if the sweep deleted and recreated it.
-	l.entries["ip:203.0.113.8"] = rateEntry{
+	l.setEntry(liveKey, rateEntry{
 		Count:     3,
 		ResetAt:   t0.Add(time.Minute),
 		UpdatedAt: t0.Add(-5 * time.Second),
-	}
-	if allowed, _ := l.allow("ip:203.0.113.2", cfg, t0.Add(5*time.Second)); !allowed {
+	})
+	if allowed, _ := l.allow(sweepKey, cfg, t0.Add(5*time.Second)); !allowed {
 		t.Fatal("second request was rejected below the max")
 	}
-	if _, ok := l.entries["ip:203.0.113.9"]; !ok {
+	if _, ok := l.getEntry(staleKey); !ok {
 		t.Fatal("entry was swept before the amortized interval")
 	}
 	// Crossing the sweep interval retires the stale entry and keeps live ones.
-	if allowed, _ := l.allow("ip:203.0.113.2", cfg, t0.Add(10*time.Second)); !allowed {
+	if allowed, _ := l.allow(sweepKey, cfg, t0.Add(10*time.Second)); !allowed {
 		t.Fatal("third request was rejected below the max")
 	}
-	if _, ok := l.entries["ip:203.0.113.9"]; ok {
+	if _, ok := l.getEntry(staleKey); ok {
 		t.Fatal("stale entry survived a sweep")
 	}
-	if got := l.entries["ip:203.0.113.8"]; got.Count != 3 {
-		t.Fatalf("live seeded entry did not survive the sweep: %+v", got)
+	if got, ok := l.getEntry(liveKey); !ok || got.Count != 3 {
+		t.Fatalf("live seeded entry did not survive the sweep: ok=%v %+v", ok, got)
+	}
+}
+
+func TestRateLimitBoundedUnderUniqueIPFlood(t *testing.T) {
+	l := newRateLimiter(5 * time.Minute)
+	cfg := rateLimitConfig{Max: 10, Window: time.Minute}
+	now := time.Unix(1000, 0)
+	maxTotal := rateShardCount * maxRateEntriesPerShard
+
+	for i := 0; i < maxTotal+10000; i++ {
+		l.allowBucket("flood", fmt.Sprintf("10.%d.%d.%d", (i>>16)&0xff, (i>>8)&0xff, i&0xff), cfg, now)
+	}
+	if got := l.totalEntries(); got > maxTotal {
+		t.Fatalf("rate limiter exceeded bound under flood: %d > %d", got, maxTotal)
 	}
 }

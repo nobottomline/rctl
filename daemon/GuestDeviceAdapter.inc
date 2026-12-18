@@ -2,6 +2,26 @@
 // functions; this is never a guest HTTP proxy or a prefix-based URL allowlist.
 namespace {
 using GuestJSON = nlohmann::json;
+struct GuestScopedFD {
+    int fd;
+    explicit GuestScopedFD(int f = -1) : fd(f) {}
+    ~GuestScopedFD() { if (fd >= 0) close(fd); }
+    GuestScopedFD(const GuestScopedFD &) = delete;
+    GuestScopedFD &operator=(const GuestScopedFD &) = delete;
+    int release() { int v = fd; fd = -1; return v; }
+};
+static dispatch_source_t guestRecordingTimer = nil;
+static bool guestRecordingTimerActive = false;
+static void update_guest_recording_timer_locked() {
+    if (!guestRecordingTimer) return;
+    if (!guestRecordingDeadlines.empty() && !guestRecordingTimerActive) {
+        guestRecordingTimerActive = true;
+        dispatch_resume(guestRecordingTimer);
+    } else if (guestRecordingDeadlines.empty() && guestRecordingTimerActive) {
+        guestRecordingTimerActive = false;
+        dispatch_suspend(guestRecordingTimer);
+    }
+}
 static std::string guest_text(const GuestJSON &args,const char *key,size_t limit=1024) {
     if(!args.contains(key)||!args[key].is_string())throw std::runtime_error("invalid_argument");
     auto value=args[key].get<std::string>();
@@ -23,21 +43,21 @@ static char *guest_device_action(const char *owner,double deadline,const char *o
         const auto args=GuestJSON::parse(arguments);const std::string op(operation);
         if(op=="session.cancel") {
             bool cancel=false;
-            {std::lock_guard<std::mutex> lock(guestStillMutex);if(guestStill&&guestStill->owner==owner){guestStill->ended=true;guestStill->jpeg=nil;cancel=true;}}
+            {std::lock_guard<std::mutex> lock(guestStillMutex);if(guestStill&&guestStill->owner==owner){guestStill->ended=true;guestStill->jpeg=nil;cancel=true;guestStillCond.notify_all();}}
             if(cancel)notify_post("com.greatlove.rctl.cam.guest.cancel");on_guest_end(owner,false);
             return strdup("{\"ok\":true}");
         }
         if(op=="session.end") {
             std::shared_ptr<GuestStill> still;
-            {std::lock_guard<std::mutex> lock(guestStillMutex);if(guestStill&&guestStill->owner==owner){still=guestStill;still->ended=true;still->jpeg=nil;}}
+            {std::lock_guard<std::mutex> lock(guestStillMutex);if(guestStill&&guestStill->owner==owner){still=guestStill;still->ended=true;still->jpeg=nil;guestStillCond.notify_all();}}
             {std::lock_guard<std::mutex> lock(guestResourcesMutex);
             for(auto it=guestResources.begin();it!=guestResources.end();) {
                 if(it->second!=owner){++it;continue;}
                 if(it->first=="playback")audio_capture_set(false,nullptr,0);
-                if(it->first=="microphone"){g_micListenWant=false;rctl_mic_refresh();}
-                if(it->first=="mic-record"){guestRecordingDeadlines.erase("mic-record");rctl_mic_record_stop();g_micRecordWant=false;unlink(RCTL_MIC_REC_PATH);rctl_mic_refresh();}
+                if(it->first=="microphone"){rctl_mic_set_listen(false);}
+                if(it->first=="mic-record"){guestRecordingDeadlines.erase("mic-record");update_guest_recording_timer_locked();rctl_mic_set_record(false,true);}
                 if(it->first=="camera"){rctl_camera_record_discard();rctl_camera_set_active(false);dispatch_sync(gAuto,^{gCameraLive=false;apply_active();});}
-                if(it->first=="camera-record"){guestRecordingDeadlines.erase("camera-record");rctl_camera_record_discard();}
+                if(it->first=="camera-record"){guestRecordingDeadlines.erase("camera-record");update_guest_recording_timer_locked();rctl_camera_record_discard();}
                 if(it->first=="camera"||it->first=="output") {++it;continue;} // Release only after app stop acknowledgement.
                 it=guestResources.erase(it);
             }}
@@ -53,8 +73,13 @@ static char *guest_device_action(const char *owner,double deadline,const char *o
                 auto camera=guestResources.find("camera");if(camera!=guestResources.end()&&camera->second==owner)guestResources.erase(camera);
             }
             if(still) {
-                notify_post("com.greatlove.rctl.cam.guest.cancel");double until=guest_clock()+0.7;bool stopped=false;
-                while(guest_clock()<until){{std::lock_guard<std::mutex> lock(guestStillMutex);stopped=still->stopped||!still->handed;}if(stopped)break;usleep(5000);}
+                notify_post("com.greatlove.rctl.cam.guest.cancel");
+                auto until=std::chrono::steady_clock::now()+std::chrono::milliseconds(700);
+                bool stopped=false;
+                {
+                    std::unique_lock<std::mutex> lock(guestStillMutex);
+                    stopped=guestStillCond.wait_until(lock,until,[&]{return still->stopped||!still->handed;});
+                }
                 if(!stopped){*status=503;return strdup("{\"error\":\"camera_cleanup_unconfirmed\"}");}
                 {std::lock_guard<std::mutex> lock(guestStillMutex);if(guestStill==still)guestStill.reset();}
             }
@@ -65,7 +90,7 @@ static char *guest_device_action(const char *owner,double deadline,const char *o
         }
         if(op=="capture.status") {
             std::lock_guard<std::mutex> lock(guestResourcesMutex);
-            pthread_mutex_lock(&g_recLock);const bool micRecording=g_recording;pthread_mutex_unlock(&g_recLock);
+            const bool micRecording=g_recording.load(std::memory_order_acquire);
             std::unique_ptr<char,decltype(&free)> cameraStatus(rctl_camera_status_json(),free);
             const bool cameraRecording=cameraStatus&&GuestJSON::parse(cameraStatus.get()).value("recording",false);
             GuestJSON result=GuestJSON::object();
@@ -144,10 +169,12 @@ static char *guest_device_action(const char *owner,double deadline,const char *o
                 }
                 fsync(dir);return strdup("{\"ok\":true}");
             }
-            int dir=open(root.fileSystemRepresentation,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
-            int fd=dir<0?-1:openat(dir,(name+".dylib").c_str(),O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);if(dir>=0)close(dir);
-            struct stat st={};if(fd<0||fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_nlink!=1){if(fd>=0)close(fd);throw std::runtime_error("tweak_unavailable");}
-            return strdup(GuestJSON{{"_guest_fd",fd},{"name",name+".dylib"}}.dump().c_str());
+            GuestScopedFD dir(open(root.fileSystemRepresentation,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC));
+            GuestScopedFD fd(dir.fd<0?-1:openat(dir.fd,(name+".dylib").c_str(),O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC));
+            struct stat st={};if(fd.fd<0||fstat(fd.fd,&st)||!S_ISREG(st.st_mode)||st.st_nlink!=1)throw std::runtime_error("tweak_unavailable");
+            auto serialized=GuestJSON{{"_guest_fd",fd.fd},{"name",name+".dylib"}}.dump();
+            char *out=strdup(serialized.c_str());if(!out)throw std::runtime_error("out_of_memory");
+            fd.release();return out;
         }
         if(op=="system.package_remove") {
             std::lock_guard<std::mutex> lock(guestSystemMutex);
@@ -179,11 +206,14 @@ static char *guest_device_action(const char *owner,double deadline,const char *o
             std::lock_guard<std::mutex> lock(guestResourcesMutex);
             auto it=guestResources.find(kind=="microphone"?"mic-record":"camera-record");
             if(!path||it==guestResources.end()||it->second!=owner)throw std::runtime_error("capture_not_owned");
-            if(kind=="microphone"){rctl_mic_record_stop();g_micRecordWant=false;rctl_mic_refresh();}else rctl_camera_record_stop();
-            int fd=open(path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);struct stat st={};
-            if(fd<0||fstat(fd,&st)||!S_ISREG(st.st_mode)){if(fd>=0)close(fd);throw std::runtime_error("capture_unavailable");}
+            if(kind=="microphone"){rctl_mic_set_record(false,false);}else rctl_camera_record_stop();
+            GuestScopedFD fd(open(path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK));struct stat st={};
+            if(fd.fd<0||fstat(fd.fd,&st)||!S_ISREG(st.st_mode))throw std::runtime_error("capture_unavailable");
             guestRecordingDeadlines.erase(kind=="microphone"?"mic-record":"camera-record");
-            return strdup(GuestJSON{{"_guest_fd",fd},{"name",kind=="microphone"?"microphone.m4a":"camera.ts"}}.dump().c_str());
+            update_guest_recording_timer_locked();
+            auto serialized=GuestJSON{{"_guest_fd",fd.fd},{"name",kind=="microphone"?"microphone.m4a":"camera.ts"}}.dump();
+            char *out=strdup(serialized.c_str());if(!out)throw std::runtime_error("out_of_memory");
+            fd.release();return out;
         }
         if(op=="audio.output") {
             const bool enabled=guest_bool(args,"enabled");
@@ -233,9 +263,11 @@ static char *guest_device_action(const char *owner,double deadline,const char *o
             auto id=guest_text(args,"id",128);std::string rendition=op=="media.original"?"original":args.value("rendition",std::string("preview"));
             if(rendition!="original"&&rendition!="preview"&&rendition!="thumb"&&rendition!="motion")throw std::runtime_error("invalid_rendition");
             if(op=="media.preview"&&(rendition=="original"||rendition=="motion"))throw std::runtime_error("original_download_permission_required");
-            int fd=rctl_media_guest_open(id.c_str(),rendition.c_str());if(fd<0)throw std::runtime_error("asset_unavailable");
+            GuestScopedFD fd(rctl_media_guest_open(id.c_str(),rendition.c_str()));if(fd.fd<0)throw std::runtime_error("asset_unavailable");
             std::unique_ptr<char,decltype(&free)> originalName(rctl_media_guest_name(id.c_str()),free);
-            return strdup(GuestJSON{{"_guest_fd",fd},{"name",rendition=="preview"||rendition=="thumb"?"preview.jpg":originalName?originalName.get():"original"}}.dump().c_str());
+            auto serialized=GuestJSON{{"_guest_fd",fd.fd},{"name",rendition=="preview"||rendition=="thumb"?"preview.jpg":originalName?originalName.get():"original"}}.dump();
+            char *out=strdup(serialized.c_str());if(!out)throw std::runtime_error("out_of_memory");
+            fd.release();return out;
         }
         if(op=="media.delete") {
             auto id=guest_text(args,"id",128);char *uuid=rctl_media_guest_uuid(id.c_str());if(!uuid)throw std::runtime_error("asset_not_deletable");
@@ -253,16 +285,22 @@ static char *guest_device_action(const char *owner,double deadline,const char *o
             {std::lock_guard<std::mutex> lock(guestStillMutex);guestStill=state;}
             send_media_state(false,true);
             notify_post(position=="front"?"com.greatlove.rctl.cam.guest.front":"com.greatlove.rctl.cam.guest.back");
+            double remSec=std::max(0.0,state->deadline-guest_clock());
+            auto until=std::chrono::steady_clock::now()+std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(remSec));
             NSData *jpeg=nil;
-            while(guest_clock()<state->deadline) {
-                {std::lock_guard<std::mutex> lock(guestStillMutex);jpeg=state->jpeg;if(jpeg||state->ended)break;}
-                usleep(20000);
+            {
+                std::unique_lock<std::mutex> lock(guestStillMutex);
+                guestStillCond.wait_until(lock,until,[&]{return state->jpeg!=nil||state->ended;});
+                jpeg=state->jpeg;
+                state->ended=true;
+                state->jpeg=nil;
             }
-            {std::lock_guard<std::mutex> lock(guestStillMutex);state->ended=true;state->jpeg=nil;}
             notify_post("com.greatlove.rctl.cam.guest.cancel");
             dispatch_async(gAuto,^{apply_active();});
             if(!jpeg.length)throw std::runtime_error("foreground_camera_unavailable");
-            *length=jpeg.length;*contentType="image/jpeg";char *output=(char*)malloc(jpeg.length);memcpy(output,jpeg.bytes,jpeg.length);return output;
+            char *output=(char*)malloc(jpeg.length);
+            if(!output)throw std::runtime_error("out_of_memory");
+            *length=(int)jpeg.length;*contentType="image/jpeg";memcpy(output,jpeg.bytes,jpeg.length);return output;
         }
         if(op=="screen.snapshot") {
             // Serialize the existing SpringBoard capture pathname until the
@@ -270,9 +308,11 @@ static char *guest_device_action(const char *owner,double deadline,const char *o
             std::lock_guard<std::mutex> lock(screenSnapshotMutex);
             char *reply=guest_sb(owner,deadline,operation,args,status);
             bool ok=reply&&strstr(reply,"\"ok\":true");free(reply);if(!ok)throw std::runtime_error("capture_failed");
-            int fd=open("/tmp/rctl-shot.png",O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);unlink("/tmp/rctl-shot.png");
-            struct stat st={};if(fd<0||fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_size<=0||st.st_size>(64<<20)){if(fd>=0)close(fd);throw std::runtime_error("capture_failed");}
-            return strdup(GuestJSON{{"_guest_fd",fd},{"name","capture.png"}}.dump().c_str());
+            GuestScopedFD fd(open("/tmp/rctl-shot.png",O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK));unlink("/tmp/rctl-shot.png");
+            struct stat st={};if(fd.fd<0||fstat(fd.fd,&st)||!S_ISREG(st.st_mode)||st.st_size<=0||st.st_size>(64<<20))throw std::runtime_error("capture_failed");
+            auto serialized=GuestJSON{{"_guest_fd",fd.fd},{"name","capture.png"}}.dump();
+            char *out=strdup(serialized.c_str());if(!out)throw std::runtime_error("out_of_memory");
+            fd.release();return out;
         }
         // Global capture primitives are exclusively reserved; a guest cannot
         // stop another session's resource or inherit its pre-existing recording.
@@ -284,16 +324,16 @@ static char *guest_device_action(const char *owner,double deadline,const char *o
             auto it=guestResources.find(resource);
             if(it!=guestResources.end()&&it->second!=owner)throw std::runtime_error("resource_in_use");
             if(on&&it==guestResources.end()) {
-                if((resource=="playback"&&gAudioCaptureDesired)||(resource=="microphone"&&g_micListenWant)||(resource=="mic-record"&&(g_micRecordWant||file_exists(RCTL_MIC_REC_PATH)))||(resource=="camera-record"&&file_exists(RCTL_CAMERA_RECORD_PATH))||(resource=="camera"&&rctl_camera_is_enabled()))throw std::runtime_error("owner_resource_in_use");
+                if((resource=="playback"&&audio_capture_desired())||(resource=="microphone"&&rctl_mic_listen_wanted())||(resource=="mic-record"&&(rctl_mic_record_wanted()||file_exists(RCTL_MIC_REC_PATH)))||(resource=="camera-record"&&file_exists(RCTL_CAMERA_RECORD_PATH))||(resource=="camera"&&rctl_camera_is_enabled()))throw std::runtime_error("owner_resource_in_use");
                 guestResources[resource]=owner;
             }
             if(!on&&it==guestResources.end())return strdup("{\"ok\":true}");
             try {
             if(resource=="playback") {char error[128]={};if(!audio_capture_set(on,error,sizeof error,owner,deadline))throw std::runtime_error("capture_failed");}
-            if(resource=="microphone"){g_micListenWant=on;rctl_mic_refresh();if(on&&!g_micCapturing)throw std::runtime_error("microphone_unavailable");}
+            if(resource=="microphone"){if(!rctl_mic_set_listen(on)&&on)throw std::runtime_error("microphone_unavailable");}
             if(resource=="mic-record") {
-                if(on){unlink(RCTL_MIC_REC_PATH);g_micRecordWant=true;rctl_mic_refresh();if(!g_micCapturing || !rctl_mic_record_start())throw std::runtime_error("microphone_unavailable");}
-                else {rctl_mic_record_stop();g_micRecordWant=false;rctl_mic_refresh();}
+                if(on){unlink(RCTL_MIC_REC_PATH);if(!rctl_mic_set_record(true,false))throw std::runtime_error("microphone_unavailable");}
+                else {rctl_mic_set_record(false,false);}
             }
             if(resource=="camera") {
                 auto position=args.value("position",std::string("back"));if(position!="back"&&position!="front")throw std::runtime_error("invalid_camera_position");
@@ -307,10 +347,10 @@ static char *guest_device_action(const char *owner,double deadline,const char *o
                 if(on){auto camera=guestResources.find("camera");if(camera==guestResources.end()||camera->second!=owner||!rctl_camera_record_start())throw std::runtime_error("start_owned_camera_first");}
                 else rctl_camera_record_stop();
             }
-            if(resource=="mic-record"||resource=="camera-record") {if(on)guestRecordingDeadlines[resource]=guest_clock()+300;else guestRecordingDeadlines.erase(resource);}
+            if(resource=="mic-record"||resource=="camera-record") {if(on)guestRecordingDeadlines[resource]=guest_clock()+300;else guestRecordingDeadlines.erase(resource);update_guest_recording_timer_locked();}
             } catch(...) {
-                if(resource=="microphone"){g_micListenWant=false;rctl_mic_refresh();guestResources.erase(resource);}
-                if(resource=="mic-record"){rctl_mic_record_stop();g_micRecordWant=false;rctl_mic_refresh();guestRecordingDeadlines.erase(resource);}
+                if(resource=="microphone"){rctl_mic_set_listen(false);guestResources.erase(resource);}
+                if(resource=="mic-record"){rctl_mic_set_record(false,false);guestRecordingDeadlines.erase(resource);update_guest_recording_timer_locked();}
                 if(resource=="playback"){audio_capture_set(false,nullptr,0);guestResources.erase(resource);}
                 throw;
             }
@@ -324,18 +364,22 @@ static char *guest_device_action(const char *owner,double deadline,const char *o
 }
 
 static void guest_recording_limits_init() {
-    static dispatch_source_t timer;
-    timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,dispatch_get_global_queue(QOS_CLASS_UTILITY,0));
-    dispatch_source_set_timer(timer,dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC),NSEC_PER_SEC,NSEC_PER_SEC/10);
-    dispatch_source_set_event_handler(timer,^{
-        std::lock_guard<std::mutex> lock(guestResourcesMutex);
-        for(auto it=guestRecordingDeadlines.begin();it!=guestRecordingDeadlines.end();) {
-            const bool mic=it->first=="mic-record";struct stat st={};struct statfs disk={};
-            stat(mic?RCTL_MIC_REC_PATH:RCTL_CAMERA_RECORD_PATH,&st);statfs("/var/mobile",&disk);
-            if(guest_clock()<it->second && st.st_size<(256<<20) && (uint64_t)disk.f_bavail*disk.f_bsize>(64ULL<<20)){++it;continue;}
-            if(mic){rctl_mic_record_stop();g_micRecordWant=false;rctl_mic_refresh();}else rctl_camera_record_stop();
-            it=guestRecordingDeadlines.erase(it);
-        }
-    });dispatch_resume(timer);
+    std::lock_guard<std::mutex> lock(guestResourcesMutex);
+    if (!guestRecordingTimer) {
+        guestRecordingTimer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,dispatch_get_global_queue(QOS_CLASS_UTILITY,0));
+        dispatch_source_set_timer(guestRecordingTimer,dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC),NSEC_PER_SEC,NSEC_PER_SEC/10);
+        dispatch_source_set_event_handler(guestRecordingTimer,^{
+            std::lock_guard<std::mutex> lk(guestResourcesMutex);
+            for(auto it=guestRecordingDeadlines.begin();it!=guestRecordingDeadlines.end();) {
+                const bool mic=it->first=="mic-record";struct stat st={};struct statfs disk={};
+                stat(mic?RCTL_MIC_REC_PATH:RCTL_CAMERA_RECORD_PATH,&st);statfs("/var/mobile",&disk);
+                if(guest_clock()<it->second && st.st_size<(256<<20) && (uint64_t)disk.f_bavail*disk.f_bsize>(64ULL<<20)){++it;continue;}
+                if(mic){rctl_mic_set_record(false,false);}else rctl_camera_record_stop();
+                it=guestRecordingDeadlines.erase(it);
+            }
+            update_guest_recording_timer_locked();
+        });
+    }
+    update_guest_recording_timer_locked();
 }
 }

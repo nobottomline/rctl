@@ -37,53 +37,262 @@ export class ApiError extends Error {
   }
 }
 
-export async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const res = await fetch(path, {
-    credentials: 'same-origin',
-    ...options,
-    headers: {
-      'Content-Type': 'application/json',
-      // iPadOS Safari masquerades as macOS in its User-Agent; send the touch-point
-      // count so the relay can tell an iPad from a Mac in the sessions list.
-      'X-RCTL-Touch': String((typeof navigator !== 'undefined' && navigator.maxTouchPoints) || 0),
-      ...(options.headers || {}),
+const DEFAULT_TIMEOUT_MS = 30_000
+const DOWNLOAD_TIMEOUT_MS = 120_000
+const TOUCH_HEADER = String((typeof navigator !== 'undefined' && navigator.maxTouchPoints) || 0)
+
+interface InFlightEntry {
+  gen: number
+  promise: Promise<unknown>
+  subscribers: number
+  abort: () => void
+}
+
+let mutationGen = 0
+const inFlightGets = new Map<string, InFlightEntry>()
+
+function invalidateInFlightGets() {
+  mutationGen++
+  inFlightGets.clear()
+}
+
+function setHeaderCaseInsensitive(headers: Record<string, string>, name: string, value: string) {
+  const lower = name.toLowerCase()
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === lower && key !== name) delete headers[key]
+  }
+  headers[name] = value
+}
+
+function mergeHeaders(base: Record<string, string>, extra?: HeadersInit): Record<string, string> {
+  if (!extra) return base
+  if (extra instanceof Headers) {
+    extra.forEach((value, key) => {
+      setHeaderCaseInsensitive(base, key, value)
+    })
+    return base
+  }
+  if (Array.isArray(extra)) {
+    for (let i = 0; i < extra.length; i++) {
+      setHeaderCaseInsensitive(base, extra[i][0], extra[i][1])
+    }
+    return base
+  }
+  for (const [key, value] of Object.entries(extra)) {
+    if (value !== undefined) setHeaderCaseInsensitive(base, key, value)
+  }
+  return base
+}
+
+function hasHeader(headers: Record<string, string>, name: string): boolean {
+  const lower = name.toLowerCase()
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === lower) return true
+  }
+  return false
+}
+
+function abortReason(signal: AbortSignal): unknown {
+  return signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+}
+
+function createTimedSignal(timeoutMs: number, external?: AbortSignal | null) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException('Request timed out', 'TimeoutError'))
+  }, timeoutMs)
+  const onExternalAbort = () => controller.abort(abortReason(external!))
+  if (external) {
+    if (external.aborted) {
+      clearTimeout(timer)
+      controller.abort(abortReason(external))
+    } else {
+      external.addEventListener('abort', onExternalAbort, { once: true })
+    }
+  }
+  return {
+    controller,
+    cleanup() {
+      clearTimeout(timer)
+      external?.removeEventListener('abort', onExternalAbort)
     },
-  })
+  }
+}
+
+async function parseJsonResponse<T>(res: Response): Promise<T> {
   let body: unknown = {}
-  try {
-    body = await res.json()
-  } catch {
-    /* empty body is fine */
+  if (res.status !== 204 && res.headers?.get('Content-Length') !== '0') {
+    try {
+      body = await res.json()
+    } catch {
+      /* empty or non-JSON body falls back to {} */
+    }
   }
   if (!res.ok) {
-    const message = (body as { error?: string }).error || res.statusText
+    const message = (body as { error?: string } | null)?.error || res.statusText
     throw new ApiError(message, res.status)
   }
   return body as T
 }
 
-async function requestDownload(path: string, body: unknown): Promise<{ blob: Blob; filename: string }> {
-  const res = await fetch(path, {
-    method: 'POST',
-    credentials: 'same-origin',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-RCTL-Touch': String((typeof navigator !== 'undefined' && navigator.maxTouchPoints) || 0),
-    },
-    body: JSON.stringify(body),
-  })
-  if (!res.ok) {
-    let message = res.statusText
-    try {
-      message = ((await res.json()) as { error?: string }).error || message
-    } catch {
-      /* non-JSON proxy errors retain their HTTP status text */
-    }
-    throw new ApiError(message, res.status)
+function subscribeInFlight<T>(entry: InFlightEntry, signal?: AbortSignal | null): Promise<T> {
+  if (!signal) {
+    entry.subscribers++
+    return entry.promise.finally(() => {
+      entry.subscribers--
+    }) as Promise<T>
   }
-  const disposition = res.headers.get('Content-Disposition') || ''
-  const match = disposition.match(/filename=(?:"([^"]+)"|([^;\s]+))/)
-  return { blob: await res.blob(), filename: match?.[1] || match?.[2] || 'rctl-relay-device.deb' }
+  if (signal.aborted) return Promise.reject(abortReason(signal))
+  entry.subscribers++
+  return new Promise<T>((resolve, reject) => {
+    let settled = false
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      entry.subscribers--
+      if (entry.subscribers <= 0) entry.abort()
+      reject(abortReason(signal))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    entry.promise.then(
+      (value) => {
+        if (settled) return
+        settled = true
+        entry.subscribers--
+        signal.removeEventListener('abort', onAbort)
+        resolve(value as T)
+      },
+      (error) => {
+        if (settled) return
+        settled = true
+        entry.subscribers--
+        signal.removeEventListener('abort', onAbort)
+        reject(error)
+      },
+    )
+  })
+}
+
+export async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const method = (options.method || 'GET').toUpperCase()
+  const isMutation = method !== 'GET' && method !== 'HEAD'
+  if (isMutation) invalidateInFlightGets()
+
+  // Deduplicate simultaneous identical GET requests while preserving strict
+  // freshness across mutations (invalidated before and after any non-GET call).
+  if (
+    method === 'GET' &&
+    options.body === undefined &&
+    !options.headers &&
+    !options.cache &&
+    !options.credentials &&
+    !options.mode &&
+    !options.redirect &&
+    !options.referrer &&
+    !options.integrity
+  ) {
+    const existing = inFlightGets.get(path)
+    if (existing && existing.gen === mutationGen) {
+      return subscribeInFlight<T>(existing, options.signal)
+    }
+    if (options.signal?.aborted) throw abortReason(options.signal)
+
+    const gen = mutationGen
+    const { controller, cleanup } = createTimedSignal(DEFAULT_TIMEOUT_MS)
+    const entry: InFlightEntry = {
+      gen,
+      subscribers: 0,
+      abort: () => {
+        cleanup()
+        if (inFlightGets.get(path) === entry) inFlightGets.delete(path)
+        controller.abort()
+      },
+      promise: Promise.resolve(),
+    }
+    let fetchPromise: Promise<Response>
+    try {
+      fetchPromise = fetch(path, {
+        credentials: 'same-origin',
+        ...options,
+        signal: controller.signal,
+        headers: {
+          // iPadOS Safari masquerades as macOS in its User-Agent; send the touch-point
+          // count so the relay can tell an iPad from a Mac in the sessions list.
+          'X-RCTL-Touch': TOUCH_HEADER,
+        },
+      })
+    } catch (error) {
+      cleanup()
+      throw error
+    }
+    entry.promise = fetchPromise
+      .then((res) => parseJsonResponse<T>(res))
+      .finally(() => {
+        cleanup()
+        if (inFlightGets.get(path) === entry) inFlightGets.delete(path)
+      })
+    // Prevent unhandled rejection if every subscriber aborted before settlement.
+    entry.promise.catch(() => {})
+    inFlightGets.set(path, entry)
+    return subscribeInFlight<T>(entry, options.signal)
+  }
+
+  const headers = mergeHeaders(
+    {
+      'X-RCTL-Touch': TOUCH_HEADER,
+    },
+    options.headers,
+  )
+  // Keep Content-Type: application/json on all mutations (including body-less
+  // POSTs such as /api/admin/updates/check, where the relay requires JSON).
+  if ((isMutation || options.body !== undefined) && !hasHeader(headers, 'Content-Type')) {
+    headers['Content-Type'] = 'application/json'
+  }
+  const { controller, cleanup } = createTimedSignal(DEFAULT_TIMEOUT_MS, options.signal)
+  try {
+    const res = await fetch(path, {
+      credentials: 'same-origin',
+      ...options,
+      signal: controller.signal,
+      headers,
+    })
+    return await parseJsonResponse<T>(res)
+  } finally {
+    cleanup()
+    if (isMutation) invalidateInFlightGets()
+  }
+}
+
+async function requestDownload(path: string, body: unknown): Promise<{ blob: Blob; filename: string }> {
+  invalidateInFlightGets()
+  const { controller, cleanup } = createTimedSignal(DOWNLOAD_TIMEOUT_MS)
+  try {
+    const res = await fetch(path, {
+      method: 'POST',
+      credentials: 'same-origin',
+      signal: controller.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        'X-RCTL-Touch': TOUCH_HEADER,
+      },
+      body: JSON.stringify(body),
+    })
+    if (!res.ok) {
+      let message = res.statusText
+      try {
+        message = ((await res.json()) as { error?: string }).error || message
+      } catch {
+        /* non-JSON proxy errors retain their HTTP status text */
+      }
+      throw new ApiError(message, res.status)
+    }
+    const disposition = res.headers.get('Content-Disposition') || ''
+    const match = disposition.match(/filename=(?:"([^"]+)"|([^;\s]+))/)
+    return { blob: await res.blob(), filename: match?.[1] || match?.[2] || 'rctl-relay-device.deb' }
+  } finally {
+    cleanup()
+    invalidateInFlightGets()
+  }
 }
 
 function saveDownload(blob: Blob, filename: string) {

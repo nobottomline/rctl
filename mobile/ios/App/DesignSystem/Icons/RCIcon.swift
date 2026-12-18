@@ -245,7 +245,9 @@ final class RCIconView: UIView {
     private var currentGlyph: RCIconGlyph?
     private var appliedGeometry: Geometry?
     private var currentPath: CGPath?
+    private var currentPathGeometry: Geometry?
     private var appliedBitmap: BitmapInputs?
+    private var resolvedTint: UIColor?
     /// Stroke animations attached to the shape layer, with their expected end (media time).
     private var strokeAnimationEnds: [String: CFTimeInterval] = [:]
     private var isSettleScheduled = false
@@ -333,7 +335,9 @@ final class RCIconView: UIView {
             shapeLayer.addSublayer(bitmapLayer)
         }
         updateLineWidth()
-        updateStrokeColor()
+        let resolved = tintColor.resolvedColor(with: traitCollection)
+        resolvedTint = resolved
+        withoutActions { shapeLayer.strokeColor = resolved.cgColor }
         updatePathIfNeeded()
     }
 
@@ -353,6 +357,14 @@ final class RCIconView: UIView {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
+        if window == nil {
+            if isSettleScheduled {
+                NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(settleVectorRendering), object: nil)
+                isSettleScheduled = false
+            }
+        } else if !strokeAnimationEnds.isEmpty {
+            scheduleSettle()
+        }
         updatePathIfNeeded() // The scale used for pixel snapping may differ.
         updateRendering() // So may the screen scale of the bitmap.
     }
@@ -370,11 +382,12 @@ final class RCIconView: UIView {
     /// Crossfades + gently scales between glyphs (≈180 ms). Instant under Reduce Motion.
     func setGlyph(_ glyph: RCIconGlyph?, animated: Bool) {
         guard glyph != currentGlyph else { return }
-        let outgoingPath = currentPath
+        let shouldAnimate = animated && window != nil && !UIAccessibility.isReduceMotionEnabled
+        let outgoingPath = shouldAnimate ? resolvedCurrentPath() : nil
         currentGlyph = glyph
         removeGlyphTransition()
         updatePathIfNeeded()
-        guard animated, window != nil, !UIAccessibility.isReduceMotionEnabled else { return }
+        guard shouldAnimate else { return }
 
         let center = CGPoint(x: bounds.midX, y: bounds.midY)
         let timing = CAMediaTimingFunction(name: .easeOut)
@@ -409,7 +422,7 @@ final class RCIconView: UIView {
             }
         }
 
-        if let incomingPath = currentPath {
+        if let incomingPath = resolvedCurrentPath() {
             // Scale the geometry rather than the layer so the line width stays constant, and fade the
             // stroke color rather than layer opacity so the outgoing ghost sublayer is unaffected.
             // Adding these switches the host to vector drawing until they finish.
@@ -455,21 +468,42 @@ final class RCIconView: UIView {
         guard geometry != appliedGeometry else { return }
         appliedGeometry = geometry
 
-        var newPath: CGPath?
         var glyphFrame = CGRect.zero
-        if let glyph = currentGlyph {
+        if currentGlyph != nil {
             let side = RCIcon.sanitizedPointSize(pointSize)
-            let snap = { (value: CGFloat) -> CGFloat in scale > 0 ? (value * scale).rounded() / scale : value }
-            let origin = CGPoint(x: snap(bounds.midX - side / 2), y: snap(bounds.midY - side / 2))
-            newPath = RCIcon.path(glyph, pointSize: side, origin: origin)
+            let origin = snappedOrigin(side: side, bounds: bounds, scale: scale)
             glyphFrame = CGRect(origin: origin, size: CGSize(width: side, height: side))
         }
-        currentPath = newPath
+        // Invalidate cached vector path lazily; bitmap-at-rest views never build a CGPath copy.
+        currentPath = nil
+        currentPathGeometry = nil
         withoutActions {
             bitmapLayer.frame = glyphFrame
-            if !isShowingBitmap { shapeLayer.path = newPath }
         }
         updateRendering()
+    }
+
+    private func snappedOrigin(side: CGFloat, bounds: CGRect, scale: CGFloat) -> CGPoint {
+        let snap = { (value: CGFloat) -> CGFloat in scale > 0 ? (value * scale).rounded() / scale : value }
+        return CGPoint(x: snap(bounds.midX - side / 2), y: snap(bounds.midY - side / 2))
+    }
+
+    private func resolvedCurrentPath() -> CGPath? {
+        guard let glyph = currentGlyph else {
+            currentPath = nil
+            currentPathGeometry = appliedGeometry
+            return nil
+        }
+        let geometry = appliedGeometry ?? Geometry(glyph: glyph, pointSize: pointSize, bounds: bounds, scale: contentScaleFactor)
+        if currentPathGeometry == geometry, let currentPath {
+            return currentPath
+        }
+        let side = RCIcon.sanitizedPointSize(geometry.pointSize)
+        let origin = snappedOrigin(side: side, bounds: geometry.bounds, scale: geometry.scale)
+        let built = RCIcon.path(glyph, pointSize: side, origin: origin)
+        currentPath = built
+        currentPathGeometry = geometry
+        return built
     }
 
     private func updateLineWidth() {
@@ -478,8 +512,9 @@ final class RCIconView: UIView {
     }
 
     private func updateStrokeColor() {
-        let color = tintColor.resolvedColor(with: traitCollection).cgColor
-        withoutActions { shapeLayer.strokeColor = color }
+        let resolved = tintColor.resolvedColor(with: traitCollection)
+        resolvedTint = resolved
+        withoutActions { shapeLayer.strokeColor = resolved.cgColor }
         updateRendering()
     }
 
@@ -494,8 +529,9 @@ final class RCIconView: UIView {
                 }
                 bitmapLayer.isHidden = currentGlyph == nil
             } else {
-                if isShowingBitmap || shapeLayer.path !== currentPath {
-                    shapeLayer.path = currentPath
+                let path = resolvedCurrentPath()
+                if isShowingBitmap || shapeLayer.path !== path {
+                    shapeLayer.path = path
                 }
                 isShowingBitmap = false
                 bitmapLayer.isHidden = true
@@ -507,7 +543,8 @@ final class RCIconView: UIView {
     /// False when no bitmap can represent the glyph.
     private func applyBitmap() -> Bool {
         guard let glyph = currentGlyph else { return true }
-        guard let color = RCIconColor(tintColor.resolvedColor(with: traitCollection)) else { return false }
+        let resolved = resolvedTint ?? tintColor.resolvedColor(with: traitCollection)
+        guard let color = RCIconColor(resolved) else { return false }
         let scale = displayScale
         let inputs = BitmapInputs(glyph: glyph, pointSize: pointSize, strokeWidth: strokeWidth, scale: scale, color: color)
         guard inputs != appliedBitmap else { return true }

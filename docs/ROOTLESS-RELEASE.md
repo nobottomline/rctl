@@ -1,5 +1,8 @@
 # Rootless Release Readiness
 
+Newest first; version-scoped evidence. Current published versions are in the
+[project status](../README.md#project-status).
+
 ## Rootless 0.4.5 Acceptance (2026-10-17)
 
 The configured iPad Pro on iPadOS 15.5, ordinary Dopamine and ElleKit 1.2 was
@@ -175,7 +178,7 @@ and delayed reconnects; the cause was not established. Do not label this a
 resolved sleep/network issue or infer an always-online guarantee. No permanent
 wake lock, display policy change, or VPN change was introduced.
 
-## Current Checkpoint (2026-09-17)
+## 0.4.4 Candidate Checkpoint (2026-09-17)
 
 The stable candidate is now `v0.4.4`, source
 `672e4bb3793a05769a3ff05a287047f2045e240e`. It remains a draft; creating and

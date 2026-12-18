@@ -34,6 +34,18 @@ func loadPublicPackage(name string) ([]byte, deb.Info, error) {
 	return raw, packageInfo, nil
 }
 
+func loadPublicPackagePrepared(name string) ([]byte, deb.Info, *deb.Prepared, error) {
+	raw, packageInfo, err := loadPublicPackage(name)
+	if err != nil {
+		return nil, deb.Info{}, nil, err
+	}
+	prepared, err := deb.Prepare(raw)
+	if err != nil {
+		return nil, deb.Info{}, nil, fmt.Errorf("prepare public device package: %w", err)
+	}
+	return raw, packageInfo, prepared, nil
+}
+
 func (s *server) handleCreateDevicePackage(w http.ResponseWriter, r *http.Request) {
 	if len(s.publicPackage) == 0 && len(s.rootlessPackage) == 0 {
 		writeErr(w, http.StatusServiceUnavailable, "device_package_unavailable")
@@ -58,10 +70,12 @@ func (s *server) handleCreateDevicePackage(w http.ResponseWriter, r *http.Reques
 	// Missing architecture preserves the existing rootful API contract. Never
 	// silently substitute a package for a different bootstrap.
 	base := s.publicPackage
+	preparedPtr := &s.publicPrepared
 	switch req.Architecture {
 	case "", "iphoneos-arm":
 	case "iphoneos-arm64":
 		base = s.rootlessPackage
+		preparedPtr = &s.rootlessPrepared
 	default:
 		writeErr(w, http.StatusBadRequest, "unsupported_package_architecture")
 		return
@@ -87,13 +101,26 @@ func (s *server) handleCreateDevicePackage(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusInternalServerError, "enrollment_create_failed")
 		return
 	}
-	personalized, packageInfo, err := deb.Personalize(base, deb.Personalization{
-		RelayURL: s.deviceWebSocketURL(), Token: enrollment.Token, DeviceName: name,
-	})
+	prepared := *preparedPtr
+	if prepared == nil || !prepared.MatchesBase(base) {
+		prepared, err = deb.Prepare(base)
+		if err == nil {
+			*preparedPtr = prepared
+		}
+	}
+	var personalized []byte
+	var packageInfo deb.Info
+	if err == nil {
+		personalized, packageInfo, err = prepared.Personalize(deb.Personalization{
+			RelayURL: s.deviceWebSocketURL(), Token: enrollment.Token, DeviceName: name,
+		})
+	}
 	if err != nil {
 		_, _ = s.db.ExecContext(r.Context(), `DELETE FROM enrollments WHERE id=?`, enrollment.ID)
 		s.audit(r, "admin_device_package_failed", "enrollment_id", enrollment.ID, "reason", "personalization_failed")
-		s.log.Error("personalize device package", "error", err)
+		if s.log != nil {
+			s.log.Error("personalize device package", "error", err)
+		}
 		writeErr(w, http.StatusInternalServerError, "device_package_failed")
 		return
 	}

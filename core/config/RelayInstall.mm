@@ -100,7 +100,7 @@ NSDictionary *rctl_relay_install_merge(NSDictionary *installed, NSDictionary *in
 // Configs may be XML or binary. Never follow links or echo plist content/errors.
 static BOOL readConfig(NSString *path, BOOL backup, NSDictionary **result, NSError **error) {
     *result = nil;
-    int fd = open(path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    int fd = open(path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return errno == ENOENT ? YES : fail(error, @"Cannot safely open relay configuration");
     struct stat st = {};
     BOOL safe = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 1 &&
@@ -126,6 +126,7 @@ static BOOL writeConfig(NSDictionary *root, NSString *path, uid_t owner, gid_t g
     NSData *data = [NSPropertyListSerialization dataWithPropertyList:root format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
     if (!data) return fail(error, @"Cannot serialize relay configuration");
     char *temporary = strdup([[path stringByAppendingString:@".XXXXXX"] fileSystemRepresentation]);
+    if (!temporary) return fail(error, @"Cannot stage relay configuration");
     int fd = mkstemp(temporary);
     if (fd < 0) { free(temporary); return fail(error, @"Cannot stage relay configuration"); }
     BOOL ok = fchmod(fd, 0600) == 0 && fchown(fd, owner, group) == 0;

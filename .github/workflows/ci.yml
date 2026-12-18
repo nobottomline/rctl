@@ -7,7 +7,7 @@ on:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: 1.26.12
+          go-version-file: tools/tailnet-probe/go.mod
           cache-dependency-path: tools/tailnet-probe/go.sum
       - name: Test isolated tailnet probe
         working-directory: tools/tailnet-probe
@@ -40,7 +40,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: 1.26.12
+          go-version-file: relay/go.mod
           cache-dependency-path: relay/go.sum
       - name: Test and vet relay
         working-directory: relay
@@ -68,6 +68,10 @@ jobs:
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /tmp/rctl-setup-arm64 ./cmd/rctl-setup
       - name: Validate bootstrap shell
         run: sh -n scripts/install.sh
+      - name: Test release and deploy scripts
+        run: |
+          bash scripts/test_release_tooling.sh
+          bash scripts/test_release_scripts.sh
       - name: Test package staging
         run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_stage_package.py
 
@@ -87,14 +91,16 @@ jobs:
       - name: Install dependencies
         working-directory: ${{ matrix.project }}
         run: npm ci
-      - name: Lint admin client
+      - name: Lint and test admin client
         if: matrix.project == 'relay/web-admin'
         working-directory: relay/web-admin
-        run: npm run lint
+        run: |
+          npm run lint
+          node --experimental-strip-types --test tests/*.test.mjs
       - name: Test control client
         if: matrix.project == 'web'
         working-directory: web
-        run: node --experimental-strip-types --test tests/*.test.mjs
+        run: npm test
       - name: Build client
         working-directory: ${{ matrix.project }}
         run: npm run build

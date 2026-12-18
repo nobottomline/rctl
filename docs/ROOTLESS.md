@@ -1,16 +1,14 @@
 # Rootless Installation and Testing
 
 The tested rootless target is an iPad Pro on iPadOS 15.5 with ordinary Dopamine
-and ElleKit. GitHub latest and the public APT source offer rootless `0.4.4`;
-the opt-in `0.4.5` preview has also been installed on the configured test iPad.
-Version-scoped acceptance and remaining checks are recorded separately. RootHide
-and other bootstrap variants are not covered by this evidence. Compilation alone does
-not qualify another device.
+and ElleKit. The [project status](../README.md#project-status) lists the
+published rootless versions and APT availability. RootHide and other bootstrap
+variants are not covered by this evidence. Compilation alone does not qualify
+another device.
 
-For the current release-preparation status, including the existing wizard,
-operator-confirmed Talk fix, and verified transactional update/recovery, see
-[`ROOTLESS-RELEASE.md`](ROOTLESS-RELEASE.md). Historical test notes below are not
-a replacement for that current integration checklist.
+Version-scoped acceptance, transactional update/recovery evidence, and open
+checks are recorded in [`ROOTLESS-RELEASE.md`](ROOTLESS-RELEASE.md). Historical
+test notes below do not replace that record.
 
 ## Build
 
@@ -30,12 +28,12 @@ package identifier remains `com.greatlove.rctl`, with `iphoneos-arm64`
 architecture and dependencies on `ellekit` and `firmware (>= 15.0)`.
 
 To build both lanes with the same version, use `scripts/build-packages.sh`.
-For a release candidate with an exact Debian version, pass
-`--version "$VERSION"`, setting `VERSION` to the intended Debian version.
-Both lanes are built
-sequentially because they share the web build and Theos aggregate metadata.
-These scripts do not install, deploy, publish, or personalize the package.
-The public APT feed serves both architectures. See [APT publication](APT-REPOSITORY.md).
+For a local test candidate with an exact Debian version, pass
+`--version "$VERSION"`. Both lanes are built sequentially because they share the
+web build and Theos aggregate metadata. These scripts do not install, deploy,
+publish, or personalize the package. Public release packages come only from the
+tag-bound release workflow; see [RELEASING.md](RELEASING.md). The public APT
+feed serves both architectures; see [APT publication](APT-REPOSITORY.md).
 
 ### Historical Early Builds
 

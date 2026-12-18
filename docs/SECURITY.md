@@ -76,6 +76,22 @@ access is unavailable, physical recovery is required, not a public fallback port
 The CLI changes only the policy value and preserves device and relay secrets.
 It is an operator recovery path, not an on-device setup UI.
 
+## Principals
+
+The relay recognizes three kinds of caller. Each is authenticated separately,
+and none can widen another's authority.
+
+| Principal | Credential | Authority |
+| --- | --- | --- |
+| Browser admin session | Admin password, then an `HttpOnly Secure SameSite` cookie with same-origin checks | Full relay administration and full device control through the relay. Only a browser session can grant or remove `relay.admin`. |
+| Temporary guest | Single-use invitation link, then a separate guest cookie | One approved device until an absolute deadline, limited to the selected subset of 46 permissions in [guest-permissions.json](../protocol/guest-permissions.json). The relay and the device both enforce every channel and operation. |
+| Native controller | Non-exportable P-256 key plus an opaque token, with proof of possession on each request | Ten device scopes, enforced by the relay and again by the device. The optional `relay.admin` scope grants relay administration only and never reaches a device. |
+
+Devices authenticate with their own long-lived `DeviceSecret`; it is not a
+principal for any user action. See [CONTROLLER-AUTH.md](CONTROLLER-AUTH.md) and
+[GUEST-ACCESS.md](GUEST-ACCESS.md) for the contracts. The local LAN service
+remains outside this model; see the policy above.
+
 ## Relay control
 
 The public relay requires HTTPS/WSS, high-entropy device credentials, explicit

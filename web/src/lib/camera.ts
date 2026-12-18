@@ -4,6 +4,8 @@ type CameraTransportCallbacks = {
   onState?: (state: string) => void
 }
 
+const NOOP = () => {}
+
 export class CameraTransport {
   private video: HTMLVideoElement
   private callbacks: CameraTransportCallbacks
@@ -41,6 +43,25 @@ export class CameraTransport {
     this.lastFrameAt = performance.now()
   }
 
+  private teardownLinks() {
+    const ws = this.ws
+    this.ws = null
+    if (ws) {
+      ws.onmessage = NOOP
+      ws.onerror = NOOP
+      ws.onclose = NOOP
+      try { ws.close() } catch { /* ignore */ }
+    }
+    const pc = this.pc
+    this.pc = null
+    if (pc) {
+      pc.ontrack = NOOP
+      pc.onicecandidate = NOOP
+      pc.onconnectionstatechange = NOOP
+      try { pc.close() } catch { /* ignore */ }
+    }
+  }
+
   stop() {
     this.stopped = true
     this.generation++
@@ -51,10 +72,8 @@ export class CameraTransport {
     this.disconnectGrace = 0
     this.frameWatchdog = 0
     this.expectedLive = false
-    this.ws?.close()
-    this.pc?.close()
-    this.ws = null
-    this.pc = null
+    this.teardownLinks()
+    try { this.video.pause?.() } catch { /* ignore */ }
     this.video.srcObject = null
   }
 
@@ -89,9 +108,7 @@ export class CameraTransport {
     const generation = ++this.generation
     if (this.disconnectGrace) window.clearTimeout(this.disconnectGrace)
     this.disconnectGrace = 0
-    this.ws?.close()
-    this.pc?.close()
-    this.pc = null
+    this.teardownLinks()
     this.lastVideoTime = this.video.currentTime
     this.lastFrameAt = performance.now()
     this.callbacks.onState?.('connecting')
@@ -170,7 +187,11 @@ export class CameraTransport {
           await pc.setRemoteDescription({ type: 'offer', sdp: payload.sdp })
           if (this.stopped || generation !== this.generation) return
           remoteReady = true
-          for (const candidate of pending.splice(0)) await pc.addIceCandidate(candidate).catch(() => {})
+          for (const candidate of pending.splice(0)) {
+            if (this.stopped || generation !== this.generation) return
+            await pc.addIceCandidate(candidate).catch(() => {})
+          }
+          if (this.stopped || generation !== this.generation) return
           const answer = await pc.createAnswer()
           await pc.setLocalDescription(answer)
           if (this.stopped || generation !== this.generation || ws.readyState !== WebSocket.OPEN) return
@@ -185,7 +206,7 @@ export class CameraTransport {
           sdpMid: payload.mid || '0',
         }
         if (remoteReady) await this.pc?.addIceCandidate(candidate).catch(() => {})
-        else pending.push(candidate)
+        else if (pending.length < 128) pending.push(candidate)
       }
     }
     ws.onerror = () => { if (generation === this.generation) this.scheduleReconnect() }

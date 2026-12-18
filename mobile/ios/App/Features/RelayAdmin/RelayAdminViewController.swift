@@ -487,6 +487,10 @@ final class RelayAdminViewController: RCViewController, AppRoutable, UIScrollVie
     }
 
     private func applyAttention(_ state: RelayAdminHubState, animated: Bool) {
+        let activeIDs = Set(state.attention.map(\.id))
+        for id in attentionRows.keys where !activeIDs.contains(id) {
+            attentionRows[id] = nil
+        }
         let items = state.attention.map { item -> RCListGroupView.Item in
             // Two detail lines: "Protocol no longer supported" fits a sidebar row instead of truncating.
             let content = RCListRow.Content(title: item.title, detail: item.detail, glyph: item.glyph,
@@ -643,9 +647,14 @@ final class RelayAdminViewController: RCViewController, AppRoutable, UIScrollVie
 
     /// The hub's own reads always; other areas only if they were loaded.
     private func refreshAll() async {
-        let hubSections: [RelayAdminSection] = [.overview, .devices, .updates]
+        let hubSections: Set<RelayAdminSection> = [.overview, .devices, .updates]
         let stores = RelayAdminSection.allCases.map(admin.store(for:)).filter { hubSections.contains($0.section) || $0.hasLoaded }
-        let loads = stores.map { store in Task { @MainActor in await store.refresh() } }
-        for load in loads { await load.value }
+        await withTaskGroup(of: Void.self) { group in
+            for store in stores {
+                group.addTask {
+                    await store.refresh()
+                }
+            }
+        }
     }
 }

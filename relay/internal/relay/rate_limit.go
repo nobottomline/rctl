@@ -3,10 +3,16 @@ package relay
 import (
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+)
+
+const (
+	rateShardCount         = 64
+	maxRateEntriesPerShard = 1024
 )
 
 type rateLimitConfig struct {
@@ -14,11 +20,21 @@ type rateLimitConfig struct {
 	Window time.Duration
 }
 
-type rateLimiter struct {
+type rateKey struct {
+	bucket string
+	id     string
+}
+
+type rateShard struct {
 	mu      sync.Mutex
-	entries map[string]rateEntry
-	ttl     time.Duration
+	entries map[rateKey]rateEntry
 	lastGC  time.Time
+	_       [64]byte // pad to separate cache lines under parallel traffic
+}
+
+type rateLimiter struct {
+	shards [rateShardCount]rateShard
+	ttl    time.Duration
 }
 
 type rateEntry struct {
@@ -28,10 +44,7 @@ type rateEntry struct {
 }
 
 func newRateLimiter(ttl time.Duration) *rateLimiter {
-	return &rateLimiter{
-		entries: make(map[string]rateEntry),
-		ttl:     ttl,
-	}
+	return &rateLimiter{ttl: ttl}
 }
 
 func loadRateLimit(prefix string, max int, window time.Duration) rateLimitConfig {
@@ -46,7 +59,7 @@ func loadRateLimit(prefix string, max int, window time.Duration) rateLimitConfig
 
 func (s *server) withRateLimit(name string, cfg rateLimitConfig, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		allowed, retryAfter := s.limiter.allow(name+":"+s.clientIP(r), cfg, time.Now())
+		allowed, retryAfter := s.limiter.allowBucket(name, s.clientIP(r), cfg, time.Now())
 		if !allowed {
 			writeRateLimited(w, retryAfter)
 			return
@@ -55,45 +68,156 @@ func (s *server) withRateLimit(name string, cfg rateLimitConfig, next http.Handl
 	}
 }
 
+func rateShardIndex(key rateKey) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	var h uint64 = offset64 ^ uint64(len(key.bucket)) ^ (uint64(len(key.id)) << 16)
+	h *= prime64
+	if len(key.bucket) > 0 {
+		h ^= uint64(key.bucket[0]) | (uint64(key.bucket[len(key.bucket)-1]) << 8)
+		h *= prime64
+	}
+	id := key.id
+	if len(id) <= 16 {
+		for i := 0; i < len(id); i++ {
+			h ^= uint64(id[i])
+			h *= prime64
+		}
+	} else {
+		// Mix prefix and suffix bytes where IPs and random IDs vary most.
+		for i := 0; i < 4; i++ {
+			h ^= uint64(id[i])
+			h *= prime64
+		}
+		for i := len(id) - 12; i < len(id); i++ {
+			h ^= uint64(id[i])
+			h *= prime64
+		}
+	}
+	return h & (rateShardCount - 1)
+}
+
 func (l *rateLimiter) allow(key string, cfg rateLimitConfig, now time.Time) (bool, time.Duration) {
+	return l.allowKey(rateKey{id: key}, cfg, now)
+}
+
+func (l *rateLimiter) allowBucket(bucket, id string, cfg rateLimitConfig, now time.Time) (bool, time.Duration) {
+	return l.allowKey(rateKey{bucket: bucket, id: id}, cfg, now)
+}
+
+func (l *rateLimiter) allowKey(key rateKey, cfg rateLimitConfig, now time.Time) (bool, time.Duration) {
 	if cfg.Max <= 0 {
 		return true, 0
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	shard := &l.shards[rateShardIndex(key)]
+	shard.mu.Lock()
 
-	// Sweeping on every request turned the limiter itself into an O(entries)
-	// cost per request — an amplifier exactly when a flood of unique keys grows
-	// the map. Sweep at most once per quarter-TTL instead: between sweeps the
-	// map grows by at most one entry per request, and TTL-expired entries are
-	// retired by the next sweep. A key's own budget is never carried past its
-	// ttl — the per-key expiry check below treats a stale entry as fresh, so
-	// windows longer than the ttl cannot stay throttled between sweeps.
-	if l.lastGC.IsZero() || now.Sub(l.lastGC) >= l.ttl/4 {
-		l.gcLocked(now)
-		l.lastGC = now
+	// Sweep each shard at most once per quarter-TTL so a flood of unique keys
+	// never triggers an O(entries) scan per request. A key's own budget never
+	// outlives ttl because the stale check below resets it directly.
+	if shard.lastGC.IsZero() || now.Sub(shard.lastGC) >= l.ttl/4 {
+		shard.gcLocked(now, l.ttl)
+		shard.lastGC = now
 	}
 
-	entry := l.entries[key]
-	if entry.ResetAt.IsZero() || now.After(entry.ResetAt) || now.Sub(entry.UpdatedAt) > l.ttl {
+	if shard.entries == nil {
+		shard.entries = make(map[rateKey]rateEntry, 16)
+	}
+
+	entry, exists := shard.entries[key]
+	if !exists && len(shard.entries) >= maxRateEntriesPerShard {
+		// Throttle full-shard sweeps under sustained unique-IP floods so the
+		// cap never turns into an O(maxRateEntriesPerShard) scan per request.
+		if now.Sub(shard.lastGC) >= time.Second {
+			shard.gcLocked(now, l.ttl)
+			shard.lastGC = now
+		}
+		if len(shard.entries) >= maxRateEntriesPerShard {
+			shard.evictOneLocked(now, l.ttl)
+		}
+	}
+
+	if !exists || entry.ResetAt.IsZero() || now.After(entry.ResetAt) || now.Sub(entry.UpdatedAt) > l.ttl {
 		entry = rateEntry{ResetAt: now.Add(cfg.Window)}
 	}
 	entry.Count++
 	entry.UpdatedAt = now
-	l.entries[key] = entry
+	shard.entries[key] = entry
 
 	if entry.Count > cfg.Max {
-		return false, entry.ResetAt.Sub(now)
+		retryAfter := entry.ResetAt.Sub(now)
+		shard.mu.Unlock()
+		return false, retryAfter
 	}
+	shard.mu.Unlock()
 	return true, 0
 }
 
-func (l *rateLimiter) gcLocked(now time.Time) {
-	for key, entry := range l.entries {
-		if now.Sub(entry.UpdatedAt) > l.ttl {
-			delete(l.entries, key)
+func (s *rateShard) gcLocked(now time.Time, ttl time.Duration) {
+	for key, entry := range s.entries {
+		if now.Sub(entry.UpdatedAt) > ttl {
+			delete(s.entries, key)
 		}
 	}
+}
+
+// evictOneLocked keeps memory strictly bounded under an adversarial flood of
+// unique keys within one TTL window by evicting a sampled expired or oldest entry.
+func (s *rateShard) evictOneLocked(now time.Time, ttl time.Duration) {
+	var victim rateKey
+	var victimTime time.Time
+	picked := false
+	checked := 0
+	for k, e := range s.entries {
+		if now.After(e.ResetAt) || now.Sub(e.UpdatedAt) > ttl {
+			delete(s.entries, k)
+			return
+		}
+		if !picked || e.UpdatedAt.Before(victimTime) {
+			victim = k
+			victimTime = e.UpdatedAt
+			picked = true
+		}
+		checked++
+		if checked >= 4 {
+			break
+		}
+	}
+	if picked {
+		delete(s.entries, victim)
+	}
+}
+
+func (l *rateLimiter) getEntry(key string) (rateEntry, bool) {
+	k := rateKey{id: key}
+	shard := &l.shards[rateShardIndex(k)]
+	shard.mu.Lock()
+	e, ok := shard.entries[k]
+	shard.mu.Unlock()
+	return e, ok
+}
+
+func (l *rateLimiter) setEntry(key string, entry rateEntry) {
+	k := rateKey{id: key}
+	shard := &l.shards[rateShardIndex(k)]
+	shard.mu.Lock()
+	if shard.entries == nil {
+		shard.entries = make(map[rateKey]rateEntry, 16)
+	}
+	shard.entries[k] = entry
+	shard.mu.Unlock()
+}
+
+func (l *rateLimiter) totalEntries() int {
+	total := 0
+	for i := range l.shards {
+		l.shards[i].mu.Lock()
+		total += len(l.shards[i].entries)
+		l.shards[i].mu.Unlock()
+	}
+	return total
 }
 
 func (s *server) clientIP(r *http.Request) string {
@@ -108,6 +232,14 @@ func (s *server) clientIP(r *http.Request) string {
 	return r.RemoteAddr
 }
 
+func isValidPlainIP(s string) bool {
+	if s == "" {
+		return false
+	}
+	addr, err := netip.ParseAddr(s)
+	return err == nil && addr.Zone() == ""
+}
+
 // forwardedClientIP resolves the real client IP from the proxy headers. It reads
 // X-Forwarded-For from the RIGHT: with `depth` trusted proxies in front, the real
 // client is the depth-th entry from the end (the rightmost was appended by our own
@@ -118,21 +250,27 @@ func forwardedClientIP(r *http.Request, depth int) string {
 		depth = 1
 	}
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		var ips []string
-		for _, part := range strings.Split(xff, ",") {
-			ip := strings.TrimSpace(part)
-			if net.ParseIP(ip) != nil {
-				ips = append(ips, ip)
+		// Scan right-to-left without splitting or allocating a slice.
+		// Only trust the chain if it contains at least `depth` valid IPs; a
+		// shorter chain fails closed to X-Real-IP / RemoteAddr.
+		valid := 0
+		end := len(xff)
+		for end > 0 {
+			comma := strings.LastIndexByte(xff[:end], ',')
+			part := strings.TrimSpace(xff[comma+1 : end])
+			if isValidPlainIP(part) {
+				valid++
+				if valid == depth {
+					return part
+				}
 			}
-		}
-		// Only trust the chain if it's at least as long as the proxies we expect; a
-		// shorter chain means the request didn't traverse them all (or is forged), so
-		// fall through to X-Real-IP / RemoteAddr — fail closed, never onto a spoof.
-		if len(ips) >= depth {
-			return ips[len(ips)-depth]
+			if comma < 0 {
+				break
+			}
+			end = comma
 		}
 	}
-	if xrip := strings.TrimSpace(r.Header.Get("X-Real-IP")); net.ParseIP(xrip) != nil {
+	if xrip := strings.TrimSpace(r.Header.Get("X-Real-IP")); isValidPlainIP(xrip) {
 		return xrip
 	}
 	return ""

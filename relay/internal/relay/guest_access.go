@@ -46,27 +46,34 @@ type guestConnection struct {
 	signalID  string
 }
 
+var guestPermissionSet = func() map[string]struct{} {
+	m := make(map[string]struct{}, len(guestPermissionIDs))
+	for _, p := range guestPermissionIDs {
+		m[p] = struct{}{}
+	}
+	return m
+}()
+
 func normalizeGuestPermissions(input []string) ([]string, error) {
 	if len(input) == 0 || len(input) > len(guestPermissionIDs) {
 		return nil, errors.New("invalid permissions")
 	}
-	allowed := map[string]bool{}
-	for _, p := range guestPermissionIDs {
-		allowed[p] = true
-	}
-	set := map[string]bool{}
-	for _, p := range input {
-		if !allowed[p] {
+	sortedUnique := true
+	for i, p := range input {
+		if _, ok := guestPermissionSet[p]; !ok {
 			return nil, errors.New("unknown permission")
 		}
-		set[p] = true
+		if i > 0 && p <= input[i-1] {
+			sortedUnique = false
+		}
 	}
-	result := make([]string, 0, len(set))
-	for p := range set {
-		result = append(result, p)
+	result := make([]string, len(input))
+	copy(result, input)
+	if sortedUnique {
+		return result, nil
 	}
 	sort.Strings(result)
-	return result, nil
+	return slices.Compact(result), nil
 }
 func guestRequiresOperations(permissions []string) bool {
 	if !slices.Contains(permissions, "screen.view") {
@@ -90,7 +97,7 @@ func guestHas(p guestPrincipal, permission string) bool {
 	return false
 }
 func (s *server) guestHash(kind, value string) string {
-	return hmacToken(s.cfg.SessionSecret, "rctl-guest-v1:"+kind+":"+value)
+	return hmacTokenParts(s.cfg.SessionSecret, "rctl-guest-v1:", kind, ":", value)
 }
 
 // guestAdmin wraps a browser guest-grant mutation. Grant administration is
@@ -121,7 +128,7 @@ func (s *server) guestOrigin(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if r.Method == "POST" {
-			ct := strings.Split(r.Header.Get("Content-Type"), ";")[0]
+			ct, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";")
 			if ct != "application/json" {
 				writeErr(w, 415, "json_required")
 				return
@@ -156,7 +163,7 @@ func (s *server) withGuest(next http.HandlerFunc) http.HandlerFunc {
 			}
 			return
 		}
-		if ok, _ := s.limiter.allow("guest-session:"+p.SessionID, rateLimitConfig{Max: 600, Window: time.Minute}, time.Now()); !ok {
+		if ok, _ := s.limiter.allowBucket("guest-session", p.SessionID, rateLimitConfig{Max: 600, Window: time.Minute}, time.Now()); !ok {
 			writeErr(w, 429, "rate_limited")
 			return
 		}
@@ -170,8 +177,12 @@ func (s *server) authenticateGuest(r *http.Request) (guestPrincipal, error) {
 		return p, errors.New("missing cookie")
 	}
 	var hash, permissions string
-	err := s.db.QueryRowContext(r.Context(), `SELECT x.id,g.id,g.device_id,g.label,g.permissions_json,g.authorization_revision,g.expires_at,g.allow_direct,x.secret_hash FROM guest_sessions x JOIN guest_grants g ON g.id=x.grant_id JOIN devices d ON d.id=g.device_id WHERE x.id=? AND x.ended_at IS NULL AND g.revoked_at IS NULL AND g.expires_at>? AND d.status='approved'`, id, time.Now().Unix()).Scan(&p.SessionID, &p.GrantID, &p.DeviceID, &p.Label, &permissions, &p.Revision, &p.ExpiresAt, &p.AllowDirect, &hash)
-	if err != nil || subtle.ConstantTimeCompare([]byte(hash), []byte(s.guestHash("session", id+"."+secret))) != 1 {
+	stmt, err := s.cachedStmt(s.readerDB(), stmtGuestAuthSelect, `SELECT x.id,g.id,g.device_id,g.label,g.permissions_json,g.authorization_revision,g.expires_at,g.allow_direct,x.secret_hash FROM guest_sessions x JOIN guest_grants g ON g.id=x.grant_id JOIN devices d ON d.id=g.device_id WHERE x.id=? AND x.ended_at IS NULL AND g.revoked_at IS NULL AND g.expires_at>? AND d.status='approved'`)
+	if err != nil {
+		return p, errors.New("invalid session")
+	}
+	err = stmt.QueryRowContext(r.Context(), id, time.Now().Unix()).Scan(&p.SessionID, &p.GrantID, &p.DeviceID, &p.Label, &permissions, &p.Revision, &p.ExpiresAt, &p.AllowDirect, &hash)
+	if err != nil || !hmacTokenMatch(hash, s.cfg.SessionSecret, "rctl-guest-v1:session:", id, ".", secret) {
 		return p, errors.New("invalid session")
 	}
 	if json.Unmarshal([]byte(permissions), &p.Permissions) != nil {
@@ -187,7 +198,11 @@ func (s *server) authenticateGuest(r *http.Request) (guestPrincipal, error) {
 }
 func (s *server) guestGrantCurrent(ctx context.Context, p guestPrincipal) bool {
 	var revision int64
-	err := s.db.QueryRowContext(ctx, `SELECT g.authorization_revision FROM guest_grants g JOIN guest_sessions x ON x.grant_id=g.id JOIN devices d ON d.id=g.device_id WHERE g.id=? AND x.id=? AND g.device_id=? AND x.secret_hash=? AND x.ended_at IS NULL AND g.revoked_at IS NULL AND g.expires_at>? AND d.status='approved'`, p.GrantID, p.SessionID, p.DeviceID, p.credentialHash, time.Now().Unix()).Scan(&revision)
+	stmt, err := s.cachedStmt(s.readerDB(), stmtGuestGrantCurrent, `SELECT g.authorization_revision FROM guest_grants g JOIN guest_sessions x ON x.grant_id=g.id JOIN devices d ON d.id=g.device_id WHERE g.id=? AND x.id=? AND g.device_id=? AND x.secret_hash=? AND x.ended_at IS NULL AND g.revoked_at IS NULL AND g.expires_at>? AND d.status='approved'`)
+	if err != nil {
+		return false
+	}
+	err = stmt.QueryRowContext(ctx, p.GrantID, p.SessionID, p.DeviceID, p.credentialHash, time.Now().Unix()).Scan(&revision)
 	return err == nil && revision == p.Revision
 }
 func (s *server) guestDeviceReady(deviceID string, allowDirect bool) string {
@@ -257,14 +272,15 @@ func (s *server) handleCreateGuestGrant(w http.ResponseWriter, r *http.Request) 
 	deadline := min(expiry, now+900)
 	encoded, _ := json.Marshal(perms)
 	s.guestGrantsMu.Lock()
-	defer s.guestGrantsMu.Unlock()
 	var count int
 	e = s.db.QueryRowContext(r.Context(), `SELECT count(*) FROM guest_grants WHERE revoked_at IS NULL AND expires_at>?`, now).Scan(&count)
 	if e != nil || count >= 256 {
+		s.guestGrantsMu.Unlock()
 		writeErr(w, 409, "guest_grant_limit")
 		return
 	}
 	_, e = s.db.ExecContext(r.Context(), `INSERT INTO guest_grants(id,device_id,label,permissions_json,expires_at,created_at,invitation_hash,claim_deadline,allow_direct) VALUES(?,?,?,?,?,?,?,?,?)`, id, req.DeviceID, label, string(encoded), expiry, now, s.guestHash("invitation", id+"."+secret), deadline, req.AllowDirect)
+	s.guestGrantsMu.Unlock()
 	if e != nil {
 		writeErr(w, 500, "guest_create_failed")
 		return
@@ -274,12 +290,21 @@ func (s *server) handleCreateGuestGrant(w http.ResponseWriter, r *http.Request) 
 }
 func (s *server) handleListGuestGrants(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	rows, e := s.db.QueryContext(r.Context(), `SELECT g.id,g.device_id,d.name,g.label,g.permissions_json,g.authorization_revision,g.expires_at,g.created_at,g.revoked_at,g.claim_deadline,g.claimed_at,g.allow_direct,x.id,x.ended_at FROM guest_grants g JOIN devices d ON d.id=g.device_id LEFT JOIN guest_sessions x ON x.grant_id=g.id ORDER BY g.created_at DESC LIMIT 1000`)
+	rows, e := s.readerDB().QueryContext(r.Context(), `SELECT g.id,g.device_id,d.name,g.label,g.permissions_json,g.authorization_revision,g.expires_at,g.created_at,g.revoked_at,g.claim_deadline,g.claimed_at,g.allow_direct,x.id,x.ended_at FROM guest_grants g JOIN devices d ON d.id=g.device_id LEFT JOIN guest_sessions x ON x.grant_id=g.id ORDER BY g.created_at DESC LIMIT 1000`)
 	if e != nil {
 		writeErr(w, 500, "guest_list_failed")
 		return
 	}
 	defer rows.Close()
+	s.guestConnectionsMu.Lock()
+	var connCounts map[string]int
+	if len(s.guestConnections) > 0 {
+		connCounts = make(map[string]int, len(s.guestConnections))
+		for gid, conns := range s.guestConnections {
+			connCounts[gid] = len(conns)
+		}
+	}
+	s.guestConnectionsMu.Unlock()
 	result := []map[string]any{}
 	now := time.Now().Unix()
 	for rows.Next() {
@@ -310,9 +335,7 @@ func (s *server) handleListGuestGrants(w http.ResponseWriter, r *http.Request) {
 		if revoked.Valid {
 			status = "revoked"
 		}
-		s.guestConnectionsMu.Lock()
-		active := len(s.guestConnections[id])
-		s.guestConnectionsMu.Unlock()
+		active := connCounts[id]
 		result = append(result, map[string]any{"id": id, "device_id": device, "device_name": name, "label": label, "permissions": permissions, "authorization_revision": rev, "expires_at": expires, "created_at": created, "claim_deadline": deadline, "status": status, "connections": active, "allow_direct": direct})
 	}
 	if rows.Err() != nil {
@@ -329,14 +352,16 @@ func (s *server) handleGuestPrepare(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().Unix()
 	s.guestGrantsMu.Lock()
-	defer s.guestGrantsMu.Unlock()
 	_, _ = s.db.ExecContext(r.Context(), `DELETE FROM guest_claims WHERE expires_at<=?`, now)
 	var count int
 	if s.db.QueryRowContext(r.Context(), `SELECT count(*) FROM guest_claims`).Scan(&count) != nil || count >= 512 {
+		s.guestGrantsMu.Unlock()
 		writeErr(w, 429, "claim_capacity")
 		return
 	}
-	if _, e = s.db.ExecContext(r.Context(), `INSERT INTO guest_claims(id,secret_hash,expires_at) VALUES(?,?,?)`, id, s.guestHash("claim", id+"."+secret), now+120); e != nil {
+	_, e = s.db.ExecContext(r.Context(), `INSERT INTO guest_claims(id,secret_hash,expires_at) VALUES(?,?,?)`, id, s.guestHash("claim", id+"."+secret), now+120)
+	s.guestGrantsMu.Unlock()
+	if e != nil {
 		writeErr(w, 500, "claim_prepare_failed")
 		return
 	}
@@ -368,16 +393,22 @@ func (s *server) handleGuestClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.guestGrantsMu.Lock()
-	defer s.guestGrantsMu.Unlock()
 	tx, e := s.db.BeginTx(r.Context(), nil)
 	if e != nil {
+		s.guestGrantsMu.Unlock()
 		writeErr(w, 500, "guest_claim_failed")
 		return
 	}
-	defer tx.Rollback()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
 	now := time.Now().Unix()
 	var claimHash string
 	if tx.QueryRowContext(r.Context(), `SELECT secret_hash FROM guest_claims WHERE id=? AND expires_at>?`, bindingID, now).Scan(&claimHash) != nil || subtle.ConstantTimeCompare([]byte(claimHash), []byte(binding)) != 1 {
+		s.guestGrantsMu.Unlock()
 		writeErr(w, 401, "claim_binding_required")
 		return
 	}
@@ -387,19 +418,22 @@ func (s *server) handleGuestClaim(w http.ResponseWriter, r *http.Request) {
 	var previousBinding sql.NullString
 	var acknowledged, direct bool
 	e = tx.QueryRowContext(r.Context(), `SELECT g.invitation_hash,g.device_id,g.expires_at,g.claim_deadline,g.claimed_at,g.claim_binding_hash,g.recovery_deadline,g.acknowledged,g.allow_direct FROM guest_grants g JOIN devices d ON d.id=g.device_id WHERE g.id=? AND g.revoked_at IS NULL AND d.status='approved'`, req.ID).Scan(&hash, &device, &expiry, &deadline, &claimed, &previousBinding, &recovery, &acknowledged, &direct)
-	valid := e == nil && expiry > now && subtle.ConstantTimeCompare([]byte(hash), []byte(s.guestHash("invitation", req.ID+"."+req.Secret))) == 1
+	valid := e == nil && expiry > now && hmacTokenMatch(hash, s.cfg.SessionSecret, "rctl-guest-v1:invitation:", req.ID, ".", req.Secret)
 	if !valid || !claimed.Valid && deadline <= now || claimed.Valid && (acknowledged || recovery.Int64 <= now || !previousBinding.Valid || subtle.ConstantTimeCompare([]byte(previousBinding.String), []byte(binding)) != 1) {
+		s.guestGrantsMu.Unlock()
 		writeErr(w, 410, "invitation_unavailable")
 		return
 	}
 	// Inspect the transport while holding the grant lock. Unsupported/offline
 	// devices do not consume a usable invitation.
 	if e := s.guestDeviceReady(device, direct); e != "" {
+		s.guestGrantsMu.Unlock()
 		writeErr(w, 409, e)
 		return
 	}
 	if !claimed.Valid {
 		if _, e = tx.ExecContext(r.Context(), `UPDATE guest_grants SET claimed_at=?,claim_binding_hash=?,recovery_deadline=? WHERE id=? AND claimed_at IS NULL`, now, binding, min(expiry, now+60), req.ID); e != nil {
+			s.guestGrantsMu.Unlock()
 			writeErr(w, 500, "guest_claim_failed")
 			return
 		}
@@ -407,36 +441,43 @@ func (s *server) handleGuestClaim(w http.ResponseWriter, r *http.Request) {
 		// Recovery reuses the identity but rotates the cookie. Never create two
 		// independently active sessions from one invitation.
 		if e = tx.QueryRowContext(r.Context(), `SELECT id FROM guest_sessions WHERE grant_id=? AND ended_at IS NULL`, req.ID).Scan(&id); e != nil {
+			s.guestGrantsMu.Unlock()
 			writeErr(w, 410, "invitation_unavailable")
 			return
 		}
 	}
 	if _, e = tx.ExecContext(r.Context(), `INSERT INTO guest_sessions(id,grant_id,secret_hash,created_at) VALUES(?,?,?,?) ON CONFLICT(grant_id) DO UPDATE SET secret_hash=excluded.secret_hash`, id, req.ID, s.guestHash("session", id+"."+secret), now); e != nil {
+		s.guestGrantsMu.Unlock()
 		writeErr(w, 500, "guest_claim_failed")
 		return
 	}
 	if e = tx.Commit(); e != nil {
+		s.guestGrantsMu.Unlock()
 		writeErr(w, 500, "guest_claim_failed")
 		return
 	}
+	committed = true
 	// Cancel a prior recovery credential's connections before replacing its cookie.
 	s.cancelGuestConnections(req.ID)
+	s.guestGrantsMu.Unlock()
 	s.setGuestCookie(w, guestCookie, id, secret, int(expiry-now))
 	s.auditAs(r, auditActor{Kind: "guest", ID: id, Label: "Guest"}, "guest_invitation_claimed", "grant_id", req.ID)
 	writeJSON(w, 200, map[string]any{"ok": true, "expires_at": expiry})
 }
 func (s *server) handleGuestAck(w http.ResponseWriter, r *http.Request) {
 	s.guestGrantsMu.Lock()
-	defer s.guestGrantsMu.Unlock()
 	// Recovery rotates a cookie without changing its session ID. Recheck after
 	// taking the mutation lock so an already-authenticated old ACK cannot end
 	// recovery for a replacement credential whose response was lost.
 	p, err := s.authenticateGuest(r)
 	if err != nil {
+		s.guestGrantsMu.Unlock()
 		writeErr(w, 401, "guest_access_ended")
 		return
 	}
-	if _, e := s.db.ExecContext(r.Context(), `UPDATE guest_grants SET acknowledged=1,claim_binding_hash=NULL,recovery_deadline=NULL WHERE id=?`, p.GrantID); e != nil {
+	_, e := s.db.ExecContext(r.Context(), `UPDATE guest_grants SET acknowledged=1,claim_binding_hash=NULL,recovery_deadline=NULL WHERE id=?`, p.GrantID)
+	s.guestGrantsMu.Unlock()
+	if e != nil {
 		writeErr(w, 500, "claim_ack_failed")
 		return
 	}
@@ -546,8 +587,9 @@ func (s *server) handleGuestEnd(w http.ResponseWriter, r *http.Request) {
 }
 func (s *server) handleGuestDelete(w http.ResponseWriter, r *http.Request) {
 	s.guestGrantsMu.Lock()
-	defer s.guestGrantsMu.Unlock()
-	result, e := s.db.ExecContext(r.Context(), `DELETE FROM guest_grants WHERE id=? AND (revoked_at IS NOT NULL OR expires_at<=? OR (claimed_at IS NULL AND claim_deadline<=?) OR EXISTS(SELECT 1 FROM guest_sessions x WHERE x.grant_id=guest_grants.id AND x.ended_at IS NOT NULL))`, r.PathValue("id"), time.Now().Unix(), time.Now().Unix())
+	now := time.Now().Unix()
+	result, e := s.db.ExecContext(r.Context(), `DELETE FROM guest_grants WHERE id=? AND (revoked_at IS NOT NULL OR expires_at<=? OR (claimed_at IS NULL AND claim_deadline<=?) OR EXISTS(SELECT 1 FROM guest_sessions x WHERE x.grant_id=guest_grants.id AND x.ended_at IS NOT NULL))`, r.PathValue("id"), now, now)
+	s.guestGrantsMu.Unlock()
 	if e != nil {
 		writeErr(w, 500, "guest_delete_failed")
 		return

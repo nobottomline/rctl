@@ -37,6 +37,7 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
 
     private lazy var renderer = RenderScheduler { [weak self] in self?.render() }
     private var lifecycleObservation: AnyCancellable?
+    private var diagnosticsObservation: AnyCancellable?
 
     private var viewport: RemoteViewportView?
     private var header: RemoteSessionHeaderView?
@@ -269,6 +270,7 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
         guard !tornDown else { return }
         tornDown = true
         lifecycleObservation = nil
+        diagnosticsObservation = nil
         NotificationCenter.default.removeObserver(self)
         keyboardPanel?.resignFocus()
         // Release held touches through the model before the session closes.
@@ -402,7 +404,20 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
         controller.onHardware = { [weak self] action in self?.sendHardware(action) }
         controller.onReconnect = { [weak self] in self?.reconnect() }
         toolsController = controller
+        if let model {
+            diagnosticsObservation = model.diagnosticsDidChange.sink { [weak self] in
+                MainActor.assumeIsolated { self?.handleDiagnosticsUpdate() }
+            }
+        }
         RCSheet.present(controller, from: self, detents: [.fitting, .large])
+    }
+
+    private func handleDiagnosticsUpdate() {
+        guard !tornDown, toolsController != nil else {
+            diagnosticsObservation = nil
+            return
+        }
+        renderTools()
     }
 
     // MARK: Keyboard panel

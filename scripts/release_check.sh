@@ -1,12 +1,29 @@
 #!/usr/bin/env bash
+# Audit a public package and the repository's secret hygiene.
+#
+# Usage: scripts/release_check.sh [PATH.deb]
+#        scripts/release_check.sh --git-only [REPO_ROOT]
+#
+# --git-only runs only the tracked/staged secret checks, without a package.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DEB="${1:-}"
-WORK="$(mktemp -d "${TMPDIR:-/private/tmp}/rctl-release-check.XXXXXX")"
+GIT_ONLY=0
+if [[ "${1:-}" == "--git-only" ]]; then
+  GIT_ONLY=1
+  if [[ -n "${2:-}" ]]; then
+    ROOT="$(cd "$2" && pwd)"
+  fi
+  DEB=""
+else
+  DEB="${1:-}"
+fi
+WORK=""
 
 cleanup() {
-  rm -rf "${WORK}"
+  if [[ -n "${WORK}" ]]; then
+    rm -rf "${WORK}"
+  fi
 }
 trap cleanup EXIT
 
@@ -23,9 +40,52 @@ require() {
   command -v "$1" >/dev/null 2>&1 || fail "missing required command: $1"
 }
 
-require dpkg-deb
+check_git_hygiene() {
+  say "checking git-tracked secret paths"
+  local tracked_secret_paths staged_paths staged_secret_paths
+  tracked_secret_paths="$(
+    git -C "${ROOT}" ls-files \
+      '.env' '.env.*' 'relay/.env' 'relay.env' 'personalized/**' \
+      '*.secret' '*.token' '*.pem' '*_ed25519' '*_ed25519.pub' \
+      'relay-config.plist' '*.p12' '*.mobileprovision' | \
+      grep -vx 'layout/usr/local/share/rctl/update-public-key.pem' || true
+  )"
+  if [[ -n "${tracked_secret_paths}" ]]; then
+    printf '%s\n' "${tracked_secret_paths}" >&2
+    fail "secret or personalized paths are tracked by git"
+  fi
+
+  say "checking staged files"
+  staged_paths="$(git -C "${ROOT}" diff --cached --name-only)"
+  staged_secret_paths="$(printf '%s\n' "${staged_paths}" | \
+    grep -E '(^|/)(\.env|relay\.env|relay-config\.plist)$|^personalized/|\.(secret|token|pem|p12|mobileprovision)$|_ed25519(\.pub)?$' | \
+    grep -vx 'layout/usr/local/share/rctl/update-public-key.pem' || true)"
+  if [[ -n "${staged_secret_paths}" ]]; then
+    printf '%s\n' "${staged_secret_paths}" >&2
+    fail "secret or personalized paths are staged"
+  fi
+
+  say "checking working tree tracked diff for obvious relay secrets"
+  if git -C "${ROOT}" diff --cached --unified=0 -- . \
+    ':(exclude)docs/**' ':(exclude)scripts/smoke_relay.sh' \
+    ':(exclude)scripts/release_check.sh' ':(exclude)relay/internal/relay/webdist/**' | \
+    grep '^+' | \
+    grep -E 'ENROLL_TOKEN=[^[:space:]]+|DeviceSecret[^[:space:]]*[=:][^[:space:]]{20,}|string>[^<]*(wss://|enroll_|dev_|sess_)' >/dev/null; then
+    fail "staged diff contains a value that looks like a relay credential"
+  fi
+}
+
 require git
+
+if [[ "${GIT_ONLY}" == 1 ]]; then
+  check_git_hygiene
+  say "git hygiene check passed: ${ROOT}"
+  exit 0
+fi
+
+require dpkg-deb
 require nm
+WORK="$(mktemp -d "${TMPDIR:-/private/tmp}/rctl-release-check.XXXXXX")"
 
 if [[ -z "${DEB}" ]]; then
   DEB="$(ls -t "${ROOT}"/packages/*.deb 2>/dev/null | head -1 || true)"
@@ -122,36 +182,6 @@ strings "${WORK}/pkg/${APP_PAYLOAD}/rctlsbcap.dylib" | \
   grep -F 'PHPhotoLibrary' >/dev/null || \
   fail "SpringBoard payload has no PhotoKit media-delete owner"
 
-say "checking git-tracked secret paths"
-tracked_secret_paths="$(
-  git -C "${ROOT}" ls-files \
-    '.env' '.env.*' 'relay/.env' 'relay.env' 'personalized/**' \
-    '*.secret' '*.token' '*.pem' '*_ed25519' '*_ed25519.pub' \
-    'relay-config.plist' '*.p12' '*.mobileprovision' | \
-    grep -vx 'layout/usr/local/share/rctl/update-public-key.pem' || true
-)"
-if [[ -n "${tracked_secret_paths}" ]]; then
-  printf '%s\n' "${tracked_secret_paths}" >&2
-  fail "secret or personalized paths are tracked by git"
-fi
-
-say "checking staged files"
-staged_paths="$(git -C "${ROOT}" diff --cached --name-only)"
-staged_secret_paths="$(printf '%s\n' "${staged_paths}" | \
-  grep -E '(^|/)(\.env|relay\.env|relay-config\.plist)$|^personalized/|\.(secret|token|pem|p12|mobileprovision)$|_ed25519(\.pub)?$' | \
-  grep -vx 'layout/usr/local/share/rctl/update-public-key.pem' || true)"
-if [[ -n "${staged_secret_paths}" ]]; then
-  printf '%s\n' "${staged_secret_paths}" >&2
-  fail "secret or personalized paths are staged"
-fi
-
-say "checking working tree tracked diff for obvious relay secrets"
-if git -C "${ROOT}" diff --cached --unified=0 -- . \
-  ':(exclude)docs/**' ':(exclude)scripts/smoke_relay.sh' \
-  ':(exclude)scripts/release_check.sh' ':(exclude)relay/internal/relay/webdist/**' | \
-  grep '^+' | \
-  grep -E 'ENROLL_TOKEN=[^[:space:]]+|DeviceSecret[^[:space:]]*[=:][^[:space:]]{20,}|string>[^<]*(wss://|enroll_|dev_|sess_)' >/dev/null; then
-  fail "staged diff contains a value that looks like a relay credential"
-fi
+check_git_hygiene
 
 say "release check passed: ${DEB}"

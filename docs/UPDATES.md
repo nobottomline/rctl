@@ -15,18 +15,16 @@ Custom catalogs without a declared target still rely on device-side verification
 
 Ordinary rootless builds advertise `update.transactional` and
 `update.transactional.rootless`; no qualification build flag is required.
-Physical `0.4.3 -> 0.4.4` acceptance passed through the relay admin Update button
-on both tested lanes, preserving relay identity. Failed-runtime rollback and
-external-watchdog recovery have separate, version-scoped evidence; earlier
-passes do not qualify every later candidate. An architecture-bound catalog and
+Physical acceptance through the relay admin Update button, failed-runtime
+rollback, and external-watchdog recovery each have separate, version-scoped
+evidence; earlier passes do not qualify every later candidate. An architecture-bound catalog and
 verified target and rollback packages remain mandatory. See
 [ROOTLESS-RELEASE.md](ROOTLESS-RELEASE.md) for the exact evidence and open gates.
 
 The public Cydia/Installer/Sileo/Zebra feed is a separate distribution channel.
-Relay installations should continue to use this transactional updater. A
-release is eligible for the public APT ledger only after its qualification
-report proves the real package-manager upgrade and recovery paths; see
-`APT-REPOSITORY.md`.
+Relay installations should continue to use this transactional updater. APT
+distributes the exact packages of a published stable release after independent
+verification; see [APT publication](APT-REPOSITORY.md).
 
 ## Security model
 
@@ -92,8 +90,9 @@ URL. The admin menu selects the configured lane from device capabilities.
 A catalog containing only its target cannot update an older installation: the
 installed version must also be present as a verified rollback package and differ
 from the target. List supported historical rootless tags through the draft
-workflow's `rootless_rollback_tags` input, independently of rootful
-`rollback_tags`. Qualification can use a separate signed catalog containing the
+workflow's required `rootless_rollback_tags` input, independently of rootful
+`rollback_tags`; `scripts/release.sh rollback-tags` derives both lists from
+verified published releases (see [RELEASING.md](RELEASING.md)). Qualification can use a separate signed catalog containing the
 exact test artifacts; that does not publish them or qualify the final public
 catalog URLs.
 

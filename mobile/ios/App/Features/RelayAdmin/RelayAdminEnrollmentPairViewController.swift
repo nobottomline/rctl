@@ -41,8 +41,14 @@ final class RelayAdminEnrollmentPairViewController: RCViewController, UIScrollVi
     private var isAuthenticating = false
     private var activeOperation: Operation?
     private var operationGeneration: UInt64 = 0
-    private var operationTask: Task<Void, Never>?
+    nonisolated(unsafe) private var operationTask: Task<Void, Never>?
+    nonisolated(unsafe) private var overviewRefreshTask: Task<Void, Never>?
     private var pendingShareFile: TemporaryShareFile?
+
+    deinit {
+        operationTask?.cancel()
+        overviewRefreshTask?.cancel()
+    }
     private var progress: RCProgressHandle?
     private var errorMessage: String?
     private var errorHint: String?
@@ -108,11 +114,13 @@ final class RelayAdminEnrollmentPairViewController: RCViewController, UIScrollVi
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        Task {
-            if admin.overview.value == nil {
-                await admin.overview.refresh()
+        overviewRefreshTask?.cancel()
+        overviewRefreshTask = Task { [weak self] in
+            guard let self else { return }
+            if self.admin.overview.value == nil {
+                await self.admin.overview.refresh()
             } else {
-                await admin.overview.refreshIfStale(maxAge: 60)
+                await self.admin.overview.refreshIfStale(maxAge: 60)
             }
         }
     }
@@ -126,6 +134,8 @@ final class RelayAdminEnrollmentPairViewController: RCViewController, UIScrollVi
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
+        overviewRefreshTask?.cancel()
+        overviewRefreshTask = nil
         renderer.suspend()
     }
 
@@ -593,8 +603,9 @@ final class RelayAdminEnrollmentPairViewController: RCViewController, UIScrollVi
 
     private func presentDownloadedPackage(_ file: TemporaryShareFile) {
         if let presentShareSheet {
+            let shareFiles = environment.shareFiles
             presentShareSheet(file, primaryButton) { [weak self] _ in
-                self?.environment.shareFiles.remove(file)
+                shareFiles.remove(file)
                 self?.popAfterPackageShare()
             }
             return

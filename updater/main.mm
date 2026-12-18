@@ -44,14 +44,48 @@ static void ensureDirectory(NSString *path) {
     chmod(path.fileSystemRepresentation, 0700);
 }
 
+static bool writeAllFD(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t written = 0;
+    while (written < len) {
+        ssize_t count = write(fd, p + written, len - written);
+        if (count < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (count == 0) return false;
+        written += (size_t)count;
+    }
+    return true;
+}
+
+static bool writeAtomicFile(NSString *path, NSData *data, mode_t mode, uid_t uid, gid_t gid, bool setOwner) {
+    if (!path.length || !data) return false;
+    NSString *tmpl = [path stringByAppendingString:@".tmp.XXXXXX"];
+    char *buf = strdup(tmpl.fileSystemRepresentation);
+    if (!buf) return false;
+    int fd = mkstemp(buf);
+    if (fd < 0) { free(buf); return false; }
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    bool ok = (fchmod(fd, mode) == 0);
+    if (ok && setOwner) (void)fchown(fd, uid, gid);
+    if (ok && data.length > 0) ok = writeAllFD(fd, data.bytes, data.length);
+    if (ok) {
+        int rc;
+        do { rc = fsync(fd); } while (rc < 0 && errno == EINTR);
+        if (rc != 0) ok = false;
+    }
+    if (close(fd) != 0) ok = false;
+    if (ok && rename(buf, path.fileSystemRepresentation) != 0) ok = false;
+    if (!ok) unlink(buf);
+    free(buf);
+    return ok;
+}
+
 static void writeJSON(NSString *path, NSDictionary *value, mode_t mode) {
     NSData *data = [NSJSONSerialization dataWithJSONObject:value options:0 error:nil];
     if (!data) return;
-    NSString *temporary = [path stringByAppendingFormat:@".tmp.%d", getpid()];
-    if ([data writeToFile:temporary atomically:NO]) {
-        chmod(temporary.fileSystemRepresentation, mode);
-        rename(temporary.fileSystemRepresentation, path.fileSystemRepresentation);
-    }
+    (void)writeAtomicFile(path, data, mode, 0, 0, false);
 }
 
 static void writeStatus(NSString *job, NSString *phase, NSString *message,
@@ -69,11 +103,11 @@ static void writeStatus(NSString *job, NSString *phase, NSString *message,
 }
 
 static void touchFile(NSString *path) {
-    int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT, 0600);
+    int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
     if (fd >= 0) {
-        ftruncate(fd, 0);
+        (void)ftruncate(fd, 0);
         const char byte = '1';
-        write(fd, &byte, 1);
+        (void)writeAllFD(fd, &byte, 1);
         close(fd);
     }
 }
@@ -136,6 +170,11 @@ static BOOL secureHTTPSURL(NSString *value) {
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask
  didReceiveResponse:(NSURLResponse *)response
   completionHandler:(void (^)(NSURLSessionResponseDisposition disposition))completionHandler {
+    if (![response isKindOfClass:NSHTTPURLResponse.class]) {
+        self.failure = @"non-HTTP response";
+        completionHandler(NSURLSessionResponseCancel);
+        return;
+    }
     NSInteger status = [(NSHTTPURLResponse *)response statusCode];
     long long expected = response.expectedContentLength;
     if (status < 200 || status >= 300) self.failure = [NSString stringWithFormat:@"HTTP %ld", (long)status];
@@ -152,16 +191,10 @@ static BOOL secureHTTPSURL(NSString *value) {
     }
     self.received += data.length;
     if (self.outputFD >= 0) {
-        const uint8_t *bytes = (const uint8_t *)data.bytes;
-        NSUInteger written = 0;
-        while (written < data.length) {
-            ssize_t count = write(self.outputFD, bytes + written, data.length - written);
-            if (count <= 0) {
-                self.failure = @"artifact write failed";
-                [dataTask cancel];
-                return;
-            }
-            written += (NSUInteger)count;
+        if (!writeAllFD(self.outputFD, data.bytes, data.length)) {
+            self.failure = @"artifact write failed";
+            [dataTask cancel];
+            return;
         }
     } else {
         [self.data appendData:data];
@@ -218,13 +251,15 @@ static BOOL downloadFile(NSString *url, NSString *destination, unsigned long lon
     }
     NSString *temporary = [destination stringByAppendingString:@".download"];
     unlink(temporary.fileSystemRepresentation);
-    int output = open(temporary.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    int output = open(temporary.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (output < 0) {
         if (errorOut) *errorOut = @"artifact destination unavailable";
         return NO;
     }
     RCTLBoundedDownload *download = startBoundedDownload(url, maximum, output, 20 * 60);
-    BOOL synced = fsync(output) == 0;
+    int syncRC;
+    do { syncRC = fsync(output); } while (syncRC < 0 && errno == EINTR);
+    BOOL synced = syncRC == 0;
     close(output);
     if (download.failure || !synced || rename(temporary.fileSystemRepresentation, destination.fileSystemRepresentation) != 0) {
         unlink(temporary.fileSystemRepresentation);
@@ -235,25 +270,36 @@ static BOOL downloadFile(NSString *url, NSString *destination, unsigned long lon
 }
 
 static NSString *sha256File(NSString *path) {
-    FILE *file = fopen(path.fileSystemRepresentation, "rb");
-    if (!file) return nil;
+    int fd = open(path.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return nil;
     mbedtls_sha256_context context;
     mbedtls_sha256_init(&context);
     mbedtls_sha256_starts(&context, 0);
     unsigned char buffer[64 * 1024];
-    size_t count = 0;
-    while ((count = fread(buffer, 1, sizeof(buffer), file)) > 0) {
-        mbedtls_sha256_update(&context, buffer, count);
+    BOOL readOK = YES;
+    for (;;) {
+        ssize_t count = read(fd, buffer, sizeof(buffer));
+        if (count == 0) break;
+        if (count < 0) {
+            if (errno == EINTR) continue;
+            readOK = NO;
+            break;
+        }
+        mbedtls_sha256_update(&context, buffer, (size_t)count);
     }
-    BOOL readOK = ferror(file) == 0;
-    fclose(file);
+    close(fd);
     unsigned char digest[32];
     mbedtls_sha256_finish(&context, digest);
     mbedtls_sha256_free(&context);
     if (!readOK) return nil;
-    NSMutableString *hex = [NSMutableString stringWithCapacity:64];
-    for (unsigned char byte : digest) [hex appendFormat:@"%02x", byte];
-    return hex;
+    static const char kHex[] = "0123456789abcdef";
+    char hex[65];
+    for (size_t i = 0; i < sizeof(digest); ++i) {
+        hex[i * 2] = kHex[digest[i] >> 4];
+        hex[i * 2 + 1] = kHex[digest[i] & 0x0F];
+    }
+    hex[64] = '\0';
+    return [NSString stringWithUTF8String:hex];
 }
 
 static BOOL verifyEnvelope(NSData *envelopeData, NSDictionary **payloadOut, NSString **errorOut) {
@@ -341,6 +387,8 @@ static int runProcess(NSString *executable, NSArray<NSString *> *arguments, NSSt
 static NSString *captureProcess(NSString *executable, NSArray<NSString *> *arguments) {
     int pipes[2];
     if (pipe(pipes) != 0) return nil;
+    fcntl(pipes[0], F_SETFD, FD_CLOEXEC);
+    fcntl(pipes[1], F_SETFD, FD_CLOEXEC);
     NSMutableArray<NSData *> *storage = [NSMutableArray array];
     std::vector<char *> argv;
     for (NSString *value in [@[[executable lastPathComponent]] arrayByAddingObjectsFromArray:arguments]) {
@@ -360,9 +408,20 @@ static NSString *captureProcess(NSString *executable, NSArray<NSString *> *argum
     close(pipes[1]);
     if (rc != 0) { close(pipes[0]); return nil; }
     NSMutableData *output = [NSMutableData data];
-    uint8_t buffer[4096]; ssize_t count;
-    while ((count = read(pipes[0], buffer, sizeof(buffer))) > 0 && output.length < (64 << 10)) {
-        [output appendBytes:buffer length:(NSUInteger)count];
+    uint8_t buffer[4096];
+    for (;;) {
+        ssize_t count = read(pipes[0], buffer, sizeof(buffer));
+        if (count == 0) break;
+        if (count < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        // Keep draining past the 64 KiB cap so the child never blocks on a full pipe.
+        if (output.length < (64 << 10)) {
+            NSUInteger room = (64 << 10) - output.length;
+            NSUInteger take = (NSUInteger)count < room ? (NSUInteger)count : room;
+            [output appendBytes:buffer length:take];
+        }
     }
     close(pipes[0]);
     int status = 0;
@@ -390,9 +449,7 @@ static BOOL packageMatches(NSString *artifact, NSString *expectedVersion) {
 static BOOL restoreRelay(NSString *backup, NSString *logPath) {
     if (!backup.length || ![NSFileManager.defaultManager fileExistsAtPath:backup]) return YES;
     NSData *relayData = [NSData dataWithContentsOfFile:backup options:0 error:nil];
-    if (!relayData.length || ![relayData writeToFile:kRelayPreferences atomically:YES]) return NO;
-    chmod(kRelayPreferences.fileSystemRepresentation, 0600);
-    chown(kRelayPreferences.fileSystemRepresentation, 501, 501);
+    if (!relayData.length || !writeAtomicFile(kRelayPreferences, relayData, 0600, 501, 501, true)) return NO;
     NSString *plist = RCTL_ROOT_PATH_NS(@"/Library/LaunchDaemons/com.greatlove.rctld.plist");
 #if defined(RCTL_ROOTLESS)
     NSString *launchctl = RCTL_ROOT_PATH_NS(@"/bin/launchctl");
@@ -425,6 +482,9 @@ static NSDictionary *localJSON(NSString *path) {
     if (![path hasPrefix:@"/"] || [path containsString:@"\r"] || [path containsString:@"\n"]) return nil;
     int socketFD = socket(AF_INET, SOCK_STREAM, 0);
     if (socketFD < 0) return nil;
+    fcntl(socketFD, F_SETFD, FD_CLOEXEC);
+    int one = 1;
+    setsockopt(socketFD, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
     struct timeval timeout = {.tv_sec = 3, .tv_usec = 0};
     setsockopt(socketFD, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     setsockopt(socketFD, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
@@ -432,7 +492,9 @@ static NSDictionary *localJSON(NSString *path) {
     address.sin_family = AF_INET;
     address.sin_port = htons(8080);
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (connect(socketFD, (sockaddr *)&address, sizeof(address)) != 0) {
+    int crc;
+    do { crc = connect(socketFD, (sockaddr *)&address, sizeof(address)); } while (crc < 0 && errno == EINTR);
+    if (crc != 0) {
         close(socketFD);
         return nil;
     }
@@ -442,14 +504,18 @@ static NSDictionary *localJSON(NSString *path) {
     size_t sent = 0;
     while (sent < requestData.length) {
         ssize_t count = send(socketFD, bytes + sent, requestData.length - sent, 0);
+        if (count < 0 && errno == EINTR) continue;
         if (count <= 0) { close(socketFD); return nil; }
         sent += (size_t)count;
     }
     NSMutableData *response = [NSMutableData data];
     uint8_t buffer[4096];
-    ssize_t count = 0;
-    while ((count = recv(socketFD, buffer, sizeof(buffer), 0)) > 0 && response.length <= (1 << 20)) {
+    for (;;) {
+        ssize_t count = recv(socketFD, buffer, sizeof(buffer), 0);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) break;
         [response appendBytes:buffer length:(NSUInteger)count];
+        if (response.length > (1 << 20)) break;
     }
     close(socketFD);
     if (response.length > (1 << 20)) return nil;
@@ -475,8 +541,8 @@ static BOOL daemonVersionMatchesPackage(NSString *runningVersion, NSString *pack
 
 static BOOL verifyRuntime(NSString *version, BOOL expectRelay, NSTimeInterval timeout,
                           NSString *heartbeat) {
-    const NSTimeInterval deadline = NSDate.timeIntervalSinceReferenceDate + timeout;
-    while (NSDate.timeIntervalSinceReferenceDate < deadline) {
+    const NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + timeout;
+    while (NSProcessInfo.processInfo.systemUptime < deadline) {
         touchFile(heartbeat);
         NSDictionary *capabilities = localJSON(@"/v1/capabilities");
         NSString *runningVersion = [capabilities[@"daemon"] isKindOfClass:NSDictionary.class] ? capabilities[@"daemon"][@"version"] : nil;
@@ -562,8 +628,15 @@ static int watchdogMain(NSString *planPath, pid_t parentPID) {
                 for (int i = 0; i < 10 && kill(parentPID, 0) == 0; ++i) sleep(1);
                 if (kill(parentPID, 0) == 0) kill(parentPID, SIGKILL);
             }
-            int lock = open([[kStateRoot stringByAppendingPathComponent:@"update.lock"] fileSystemRepresentation], O_CREAT | O_RDWR, 0600);
-            if (lock < 0 || flock(lock, LOCK_EX) != 0) { if (lock >= 0) close(lock); return 1; }
+            int lock = open([[kStateRoot stringByAppendingPathComponent:@"update.lock"] fileSystemRepresentation], O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+            int frc = -1;
+            if (lock >= 0) { do { frc = flock(lock, LOCK_EX); } while (frc < 0 && errno == EINTR); }
+            if (lock < 0 || frc != 0) { if (lock >= 0) close(lock); return 1; }
+            if ([NSFileManager.defaultManager fileExistsAtPath:success] ||
+                [NSFileManager.defaultManager fileExistsAtPath:rollbackComplete]) {
+                flock(lock, LOCK_UN); close(lock);
+                return 0;
+            }
             BOOL rolledBack = performRollback(plan, parentAlive ? @"Updater stalled; watchdog rollback" : @"Updater exited; watchdog rollback");
             flock(lock, LOCK_UN); close(lock);
             return rolledBack ? 0 : 1;
@@ -573,8 +646,15 @@ static int watchdogMain(NSString *planPath, pid_t parentPID) {
     kill(parentPID, SIGTERM);
     for (int i = 0; i < 10 && kill(parentPID, 0) == 0; ++i) sleep(1);
     if (kill(parentPID, 0) == 0) kill(parentPID, SIGKILL);
-    int lock = open([[kStateRoot stringByAppendingPathComponent:@"update.lock"] fileSystemRepresentation], O_CREAT | O_RDWR, 0600);
-    if (lock < 0 || flock(lock, LOCK_EX) != 0) { if (lock >= 0) close(lock); return 1; }
+    int lock = open([[kStateRoot stringByAppendingPathComponent:@"update.lock"] fileSystemRepresentation], O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    int frc = -1;
+    if (lock >= 0) { do { frc = flock(lock, LOCK_EX); } while (frc < 0 && errno == EINTR); }
+    if (lock < 0 || frc != 0) { if (lock >= 0) close(lock); return 1; }
+    if ([NSFileManager.defaultManager fileExistsAtPath:success] ||
+        [NSFileManager.defaultManager fileExistsAtPath:rollbackComplete]) {
+        flock(lock, LOCK_UN); close(lock);
+        return 0;
+    }
     BOOL rolledBack = performRollback(plan, @"Update exceeded watchdog deadline");
     flock(lock, LOCK_UN); close(lock);
     return rolledBack ? 0 : 1;
@@ -620,7 +700,7 @@ static int updateMain(NSString *requestPath, NSString *executable) {
     NSString *manifestURL = [request[@"manifest_url"] isKindOfClass:NSString.class] ? request[@"manifest_url"] : nil;
     if (!job.length || !secureHTTPSURL(manifestURL)) return 2;
     ensureDirectory(kStateRoot);
-    int lock = open([[kStateRoot stringByAppendingPathComponent:@"update.lock"] fileSystemRepresentation], O_CREAT | O_RDWR, 0600);
+    int lock = open([[kStateRoot stringByAppendingPathComponent:@"update.lock"] fileSystemRepresentation], O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB) != 0) {
         writeStatus(job, @"rejected", @"Another update is already active", @"", @"", YES);
         if (lock >= 0) close(lock);
@@ -678,8 +758,9 @@ static int updateMain(NSString *requestPath, NSString *executable) {
         }
         struct stat st = {};
         NSString *digest = sha256File(path);
+        NSString *expectedSHA = [metadata[@"sha256"] isKindOfClass:NSString.class] ? [metadata[@"sha256"] lowercaseString] : nil;
         if (stat(path.fileSystemRepresentation, &st) != 0 || (unsigned long long)st.st_size != [metadata[@"size"] unsignedLongLongValue] ||
-            ![digest isEqualToString:metadata[@"sha256"]] || !packageMatches(path, metadata[@"version"])) {
+            !expectedSHA || ![digest isEqualToString:expectedSHA] || !packageMatches(path, metadata[@"version"])) {
             writeStatus(job, @"failed", @"Artifact checksum or size mismatch", current, target, YES);
             cleanupTransactionFiles(work);
             flock(lock, LOCK_UN); close(lock); return 7;

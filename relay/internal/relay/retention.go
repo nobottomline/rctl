@@ -35,39 +35,74 @@ func (s *server) applyHistoryRetention(ctx context.Context, now time.Time) (cont
 		return 0, 0
 	}
 	cutoff := now.Add(-s.cfg.HistoryRetention).Unix()
-	if res, err := s.db.ExecContext(ctx, `DELETE FROM controllers WHERE status='revoked' AND revoked_at IS NOT NULL AND revoked_at<?`, cutoff); err == nil {
-		controllers, _ = res.RowsAffected()
+
+	if tx, err := s.db.BeginTx(ctx, nil); err == nil {
+		if res, err := tx.ExecContext(ctx, `DELETE FROM controllers WHERE status='revoked' AND revoked_at IS NOT NULL AND revoked_at<?`, cutoff); err == nil {
+			controllers, _ = res.RowsAffected()
+		} else if s.log != nil {
+			s.log.Warn("history retention: controllers", "error", err)
+		}
+		// Split the three disjoint terminal conditions so SQLite uses the partial
+		// indexes instead of a full table scan.
+		for _, q := range []string{
+			`DELETE FROM enrollments WHERE revoked_at IS NOT NULL AND revoked_at<?`,
+			`DELETE FROM enrollments WHERE used_at IS NOT NULL AND used_at<?`,
+			`DELETE FROM enrollments WHERE revoked_at IS NULL AND used_at IS NULL AND expires_at<?`,
+		} {
+			if res, err := tx.ExecContext(ctx, q, cutoff); err == nil {
+				n, _ := res.RowsAffected()
+				enrollments += n
+			} else if s.log != nil {
+				s.log.Warn("history retention: enrollments", "error", err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			_ = tx.Rollback()
+			if s.log != nil {
+				s.log.Warn("history retention: commit", "error", err)
+			}
+			controllers, enrollments = 0, 0
+		}
 	} else if s.log != nil {
-		s.log.Warn("history retention: controllers", "error", err)
-	}
-	// A "never" token has expires_at far in the future, so it only qualifies once
-	// revoked or used; an expired token qualifies when its expiry is older than the
-	// window, not merely past.
-	if res, err := s.db.ExecContext(ctx, `
-DELETE FROM enrollments
-WHERE (revoked_at IS NOT NULL AND revoked_at<?)
-   OR (used_at IS NOT NULL AND used_at<?)
-   OR (revoked_at IS NULL AND used_at IS NULL AND expires_at<?)`, cutoff, cutoff, cutoff); err == nil {
-		enrollments, _ = res.RowsAffected()
-	} else if s.log != nil {
-		s.log.Warn("history retention: enrollments", "error", err)
+		s.log.Warn("history retention: begin", "error", err)
 	}
 
 	// Guest grants have an absolute lifetime and single-use invitations. Retain
 	// only terminal history; sessions cascade with their owning grant.
+	var guestDeleted int64
+	var guestErr error
 	s.guestGrantsMu.Lock()
-	result, guestErr := s.db.ExecContext(ctx, `DELETE FROM guest_grants WHERE
-	 (revoked_at IS NOT NULL AND revoked_at<?) OR expires_at<? OR
-	 (claimed_at IS NULL AND claim_deadline<?) OR
-	 EXISTS(SELECT 1 FROM guest_sessions x WHERE x.grant_id=guest_grants.id AND x.ended_at IS NOT NULL AND x.ended_at<?)`, cutoff, cutoff, cutoff, cutoff)
+	if tx, err := s.db.BeginTx(ctx, nil); err == nil {
+		for _, q := range []string{
+			`DELETE FROM guest_grants WHERE revoked_at IS NOT NULL AND revoked_at<?`,
+			`DELETE FROM guest_grants WHERE expires_at<?`,
+			`DELETE FROM guest_grants WHERE claimed_at IS NULL AND claim_deadline<?`,
+			`DELETE FROM guest_grants WHERE id IN (SELECT grant_id FROM guest_sessions WHERE ended_at IS NOT NULL AND ended_at<?)`,
+		} {
+			res, err := tx.ExecContext(ctx, q, cutoff)
+			if err != nil {
+				guestErr = err
+				break
+			}
+			n, _ := res.RowsAffected()
+			guestDeleted += n
+		}
+		if guestErr == nil {
+			guestErr = tx.Commit()
+		}
+		if guestErr != nil {
+			_ = tx.Rollback()
+			guestDeleted = 0
+		}
+	} else {
+		guestErr = err
+	}
 	s.guestGrantsMu.Unlock()
 	if guestErr != nil && s.log != nil {
 		s.log.Warn("history retention: guest grants", "error", guestErr)
 	}
-	if guestErr == nil {
-		if n, _ := result.RowsAffected(); n > 0 {
-			s.auditSystem("guest_history_retention_applied", "grants", n)
-		}
+	if guestErr == nil && guestDeleted > 0 {
+		s.auditSystem("guest_history_retention_applied", "grants", guestDeleted)
 	}
 	if controllers > 0 || enrollments > 0 {
 		s.auditSystem("history_retention_applied", "controllers", controllers, "enrollments", enrollments,

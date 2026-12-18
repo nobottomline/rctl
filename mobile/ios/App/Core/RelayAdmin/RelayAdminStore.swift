@@ -113,11 +113,15 @@ class RelayAdminStore<Value: Sendable>: ObservableObject, RelayAdminStoring {
     private var inFlight: InFlightLoad?
     private var pollingTokens: Set<UUID> = []
     private var pollingAllowed = false
-    private var pollTask: Task<Void, Never>?
+    nonisolated(unsafe) private var pollTask: Task<Void, Never>?
 
     init(section: RelayAdminSection, service: RelayAdminService) {
         self.section = section
         self.service = service
+    }
+
+    deinit {
+        pollTask?.cancel()
     }
 
     // MARK: Subclass hooks

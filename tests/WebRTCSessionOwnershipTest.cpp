@@ -173,6 +173,22 @@ static std::shared_ptr<rtc::PeerConnection> add(const char *id, void *owner) {
 
 static bool operationsConfirmed=false;
 static bool operationsEnd(const char*) {return operationsConfirmed;}
+static bool operationsTickSawPrematureClose=false;
+static bool operationsTickChecked=false;
+static bool racingOperationsEnd(const char *id) {
+    // Simulate the auth watchdog waking up from release_guest_input_locked()
+    // while destroy_session() is still draining opsEnd(): authorization_tick()
+    // must neither re-enter opsEnd() nor emit a premature "closed" ack.
+    if (!operationsTickChecked) {
+        operationsTickChecked = true;
+        lastSignalKind.clear();
+        authorization_tick(authorization_now());
+        if (lastSignalKind == "closed" || !g_guestOperationsRetiring.count(id)) {
+            operationsTickSawPrematureClose = true;
+        }
+    }
+    return operationsConfirmed;
+}
 static void testGuestOperationsRetirement() {
     int owner;
     rctl_webrtc_set_guest_operations(nullptr,operationsEnd,nullptr);
@@ -187,7 +203,30 @@ static void testGuestOperationsRetirement() {
     assert(!rctl_webrtc_guest_operations_current(id)&&g_guestOperationsRetiring.count(id)&&lastSignalKind=="close");
     operationsConfirmed=true;authorization_tick(authorization_now());
     assert(!g_guestOperationsRetiring.count(id)&&lastSignalKind=="closed");
-    rctl_webrtc_unroute_session(id);rctl_webrtc_set_guest_operations(nullptr,nullptr,nullptr);
+    rctl_webrtc_unroute_session(id);
+
+    // Concurrent watchdog wakeup during destroy_session() opsEnd() drain must
+    // never emit "closed" early even when guestInput fence is already ready.
+    operationsConfirmed = false;
+    operationsTickSawPrematureClose = false;
+    operationsTickChecked = false;
+    endConfirmed = true;
+    rctl_webrtc_set_guest_input_cb(nullptr, guestEnd);
+    rctl_webrtc_set_guest_operations(nullptr, racingOperationsEnd, nullptr);
+    const char *raceId = "guest-ops-drain-race";
+    rctl_webrtc_route_session(raceId, captureChallenge, &owner);
+    rctl_webrtc_handle_signal(R"({"id":"guest-ops-drain-race","kind":"open","payload":{"role":"screen","access_mode":"guest-v1","allow_direct":true,"authorization_revision":1,"permissions":["screen.view","input.keyboard","files.list"],"ice":[]}})");
+    rctl_webrtc_handle_signal(json{{"id",raceId},{"kind","authorization_renew"},{"payload",{{"nonce",challengeNonce},{"authorization_revision",1},{"remaining_ms",20000}}}}.dump().c_str());
+    rctl_webrtc_handle_signal(json{{"id",raceId},{"kind","close"}}.dump().c_str());
+    assert(operationsTickChecked && !operationsTickSawPrematureClose);
+    assert(g_guestOperationsRetiring.count(raceId) && lastSignalKind == "close");
+    operationsConfirmed = true;
+    authorization_tick(authorization_now());
+    assert(!g_guestOperationsRetiring.count(raceId) && !g_guestRetiring.count(raceId) && lastSignalKind == "closed");
+    rctl_webrtc_unroute_session(raceId);
+    rctl_webrtc_set_guest_input_cb(nullptr, nullptr);
+    rctl_webrtc_set_guest_operations(nullptr,nullptr,nullptr);
+    fencedEnds = 0;
 }
 
 int main() {

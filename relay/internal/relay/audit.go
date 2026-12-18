@@ -71,22 +71,36 @@ func (s *server) actorFor(r *http.Request, args []any) auditActor {
 	if principal, ok := controllerFromContext(r.Context()); ok {
 		return auditActor{Kind: "controller", ID: principal.ControllerID, Label: principal.Name}
 	}
-	fields := make(map[string]any, len(args)/2)
+	var sessionID, controllerID, controllerName, deviceID string
 	for i := 0; i+1 < len(args); i += 2 {
-		if key, ok := args[i].(string); ok {
-			fields[key] = args[i+1]
+		key, ok := args[i].(string)
+		if !ok {
+			continue
+		}
+		val, ok := args[i+1].(string)
+		if !ok {
+			continue
+		}
+		switch key {
+		case "session_id":
+			sessionID = val
+		case "controller_id":
+			controllerID = val
+		case "controller_name":
+			controllerName = val
+		case "device_id":
+			deviceID = val
 		}
 	}
 	// Login has no cookie yet; the handler names the session it just created.
-	if id, ok := fields["session_id"].(string); ok && strings.HasPrefix(id, "sess_") {
-		return adminActor(r, id)
+	if strings.HasPrefix(sessionID, "sess_") {
+		return adminActor(r, sessionID)
 	}
-	if id, ok := fields["controller_id"].(string); ok && id != "" {
-		label, _ := fields["controller_name"].(string)
-		return auditActor{Kind: "controller", ID: id, Label: label}
+	if controllerID != "" {
+		return auditActor{Kind: "controller", ID: controllerID, Label: controllerName}
 	}
-	if id, ok := fields["device_id"].(string); ok && id != "" {
-		return auditActor{Kind: "device", ID: id}
+	if deviceID != "" {
+		return auditActor{Kind: "device", ID: deviceID}
 	}
 	return auditActor{}
 }
@@ -125,20 +139,32 @@ func (s *server) persistAudit(event, ip, sessionID, method, path string, actor a
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if _, err := s.db.ExecContext(ctx, `
+	stmt, err := s.cachedStmt(s.db, stmtAuditInsert, `
 INSERT INTO audit_log (ts, event, ip, session_id, method, path, detail, actor_kind, actor_id, actor_label, actor_ua, actor_hints, actor_touch)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		time.Now().Unix(), event, ip, sessionID, method, path, detail,
-		nullIfEmpty(actor.Kind), nullIfEmpty(actor.ID), nullIfEmpty(actor.Label),
-		nullIfEmpty(actor.UA), nullIfEmpty(actor.Hints), actor.Touch); err != nil {
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
 		if s.log != nil {
 			s.log.Warn("audit persist failed", "error", err)
 		}
 		return
 	}
-	// Keep the table bounded (no-op until it grows past the cap).
-	_, _ = s.db.ExecContext(ctx,
-		`DELETE FROM audit_log WHERE id <= (SELECT MAX(id) FROM audit_log) - ?`, auditLogCap)
+	res, err := stmt.ExecContext(ctx,
+		time.Now().Unix(), event, ip, sessionID, method, path, detail,
+		nullIfEmpty(actor.Kind), nullIfEmpty(actor.ID), nullIfEmpty(actor.Label),
+		nullIfEmpty(actor.UA), nullIfEmpty(actor.Hints), actor.Touch)
+	if err != nil {
+		if s.log != nil {
+			s.log.Warn("audit persist failed", "error", err)
+		}
+		return
+	}
+	// Keep the table bounded; skip the prune query entirely until the row ID
+	// crosses the cap, and use a direct PK range delete without a subquery.
+	if lastID, err := res.LastInsertId(); err == nil && lastID > auditLogCap {
+		if trimStmt, err := s.cachedStmt(s.db, stmtAuditTrim, `DELETE FROM audit_log WHERE id <= ?`); err == nil {
+			_, _ = trimStmt.ExecContext(ctx, lastID-auditLogCap)
+		}
+	}
 }
 
 // auditSystem records an event the relay performed on its own (retention, startup

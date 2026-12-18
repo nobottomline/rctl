@@ -106,8 +106,8 @@ private final class PresenceCoordinator {
         let controllerID: String
     }
 
-    private let appModel: ControllerAppModel
-    private var task: Task<Void, Never>?
+    private weak var appModel: ControllerAppModel?
+    nonisolated(unsafe) private var task: Task<Void, Never>?
     private var identity: Identity?
     private var cancellables: Set<AnyCancellable> = []
 
@@ -120,6 +120,10 @@ private final class PresenceCoordinator {
             .store(in: &cancellables)
     }
 
+    deinit {
+        task?.cancel()
+    }
+
     private func update(profile: ControllerProfile?, active: Bool) {
         let next = active ? profile.map { Identity(relayID: $0.relayID, origin: $0.origin, controllerID: $0.controller.id) } : nil
         guard next != identity else { return }
@@ -127,8 +131,8 @@ private final class PresenceCoordinator {
         task?.cancel()
         task = nil
         guard next != nil, let profile else { return }
-        task = Task { [appModel] in
-            await appModel.maintainPresence(for: profile)
+        task = Task { [weak appModel] in
+            await appModel?.maintainPresence(for: profile)
         }
     }
 }

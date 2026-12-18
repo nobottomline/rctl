@@ -34,7 +34,7 @@ public struct KeychainControllerStore: Sendable {
     }
 
     public func save(_ credential: ControllerRefreshCredential) throws {
-        let data = try JSONEncoder().encode(credential)
+        let data = try ControllerAPIClient.plainEncoder.encode(credential)
         try write(data, service: credentialService, account: accountName(for: credential.relayID))
     }
 
@@ -43,7 +43,7 @@ public struct KeychainControllerStore: Sendable {
             return nil
         }
         do {
-            return try JSONDecoder().decode(ControllerRefreshCredential.self, from: data)
+            return try ControllerAPIClient.decoder.decode(ControllerRefreshCredential.self, from: data)
         } catch {
             throw ControllerClientError.corruptCredential
         }
@@ -59,7 +59,10 @@ public struct KeychainControllerStore: Sendable {
     }
 
     private func accountName(for relayID: String) -> String {
-        Data(SHA256.hash(data: Data(relayID.utf8))).base64URLEncodedString
+        var copy = relayID
+        return copy.withUTF8 { utf8 in
+            Base64URL.encode(SHA256.hash(data: UnsafeRawBufferPointer(utf8)))
+        }
     }
 
     static func resolveNewSigningKey(

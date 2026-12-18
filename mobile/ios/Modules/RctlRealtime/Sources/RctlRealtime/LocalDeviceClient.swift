@@ -2,6 +2,7 @@
 import RctlProtocol
 
 public final class LocalDeviceClient: Sendable {
+    private static let decoder = JSONDecoder()
     private let session: URLSession
     private let delegation: RequestDelegation
 
@@ -26,7 +27,7 @@ public final class LocalDeviceClient: Sendable {
         try Task.checkCancellation()
         let capabilities: Capabilities
         do {
-            capabilities = try JSONDecoder().decode(Capabilities.self, from: data).validated()
+            capabilities = try Self.decoder.decode(Capabilities.self, from: data).validated()
             guard capabilities.component == "daemon" else { throw LocalConnectionError.invalidResponse }
         } catch {
             throw LocalConnectionError.invalidResponse
@@ -100,6 +101,7 @@ final class LocalCapabilitiesRequest: NSObject, URLSessionDataDelegate, @uncheck
     private var dedicatedSession: URLSession?
     private var continuation: CheckedContinuation<Data, Error>?
     private var cancelled = false
+    private var receivedValidResponse = false
     private var data = Data()
 
     init(session: URLSession, address: LocalDeviceAddress, delegation: RequestDelegation) {
@@ -173,6 +175,17 @@ final class LocalCapabilitiesRequest: NSObject, URLSessionDataDelegate, @uncheck
             completionHandler(.cancel)
             return
         }
+        lock.lock()
+        guard !cancelled, continuation != nil else {
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+        receivedValidResponse = true
+        if response.expectedContentLength > 0 {
+            data.reserveCapacity(min(Int(response.expectedContentLength), Self.limit))
+        }
+        lock.unlock()
         completionHandler(.allow)
     }
 
@@ -187,9 +200,26 @@ final class LocalCapabilitiesRequest: NSObject, URLSessionDataDelegate, @uncheck
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         lock.lock()
-        let result: Result<Data, Error> = error.map { .failure($0) } ?? .success(data)
+        let continuation = self.continuation
+        self.continuation = nil
+        let activeTask = self.task
+        self.task = nil
+        let dedicatedSession = self.dedicatedSession
+        self.dedicatedSession = nil
+        let payload = data
+        data = Data()
+        let validResponse = receivedValidResponse
         lock.unlock()
-        finish(result)
+        activeTask?.cancel()
+        dedicatedSession?.invalidateAndCancel()
+        guard let continuation else { return }
+        if let error {
+            continuation.resume(throwing: error)
+        } else if validResponse {
+            continuation.resume(returning: payload)
+        } else {
+            continuation.resume(throwing: LocalConnectionError.invalidResponse)
+        }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask,

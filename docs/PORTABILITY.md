@@ -8,12 +8,13 @@ Pro with iPadOS 15.5, ordinary Dopamine, and ElleKit includes LAN/relay control,
 input, media, enrollment preservation, and signed updates. Exact versions and
 limits are recorded in [Rootless Release Readiness](ROOTLESS-RELEASE.md).
 
-As of 2026-09-19, `0.4.4` is published as GitHub latest. The full qualification
-matrix is not yet complete. APT rootless
-admission remains pending. Publication does not qualify iOS 16, other hardware,
-or RootHide. See [Rootless Installation and Testing](ROOTLESS.md) for build,
-installation, and recovery. The rootful lane retains its existing deployment
-target and installation paths.
+Published versions and APT availability are tracked in the
+[project status](../README.md#project-status); version-scoped evidence and open
+gates are in [Rootless Release Readiness](ROOTLESS-RELEASE.md). Publication does
+not qualify iOS 16, other hardware, or RootHide. See
+[Rootless Installation and Testing](ROOTLESS.md) for build, installation, and
+recovery. The rootful lane retains its existing deployment target and
+installation paths.
 
 ## Build lanes
 
@@ -91,8 +92,9 @@ Qualification and tooling boundaries:
   inappropriate for rootless recovery.
 - `scripts/audio.sh` is a rootful operator helper, not the rootless test entry
   point. Exercise audio through the web control client.
-- Rootless APT publication. GitHub latest contains both architectures, but its
-  publication does not waive the separate rootless APT admission requirements.
+- APT distribution follows the stable GitHub release for both architectures;
+  see [APT publication](APT-REPOSITORY.md). Distribution does not complete the
+  open package-manager recovery checks.
 
 ## Private API policy
 

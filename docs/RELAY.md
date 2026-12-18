@@ -145,10 +145,10 @@ reloads `rctld`, so the daemon reads the config on startup.
 `scripts/personalize_deb.sh` is the lower-level command behind
 `make package-relay`. It can still be used directly by automation or CI.
 
-Docker is the recommended self-hosted install path because it standardizes
-environment variables, the SQLite volume, restarts, and port binding. The
-relay is still a normal Go binary; advanced users can run it directly under
-systemd.
+The [setup wizard](SETUP.md) is the recommended self-hosted install path. For
+an operator-managed host, the relay is a normal Go binary that can also run
+under Docker Compose or systemd; see
+[Manual VPS Deployment](#manual-vps-deployment-unmanaged).
 
 ## Versions and updates
 
@@ -165,11 +165,14 @@ public key pinned in the package. The admin update action remains hidden when it
 is unset. See `docs/UPDATES.md` for release generation, rollback invariants, and
 the device verification sequence.
 
-## VPS Deployment
+## Manual VPS Deployment (unmanaged)
 
-### Recommended Docker Deployment
+The [setup wizard](SETUP.md) is the recommended deployment: it owns TLS, TURN,
+backups, upgrades, and recovery. Use this section only for an operator-managed
+host that the wizard does not own. Once a host has a wizard ownership manifest,
+use `rctl-setup upgrade` instead of any manual step below.
 
-Recommended baseline:
+### Docker Compose
 
 ```sh
 cd relay
@@ -333,11 +336,15 @@ token and use `make package-relay` instead.
   overwrites `X-Forwarded-For` and `X-Real-IP`.
 - `RCTL_RELAY_ADMIN_SECRET` and `RCTL_RELAY_SESSION_SECRET` are long random
   values and are not reused anywhere else.
-- The public GitHub release `.deb` is built with plain `make package`, not
-  `make package-relay`.
-- Run `make release-check` before uploading a public `.deb`.
+- Public `.deb` files come only from the tag-bound release workflow; see
+  [RELEASING.md](RELEASING.md) and [QUALIFICATION.md](QUALIFICATION.md). Never
+  upload a locally built package to a release.
 - The private relay-enabled `.deb` from `personalized/` is never uploaded to a
   public release.
+
+To replace the relay binary and control client on an unmanaged systemd host
+with backup, acceptance checks, and automatic rollback, use
+`scripts/deploy-relay.sh`; see [RELEASING.md](RELEASING.md#relay-candidate-and-unmanaged-vps-deploy).
 
 ## Single Domain Routing
 
@@ -596,6 +603,10 @@ connections during upgrades.
 
 ### Local network policy
 
+The security model, operator guidance, and SSH recovery for both package lanes
+are in [SECURITY.md](SECURITY.md#local-network-policy). This section covers the
+device configuration and API contract.
+
 Relay packages preserve direct LAN control by default. For an approved online
 device, the admin device menu can switch between `LAN + Relay` and `Relay only`.
 The latter persists `LocalAccessEnabled=false` and restarts `rctld`; its HTTP
@@ -606,17 +617,9 @@ unless at least one enabled relay entry already contains a long-lived
 
 The mutation uses `POST application/json` and a short-lived confirmation token
 bound to `local_access:relay-only` or `local_access:lan`. The product UI exposes
-it to authenticated relay administrators through the normal device proxy; as
-with every local API, a trusted-LAN caller that can already reach port `8080`
-has equivalent root control. A daemon restart causes a brief expected
-offline/reconnect interval.
-
-The policy is device-wide and preserved during public upgrades and additional
-relay enrollment. Relay-only mode never falls back to LAN automatically on
-relay loss. Conversely, relay revocation cannot restrict an independent LAN
-caller while LAN is enabled. Complete enrollment on a trusted network, verify
-relay access and independent recovery, then explicitly disable LAN before
-using an untrusted network. See [recovery for both package lanes](SECURITY.md#local-network-policy).
+it to authenticated relay administrators through the normal device proxy. A
+daemon restart causes a brief expected offline/reconnect interval. The value is
+device-wide and preserved by public upgrades and additional relay enrollment.
 
 ## Security Rules
 
@@ -686,10 +689,9 @@ personalized/
 relay-config.plist
 ```
 
-Before publishing a release, verify that the `.deb` was produced by plain
-`make package`, not `make package-relay` or `scripts/personalize_deb.sh`, then
-run:
-
-```sh
-make release-check
-```
+Public release packages are built only by the tag-bound release workflow,
+which audits them before assembling the draft; see [RELEASING.md](RELEASING.md).
+For a locally built test artifact, `make release-check` (or
+`scripts/release_check.sh PATH.deb`) confirms that it is a clean public package
+rather than output of `make package-relay` or `scripts/personalize_deb.sh`.
+Never upload such a local artifact to a release.

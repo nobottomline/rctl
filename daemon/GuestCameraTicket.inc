@@ -9,6 +9,7 @@ struct GuestStill {
     NSData *jpeg=nil;
 };
 std::mutex guestStillMutex;
+std::condition_variable guestStillCond;
 std::shared_ptr<GuestStill> guestStill;
 std::mutex stillCaptureMutex;
 std::mutex screenSnapshotMutex;
@@ -34,8 +35,8 @@ char *guest_camera_internal(const char *method,const char *path,const char *quer
     }
     char token[80]={};get_param(query,"ticket",token,sizeof token);
     if(strcmp(method,"POST")||state->token!=token){*status=403;return strdup("{\"error\":\"invalid_capture_ticket\"}");}
-    if(!strcmp(path,"/v1/guest_camera_stopped")){state->stopped=true;return strdup("{\"ok\":true}");}
+    if(!strcmp(path,"/v1/guest_camera_stopped")){state->stopped=true;guestStillCond.notify_all();return strdup("{\"ok\":true}");}
     if(state->ended||guest_clock()>=state->deadline||bodyLength<=0||bodyLength>32*1024*1024){*status=410;return strdup("{\"error\":\"capture_ended\"}");}
-    state->jpeg=[NSData dataWithBytes:body length:bodyLength];return strdup("{\"ok\":true}");
+    state->jpeg=[NSData dataWithBytes:body length:bodyLength];guestStillCond.notify_all();return strdup("{\"ok\":true}");
 }
 }

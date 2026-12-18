@@ -21,6 +21,7 @@ final class RctlMetalVideoView: UIView {
     private var metalLayer: CAMetalLayer {
         layer as! CAMetalLayer
     }
+    private var lastDrawableSize = CGSize.zero
 
     override init(frame: CGRect) {
         guard
@@ -63,9 +64,16 @@ final class RctlMetalVideoView: UIView {
         super.layoutSubviews()
         let scale = window?.screen.scale ?? UIScreen.main.scale
         let drawableSize = CGSize(width: bounds.width * scale, height: bounds.height * scale)
-        metalLayer.contentsScale = scale
-        metalLayer.drawableSize = drawableSize
-        presenter.setDrawableSize(drawableSize)
+        if metalLayer.contentsScale != scale {
+            metalLayer.contentsScale = scale
+        }
+        if metalLayer.drawableSize != drawableSize {
+            metalLayer.drawableSize = drawableSize
+        }
+        if lastDrawableSize != drawableSize {
+            lastDrawableSize = drawableSize
+            presenter.setDrawableSize(drawableSize)
+        }
     }
 
     func setDeviceOrientation(_ orientation: Int?) {
@@ -118,6 +126,15 @@ final class RctlVideoPresenter: @unchecked Sendable {
     private let commandQueue: MTLCommandQueue
     private let imageContext: CIContext
     private let outputColorSpace = CGColorSpaceCreateDeviceRGB()
+    // Confined to `renderQueue`: reused across frames to avoid per-frame ObjC allocations.
+    private let blackImage = CIImage(color: .black)
+    private let clearPassDescriptor: MTLRenderPassDescriptor = {
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+        pass.colorAttachments[0].storeAction = .store
+        return pass
+    }()
 
     private let lock = NSLock()
     // Guarded by `lock`.
@@ -140,7 +157,7 @@ final class RctlVideoPresenter: @unchecked Sendable {
     init(device: MTLDevice, commandQueue: MTLCommandQueue) {
         self.commandQueue = commandQueue
         imageContext = CIContext(
-            mtlDevice: device,
+            mtlCommandQueue: commandQueue,
             options: [
                 .cacheIntermediates: false,
                 .name: "rctl video renderer",
@@ -158,7 +175,14 @@ final class RctlVideoPresenter: @unchecked Sendable {
         // The discarded work is released after the lock is dropped.
         _ = withLock {
             invalidated = true
+            presented = PresentedSource(size: .zero, rotation: 0)
             return takePending()
+        }
+        // Release Core Image working textures once any in-flight encode finishes,
+        // without retaining `self`.
+        let context = imageContext
+        renderQueue.async {
+            context.clearCaches()
         }
     }
 
@@ -252,18 +276,24 @@ final class RctlVideoPresenter: @unchecked Sendable {
                 commandBuffer: commandBuffer
             )
         case .clear:
+            withLock { presented = PresentedSource(size: .zero, rotation: 0) }
             guard let drawable, let commandBuffer = makeClearedCommandBuffer(for: drawable) else {
 #if DEBUG
                 notify(.dropped)
 #endif
+                imageContext.clearCaches()
                 return true
             }
 #if DEBUG
             notify(.clear(drawable.texture, commandBuffer))
 #endif
-            guard !withLock({ invalidated }) else { return true }
+            guard !withLock({ invalidated }) else {
+                imageContext.clearCaches()
+                return true
+            }
             commandBuffer.present(drawable)
             commandBuffer.commit()
+            imageContext.clearCaches()
         }
         return true
     }
@@ -282,7 +312,8 @@ final class RctlVideoPresenter: @unchecked Sendable {
             into: texture,
             commandBuffer: commandBuffer,
             context: imageContext,
-            colorSpace: outputColorSpace
+            colorSpace: outputColorSpace,
+            blackImage: blackImage
         )
 #if DEBUG
         notify(.frame(frame, texture, commandBuffer))
@@ -318,7 +349,7 @@ final class RctlVideoPresenter: @unchecked Sendable {
 
     private func makeClearedCommandBuffer(for drawable: CAMetalDrawable) -> MTLCommandBuffer? {
         guard let commandBuffer = commandQueue.makeCommandBuffer(),
-              Self.encodeBlackClear(drawable.texture, commandBuffer: commandBuffer) else {
+              Self.encodeBlackClear(drawable.texture, commandBuffer: commandBuffer, descriptor: clearPassDescriptor) else {
             return nil
         }
         return commandBuffer
@@ -337,12 +368,24 @@ final class RctlVideoPresenter: @unchecked Sendable {
     }
 
     /// Paints the whole texture opaque black with a load-action clear.
-    static func encodeBlackClear(_ texture: MTLTexture, commandBuffer: MTLCommandBuffer) -> Bool {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = texture
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-        pass.colorAttachments[0].storeAction = .store
+    static func encodeBlackClear(
+        _ texture: MTLTexture,
+        commandBuffer: MTLCommandBuffer,
+        descriptor: MTLRenderPassDescriptor? = nil
+    ) -> Bool {
+        let pass: MTLRenderPassDescriptor
+        if let descriptor {
+            pass = descriptor
+            pass.colorAttachments[0].texture = texture
+        } else {
+            let fresh = MTLRenderPassDescriptor()
+            fresh.colorAttachments[0].texture = texture
+            fresh.colorAttachments[0].loadAction = .clear
+            fresh.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+            fresh.colorAttachments[0].storeAction = .store
+            pass = fresh
+        }
+        defer { pass.colorAttachments[0].texture = nil }
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return false }
         encoder.endEncoding()
         return true
@@ -357,7 +400,8 @@ final class RctlVideoPresenter: @unchecked Sendable {
         into texture: MTLTexture,
         commandBuffer: MTLCommandBuffer,
         context: CIContext,
-        colorSpace: CGColorSpace
+        colorSpace: CGColorSpace,
+        blackImage: CIImage = CIImage(color: .black)
     ) {
         let target = CGRect(x: 0, y: 0, width: texture.width, height: texture.height)
         var image = CIImage(cvPixelBuffer: pixelBuffer)
@@ -380,7 +424,7 @@ final class RctlVideoPresenter: @unchecked Sendable {
         guard !content.isEmpty else { return }
 
         context.render(
-            image.composited(over: CIImage(color: .black).cropped(to: content)),
+            image.composited(over: blackImage.cropped(to: content)),
             to: texture,
             commandBuffer: commandBuffer,
             bounds: target,

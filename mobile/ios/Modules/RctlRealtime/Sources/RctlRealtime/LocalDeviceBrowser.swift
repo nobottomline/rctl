@@ -20,6 +20,73 @@ public struct DiscoveredLocalDevice: Identifiable, Equatable, Sendable {
     }
 }
 
+/// Thread-safe handle box so `LocalDeviceBrowser.deinit` always stops active
+/// Bonjour browsing and tasks cleanly without needing iOS 18+ `isolated deinit`.
+private final class BrowserCleanupBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var browser: NWBrowser?
+    private var debounce: Task<Void, Never>?
+    private var emptyDeadline: Task<Void, Never>?
+    private var maintenance: Task<Void, Never>?
+    private var tasks: [LocalServiceIdentity: Task<Void, Never>] = [:]
+
+    func setBrowser(_ browser: NWBrowser?) {
+        lock.lock(); self.browser = browser; lock.unlock()
+    }
+
+    func setDebounce(_ task: Task<Void, Never>?) {
+        lock.lock(); let old = debounce; debounce = task; lock.unlock()
+        old?.cancel()
+    }
+
+    func setEmptyDeadline(_ task: Task<Void, Never>?) {
+        lock.lock(); let old = emptyDeadline; emptyDeadline = task; lock.unlock()
+        old?.cancel()
+    }
+
+    func setMaintenance(_ task: Task<Void, Never>?) {
+        lock.lock(); let old = maintenance; maintenance = task; lock.unlock()
+        old?.cancel()
+    }
+
+    func setTask(_ task: Task<Void, Never>, for id: LocalServiceIdentity) {
+        lock.lock(); let old = tasks.updateValue(task, forKey: id); lock.unlock()
+        old?.cancel()
+    }
+
+    func removeTask(for id: LocalServiceIdentity) {
+        lock.lock(); tasks.removeValue(forKey: id); lock.unlock()
+    }
+
+    func cancelTask(for id: LocalServiceIdentity) {
+        lock.lock(); let old = tasks.removeValue(forKey: id); lock.unlock()
+        old?.cancel()
+    }
+
+    func cancelTasks() {
+        lock.lock()
+        let active = tasks
+        tasks.removeAll()
+        lock.unlock()
+        for task in active.values { task.cancel() }
+    }
+
+    func cancelAll() {
+        lock.lock()
+        let activeBrowser = browser; browser = nil
+        let d = debounce; debounce = nil
+        let e = emptyDeadline; emptyDeadline = nil
+        let m = maintenance; maintenance = nil
+        let activeTasks = tasks; tasks.removeAll()
+        lock.unlock()
+        activeBrowser?.cancel()
+        d?.cancel()
+        e?.cancel()
+        m?.cancel()
+        for task in activeTasks.values { task.cancel() }
+    }
+}
+
 /// Foreground-only discovery. The owner controls permission opt-in and lifecycle.
 @MainActor
 public final class LocalDeviceBrowser {
@@ -28,17 +95,19 @@ public final class LocalDeviceBrowser {
     public private(set) var searchSettled = false
     public var onChange: (@MainActor () -> Void)?
     private let resolver = LocalDeviceResolver()
+    private let cleanup = BrowserCleanupBox()
     private var browser: NWBrowser?
     private var generation: UInt64 = 0
     private var sources: [LocalServiceIdentity: NWBrowser.Result] = [:]
     private var tasks: [LocalServiceIdentity: Task<Void, Never>] = [:]
-    private var debounce: Task<Void, Never>?
-    private var emptyDeadline: Task<Void, Never>?
-    private var maintenance: Task<Void, Never>?
     private var catalog = LocalDiscoveryCatalog()
     private var resolutionPaused = false
 
     public init() {}
+
+    deinit {
+        cleanup.cancelAll()
+    }
 
     public func start() {
         guard browser == nil else { return }
@@ -46,49 +115,59 @@ public final class LocalDeviceBrowser {
         let attempt = generation
         state = .searching
         searchSettled = false
-        emptyDeadline = Task { [weak self] in
+        cleanup.setEmptyDeadline(Task { [weak self] in
             do { try await Task.sleep(nanoseconds: 6_000_000_000) } catch { return }
             guard let self, generation == attempt else { return }
             searchSettled = true
             onChange?()
-        }
+        })
         let parameters = NWParameters.tcp
         parameters.includePeerToPeer = false
         let browser = NWBrowser(for: .bonjourWithTXTRecord(type: "_rctl._tcp", domain: "local."), using: parameters)
         self.browser = browser
-        maintenance = Task { [weak self] in
+        cleanup.setBrowser(browser)
+        cleanup.setMaintenance(Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
                 guard let self, self.generation == attempt else { return }
-                self.catalog.expire(now: ProcessInfo.processInfo.systemUptime)
-                self.publish()
-                if self.state == .searching { self.schedule() }
+                let now = ProcessInfo.processInfo.systemUptime
+                if self.catalog.expire(now: now) {
+                    self.publish()
+                }
+                if self.state == .searching, !self.resolutionPaused, self.catalog.hasReady(now: now) {
+                    self.schedule()
+                }
             }
-        }
+        })
         browser.stateUpdateHandler = { [weak self] state in
             MainActor.assumeIsolated {
                 guard let self, self.generation == attempt else { return }
                 switch state {
-                case .ready: self.state = .searching
+                case .ready:
+                    guard self.state != .searching else { return }
+                    self.state = .searching
+                    self.onChange?()
                 case .waiting(let error):
                     if case .dns(let code) = error, code == kDNSServiceErr_PolicyDenied {
-                        self.stop(); self.state = .permissionDenied
+                        self.stop(finalState: .permissionDenied)
                     } else {
                         // NWBrowser can recover from a transient path outage.
-                        self.debounce?.cancel()
-                        self.debounce = nil
+                        self.cleanup.setDebounce(nil)
+                        let stateChanged = self.state != .unavailable
                         self.state = .unavailable
-                        self.update([])
+                        let devicesChanged = self.update([])
+                        if stateChanged && !devicesChanged {
+                            self.onChange?()
+                        }
                     }
                 case .failed(let error):
                     if case .dns(let code) = error, code == kDNSServiceErr_PolicyDenied {
-                        self.stop(); self.state = .permissionDenied
+                        self.stop(finalState: .permissionDenied)
                     } else {
-                        self.stop(); self.state = .unavailable
+                        self.stop(finalState: .unavailable)
                     }
                 default: break
                 }
-                self.onChange?()
             }
         }
         browser.browseResultsChangedHandler = { [weak self] results, _ in
@@ -96,12 +175,11 @@ public final class LocalDeviceBrowser {
                 guard let self, self.generation == attempt else { return }
                 // Do not copy or sort an attacker-controlled, unbounded result set.
                 let bounded = Array(results.prefix(64))
-                self.debounce?.cancel()
-                self.debounce = Task { [weak self] in
+                self.cleanup.setDebounce(Task { [weak self] in
                     do { try await Task.sleep(nanoseconds: 200_000_000) } catch { return }
                     guard let self, self.generation == attempt else { return }
-                    self.update(bounded)
-                }
+                    _ = self.update(bounded)
+                })
             }
         }
         browser.start(queue: .main)
@@ -109,18 +187,20 @@ public final class LocalDeviceBrowser {
     }
 
     public func stop() {
+        stop(finalState: .stopped)
+    }
+
+    private func stop(finalState: LocalBrowserState) {
         generation &+= 1
-        browser?.cancel(); browser = nil
-        debounce?.cancel(); debounce = nil
-        emptyDeadline?.cancel(); emptyDeadline = nil
-        maintenance?.cancel(); maintenance = nil
-        for task in tasks.values { task.cancel() }
+        browser = nil
+        cleanup.cancelAll()
         tasks.removeAll()
         resolver.cancelAll()
-        sources.removeAll(); devices.removeAll()
+        sources.removeAll()
+        devices.removeAll()
         catalog = LocalDiscoveryCatalog()
         resolutionPaused = false
-        state = .stopped
+        state = finalState
         searchSettled = false
         onChange?()
     }
@@ -130,52 +210,62 @@ public final class LocalDeviceBrowser {
     public func setResolutionPaused(_ paused: Bool) {
         resolutionPaused = paused
         if paused {
-            for task in tasks.values { task.cancel() }
+            cleanup.cancelTasks()
             tasks.removeAll()
             resolver.cancelAll()
         } else if browser != nil, state == .searching { schedule() }
     }
 
-    private func publish() {
+    @discardableResult
+    private func publish() -> Bool {
         let updated = catalog.devices
-        guard updated != devices else { return }
+        guard updated != devices else { return false }
         devices = updated
         onChange?()
+        return true
     }
 
-    private func update(_ results: [NWBrowser.Result]) {
+    @discardableResult
+    private func update(_ results: [NWBrowser.Result]) -> Bool {
         var latest: [LocalServiceIdentity: NWBrowser.Result] = [:]
+        latest.reserveCapacity(results.count)
         for result in results {
             guard case let .service(name, type, domain, _) = result.endpoint,
                   let id = try? LocalServiceIdentity(name: name, type: type, domain: domain) else { continue }
             latest[id] = result
         }
         for (id, task) in tasks where latest[id] != sources[id] {
-            task.cancel(); tasks[id] = nil
+            task.cancel()
+            tasks[id] = nil
+            cleanup.cancelTask(for: id)
         }
-        let changed = Set(latest.keys.filter { sources[$0] != latest[$0] })
-        let interfaces = latest.mapValues { result in
-            let interfaces = Array(result.interfaces.prefix(8)).sorted {
+        var changed = Set<LocalServiceIdentity>()
+        var interfaces: [LocalServiceIdentity: [UInt32]] = [:]
+        interfaces.reserveCapacity(latest.count)
+        for (id, result) in latest {
+            if sources[id] != result {
+                changed.insert(id)
+            }
+            interfaces[id] = Array(result.interfaces.prefix(8)).sorted {
                 if ($0.type == .wifi) != ($1.type == .wifi) { return $0.type == .wifi }
                 return $0.index < $1.index
             }.map { UInt32($0.index) }
-            return interfaces
         }
         catalog.update(interfaces, changed: changed, now: ProcessInfo.processInfo.systemUptime)
         sources = latest
-        publish()
+        let didPublish = publish()
         schedule()
-        onChange?()
+        return didPublish
     }
 
     private func schedule() {
-        guard !resolutionPaused, state == .searching else { return }
+        guard !resolutionPaused, state == .searching, tasks.count < 4 else { return }
         for entry in catalog.ready(now: ProcessInfo.processInfo.systemUptime) where tasks[entry.device.id] == nil {
             let device = entry.device
             guard tasks.count < 4 else { break }
             let attempt = generation
             let source = sources[device.id]
-            tasks[device.id] = Task { [weak self, resolver] in
+            let task = Task { [weak self, resolver] in
                 let endpoint: ResolvedLocalDevice?
                 let failure: LocalDiscoveryError?
                 do {
@@ -187,6 +277,7 @@ public final class LocalDeviceBrowser {
                 guard let self, !Task.isCancelled, generation == attempt, sources[device.id] == source,
                       catalog.entries[device.id]?.revision == entry.revision else { return }
                 tasks[device.id] = nil
+                cleanup.removeTask(for: device.id)
                 if let endpoint {
                     catalog.complete(device.id, revision: entry.revision, result: .success(endpoint), now: ProcessInfo.processInfo.systemUptime)
                 } else {
@@ -194,8 +285,9 @@ public final class LocalDeviceBrowser {
                 }
                 publish()
                 schedule()
-                onChange?()
             }
+            tasks[device.id] = task
+            cleanup.setTask(task, for: device.id)
         }
     }
 }

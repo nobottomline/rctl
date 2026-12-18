@@ -33,19 +33,25 @@ final class ControllerAppModel: ObservableObject {
     private var accessExpiresAt: Int64?
     private var restored = false
     private var profileRevision: UInt64 = 0
-    private var refreshOperation: (id: UUID, task: Task<AccessSession, Error>)?
+    nonisolated(unsafe) private var refreshOperation: (id: UUID, task: Task<AccessSession, Error>)?
     private let networkPath = NetworkPathObserver()
-    private var profileSyncTask: Task<Void, Never>?
+    nonisolated(unsafe) private var profileSyncTask: Task<Void, Never>?
     /// Signing keys per relay, loaded once. Without this every heartbeat and
     /// signed request read the Keychain and rebuilt the Secure Enclave key on
     /// the main actor, even with a valid cached access token.
     private var signingKeys: [String: ControllerSigningKey] = [:]
     private var profileSyncAttempt: (relayID: String, at: Date)?
     private var controllerSyncRevision: UInt64 = 0
-    private var capabilitiesTask: Task<Void, Never>?
+    nonisolated(unsafe) private var capabilitiesTask: Task<Void, Never>?
     private var capabilitiesFetchedAt: Date?
     /// Capabilities are re-read at most this often by routine refreshes.
     private static let capabilitiesRefreshInterval: TimeInterval = 60
+
+    deinit {
+        refreshOperation?.task.cancel()
+        profileSyncTask?.cancel()
+        capabilitiesTask?.cancel()
+    }
 
     init(
         api: ControllerAPIClient = ControllerAPIClient(),
@@ -234,7 +240,7 @@ final class ControllerAppModel: ObservableObject {
             accessExpiresAt = nil
             devices = []
             profile = profiles.load()
-            if profile != nil { Task { await refreshDevices() } }
+            if profile != nil { Task { [weak self] in await self?.refreshDevices() } }
         } catch {
             presentedError = Self.message(for: error)
         }

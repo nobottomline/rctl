@@ -35,12 +35,33 @@ export class MacroPlayback {
   async play(events: MacroEvent[], send: (event: MacroEvent) => void, state: (state: PlaybackState) => void) {
     this.stop()
     let stopped = false
+    let sleepTimer: ReturnType<typeof setTimeout> | undefined
+    let wakeSleep: (() => void) | null = null
     const held = new Map<string, MacroEvent>()
     const release = () => {
       for (const e of held.values()) send(e.k === 't' ? { ...e, p: 2 } : { ...e, d: 0 })
       held.clear()
     }
-    const cancel = () => { stopped = true; release() }
+    const cancel = () => {
+      stopped = true
+      if (sleepTimer !== undefined) {
+        clearTimeout(sleepTimer)
+        sleepTimer = undefined
+      }
+      const wake = wakeSleep
+      wakeSleep = null
+      wake?.()
+      release()
+    }
+    const sleep = (ms: number) => new Promise<void>((resolve) => {
+      if (stopped) { resolve(); return }
+      wakeSleep = resolve
+      sleepTimer = setTimeout(() => {
+        sleepTimer = undefined
+        if (wakeSleep === resolve) wakeSleep = null
+        resolve()
+      }, ms)
+    })
     this.cancel = cancel
     let start = performance.now()
     let lastState: PlaybackState | null = null
@@ -52,14 +73,14 @@ export class MacroPlayback {
           if (this.pauseRequested && held.size === 0) {
             notify('play-paused')
             const before = performance.now()
-            await new Promise((resolve) => setTimeout(resolve, 25))
+            await sleep(25)
             start += performance.now() - before
             continue
           }
           notify(this.pauseRequested ? 'pausing' : 'playing')
           const wait = event.t - (performance.now() - start)
           if (wait <= 0) break
-          await new Promise((resolve) => setTimeout(resolve, Math.min(wait, 25)))
+          await sleep(Math.min(wait, 25))
         }
         if (stopped) return
         send(event)
@@ -68,6 +89,11 @@ export class MacroPlayback {
         else held.set(key, event)
       }
     } finally {
+      if (sleepTimer !== undefined) {
+        clearTimeout(sleepTimer)
+        sleepTimer = undefined
+      }
+      wakeSleep = null
       release()
       if (this.cancel === cancel) { this.cancel = null; notify('idle') }
     }

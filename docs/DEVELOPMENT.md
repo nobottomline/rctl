@@ -36,8 +36,17 @@ or package for the change, then run the relevant row before delivery.
 | Native device code | Focused `make test-*` target from the [Makefile](../Makefile), then `make test` for shared native behavior. |
 | Package staging | `python3 scripts/test_stage_package.py`; audit the built artifact as described below. |
 | Native iOS packages | `swift test --package-path mobile/ios/Modules/RctlRealtime` (or the affected sibling module). |
-| iOS controller | `make mobile-ios-build` (Debug simulator and Release device), then `bash scripts/test-mobile-ios.sh` for unit, lifecycle, and real-touch UI tests. The script creates and removes its own simulator; set `RCTL_IOS_TEST_RUNTIME=15.5` to test the oldest installed runtime. |
+| iOS controller | `make mobile-ios-build` (Debug simulator and Release device), `make mobile-ios-typecheck-ios13`, then `bash scripts/test-mobile-ios.sh` for unit, lifecycle, and real-touch UI tests. The script creates and removes its own simulator; set `RCTL_IOS_TEST_RUNTIME=15.5` to test the oldest installed runtime. |
 | Relay integration | `./scripts/smoke_relay.sh`; inspect its prerequisites and use disposable state. |
+| Release and deploy scripts | `bash scripts/test_release_scripts.sh`, also part of `make test`. It runs `bash -n`, `shellcheck` when installed, and offline tests against a temporary repository and a fake relay host. |
+
+The controller ships for iOS 13, but current Xcode builds it at a 15.0
+minimum (override with `IPHONEOS_DEPLOYMENT_TARGET=15.0` if a local `xcodebuild`
+rejects the configured 13.0), so a regular build accepts newer APIs silently.
+`make mobile-ios-typecheck-ios13` type-checks the app and its packages against
+iOS 13 availability; it does not link or run on iOS 13. The rootful device lane keeps its iOS 14 target and downgrades
+only the Xcode 27 libc++ deployment-target `#warning` from an error; see
+[native-target.mk](../mk/native-target.mk).
 
 After changing contract inputs, run `node protocol/generate.mjs` and commit the
 generated sources with the contract change. Do not hand-edit generated output.
@@ -98,7 +107,8 @@ Media, input, reconnect, authorization, and recovery changes need the real
 execution path tested. Record the tested version, platform, connection mode,
 result, and remaining gaps without exposing personal identifiers or endpoints.
 
-A build, commit, or passing CI is not permission to publish or deploy. Follow
-[QUALIFICATION.md](QUALIFICATION.md) for release gates and
-[ROOTLESS-RELEASE.md](ROOTLESS-RELEASE.md) for current rootless release evidence.
-VPS lifecycle operations are documented in [SETUP.md](SETUP.md).
+A build, commit, or passing CI is not permission to publish or deploy.
+[RELEASING.md](RELEASING.md) is the release runbook for `scripts/release.sh`
+and `scripts/deploy-relay.sh`; [QUALIFICATION.md](QUALIFICATION.md) defines the
+gates and [ROOTLESS-RELEASE.md](ROOTLESS-RELEASE.md) records rootless release
+evidence. VPS lifecycle operations are documented in [SETUP.md](SETUP.md).

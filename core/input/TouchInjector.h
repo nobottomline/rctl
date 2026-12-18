@@ -24,6 +24,10 @@ int rctl_input_window_orientation(void);
 // code on that page; down=1 press, down=0 release.
 void rctl_input_key(int page, int usage, int down);
 
+// Release any currently-held synthetic fingers (called on viewer/daemon loss
+// so idle never leaves phantom touches stuck).
+void rctl_input_release_all_touches(void);
+
 #ifdef __cplusplus
 }
 #endif

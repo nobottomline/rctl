@@ -78,6 +78,11 @@ release-check:
 verify-update-key:
 	@scripts/verify-update-signing-key.sh
 
+.PHONY: test-release-scripts
+test-release-scripts:
+	@bash scripts/test_release_scripts.sh
+	@bash scripts/test_release_tooling.sh
+
 .PHONY: test-personalize
 test-personalize:
 	@python3 scripts/test_build_packages.py
@@ -125,7 +130,7 @@ test-webrtc-permissions:
 	@/tmp/rctl-webrtc-permissions-test
 
 .PHONY: test
-test: test-guest-dispatcher test-retained-state
+test: test-guest-dispatcher test-retained-state test-release-scripts
 .PHONY: test-retained-state
 test-retained-state:
 	@xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -Icore \
@@ -268,3 +273,36 @@ test-local-access:
 		tests/LocalAccessTest.mm core/config/LocalAccess.mm \
 		-framework Foundation -o /tmp/rctl-local-access-test-bin
 	@/tmp/rctl-local-access-test-bin
+
+.PHONY: test-daemon-regression bench-daemon
+test: test-daemon-regression
+test-daemon-regression:
+	@set -e; TMPDIR=$$(mktemp -d /tmp/rctl-daemon-reg.XXXXXX); trap 'rm -rf "$$TMPDIR"' EXIT; \
+		xcrun --sdk macosx clang -std=c11 -O2 -DNDEBUG -Wall -Werror -Icore -c core/ipc/Ipc.c -o "$$TMPDIR/Ipc.o"; \
+		xcrun --sdk macosx clang++ -std=c++17 -O2 -DNDEBUG -fobjc-arc -Wall -Werror -Wno-deprecated-declarations -Icore \
+			-DRCTL_CAMERA_INGEST_PORT=48081 \
+			-DRCTL_RELAY_CONFIG_PLIST="@\"$$TMPDIR/local-access.plist\"" \
+			-DRCTL_MEDIA_ROOT="\"$$TMPDIR/media/root\"" \
+			-DRCTL_GUEST_MEDIA_BOUNDARY_ROOT="\"$$TMPDIR/media\"" \
+			-DRCTL_MEDIA_CACHE_ROOT="\"$$TMPDIR/media/cache\"" \
+			tests/BenchDaemonRegression.mm "$$TMPDIR/Ipc.o" core/net/Term.mm core/net/HttpStreamServer.mm \
+			core/net/MpegTsRecorder.cpp core/net/CameraIngest.mm core/net/MediaLibrary.mm \
+			core/config/LocalAccess.mm core/security/DestructiveActions.mm \
+			-lsqlite3 -framework Foundation -framework AVFoundation -framework ImageIO \
+			-framework CoreGraphics -framework CoreMedia -o "$$TMPDIR/bench-daemon-reg"; \
+		"$$TMPDIR/bench-daemon-reg"
+
+bench-daemon:
+	@set -e; TMPDIR=$$(mktemp -d /tmp/rctl-daemon-bench.XXXXXX); trap 'rm -rf "$$TMPDIR"' EXIT; \
+		xcrun --sdk macosx clang -std=c11 -O2 -Wall -Werror -Icore -c core/ipc/Ipc.c -o "$$TMPDIR/Ipc.o"; \
+		xcrun --sdk macosx clang++ -std=c++17 -O2 -fobjc-arc -Wno-deprecated-declarations -Icore \
+			-DRCTL_VIRTUAL_MIC_PORT=48082 \
+			-DRCTL_MEDIA_ROOT='"/tmp/rctl-bench-media/root"' \
+			-DRCTL_GUEST_MEDIA_BOUNDARY_ROOT='"/tmp/rctl-bench-media"' \
+			-DRCTL_MEDIA_CACHE_ROOT='"/tmp/rctl-bench-media/cache"' \
+			tests/BenchDaemon.mm "$$TMPDIR/Ipc.o" core/net/Term.mm core/net/HttpStreamServer.mm \
+			core/net/MpegTsRecorder.cpp core/net/VirtualMicServer.mm core/net/WebRTCPermissions.cpp \
+			core/net/MediaLibrary.mm core/security/DestructiveActions.mm \
+			-lsqlite3 -framework Foundation -framework AVFoundation -framework ImageIO \
+			-framework CoreGraphics -framework CoreMedia -o "$$TMPDIR/bench-daemon"; \
+		"$$TMPDIR/bench-daemon"

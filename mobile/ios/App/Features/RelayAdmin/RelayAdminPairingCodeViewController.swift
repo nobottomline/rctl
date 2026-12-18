@@ -1,3 +1,4 @@
+import Combine
 import RctlClient
 import UIKit
 
@@ -31,6 +32,9 @@ final class RelayAdminPairingCodeViewController: AdminPageViewController {
     private var ticker: Timer?
     private var tickCount = 0
     private var previousIdleTimerDisabled: Bool?
+    private var isViewVisible = false
+    private var isSceneActive = false
+    private var lifecycleObservation: AnyCancellable?
     private var state: RelayAdminPairingCodeState?
     private var renderedQRSide: CGFloat = 0
 
@@ -99,15 +103,20 @@ final class RelayAdminPairingCodeViewController: AdminPageViewController {
         edgeSwipe.edges = view.effectiveUserInterfaceLayoutDirection == .rightToLeft ? .right : .left
         view.addGestureRecognizer(edgeSwipe)
         [plate, confirmation, expiredCallout, details, copyButton, doneButton].forEach(contentView.addSubview)
+
+        isSceneActive = environment.lifecycle.isActive
+        lifecycleObservation = environment.lifecycle.$isActive
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] active in
+                MainActor.assumeIsolated { self?.sceneActivityChanged(active) }
+            }
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        // Awake only while someone may still be scanning.
-        if isActive, previousIdleTimerDisabled == nil {
-            previousIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
-            UIApplication.shared.isIdleTimerDisabled = true
-        }
+        isViewVisible = true
+        acquireIdleTimerIfNeeded()
         startTicker()
     }
 
@@ -119,18 +128,19 @@ final class RelayAdminPairingCodeViewController: AdminPageViewController {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        isViewVisible = false
         restoreIdleTimer()
     }
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
-        ticker?.invalidate()
-        ticker = nil
+        stopTicker()
         guard navigationController == nil || isMovingFromParent else { return }
         // Gone for good (stack replaced, administration closed): close a code
         // nobody can see any more, and drop it from memory. Errors cannot be
         // shown here. After a relay switch or loss of administration the
         // binding refuses to send anything, and the code expires on its own.
+        lifecycleObservation = nil
         shield?.invalidate()
         payload = nil
         qrView.image = nil
@@ -143,6 +153,28 @@ final class RelayAdminPairingCodeViewController: AdminPageViewController {
         }
     }
 
+    private func sceneActivityChanged(_ active: Bool) {
+        isSceneActive = active
+        if active {
+            guard isViewVisible else { return }
+            renderer.renderNow()
+            acquireIdleTimerIfNeeded()
+            startTicker()
+        } else {
+            // Idle means idle: pause countdown/polling and release screen wake lock while inactive.
+            stopTicker()
+            restoreIdleTimer()
+        }
+    }
+
+    private func acquireIdleTimerIfNeeded() {
+        // Awake only while the scene is active and someone may still be scanning.
+        if isSceneActive, isActive, previousIdleTimerDisabled == nil {
+            previousIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
+            UIApplication.shared.isIdleTimerDisabled = true
+        }
+    }
+
     private func restoreIdleTimer() {
         guard let previous = previousIdleTimerDisabled else { return }
         UIApplication.shared.isIdleTimerDisabled = previous
@@ -152,10 +184,13 @@ final class RelayAdminPairingCodeViewController: AdminPageViewController {
     // MARK: Clock
 
     private func startTicker() {
-        guard ticker == nil, !isClosedOnRelay, state?.phase ?? .active == .active else { return }
-        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+        guard isSceneActive, ticker == nil, !isClosedOnRelay, state?.phase ?? .active == .active else { return }
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] timer in
+            guard let self else {
+                timer.invalidate()
+                return
+            }
             MainActor.assumeIsolated {
-                guard let self else { return }
                 self.tickCount += 1
                 self.setNeedsRender()
                 // Faster than the list's polling, so the confirmation follows a claim closely.
@@ -167,6 +202,11 @@ final class RelayAdminPairingCodeViewController: AdminPageViewController {
         timer.tolerance = 0.1
         RunLoop.main.add(timer, forMode: .common)
         ticker = timer
+    }
+
+    private func stopTicker() {
+        ticker?.invalidate()
+        ticker = nil
     }
 
     // MARK: Render
@@ -290,6 +330,8 @@ final class RelayAdminPairingCodeViewController: AdminPageViewController {
 
 #if DEBUG
     var holdsCodeForTesting: Bool { payload != nil || qrView.image != nil }
+    var isTickerRunningForTesting: Bool { ticker != nil }
+    var isViewVisibleForTesting: Bool { isViewVisible }
 #endif
 
     // MARK: Layout

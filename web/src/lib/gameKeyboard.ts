@@ -39,6 +39,7 @@ export class GameKeyboard {
   get enabled() { return this.status.mode !== 'text' }
 
   private update(status: GameKeyboardStatus) {
+    if (this.status.mode === status.mode && this.status.error === status.error) return
     this.status = status
     this.changed(status)
   }

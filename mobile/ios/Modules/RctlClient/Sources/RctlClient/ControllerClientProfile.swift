@@ -61,64 +61,175 @@ public struct ControllerClientProfile: Codable, Equatable, Sendable {
         case diskBytes = "disk_bytes"
     }
 
-    /// Relay-side limits, applied here too so a long device name never turns a
-    /// profile update into a rejected request.
-    private static let stringLimits: [CodingKeys: Int] = [
-        .model: 64, .modelName: 80, .idiom: 16, .systemName: 32, .systemVersion: 32,
-        .osBuild: 32, .appVersion: 32, .appBuild: 32, .bundleID: 128, .deviceName: 80,
-        .locale: 32, .language: 32, .timezone: 64, .screen: 48, .installChannel: 24,
-        .buildRevision: 64,
-    ]
+    private static let canonicalEncoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return encoder
+    }()
 
     /// A copy with every string trimmed and truncated to the relay bounds.
     public func bounded() -> ControllerClientProfile {
         var copy = self
-        func clamp(_ value: String?, _ key: CodingKeys) -> String? {
-            guard let value else { return nil }
-            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-                .components(separatedBy: .controlCharacters).joined(separator: " ")
+        @inline(__always)
+        func clamp(_ value: String?, _ limit: Int) -> String? {
+            guard let value, !value.isEmpty else { return nil }
+            var copyStr = value
+            let fastClean: Bool = copyStr.withUTF8 { utf8 in
+                let len = utf8.count
+                guard len > 0, utf8[0] > 0x20, utf8[len &- 1] > 0x20 else { return false }
+                for idx in 0..<len {
+                    let b = utf8[idx]
+                    if b < 0x20 || b >= 0x7F { return false }
+                }
+                return true
+            }
+            if fastClean {
+                if value.utf8.count <= limit { return value }
+                return String(value.unicodeScalars.prefix(limit))
+            }
+            let rawTrimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawTrimmed.isEmpty else { return nil }
+            let trimmed: String
+            if rawTrimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) {
+                trimmed = rawTrimmed.components(separatedBy: .controlCharacters).joined(separator: " ")
+            } else {
+                trimmed = rawTrimmed
+            }
             guard !trimmed.isEmpty else { return nil }
-            let limit = Self.stringLimits[key] ?? 32
-            return trimmed.unicodeScalars.count > limit ? String(String.UnicodeScalarView(trimmed.unicodeScalars.prefix(limit))) : trimmed
+            return trimmed.unicodeScalars.count > limit
+                ? String(String.UnicodeScalarView(trimmed.unicodeScalars.prefix(limit)))
+                : trimmed
         }
-        copy.model = clamp(model, .model)
-        copy.modelName = clamp(modelName, .modelName)
-        copy.idiom = clamp(idiom, .idiom)
-        copy.systemName = clamp(systemName, .systemName)
-        copy.systemVersion = clamp(systemVersion, .systemVersion)
-        copy.osBuild = clamp(osBuild, .osBuild)
-        copy.appVersion = clamp(appVersion, .appVersion)
-        copy.appBuild = clamp(appBuild, .appBuild)
-        copy.bundleID = clamp(bundleID, .bundleID)
-        copy.deviceName = clamp(deviceName, .deviceName)
-        copy.locale = clamp(locale, .locale)
-        copy.language = clamp(language, .language)
-        copy.timezone = clamp(timezone, .timezone)
-        copy.screen = clamp(screen, .screen)
-        copy.installChannel = clamp(installChannel, .installChannel)
-        copy.buildRevision = clamp(buildRevision, .buildRevision)
-        for key in [\ControllerClientProfile.cpuCount, \.memoryBytes, \.diskBytes, \.protocolMajor, \.protocolMinor, \.schemaVersion] {
-            if let value = copy[keyPath: key], value < 0 || value > 1 << 53 { copy[keyPath: key] = nil }
+        copy.model = clamp(model, 64)
+        copy.modelName = clamp(modelName, 80)
+        copy.idiom = clamp(idiom, 16)
+        copy.systemName = clamp(systemName, 32)
+        copy.systemVersion = clamp(systemVersion, 32)
+        copy.osBuild = clamp(osBuild, 32)
+        copy.appVersion = clamp(appVersion, 32)
+        copy.appBuild = clamp(appBuild, 32)
+        copy.bundleID = clamp(bundleID, 128)
+        copy.deviceName = clamp(deviceName, 80)
+        copy.locale = clamp(locale, 32)
+        copy.language = clamp(language, 32)
+        copy.timezone = clamp(timezone, 64)
+        copy.screen = clamp(screen, 48)
+        copy.installChannel = clamp(installChannel, 24)
+        copy.buildRevision = clamp(buildRevision, 64)
+        let maxInt: Int64 = 1 << 53
+        if let v = copy.cpuCount, v < 0 || v > maxInt { copy.cpuCount = nil }
+        if let v = copy.memoryBytes, v < 0 || v > maxInt { copy.memoryBytes = nil }
+        if let v = copy.diskBytes, v < 0 || v > maxInt { copy.diskBytes = nil }
+        if let v = copy.protocolMajor, v < 0 || v > maxInt { copy.protocolMajor = nil }
+        if let v = copy.protocolMinor, v < 0 || v > maxInt { copy.protocolMinor = nil }
+        if let v = copy.schemaVersion, v < 0 || v > maxInt { copy.schemaVersion = nil }
+
+        if !capabilities.isEmpty {
+            var seen = Set<String>(minimumCapacity: min(capabilities.count, 32))
+            var cleaned: [String] = []
+            cleaned.reserveCapacity(min(capabilities.count, 32))
+            for raw in capabilities {
+                guard let normalized = Self.normalizeCapabilityToken(raw) else { continue }
+                if seen.insert(normalized).inserted {
+                    cleaned.append(normalized)
+                }
+            }
+            cleaned.sort()
+            if cleaned.count > 32 {
+                cleaned.removeLast(cleaned.count - 32)
+            }
+            copy.capabilities = cleaned
         }
-        var seen = Set<String>()
-        copy.capabilities = Array(capabilities
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-            .filter { $0.range(of: "^[a-z0-9][a-z0-9_.:-]{0,31}$", options: .regularExpression) != nil && seen.insert($0).inserted }
-            .sorted().prefix(32))
         return copy
+    }
+
+    /// Trims, lowercases, and validates `^[a-z0-9][a-z0-9_.:-]{0,31}$` without regex overhead.
+    private static func normalizeCapabilityToken(_ input: String) -> String? {
+        var copy = input
+        // Fast ASCII trim + lowercase + validation
+        enum FastResult { case valid(String), invalid, fallback }
+        let fast: FastResult = copy.withUTF8 { utf8 in
+            var start = 0
+            var end = utf8.count
+            while start < end {
+                let b = utf8[start]
+                if b == 0x20 || (b >= 0x09 && b <= 0x0D) { start &+= 1 }
+                else if b >= 0x80 { return .fallback }
+                else { break }
+            }
+            while end > start {
+                let b = utf8[end &- 1]
+                if b == 0x20 || (b >= 0x09 && b <= 0x0D) { end &-= 1 }
+                else if b >= 0x80 { return .fallback }
+                else { break }
+            }
+            let len = end &- start
+            guard len >= 1, len <= 32 else { return .invalid }
+            var needsLower = false
+            for idx in start..<end {
+                let raw = utf8[idx]
+                let b: UInt8
+                if raw >= 0x41 && raw <= 0x5A {
+                    b = raw &+ 0x20
+                    needsLower = true
+                } else {
+                    b = raw
+                }
+                let isLowerAlnum = (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39)
+                if idx == start {
+                    guard isLowerAlnum else { return .invalid }
+                } else {
+                    guard isLowerAlnum || b == 0x5F || b == 0x2E || b == 0x3A || b == 0x2D else {
+                        return .invalid
+                    }
+                }
+            }
+            if !needsLower && start == 0 && end == utf8.count {
+                return .valid(input)
+            }
+            var stack: (UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0) // 32 bytes
+            return .valid(withUnsafeMutableBytes(of: &stack) { rawBuf in
+                let dst = rawBuf.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                for offset in 0..<len {
+                    let b = utf8[start &+ offset]
+                    dst[offset] = (b >= 0x41 && b <= 0x5A) ? (b &+ 0x20) : b
+                }
+                return String(decoding: UnsafeBufferPointer(start: dst, count: len), as: UTF8.self)
+            })
+        }
+        switch fast {
+        case let .valid(value): return value
+        case .invalid: return nil
+        case .fallback:
+            var trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let valid: Bool = trimmed.withUTF8 { utf8 in
+                guard utf8.count >= 1, utf8.count <= 32 else { return false }
+                for idx in 0..<utf8.count {
+                    let b = utf8[idx]
+                    let isLowerAlnum = (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39)
+                    if idx == 0 {
+                        guard isLowerAlnum else { return false }
+                    } else {
+                        guard isLowerAlnum || b == 0x5F || b == 0x2E || b == 0x3A || b == 0x2D else {
+                            return false
+                        }
+                    }
+                }
+                return true
+            }
+            return valid ? trimmed : nil
+        }
     }
 
     /// Canonical JSON (sorted keys, no nulls) used both on the wire and for the
     /// change fingerprint stored per relay.
     public func canonicalJSON() throws -> Data {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        return try encoder.encode(bounded())
+        try Self.canonicalEncoder.encode(bounded())
     }
 
     public var fingerprint: String {
         guard let data = try? canonicalJSON() else { return "" }
-        return Data(SHA256.hash(data: data)).base64URLEncodedString
+        return Base64URL.encode(SHA256.hash(data: data))
     }
 }
 

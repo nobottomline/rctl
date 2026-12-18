@@ -65,8 +65,13 @@ final class RelayAdminUpdatesViewController: AdminSectionViewController {
     private var confirming: Set<String> = [] {
         didSet { renderer.setNeedsRender() }
     }
-    private var actionTask: Task<Void, Never>?
+    nonisolated(unsafe) private var actionTask: Task<Void, Never>?
+    private var actionToken: UInt64 = 0
     private var currentReleaseNotesURL: URL?
+
+    deinit {
+        actionTask?.cancel()
+    }
 
     init(environment: AppEnvironment, presentation: Presentation) {
         super.init(
@@ -567,10 +572,14 @@ final class RelayAdminUpdatesViewController: AdminSectionViewController {
     /// away, which also dismisses a device-owner prompt.
     private func startAction(_ body: @escaping @MainActor (RelayAdminUpdatesViewController) async -> Void) {
         guard actionTask == nil else { return }
+        actionToken &+= 1
+        let token = actionToken
         actionTask = Task { @MainActor [weak self] in
             guard let self else { return }
             await body(self)
-            self.actionTask = nil
+            if self.actionToken == token {
+                self.actionTask = nil
+            }
         }
     }
 
@@ -579,6 +588,7 @@ final class RelayAdminUpdatesViewController: AdminSectionViewController {
         // Leaving covers being popped, administration closing, and the hub
         // detaching this screen from its column (another area chosen).
         if navigationController == nil || isMovingFromParent {
+            actionToken &+= 1
             actionTask?.cancel()
             actionTask = nil
         }

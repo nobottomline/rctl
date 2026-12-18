@@ -1,4 +1,4 @@
-# rctl — Architecture & Engineering Notes
+# Architecture
 
 Remote-control system for a jailbroken iOS device: view the screen, hear the device's
 real playback audio, inject touch/keyboard/buttons from a browser, plus camera,
@@ -10,7 +10,8 @@ release acceptance and transport limitations are recorded in
 The original target is **iPad Air 3 (A12, arm64e), iOS 14.4, unc0ver +
 Substitute** (NOT Cydia Substrate). Rootless qualification also uses an iPad Pro
 on iPadOS 15.5 with ordinary Dopamine and ElleKit. Other bootstrap variants are
-not implied to be qualified.
+not implied to be qualified. Published versions are listed in the
+[project status](../README.md#project-status).
 
 Why jailbreak is required: App Store remote apps (TeamViewer/AnyDesk/RustDesk) can
 only *view* an iOS screen — they can never inject input. Only root + a jailbreak's
@@ -41,12 +42,12 @@ AMFI bypass enable real touch/keyboard injection and camera-from-any-app.
        Browser (`web/` control app): video, audio, input, files, console
 ```
 
-Seven runtime parts ship in one `.deb` (`com.greatlove.rctl`):
+Seven runtime parts ship in each package lane's `.deb` (`com.greatlove.rctl`):
 
 | Component | Where it runs | What it does |
 |---|---|---|
 | **rctlsbcap** (`springboard/`) | injected into SpringBoard | screen capture → VideoToolbox H.264 → IPC; touch/key injection; SB private APIs (Control Center, Cover Sheet, launch, alert, toast, clipboard, brightness, FX speak/sound/flash/banner); orientation; idle/active gating |
-| **rctld** (`daemon/`) | root daemon (launchd KeepAlive) | HTTP server (chunked `/stream` + REST `/v1/*`), WebSocket terminal `/ws/term`, relays between browsers and SpringBoard over a local Unix socket; concurrent (thread-per-connection) |
+| **rctld** (`daemon/`) | root daemon (launchd KeepAlive) | HTTP server (chunked `/stream` + REST `/v1/*`), WebSocket terminal `/ws/term`, relays between browsers and SpringBoard over a local Unix socket; concurrent through a bounded, demand-driven worker pool |
 | **rctlapp** (`app/`) | UIKit-filtered loader | supplies still-camera/TCC hooks, lazily installs the virtual-mic AudioUnit hook only in the active app, and explicitly rejects SpringBoard before loading foreground media code |
 | **rctlappmedia** (`app/media/`) | manually loaded in ordinary UIKit apps | captures live video and provides realtime-safe virtual-mic post-processing; app-side VideoToolbox sends bounded H.264 to rctld |
 | **rctlaudio** (`audio/`) | inactive payload for mediaserverd | activated only during `/v1/audio_capture`; copies system playback PCM from supported AudioQueue/AudioUnit paths and forwards it to rctld |
@@ -161,11 +162,20 @@ major/minor, and stable feature flags. The relay includes the same metadata in
 the authenticated device hello and admin API. Version and minor differences are
 warnings; only a protocol-major mismatch rejects a connection.
 
-**Native controller clients.** The planned iOS and Android applications remain
-clients of these same relay, signaling, REST and DataChannel contracts. They do
-not replace the web client or move media ownership out of the existing device
-processes. The native-first stack, controller enrollment model and delivery
-gates are defined in `docs/MOBILE.md`.
+**Native controller clients.** The native iOS controller (`mobile/ios/`) is
+implemented in source but not yet distributed; an Android controller is planned.
+Both are clients of the same relay, signaling, REST and DataChannel contracts.
+They do not replace the web client or move media ownership out of the existing
+device processes. The native-first stack, controller enrollment model and
+delivery gates are defined in `docs/MOBILE.md`.
+
+**Temporary guest access.** The relay owns invitations, grants and revisions in
+SQLite and closes guest sockets when a grant changes. The daemon enforces the
+protected grant again on every channel and runs the typed guest dispatcher.
+SpringBoard executes guest input and actions only for the current owner and
+deadline, and the foreground app or `mediaserverd` keep their usual media
+ownership. Retirement releases held input, transfers, capture and PTYs before
+the device confirms it. See [`GUEST-ACCESS.md`](GUEST-ACCESS.md).
 
 **Destructive actions.** File deletion, package removal, tweak toggles, respring,
 and update start require `POST application/json` plus a short-lived one-time token
@@ -186,9 +196,10 @@ the daemon side. Audio ingest is intentionally separate from this command channe
 
 ---
 
-## 3. The hard problems, and how they were solved
+## 3. Hard problems and their solutions
 
-These are the non-obvious wins. Each cost real reverse-engineering.
+These solutions are not obvious from the code, and each one required
+reverse-engineering.
 
 **System-wide touch injection.** The naive path (enqueue into SpringBoard's
 UIApplication with a fake senderID) only controls SpringBoard. The working method:
@@ -257,7 +268,7 @@ with the UI).
 
 ---
 
-## 5. Camera — the full story (most reverse-engineering went here)
+## 5. Camera capture
 
 **The gate.** iOS only lets the **frontmost app** use the camera. mediaserverd
 enforces it: a daemon or SpringBoard is rejected at hardware client validation
@@ -288,9 +299,10 @@ reports Active but can't capture and would race the real app for the device).
    container) and ATS blocks `NSURLSession http://`. Fix: rctlapp POSTs the JPEG over
    a **raw loopback socket** (`connect 127.0.0.1:8080`, hand-written HTTP) — exempt
    from ATS, allowed by the sandbox; the root daemon writes the file.
-   This also forced the HTTP server to become **thread-per-connection**, because
+   This also forced the HTTP server to serve connections concurrently, because
    `/v1/camera` (which polls for the upload) would otherwise deadlock the in-app
-   `/v1/cam_upload`.
+   `/v1/cam_upload`. It now uses a bounded worker pool that scales to the
+   connection limit and reaps idle workers, so an idle daemon holds no threads.
 
 **Limitation.** Works only while an *app* is foreground. On the home screen the
 frontmost "app" is SpringBoard, which can't capture — the user just opens any app.
@@ -351,7 +363,8 @@ Discovery is not authentication. See `protocol/discovery-v1.md` and
 
 ## 7. Build, deploy, and on-device gotchas
 
-- **Theos aggregate** (`SUBPROJECTS = springboard daemon cap`). One `.deb`.
+- **Theos aggregate** (`SUBPROJECTS = springboard daemon app updater`; `audio/` is
+  built and staged separately in `after-stage`). One `.deb` per package lane.
 - **On-device re-sign with `ldid -S`** in `postinst` — macOS ad-hoc signatures are
   rejected by on-device AMFI on arm64e (the binary loads non-executable → SIGBUS).
 - **Never upgrade-in-place.** Upgrading a dylib over a running SpringBoard leaves a
@@ -383,7 +396,7 @@ Discovery is not authentication. See `protocol/discovery-v1.md` and
 
 ---
 
-## 8. Security posture (honest)
+## 8. Security posture
 
 - **Camera access hooks run inside UIKit apps** = a sensitive trust boundary.
   They are gated to rctl capture lifetime and capture requires foreground state.
@@ -406,21 +419,23 @@ Discovery is not authentication. See `protocol/discovery-v1.md` and
 
 ## 9. Platform portability
 
-The current package remains qualified only for rootful iOS 14 with Substitute.
-Rootless packaging, newer private APIs and ElleKit require a separate build and
-runtime qualification lane; they are not a safe automatic fallback. The concrete
-compatibility matrix, path inventory and acceptance gates are in
-`docs/PORTABILITY.md`.
+Rootful (`iphoneos-arm`, iOS 14) and ordinary Dopamine rootless
+(`iphoneos-arm64`, iOS 15+) are separate build lanes with separate artifacts and
+qualification. Evidence on one device does not qualify another iOS version,
+device, or bootstrap. The compatibility matrix, path inventory and acceptance
+gates are in [`PORTABILITY.md`](PORTABILITY.md); published versions are in the
+[project status](../README.md#project-status).
 
 ---
 
-## 10. Known limitations / TODO
+## 10. Known limitations
 
-- The `v0.3.0` dedicated-domain relay profile is qualified on a rootful iOS 14
-  arm64e device, including authenticated forced-TURN media/control over UDP and
-  TCP. Other jailbreak/iOS combinations and the bare-IP TLS profile remain
-  separate qualification lanes (§6, §9).
+- Relay and device qualification is version-scoped. Open checks for each
+  release are recorded in [`ROOTLESS-RELEASE.md`](ROOTLESS-RELEASE.md) and
+  [`SETUP-QUALIFICATION.md`](SETUP-QUALIFICATION.md); the bare-IP TLS profile
+  remains a separate qualification lane (§6, §9).
 - Local `:8080` has no authentication by design; use trusted LAN/USB networks or
   the explicit loopback-only policy (§6, §8).
 - Camera works only with an app foreground (§5).
-- Settings/PreferenceBundle — deferred ("we don't know what they'll be yet").
+- There is no on-device Settings/PreferenceBundle; configuration comes from the
+  relay admin page and package personalization.

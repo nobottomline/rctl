@@ -11,6 +11,34 @@ import (
 	"time"
 )
 
+func (s *server) getHostUpdateClient(socketPath string) *http.Client {
+	s.hostUpdateMu.Lock()
+	defer s.hostUpdateMu.Unlock()
+	if s.hostUpdateClient != nil && s.hostUpdateSocket == socketPath {
+		return s.hostUpdateClient
+	}
+	if s.hostUpdateClient != nil {
+		if tr, ok := s.hostUpdateClient.Transport.(*http.Transport); ok {
+			tr.CloseIdleConnections()
+		}
+	}
+	transport := &http.Transport{
+		MaxIdleConns:        2,
+		MaxIdleConnsPerHost: 2,
+		IdleConnTimeout:     30 * time.Second,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", socketPath)
+		},
+	}
+	s.hostUpdateSocket = socketPath
+	s.hostUpdateClient = &http.Client{
+		Transport:     transport,
+		Timeout:       5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	return s.hostUpdateClient
+}
+
 // The relay forwards only the supervisor's small fixed API, never an arbitrary
 // URL or command. Each route names its supervisor path when it is registered,
 // so the forwarded action never depends on how the request URL was spelled.
@@ -45,12 +73,12 @@ func (s *server) forwardHostUpdate(w http.ResponseWriter, r *http.Request, path 
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", s.cfg.HostUpdateSocket)
-	}}
-	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	req, _ := http.NewRequestWithContext(ctx, r.Method, "http://updater"+path, bytes.NewReader(raw))
+	client := s.getHostUpdateClient(s.cfg.HostUpdateSocket)
+	req, err := http.NewRequestWithContext(ctx, r.Method, "http://updater"+path, bytes.NewReader(raw))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "invalid_request")
+		return
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+s.cfg.AdminSecret)
 	resp, err := client.Do(req)

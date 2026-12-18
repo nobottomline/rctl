@@ -5,6 +5,7 @@ package setup
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -61,11 +62,30 @@ func TestHostSocketAuthenticatesLinuxUID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Copy the test binary into dir (0755) because `go test` places the built
+	// binary inside a 0700 temp directory owned by root, which non-root test
+	// credentials (65532/65534) cannot traverse.
+	peerBin := filepath.Join(dir, "setup.test")
+	src, err := os.Open(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst, err := os.OpenFile(peerBin, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		_ = src.Close()
+		t.Fatal(err)
+	}
+	_, copyErr := io.Copy(dst, src)
+	closeSrcErr := src.Close()
+	closeDstErr := dst.Close()
+	if copyErr != nil || closeSrcErr != nil || closeDstErr != nil {
+		t.Fatalf("copy test binary: %v / %v / %v", copyErr, closeSrcErr, closeDstErr)
+	}
 	for _, tc := range []struct {
 		uid  uint32
 		code int
 	}{{0, 200}, {65532, 200}, {65534, 403}} {
-		cmd := exec.Command(exe, "-test.run=^TestHostSocketPeerProcess$")
+		cmd := exec.Command(peerBin, "-test.run=^TestHostSocketPeerProcess$")
 		cmd.Env = append(os.Environ(), "RCTL_TEST_SOCKET="+socket)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: tc.uid, Gid: tc.uid}}
 		out, err := cmd.CombinedOutput()

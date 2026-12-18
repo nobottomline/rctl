@@ -5,13 +5,17 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"nhooyr.io/websocket"
 )
+
+var wsPingFrame = []byte(`{"type":"ping"}`)
 
 // maxTunnelResponseBody bounds the accumulated base64 body of one chunked
 // tunnel response. The device's own REST surface stays far below this
@@ -52,10 +56,12 @@ type deviceConn struct {
 	features       []string
 	ws             *websocket.Conn
 
+	lastRecvNano atomic.Int64 // UnixNano of last frame arrived from device (lock-free)
+
 	mu             sync.Mutex
 	writeMu        sync.Mutex
+	closed         bool
 	viewer         *websocket.Conn
-	lastRecvAt     time.Time // last time any frame arrived from the device (liveness)
 	pendingHTTP    map[string]chan httpTunnelResponse
 	pendingHTTPBuf map[string]*httpBodyBuf // accumulates a chunked http response body (base64) by request id
 	bodyHeld       map[string]int64        // assembled bytes delivered to a handler but not yet consumed
@@ -63,6 +69,27 @@ type deviceConn struct {
 	pendingStream  map[string]chan streamTunnelEvent
 	pendingTerm    map[string]chan termTunnelEvent
 	pendingSignal  map[string]chan signalTunnelEvent
+}
+
+func (s *server) writeTimeout() time.Duration {
+	if s.cfg.WriteTimeout > 0 {
+		return s.cfg.WriteTimeout
+	}
+	return 10 * time.Second
+}
+
+func (s *server) tunnelTimeout() time.Duration {
+	if s.cfg.TunnelTimeout > 0 {
+		return s.cfg.TunnelTimeout
+	}
+	return 30 * time.Second
+}
+
+func (s *server) streamStartTimeout() time.Duration {
+	if s.cfg.StreamStartTimeout > 0 {
+		return s.cfg.StreamStartTimeout
+	}
+	return 15 * time.Second
 }
 
 func (s *server) handleDeviceWS(w http.ResponseWriter, r *http.Request) {
@@ -161,7 +188,6 @@ WHERE id=?`, hello.DaemonVersion, hello.BrowserVersion, hello.Protocol.Major,
 		protocolMinor:  hello.Protocol.Minor,
 		features:       append([]string(nil), hello.Features...),
 		ws:             ws,
-		lastRecvAt:     time.Now(),
 		pendingHTTP:    make(map[string]chan httpTunnelResponse),
 		pendingHTTPBuf: make(map[string]*httpBodyBuf),
 		bodyHeld:       make(map[string]int64),
@@ -169,9 +195,13 @@ WHERE id=?`, hello.DaemonVersion, hello.BrowserVersion, hello.Protocol.Major,
 		pendingTerm:    make(map[string]chan termTunnelEvent),
 		pendingSignal:  make(map[string]chan signalTunnelEvent),
 	}
+	dc.lastRecvNano.Store(time.Now().UnixNano())
 	s.registerDevice(dc)
-	defer s.unregisterDevice(deviceID, dc)
-	defer ws.Close(websocket.StatusNormalClosure, "")
+	defer func() {
+		s.unregisterDevice(deviceID, dc)
+		dc.closeAll()
+		_ = ws.Close(websocket.StatusNormalClosure, "")
+	}()
 
 	_ = wsjsonWrite(r.Context(), ws, map[string]any{
 		"type": "hello_ack", "device_id": deviceID, "status": status,
@@ -181,11 +211,19 @@ WHERE id=?`, hello.DaemonVersion, hello.BrowserVersion, hello.Protocol.Major,
 		"legacy_protocol": legacyProtocol,
 	})
 	s.audit(r, "device_connected", "device_id", deviceID, "status", status)
-	s.log.Info("device connected", "device_id", deviceID, "status", status)
+	if s.log != nil {
+		s.log.Info("device connected", "device_id", deviceID, "status", status)
+	}
 	hbCtx, hbCancel := context.WithCancel(r.Context())
-	defer hbCancel()
-	go s.deviceHeartbeat(hbCtx, dc)
+	hbDone := make(chan struct{})
+	go func() {
+		defer close(hbDone)
+		s.deviceHeartbeat(hbCtx, dc)
+	}()
 	s.deviceReadLoop(r.Context(), dc)
+	hbCancel()
+	_ = ws.CloseNow()
+	<-hbDone
 	s.audit(r, "device_disconnected", "device_id", deviceID)
 }
 
@@ -207,7 +245,7 @@ func (s *server) handleClientWS(w http.ResponseWriter, r *http.Request) {
 	ws.SetReadLimit(s.cfg.ReadLimitBytes)
 
 	dc.mu.Lock()
-	if dc.viewer != nil {
+	if dc.closed || dc.viewer != nil {
 		dc.mu.Unlock()
 		ws.Close(websocket.StatusPolicyViolation, "device already has a viewer")
 		return
@@ -224,13 +262,15 @@ func (s *server) handleClientWS(w http.ResponseWriter, r *http.Request) {
 		ws.Close(websocket.StatusNormalClosure, "")
 	}()
 
-	s.log.Info("client connected", "device_id", deviceID)
+	if s.log != nil {
+		s.log.Info("client connected", "device_id", deviceID)
+	}
 	for {
 		msgType, payload, err := ws.Read(r.Context())
 		if err != nil {
 			return
 		}
-		writeCtx, cancel := context.WithTimeout(r.Context(), s.cfg.WriteTimeout)
+		writeCtx, cancel := context.WithTimeout(r.Context(), s.writeTimeout())
 		err = dc.write(writeCtx, msgType, payload)
 		cancel()
 		if err != nil {
@@ -242,11 +282,38 @@ func (s *server) handleClientWS(w http.ResponseWriter, r *http.Request) {
 func (s *server) authenticateDevice(r *http.Request, token, claimedID, name string) (string, string, error) {
 	ctx := r.Context()
 	now := time.Now().Unix()
+
+	// Fast path: if this device secret was already verified as approved, skip the
+	// 64 MB Argon2id hash while still checking SQLite status='approved'.
+	if len(token) > 0 && len(token) <= 256 {
+		cacheKey := s.deviceSecrets.key(token)
+		if cachedHash, ok := s.deviceSecrets.get(cacheKey); ok {
+			var deviceID string
+			stmt, stmtErr := s.cachedStmt(s.readerDB(), stmtDeviceBySecret, `SELECT id FROM devices WHERE device_secret_hash=? AND status='approved'`)
+			if stmtErr == nil {
+				err := stmt.QueryRowContext(ctx, cachedHash).Scan(&deviceID)
+				if err == nil {
+					_, _ = s.db.ExecContext(ctx, `UPDATE devices SET name=?, updated_at=?, last_seen_at=? WHERE id=?`, name, now, now, deviceID)
+					s.audit(r, "device_secret_authenticated", "device_id", deviceID)
+					return deviceID, "approved", nil
+				}
+				if errors.Is(err, sql.ErrNoRows) {
+					s.deviceSecrets.deleteKey(cacheKey)
+				} else {
+					return "", "", err
+				}
+			}
+		}
+	}
+
 	tokenHash := hashToken(token)
 	var status string
 	var deviceID string
-	err := s.db.QueryRowContext(ctx, `SELECT id, status FROM devices WHERE device_secret_hash=? AND status='approved'`, tokenHash).Scan(&deviceID, &status)
+	err := s.readerDB().QueryRowContext(ctx, `SELECT id, status FROM devices WHERE device_secret_hash=? AND status='approved'`, tokenHash).Scan(&deviceID, &status)
 	if err == nil {
+		if len(token) > 0 && len(token) <= 256 {
+			s.deviceSecrets.put(s.deviceSecrets.key(token), deviceID, tokenHash)
+		}
 		_, _ = s.db.ExecContext(ctx, `UPDATE devices SET name=?, updated_at=?, last_seen_at=? WHERE id=?`, name, now, now, deviceID)
 		s.audit(r, "device_secret_authenticated", "device_id", deviceID)
 		return deviceID, status, nil
@@ -313,15 +380,37 @@ VALUES(?, ?, 'pending', ?, ?, ?, ?)`, claimedID, name, tokenHash, now, now, now)
 }
 
 func (s *server) authenticateDeviceSecret(ctx context.Context, token string) (string, error) {
+	if len(token) == 0 || len(token) > 256 {
+		return "", errors.New("invalid token")
+	}
+	stmt, err := s.cachedStmt(s.readerDB(), stmtDeviceBySecret, `SELECT id FROM devices WHERE device_secret_hash=? AND status='approved'`)
+	if err != nil {
+		return "", err
+	}
+	cacheKey := s.deviceSecrets.key(token)
+	if cachedHash, ok := s.deviceSecrets.get(cacheKey); ok {
+		var deviceID string
+		err := stmt.QueryRowContext(ctx, cachedHash).Scan(&deviceID)
+		if err == nil {
+			return deviceID, nil
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			s.deviceSecrets.deleteKey(cacheKey)
+			return "", errors.New("invalid token")
+		}
+		return "", err
+	}
+
 	tokenHash := hashToken(token)
 	var deviceID string
-	err := s.db.QueryRowContext(ctx, `SELECT id FROM devices WHERE device_secret_hash=? AND status='approved'`, tokenHash).Scan(&deviceID)
+	err = stmt.QueryRowContext(ctx, tokenHash).Scan(&deviceID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", errors.New("invalid token")
 		}
 		return "", err
 	}
+	s.deviceSecrets.put(cacheKey, deviceID, tokenHash)
 	return deviceID, nil
 }
 
@@ -351,28 +440,30 @@ func (s *server) deviceHeartbeat(ctx context.Context, dc *deviceConn) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			reqCtx, cancel := context.WithTimeout(ctx, s.cfg.WriteTimeout)
+			reqCtx, cancel := context.WithTimeout(ctx, s.writeTimeout())
 			// App-level ping keeps the NAT path warm and prompts the device's pong.
 			// We deliberately do NOT use a protocol ping/pong for liveness: a device
 			// that's busy (mid large-response, or streaming) can be slow to pong
 			// without being dead, and closing it there drops the relay link
 			// mid-transfer -- exactly what broke camera/large responses.
-			writeErr := dc.writeJSON(reqCtx, map[string]any{"type": "ping"})
+			writeErr := dc.write(reqCtx, websocket.MessageText, wsPingFrame)
 			cancel()
 			if writeErr != nil {
 				// Can't even send -> the link really is broken.
-				s.log.Info("heartbeat closing device", "device_id", dc.id, "reason", "write_failed", "error", writeErr.Error())
+				if s.log != nil {
+					s.log.Info("heartbeat closing device", "device_id", dc.id, "reason", "write_failed", "error", writeErr.Error())
+				}
 				_ = dc.ws.Close(websocket.StatusPolicyViolation, "heartbeat write failed")
 				return
 			}
 			// Liveness = RECEIVED activity: the device pongs every tick and streams
 			// signaling/response frames, so genuine silence (nothing at all for a few
 			// intervals) is the only true-dead signal. A busy device stays connected.
-			dc.mu.Lock()
-			silent := time.Since(dc.lastRecvAt)
-			dc.mu.Unlock()
+			silent := time.Duration(time.Now().UnixNano() - dc.lastRecvNano.Load())
 			if silent > 3*interval {
-				s.log.Info("heartbeat closing device", "device_id", dc.id, "reason", "silent", "silent_ms", silent.Milliseconds())
+				if s.log != nil {
+					s.log.Info("heartbeat closing device", "device_id", dc.id, "reason", "silent", "silent_ms", silent.Milliseconds())
+				}
 				_ = dc.ws.Close(websocket.StatusPolicyViolation, "device silent")
 				return
 			}
@@ -384,12 +475,12 @@ func (s *server) deviceReadLoop(ctx context.Context, dc *deviceConn) {
 	for {
 		msgType, payload, err := dc.ws.Read(ctx)
 		if err != nil {
-			s.log.Info("device read loop ended", "device_id", dc.id, "error", err.Error())
+			if s.log != nil {
+				s.log.Info("device read loop ended", "device_id", dc.id, "error", err.Error())
+			}
 			return
 		}
-		dc.mu.Lock()
-		dc.lastRecvAt = time.Now() // any frame proves the device is alive
-		dc.mu.Unlock()
+		dc.lastRecvNano.Store(time.Now().UnixNano()) // any frame proves the device is alive
 		if msgType == websocket.MessageText && dc.handleControlMessage(payload) {
 			continue
 		}
@@ -397,7 +488,7 @@ func (s *server) deviceReadLoop(ctx context.Context, dc *deviceConn) {
 		viewer := dc.viewer
 		dc.mu.Unlock()
 		if viewer != nil {
-			writeCtx, cancel := context.WithTimeout(ctx, s.cfg.WriteTimeout)
+			writeCtx, cancel := context.WithTimeout(ctx, s.writeTimeout())
 			_ = viewer.Write(writeCtx, msgType, payload)
 			cancel()
 		}
@@ -434,15 +525,24 @@ func (s *server) handleDeviceStreamWS(w http.ResponseWriter, r *http.Request) {
 	defer ws.Close(websocket.StatusNormalClosure, "")
 
 	for {
-		msgType, payload, err := ws.Read(r.Context())
+		msgType, reader, err := ws.Reader(r.Context())
 		if err != nil {
-			dc.sendStreamEvent(streamID, ch, streamTunnelEvent{Type: "stream_end", ID: streamID})
+			dc.sendStreamEvent(streamID, ch, streamTunnelEvent{Type: "stream_end", ID: streamID}, true)
 			return
 		}
 		switch msgType {
 		case websocket.MessageText:
+			p := acquireJSONEncoder()
+			_, readErr := io.Copy(&p.buf, reader)
+			if readErr != nil {
+				releaseJSONEncoder(p)
+				dc.sendStreamEvent(streamID, ch, streamTunnelEvent{Type: "stream_end", ID: streamID}, true)
+				return
+			}
 			var event streamTunnelEvent
-			if json.Unmarshal(payload, &event) != nil {
+			unmarshalErr := json.Unmarshal(p.buf.Bytes(), &event)
+			releaseJSONEncoder(p)
+			if unmarshalErr != nil {
 				continue
 			}
 			if event.ID == "" {
@@ -451,18 +551,188 @@ func (s *server) handleDeviceStreamWS(w http.ResponseWriter, r *http.Request) {
 			if event.ID != streamID {
 				continue
 			}
-			dc.sendStreamEvent(streamID, ch, event)
-			if event.Type == "stream_end" {
+			terminal := event.Type == "stream_end"
+			if !dc.sendStreamEvent(streamID, ch, event, terminal) || terminal {
 				return
 			}
 		case websocket.MessageBinary:
-			chunk := append([]byte(nil), payload...)
-			dc.sendStreamEvent(streamID, ch, streamTunnelEvent{Type: "stream_chunk", ID: streamID, BodyBytes: chunk})
+			// Stream directly into pooled 64 KiB chunks with zero per-chunk
+			// heap allocation; handleTunnelStream returns each buffer on write.
+			for {
+				bp := streamChunkBufPool.Get().(*[]byte)
+				buf := *bp
+				n, readErr := io.ReadFull(reader, buf)
+				if n > 0 {
+					ev := streamTunnelEvent{
+						Type:      "stream_chunk",
+						ID:        streamID,
+						BodyBytes: buf[:n],
+						poolBuf:   bp,
+					}
+					if !dc.sendStreamEvent(streamID, ch, ev, false) {
+						return
+					}
+				} else {
+					streamChunkBufPool.Put(bp)
+				}
+				if readErr == io.EOF || readErr == io.ErrUnexpectedEOF {
+					break
+				}
+				if readErr != nil {
+					dc.sendStreamEvent(streamID, ch, streamTunnelEvent{Type: "stream_end", ID: streamID}, true)
+					return
+				}
+			}
 		}
 	}
 }
 
 func (dc *deviceConn) handleControlMessage(payload []byte) bool {
+	f, fallback, valid := scanControlFrame(payload)
+	if !valid {
+		if fallback {
+			return dc.handleControlMessageSlow(payload)
+		}
+		return false
+	}
+
+	switch string(f.msgType) {
+	case "pong", "ping":
+		return true
+	case "http_response_chunk":
+		if len(f.id) == 0 {
+			return false
+		}
+		dc.appendHTTPChunk(f.id, f.data)
+		return true
+	case "http_response":
+		if len(f.id) == 0 {
+			return false
+		}
+		response := httpTunnelResponse{
+			Type:        "http_response",
+			ID:          string(f.id),
+			Status:      f.status,
+			ContentType: string(f.contentType),
+			Body:        string(f.body),
+			Error:       string(f.errMsg),
+		}
+		dc.settleHTTPResponse(response, false)
+		return true
+	case "http_response_end":
+		if len(f.id) == 0 {
+			return false
+		}
+		response := httpTunnelResponse{
+			Type:        "http_response_end",
+			ID:          string(f.id),
+			Status:      f.status,
+			ContentType: string(f.contentType),
+			Body:        string(f.body),
+			Error:       string(f.errMsg),
+		}
+		dc.settleHTTPResponse(response, true)
+		return true
+	case "stream_chunk":
+		if len(f.id) == 0 {
+			return false
+		}
+		id := string(f.id)
+		dc.sendStreamEvent(id, nil, streamTunnelEvent{
+			Type: "stream_chunk",
+			ID:   id,
+			Body: string(f.body),
+		}, false)
+		return true
+	case "stream_end":
+		if len(f.id) == 0 {
+			return false
+		}
+		id := string(f.id)
+		dc.sendStreamEvent(id, nil, streamTunnelEvent{
+			Type: "stream_end",
+			ID:   id,
+		}, true)
+		return true
+	case "stream_start":
+		if len(f.id) == 0 {
+			return false
+		}
+		return dc.handleControlMessageSlow(payload)
+	case "term_data":
+		if len(f.id) == 0 {
+			return false
+		}
+		id := string(f.id)
+		dc.sendTermEvent(id, termTunnelEvent{
+			Type: "term_data",
+			ID:   id,
+			Body: string(f.body),
+		}, false)
+		return true
+	case "term_close":
+		if len(f.id) == 0 {
+			return false
+		}
+		id := string(f.id)
+		dc.sendTermEvent(id, termTunnelEvent{
+			Type: "term_close",
+			ID:   id,
+		}, true)
+		return true
+	case "term_error":
+		if len(f.id) == 0 {
+			return false
+		}
+		id := string(f.id)
+		dc.sendTermEvent(id, termTunnelEvent{
+			Type:  "term_error",
+			ID:    id,
+			Error: string(f.errMsg),
+		}, true)
+		return true
+	case "webrtc_signal":
+		if len(f.id) == 0 {
+			return false
+		}
+		var kind string
+		switch string(f.kind) {
+		case "offer":
+			kind = "offer"
+		case "candidate":
+			kind = "candidate"
+		case "close":
+			kind = "close"
+		case "closed":
+			kind = "closed"
+		case "authorization_challenge":
+			kind = "authorization_challenge"
+		default:
+			return true
+		}
+		check := signalTunnelEvent{Type: "webrtc_signal", Kind: kind, Payload: f.payload}
+		if !validDeviceSignalMessage(check) {
+			return true
+		}
+		var payloadCopy json.RawMessage
+		if len(f.payload) > 0 {
+			payloadCopy = make(json.RawMessage, len(f.payload))
+			copy(payloadCopy, f.payload)
+		}
+		id := string(f.id)
+		dc.sendSignalEvent(id, signalTunnelEvent{
+			Type:    "webrtc_signal",
+			ID:      id,
+			Kind:    kind,
+			Payload: payloadCopy,
+		}, kind == "close")
+		return true
+	default:
+		return false
+	}
+}
+
+func (dc *deviceConn) handleControlMessageSlow(payload []byte) bool {
 	var envelope struct {
 		Type string `json:"type"`
 		ID   string `json:"id"`
@@ -470,9 +740,6 @@ func (dc *deviceConn) handleControlMessage(payload []byte) bool {
 	if json.Unmarshal(payload, &envelope) != nil {
 		return false
 	}
-	// Heartbeat chatter from the device (its reply to our keep-alive ping); it
-	// carries no id and routes nowhere, so swallow it instead of forwarding it
-	// to a viewer.
 	if envelope.Type == "pong" || envelope.Type == "ping" {
 		return true
 	}
@@ -485,195 +752,180 @@ func (dc *deviceConn) handleControlMessage(payload []byte) bool {
 		if json.Unmarshal(payload, &response) != nil {
 			return true
 		}
-		dc.mu.Lock()
-		ch := dc.pendingHTTP[envelope.ID]
-		if ch != nil {
-			delete(dc.pendingHTTP, envelope.ID)
-		}
-		// The device settles a request with either one reply or chunk+end,
-		// never both. A single reply after accumulated chunks (or an overflow)
-		// still releases the buffer; an overflowed request fails closed even
-		// when a well-formed single reply follows the oversized chunks.
-		if b := dc.pendingHTTPBuf[envelope.ID]; b != nil {
-			delete(dc.pendingHTTPBuf, envelope.ID)
-			dc.bufBytes -= int64(b.builder.Len())
-			if b.overflow {
-				response.Error = "device_response_too_large"
-				response.Body = ""
-			}
-		}
-		// Settlement is atomic with cleanup: the reply body is charged here,
-		// under the same lock that removed the waiter, so a racing
-		// unregisterHTTP either finds the charge and releases it, or ran
-		// first — a missing waiter means no charge, never a leaked one. The
-		// budget covers delivered-but-unread bodies too, and the request
-		// slot is held until the handler finishes even for empty or error
-		// replies, so admission cannot overshoot while handlers are running.
-		if ch != nil {
-			if response.Error != "" {
-				// An error reply carries no usable body; clearing it keeps
-				// every delivered body inside the accounting.
-				response.Body = ""
-			}
-			if len(response.Body) > 0 && dc.bufBytes+int64(len(response.Body)) > maxDeviceBufferedBytes {
-				response.Error = "device_response_too_large"
-				response.Body = ""
-			}
-			if dc.bodyHeld == nil {
-				dc.bodyHeld = make(map[string]int64)
-			}
-			dc.bodyHeld[envelope.ID] = int64(len(response.Body))
-			dc.bufBytes += int64(len(response.Body))
-		}
-		dc.mu.Unlock()
-		// The map entry was removed before the send; a dropped reply fails the
-		// tunnel by its own timeout instead of wedging the read loop.
-		if ch != nil {
-			select {
-			case ch <- response:
-			default:
-			}
-		}
+		dc.settleHTTPResponse(response, false)
 	case "http_response_chunk":
-		// A large response body is split across messages -- a single multi-MB WS
-		// message drops the device's connection on iOS. Accumulate the base64
-		// parts, but only for a request the relay actually issued: buffers for
-		// unknown ids would let a device grow relay memory without bound. A
-		// response that crosses the backstop stops accumulating, frees the
-		// buffer, and fails the request with an explicit error instead of
-		// delivering a silently truncated body.
 		var c struct {
 			Data string `json:"data"`
 		}
 		if json.Unmarshal(payload, &c) != nil {
 			return true
 		}
-		dc.mu.Lock()
-		if dc.pendingHTTP[envelope.ID] == nil {
-			dc.mu.Unlock()
-			return true
-		}
-		if dc.pendingHTTPBuf == nil {
-			dc.pendingHTTPBuf = make(map[string]*httpBodyBuf)
-		}
-		b := dc.pendingHTTPBuf[envelope.ID]
-		if b == nil {
-			b = &httpBodyBuf{}
-			dc.pendingHTTPBuf[envelope.ID] = b
-		}
-		// Both the per-request backstop and the per-connection budget charge
-		// the incoming chunk; overflow stops accumulating, frees the buffer,
-		// and lets the end message fail the request closed.
-		if b.overflow || int64(b.builder.Len())+int64(len(c.Data)) > maxTunnelResponseBody || dc.bufBytes+int64(len(c.Data)) > maxDeviceBufferedBytes {
-			b.overflow = true
-			dc.bufBytes -= int64(b.builder.Len())
-			b.builder.Reset()
-		} else {
-			b.builder.WriteString(c.Data)
-			dc.bufBytes += int64(len(c.Data))
-		}
-		dc.mu.Unlock()
+		dc.appendHTTPChunkString(envelope.ID, c.Data)
 	case "http_response_end":
 		var response httpTunnelResponse
 		if json.Unmarshal(payload, &response) != nil {
 			return true
 		}
-		dc.mu.Lock()
-		b := dc.pendingHTTPBuf[envelope.ID]
-		if b != nil {
-			delete(dc.pendingHTTPBuf, envelope.ID)
-			if b.overflow {
-				response.Error = "device_response_too_large"
-				response.Body = ""
-			} else {
-				response.Body = b.builder.String()
-			}
-			// The builder's charge is released either way; the settlement
-			// block below re-charges the delivered body — the same bytes,
-			// counted exactly once.
-			dc.bufBytes -= int64(b.builder.Len())
-		}
-		ch := dc.pendingHTTP[envelope.ID]
-		if ch != nil {
-			delete(dc.pendingHTTP, envelope.ID)
-		}
-		// Same settlement as http_response: the slot is held until the handler
-		// finishes, an error reply carries no body, and the budget covers a
-		// body that arrived without an accumulator (it was never charged
-		// during accumulation).
-		if ch != nil {
-			if response.Error != "" {
-				response.Body = ""
-			}
-			if len(response.Body) > 0 && dc.bufBytes+int64(len(response.Body)) > maxDeviceBufferedBytes {
-				response.Error = "device_response_too_large"
-				response.Body = ""
-			}
-			if dc.bodyHeld == nil {
-				dc.bodyHeld = make(map[string]int64)
-			}
-			dc.bodyHeld[envelope.ID] = int64(len(response.Body))
-			dc.bufBytes += int64(len(response.Body))
-		}
-		dc.mu.Unlock()
-		// Same atomic settlement as http_response above: the entry was removed
-		// under the lock that placed the charge.
-		if ch != nil {
-			select {
-			case ch <- response:
-			default:
-			}
-		}
+		dc.settleHTTPResponse(response, true)
 	case "stream_start", "stream_chunk", "stream_end":
 		var event streamTunnelEvent
 		if json.Unmarshal(payload, &event) != nil {
 			return true
 		}
-		dc.mu.Lock()
-		ch := dc.pendingStream[envelope.ID]
-		if envelope.Type == "stream_end" && ch != nil {
-			delete(dc.pendingStream, envelope.ID)
-		}
-		dc.mu.Unlock()
-		if ch != nil {
-			dc.sendStreamEvent(envelope.ID, ch, event)
-		}
+		dc.sendStreamEvent(envelope.ID, nil, event, envelope.Type == "stream_end")
 	case "term_data", "term_close", "term_error":
 		var event termTunnelEvent
 		if json.Unmarshal(payload, &event) != nil {
 			return true
 		}
-		dc.mu.Lock()
-		ch := dc.pendingTerm[envelope.ID]
-		if (envelope.Type == "term_close" || envelope.Type == "term_error") && ch != nil {
-			delete(dc.pendingTerm, envelope.ID)
-		}
-		dc.mu.Unlock()
-		if ch != nil {
-			select {
-			case ch <- event:
-			default:
-				dc.closeTerm(envelope.ID, ch)
-			}
-		}
+		dc.sendTermEvent(envelope.ID, event, envelope.Type == "term_close" || envelope.Type == "term_error")
 	case "webrtc_signal":
 		var event signalTunnelEvent
 		if json.Unmarshal(payload, &event) != nil || !validDeviceSignalMessage(event) {
 			return true
 		}
-		dc.mu.Lock()
-		ch := dc.pendingSignal[envelope.ID]
-		if event.Kind == "close" && ch != nil {
-			delete(dc.pendingSignal, envelope.ID)
-		}
-		dc.mu.Unlock()
-		if ch != nil {
-			dc.sendSignalEvent(envelope.ID, ch, event)
-		}
+		dc.sendSignalEvent(envelope.ID, event, event.Kind == "close")
 	default:
 		return false
 	}
 	return true
+}
+
+func (dc *deviceConn) appendHTTPChunk(id, data []byte) {
+	dc.mu.Lock()
+	if dc.pendingHTTP[string(id)] == nil {
+		dc.mu.Unlock()
+		return
+	}
+	if dc.pendingHTTPBuf == nil {
+		dc.pendingHTTPBuf = make(map[string]*httpBodyBuf)
+	}
+	b := dc.pendingHTTPBuf[string(id)]
+	if b == nil {
+		b = &httpBodyBuf{}
+		dc.pendingHTTPBuf[string(id)] = b
+	}
+	if b.overflow || int64(b.builder.Len())+int64(len(data)) > maxTunnelResponseBody || dc.bufBytes+int64(len(data)) > maxDeviceBufferedBytes {
+		b.overflow = true
+		dc.bufBytes -= int64(b.builder.Len())
+		b.builder.Reset()
+	} else {
+		if b.builder.Len() == 0 && len(data) >= 32<<10 {
+			hint := min(int64(len(data))*8, 512<<10, maxTunnelResponseBody, maxDeviceBufferedBytes-dc.bufBytes)
+			if hint > int64(len(data)) {
+				b.builder.Grow(int(hint))
+			}
+		}
+		_, _ = b.builder.Write(data)
+		dc.bufBytes += int64(len(data))
+	}
+	dc.mu.Unlock()
+}
+
+func (dc *deviceConn) appendHTTPChunkString(id, data string) {
+	dc.mu.Lock()
+	if dc.pendingHTTP[id] == nil {
+		dc.mu.Unlock()
+		return
+	}
+	if dc.pendingHTTPBuf == nil {
+		dc.pendingHTTPBuf = make(map[string]*httpBodyBuf)
+	}
+	b := dc.pendingHTTPBuf[id]
+	if b == nil {
+		b = &httpBodyBuf{}
+		dc.pendingHTTPBuf[id] = b
+	}
+	if b.overflow || int64(b.builder.Len())+int64(len(data)) > maxTunnelResponseBody || dc.bufBytes+int64(len(data)) > maxDeviceBufferedBytes {
+		b.overflow = true
+		dc.bufBytes -= int64(b.builder.Len())
+		b.builder.Reset()
+	} else {
+		_, _ = b.builder.WriteString(data)
+		dc.bufBytes += int64(len(data))
+	}
+	dc.mu.Unlock()
+}
+
+func (dc *deviceConn) settleHTTPResponse(response httpTunnelResponse, useAccumulatedBody bool) {
+	id := response.ID
+	dc.mu.Lock()
+	if b := dc.pendingHTTPBuf[id]; b != nil {
+		delete(dc.pendingHTTPBuf, id)
+		if b.overflow {
+			response.Error = "device_response_too_large"
+			response.Body = ""
+		} else if useAccumulatedBody {
+			response.Body = b.builder.String()
+		}
+		dc.bufBytes -= int64(b.builder.Len())
+	}
+	ch := dc.pendingHTTP[id]
+	if ch != nil {
+		delete(dc.pendingHTTP, id)
+		if response.Error != "" {
+			response.Body = ""
+		}
+		if len(response.Body) > 0 && dc.bufBytes+int64(len(response.Body)) > maxDeviceBufferedBytes {
+			response.Error = "device_response_too_large"
+			response.Body = ""
+		}
+		if dc.bodyHeld == nil {
+			dc.bodyHeld = make(map[string]int64)
+		}
+		dc.bodyHeld[id] = int64(len(response.Body))
+		dc.bufBytes += int64(len(response.Body))
+	}
+	dc.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- response:
+		default:
+		}
+	}
+}
+
+// closeAll marks the device connection closed and wakes every waiting HTTP,
+// stream, terminal, signaling, and viewer handler so disconnect never leaves
+// handlers stuck waiting for timeouts.
+func (dc *deviceConn) closeAll() {
+	dc.mu.Lock()
+	if dc.closed {
+		dc.mu.Unlock()
+		return
+	}
+	dc.closed = true
+	for id, ch := range dc.pendingHTTP {
+		delete(dc.pendingHTTP, id)
+		select {
+		case ch <- httpTunnelResponse{Type: "http_response", ID: id, Error: "device_disconnected"}:
+		default:
+		}
+	}
+	for id, b := range dc.pendingHTTPBuf {
+		dc.bufBytes -= int64(b.builder.Len())
+		b.builder.Reset()
+		delete(dc.pendingHTTPBuf, id)
+	}
+	for id, ch := range dc.pendingStream {
+		delete(dc.pendingStream, id)
+		close(ch)
+	}
+	for id, ch := range dc.pendingTerm {
+		delete(dc.pendingTerm, id)
+		close(ch)
+	}
+	for id, ch := range dc.pendingSignal {
+		delete(dc.pendingSignal, id)
+		close(ch)
+	}
+	viewer := dc.viewer
+	dc.viewer = nil
+	dc.mu.Unlock()
+
+	if viewer != nil {
+		_ = viewer.Close(websocket.StatusGoingAway, "device disconnected")
+	}
 }
 
 // registerHTTP bounds in-flight tunnel requests per connection: admission
@@ -683,8 +935,11 @@ func (dc *deviceConn) handleControlMessage(payload []byte) bool {
 func (dc *deviceConn) registerHTTP(id string, ch chan httpTunnelResponse) bool {
 	dc.mu.Lock()
 	defer dc.mu.Unlock()
-	if len(dc.pendingHTTP)+len(dc.bodyHeld) >= maxPendingHTTPPerDevice {
+	if dc.closed || len(dc.pendingHTTP)+len(dc.bodyHeld) >= maxPendingHTTPPerDevice {
 		return false
+	}
+	if dc.pendingHTTP == nil {
+		dc.pendingHTTP = make(map[string]chan httpTunnelResponse)
 	}
 	dc.pendingHTTP[id] = ch
 	return true
@@ -704,16 +959,30 @@ func (dc *deviceConn) unregisterHTTP(id string) {
 	dc.mu.Unlock()
 }
 
-func (dc *deviceConn) registerStream(id string, ch chan streamTunnelEvent) {
+func (dc *deviceConn) registerStream(id string, ch chan streamTunnelEvent) bool {
 	dc.mu.Lock()
+	defer dc.mu.Unlock()
+	if dc.closed {
+		return false
+	}
+	if dc.pendingStream == nil {
+		dc.pendingStream = make(map[string]chan streamTunnelEvent)
+	}
 	dc.pendingStream[id] = ch
-	dc.mu.Unlock()
+	return true
 }
 
-func (dc *deviceConn) registerTerm(id string, ch chan termTunnelEvent) {
+func (dc *deviceConn) registerTerm(id string, ch chan termTunnelEvent) bool {
 	dc.mu.Lock()
+	defer dc.mu.Unlock()
+	if dc.closed {
+		return false
+	}
+	if dc.pendingTerm == nil {
+		dc.pendingTerm = make(map[string]chan termTunnelEvent)
+	}
 	dc.pendingTerm[id] = ch
-	dc.mu.Unlock()
+	return true
 }
 
 func (dc *deviceConn) unregisterTerm(id string) {
@@ -722,9 +991,19 @@ func (dc *deviceConn) unregisterTerm(id string) {
 	dc.mu.Unlock()
 }
 
-func (dc *deviceConn) closeTerm(id string, ch chan termTunnelEvent) {
+func (dc *deviceConn) sendTermEvent(id string, event termTunnelEvent, terminal bool) {
 	dc.mu.Lock()
-	if dc.pendingTerm[id] == ch {
+	ch := dc.pendingTerm[id]
+	if ch == nil || dc.closed {
+		dc.mu.Unlock()
+		return
+	}
+	select {
+	case ch <- event:
+		if terminal {
+			delete(dc.pendingTerm, id)
+		}
+	default:
 		delete(dc.pendingTerm, id)
 		close(ch)
 	}
@@ -743,21 +1022,31 @@ func (dc *deviceConn) streamChannel(id string) chan streamTunnelEvent {
 	return dc.pendingStream[id]
 }
 
-func (dc *deviceConn) sendStreamEvent(id string, ch chan streamTunnelEvent, event streamTunnelEvent) {
+// sendStreamEvent delivers an event atomically under dc.mu so concurrent
+// senders (control WS, dedicated stream WS, and closeAll) can never race a
+// channel send against channel close.
+func (dc *deviceConn) sendStreamEvent(id string, expected chan streamTunnelEvent, event streamTunnelEvent, terminal bool) bool {
+	dc.mu.Lock()
+	ch := dc.pendingStream[id]
+	if ch == nil || dc.closed || (expected != nil && ch != expected) {
+		dc.mu.Unlock()
+		event.release()
+		return false
+	}
 	select {
 	case ch <- event:
+		if terminal {
+			delete(dc.pendingStream, id)
+		}
+		dc.mu.Unlock()
+		return true
 	default:
-		dc.closeStream(id, ch)
-	}
-}
-
-func (dc *deviceConn) closeStream(id string, ch chan streamTunnelEvent) {
-	dc.mu.Lock()
-	if dc.pendingStream[id] == ch {
 		delete(dc.pendingStream, id)
 		close(ch)
+		dc.mu.Unlock()
+		event.release()
+		return false
 	}
-	dc.mu.Unlock()
 }
 
 func (dc *deviceConn) write(ctx context.Context, msgType websocket.MessageType, payload []byte) error {
@@ -767,20 +1056,29 @@ func (dc *deviceConn) write(ctx context.Context, msgType websocket.MessageType, 
 }
 
 func (dc *deviceConn) writeJSON(ctx context.Context, v any) error {
-	payload, err := json.Marshal(v)
+	p := acquireJSONEncoder()
+	err := p.enc.Encode(v)
 	if err != nil {
+		releaseJSONEncoder(p)
 		return err
 	}
-	return dc.write(ctx, websocket.MessageText, payload)
+	payload := p.buf.Bytes()
+	if len(payload) > 0 && payload[len(payload)-1] == '\n' {
+		payload = payload[:len(payload)-1]
+	}
+	err = dc.write(ctx, websocket.MessageText, payload)
+	releaseJSONEncoder(p)
+	return err
 }
 
 func (s *server) registerDevice(dc *deviceConn) {
 	s.mu.Lock()
-	if old := s.devices[dc.id]; old != nil {
-		_ = old.ws.Close(websocket.StatusPolicyViolation, "replaced by new connection")
-	}
+	old := s.devices[dc.id]
 	s.devices[dc.id] = dc
 	s.mu.Unlock()
+	if old != nil && old.ws != nil {
+		_ = old.ws.Close(websocket.StatusPolicyViolation, "replaced by new connection")
+	}
 }
 
 func (s *server) unregisterDevice(id string, dc *deviceConn) {
@@ -802,21 +1100,26 @@ func (s *server) isDeviceOnline(id string) bool {
 }
 
 func (s *server) closeDevice(id string, code websocket.StatusCode, reason string) {
-	if dc := s.getDevice(id); dc != nil {
+	if dc := s.getDevice(id); dc != nil && dc.ws != nil {
 		_ = dc.ws.Close(code, reason)
 	}
 }
 
 func (s *server) sendDeviceControl(id string, msg map[string]any) {
-	if dc := s.getDevice(id); dc != nil {
-		_ = dc.writeJSON(context.Background(), msg)
+	if dc := s.getDevice(id); dc != nil && dc.ws != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), s.writeTimeout())
+		_ = dc.writeJSON(ctx, msg)
+		cancel()
 	}
 }
 
 func (s *server) deviceApproved(ctx context.Context, id string) bool {
-	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM devices WHERE id=? AND status='approved'`, id).Scan(&n)
-	return err == nil && n == 1
+	stmt, err := s.cachedStmt(s.readerDB(), stmtDeviceApproved, `SELECT 1 FROM devices WHERE id=? AND status='approved'`)
+	if err != nil {
+		return false
+	}
+	var one int
+	return stmt.QueryRowContext(ctx, id).Scan(&one) == nil
 }
 
 func (s *server) deviceWebSocketURL() string {

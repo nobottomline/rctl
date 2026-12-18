@@ -62,9 +62,15 @@ final class RelayAdminModel: ObservableObject {
 
     private var isSceneActive = false
     private var cancellables: Set<AnyCancellable> = []
-    private var delayedRefreshes: [RelayAdminSection: Task<Void, Never>] = [:]
+    nonisolated(unsafe) private var delayedRefreshes: [RelayAdminSection: Task<Void, Never>] = [:]
     /// Per-item stores (device details) created by screens; reset with the rest.
     private var itemStores: [WeakItemStore] = []
+
+    deinit {
+        for task in delayedRefreshes.values {
+            task.cancel()
+        }
+    }
 
     init(service: RelayAdminService,
          context: AnyPublisher<RelayAdminContext?, Never>,
@@ -137,9 +143,15 @@ final class RelayAdminModel: ObservableObject {
 
     /// Reloads every area a screen has used, e.g. after pull to refresh on the hub.
     func refreshLoaded() async {
-        // Loads overlap: each store suspends for I/O on the main actor.
-        let loads = allStores.filter(\.hasLoaded).map { store in Task { @MainActor in await store.refresh() } }
-        for load in loads { await load.value }
+        // Loads overlap across stores; each store coalesces its own in-flight load.
+        let loadedStores: [any RelayAdminStoring] = allStores.filter(\.hasLoaded)
+        await withTaskGroup(of: Void.self) { group in
+            for store in loadedStores {
+                group.addTask {
+                    await store.refresh()
+                }
+            }
+        }
     }
 
     // MARK: Item stores

@@ -22,6 +22,11 @@ type termInputRequest struct {
 	Body string `json:"body,omitempty"`
 }
 
+type termCancelRequest struct {
+	Type string `json:"type"`
+	ID   string `json:"id"`
+}
+
 type termTunnelEvent struct {
 	Type  string `json:"type"`
 	ID    string `json:"id"`
@@ -48,30 +53,38 @@ func (s *server) handleTunnelTermWS(w http.ResponseWriter, r *http.Request) {
 	ws.SetReadLimit(s.cfg.ReadLimitBytes)
 	defer ws.Close(websocket.StatusNormalClosure, "")
 
-	termID := "term_" + randomHex(12)
+	termID := randomPrefixedID("term_", 12)
 	eventCh := make(chan termTunnelEvent, 64)
-	dc.registerTerm(termID, eventCh)
+	if !dc.registerTerm(termID, eventCh) {
+		_ = ws.Close(websocket.StatusGoingAway, "device offline")
+		return
+	}
+	opened := false
 	defer func() {
 		dc.unregisterTerm(termID)
-		cancelCtx, cancel := context.WithTimeout(context.Background(), s.cfg.WriteTimeout)
-		_ = dc.writeJSON(cancelCtx, map[string]string{"type": "term_cancel", "id": termID})
-		cancel()
+		if opened {
+			cancelCtx, cancel := context.WithTimeout(context.Background(), s.writeTimeout())
+			_ = dc.writeJSON(cancelCtx, termCancelRequest{Type: "term_cancel", ID: termID})
+			cancel()
+		}
 	}()
 
 	cols, _ := strconv.Atoi(r.URL.Query().Get("cols"))
 	rows, _ := strconv.Atoi(r.URL.Query().Get("rows"))
-	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.WriteTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), s.writeTimeout())
 	err = dc.writeJSON(ctx, termOpenRequest{Type: "term_open", ID: termID, Cols: cols, Rows: rows})
 	cancel()
 	if err != nil {
 		return
 	}
+	opened = true
 
+	readCtx, stopRead := context.WithCancel(r.Context())
 	readDone := make(chan struct{})
 	go func() {
 		defer close(readDone)
 		for {
-			msgType, payload, err := ws.Read(r.Context())
+			msgType, payload, err := ws.Read(readCtx)
 			if err != nil {
 				return
 			}
@@ -83,13 +96,18 @@ func (s *server) handleTunnelTermWS(w http.ResponseWriter, r *http.Request) {
 				ID:   termID,
 				Body: base64.StdEncoding.EncodeToString(payload),
 			}
-			writeCtx, cancel := context.WithTimeout(r.Context(), s.cfg.WriteTimeout)
+			writeCtx, cancel := context.WithTimeout(readCtx, s.writeTimeout())
 			err = dc.writeJSON(writeCtx, msg)
 			cancel()
 			if err != nil {
 				return
 			}
 		}
+	}()
+	defer func() {
+		stopRead()
+		_ = ws.Close(websocket.StatusNormalClosure, "")
+		<-readDone
 	}()
 
 	for {
@@ -100,19 +118,20 @@ func (s *server) handleTunnelTermWS(w http.ResponseWriter, r *http.Request) {
 			}
 			switch event.Type {
 			case "term_data":
-				payload, err := base64.StdEncoding.DecodeString(event.Body)
+				payload, bp, err := decodeBase64Pooled(event.Body)
 				if err != nil {
 					return
 				}
-				writeCtx, cancel := context.WithTimeout(r.Context(), s.cfg.WriteTimeout)
+				writeCtx, cancel := context.WithTimeout(r.Context(), s.writeTimeout())
 				err = ws.Write(writeCtx, websocket.MessageBinary, payload)
 				cancel()
+				releaseB64Buf(bp)
 				if err != nil {
 					return
 				}
 			case "term_error":
 				if event.Error != "" {
-					writeCtx, cancel := context.WithTimeout(r.Context(), s.cfg.WriteTimeout)
+					writeCtx, cancel := context.WithTimeout(r.Context(), s.writeTimeout())
 					_ = ws.Write(writeCtx, websocket.MessageText, []byte(event.Error))
 					cancel()
 				}

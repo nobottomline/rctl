@@ -18,9 +18,11 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 	now := time.Now().Unix()
 	var devicesTotal, devicesPending, sessions int
-	_ = s.db.QueryRowContext(r.Context(), `SELECT count(*) FROM devices`).Scan(&devicesTotal)
-	_ = s.db.QueryRowContext(r.Context(), `SELECT count(*) FROM devices WHERE status='pending'`).Scan(&devicesPending)
-	_ = s.db.QueryRowContext(r.Context(), `SELECT count(*) FROM sessions WHERE expires_at>=?`, now).Scan(&sessions)
+	_ = s.readerDB().QueryRowContext(r.Context(), `
+SELECT
+	(SELECT count(*) FROM devices),
+	(SELECT count(*) FROM devices WHERE status='pending'),
+	(SELECT count(*) FROM sessions WHERE expires_at>=?)`, now).Scan(&devicesTotal, &devicesPending, &sessions)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":                        Version,

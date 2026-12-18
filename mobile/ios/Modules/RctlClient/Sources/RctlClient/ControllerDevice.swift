@@ -38,10 +38,18 @@ public struct ControllerDevice: Codable, Equatable, Identifiable, Sendable {
               browserVersion.map({ !$0.isEmpty && $0.utf8.count <= 64 }) ?? true,
               protocolMajor.map({ $0 > 0 }) ?? true,
               protocolMinor.map({ $0 >= 0 }) ?? true,
-              features.count <= 128, Set(features).count == features.count,
-              features.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 96 }),
+              features.count <= 128,
               compatibilityError.map({ !$0.isEmpty && $0.utf8.count <= 128 }) ?? true else {
             throw ControllerClientError.invalidResponse
+        }
+        if !features.isEmpty {
+            var seen = Set<String>(minimumCapacity: features.count)
+            for feature in features {
+                guard !feature.isEmpty, feature.utf8.count <= 96,
+                      seen.insert(feature).inserted else {
+                    throw ControllerClientError.invalidResponse
+                }
+            }
         }
         return self
     }

@@ -280,10 +280,15 @@ final class RCKeyValueRow: RCControl, RCListGroupRow {
             resetCopyFeedback(animated: false)
         }
 
-        labelView.text = content.label
-        valueView.text = nonEmptyValue ?? Self.emptyPlaceholder
-        valueView.style = (hasValue && content.valueIsMonospaced) ? .mono : .subheadline
-        valueView.color = resolvedValueColor()
+        labelView.performBatchUpdates {
+            valueView.performBatchUpdates {
+                labelView.text = content.label
+                valueView.text = nonEmptyValue ?? Self.emptyPlaceholder
+                valueView.style = (hasValue && content.valueIsMonospaced) ? .mono : .subheadline
+                valueView.color = resolvedValueColor()
+                applyTypographyLayoutMode()
+            }
+        }
         copyIcon.isHidden = !canCopy
         if canCopy {
             ensureContextMenuAttached()
@@ -291,7 +296,6 @@ final class RCKeyValueRow: RCControl, RCListGroupRow {
             highlight?.cancel()
         }
 
-        applyTypographyLayoutMode()
         updateAccessibility()
 
         let layoutChanged = firstConfigure
