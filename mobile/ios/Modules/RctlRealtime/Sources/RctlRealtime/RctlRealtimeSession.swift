@@ -729,19 +729,48 @@ extension RctlRealtimeSession: LKRTCPeerConnectionDelegate {
     public func peerConnection(_ peerConnection: LKRTCPeerConnection, didRemove candidates: [LKRTCIceCandidate]) {}
 
     public func peerConnection(_ peerConnection: LKRTCPeerConnection, didOpen dataChannel: LKRTCDataChannel) {
+        // Read before the queue hop: `stop()` resets the auxiliary registry
+        // synchronously, so a callback queued before it is recognised as stale
+        // even while the old peer is still being torn down.
+        let generation = auxiliary.currentGeneration
         queue.async { [weak self] in
             guard let self, self.running, self.peerConnection === peerConnection else {
                 dataChannel.close()
                 return
             }
-            guard Self.acceptedChannels.contains(dataChannel.label), self.channels[dataChannel.label] == nil else {
+            let label = dataChannel.label
+            guard Self.acceptedChannels.contains(label), self.channels[label] == nil else {
                 dataChannel.close()
                 return
             }
-            self.channels[dataChannel.label] = dataChannel
+            if RealtimeAuxiliaryChannels.labels.contains(label) {
+                // Adopted before the delegate is set, so the first messages
+                // are delivered rather than dropped as not current.
+                switch self.auxiliary.adopt(dataChannel, generation: generation) {
+                case .adopted: break
+                case .stale:
+                    dataChannel.close()
+                    return
+                case .closed:
+                    self.emit(.channel(label: label, state: .closed))
+                    return
+                }
+            } else if dataChannel.readyState == .closed {
+                self.emit(.channel(label: label, state: .closed))
+                return
+            }
+            self.channels[label] = dataChannel
             dataChannel.delegate = self
-            if RealtimeAuxiliaryChannels.labels.contains(dataChannel.label) { self.auxiliary.adopt(dataChannel) }
-            self.emit(.channel(label: dataChannel.label, state: Self.channelState(dataChannel.readyState)))
+            // A close between the check above and the delegate is never
+            // reported to the delegate; release the channel here instead.
+            if dataChannel.readyState == .closed {
+                dataChannel.delegate = nil
+                self.auxiliary.remove(dataChannel)
+                self.channels.removeValue(forKey: label)
+                self.emit(.channel(label: label, state: .closed))
+                return
+            }
+            self.emit(.channel(label: label, state: Self.channelState(dataChannel.readyState)))
         }
     }
 

@@ -1,4 +1,5 @@
 @preconcurrency import Foundation
+@preconcurrency import LiveKitWebRTC
 import RctlProtocol
 import XCTest
 @testable import RctlRealtime
@@ -208,9 +209,9 @@ final class ControllerOperationsClientTests: XCTestCase {
         }
     }
 
-    func testOversizedReplyIsDropped() async throws {
+    func testOversizedReplyFailsItsRequestAtOnce() async throws {
         var limits = ControllerOperationsClient.Limits()
-        limits.timeout = 0.2
+        limits.timeout = 30
         let (client, peer) = makeOperationsClient(limits: limits)
         let task = Task { try await client.perform("device.info") }
         let request = try await peer.waitForRequests(1)[0]
@@ -220,8 +221,35 @@ final class ControllerOperationsClientTests: XCTestCase {
             _ = try await task.value
             XCTFail("An oversized reply must not complete the request")
         } catch {
-            XCTAssertEqual(error as? ControllerOperationError, .timedOut)
+            XCTAssertEqual(error as? ControllerOperationError, .invalidReply, "failed at once, not after the timeout")
         }
+        XCTAssertEqual(client.outstandingCount, 0, "the slot is free again")
+    }
+
+    func testMalformedReplyWithReadableIDFailsItsRequestAtOnce() async throws {
+        var limits = ControllerOperationsClient.Limits()
+        limits.timeout = 30
+        let (client, peer) = makeOperationsClient(limits: limits)
+        let task = Task { try await client.perform("device.info") }
+        let request = try await peer.waitForRequests(1)[0]
+        peer.reply(#"{"id":\#(request.id),"result":{"name":"#)
+        do {
+            _ = try await task.value
+            XCTFail("A malformed reply must not complete the request")
+        } catch {
+            XCTAssertEqual(error as? ControllerOperationError, .invalidReply)
+        }
+        XCTAssertEqual(client.outstandingCount, 0)
+    }
+
+    func testLeadingIDIsReadOnlyFromTheStartOfTheObject() {
+        XCTAssertEqual(ControllerOperationsClient.leadingID(in: Data(#"{"id":42,"result":"#.utf8)), 42)
+        XCTAssertEqual(ControllerOperationsClient.leadingID(in: Data(" {\n \"id\" : 7 }".utf8)), 7)
+        XCTAssertNil(ControllerOperationsClient.leadingID(in: Data(#"{"result":1,"id":42}"#.utf8)))
+        XCTAssertNil(ControllerOperationsClient.leadingID(in: Data(#"{"id":"42"}"#.utf8)))
+        XCTAssertNil(ControllerOperationsClient.leadingID(in: Data(#"{"id":12345678901234567}"#.utf8)), "beyond 16 digits")
+        XCTAssertNil(ControllerOperationsClient.leadingID(in: Data(#"{"id":4"#.utf8)), "cut off")
+        XCTAssertNil(ControllerOperationsClient.leadingID(in: Data()))
     }
 
     // MARK: Limits
@@ -378,6 +406,42 @@ final class ControllerOperationsClientTests: XCTestCase {
         do { _ = try await session.controllerOperations.deviceInfo(); XCTFail() } catch {
             XCTAssertEqual(error as? ControllerOperationError, .channelClosed)
         }
+    }
+
+    func testAuxiliaryRefusesChannelsFromBeforeAReset() throws {
+        let session = RctlRealtimeSession { _ in }
+        let peer = try RctlPeerConnectionFactory().makePeerConnection(delegate: session)
+        defer { peer.close() }
+        let auxiliary = RealtimeAuxiliaryChannels()
+        let label = ControllerOperationsContract.operationsChannel
+        let early = try XCTUnwrap(peer.dataChannel(forLabel: label, configuration: LKRTCDataChannelConfiguration()))
+
+        // A `didOpen` read the generation, then `stop()` reset the registry
+        // before the queued adoption ran.
+        let staleGeneration = auxiliary.currentGeneration
+        auxiliary.reset()
+        XCTAssertEqual(auxiliary.adopt(early, generation: staleGeneration), .stale)
+        XCTAssertFalse(auxiliary.isAdopted(early))
+
+        let current = try XCTUnwrap(peer.dataChannel(forLabel: "pointer", configuration: LKRTCDataChannelConfiguration()))
+        XCTAssertEqual(auxiliary.adopt(current, generation: auxiliary.currentGeneration), .adopted)
+        XCTAssertTrue(auxiliary.isAdopted(current))
+        auxiliary.reset()
+        XCTAssertFalse(auxiliary.isAdopted(current), "reset detaches every channel")
+    }
+
+    func testAuxiliaryNeverAdoptsAClosedChannel() async throws {
+        let session = RctlRealtimeSession { _ in }
+        let peer = try RctlPeerConnectionFactory().makePeerConnection(delegate: session)
+        defer { peer.close() }
+        let auxiliary = RealtimeAuxiliaryChannels()
+        let channel = try XCTUnwrap(peer.dataChannel(forLabel: "mic-in", configuration: LKRTCDataChannelConfiguration()))
+        channel.close()
+        let deadline = Date().addingTimeInterval(2)
+        while channel.readyState != .closed, Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(channel.readyState, .closed)
+        XCTAssertEqual(auxiliary.adopt(channel, generation: auxiliary.currentGeneration), .closed)
+        XCTAssertFalse(auxiliary.isAdopted(channel))
     }
 
     func testAuxiliaryResetFailsPendingOperations() async throws {

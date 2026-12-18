@@ -490,6 +490,64 @@ final class LocalDeviceHTTPTests: XCTestCase {
         }
     }
 
+    // MARK: - Cancellation before the task starts
+
+    /// Builds a client whose hook runs after the task is registered and
+    /// before it is attached and resumed.
+    private func makeClient(addressString: String, received: LockedBox<Int>,
+                            beforeAttach: @escaping @Sendable () -> Void) throws -> LocalDeviceHTTP {
+        let address = try LocalDeviceAddress(addressString)
+        StubURLProtocol.register(host: address.host) { proto, _ in
+            received.modify { $0 += 1 }
+            proto.client?.urlProtocol(proto, didFailWithError: URLError(.cancelled))
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubURLProtocol.self]
+        return LocalDeviceHTTP(address: address, configuration: config, beforeAttach: beforeAttach)
+    }
+
+    func testRequestCancelledBeforeItStartsIsNeverSent() async throws {
+        let received = LockedBox(0)
+        // The hook runs synchronously on the calling task, inside the window
+        // between registering the URLSession task and resuming it.
+        let client = try makeClient(addressString: "10.0.1.40:8080", received: received) {
+            withUnsafeCurrentTask { $0?.cancel() }
+        }
+        defer { client.invalidate() }
+
+        // Its own task, so the hook cancels the request and not the test.
+        let request = Task {
+            try await client.data(LocalDeviceRequest(.post, "/v1/rm", query: [("path", "/tmp/example")]))
+        }
+        do {
+            _ = try await request.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected
+        }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(received.value, 0, "A cancelled mutating request must never reach the device")
+    }
+
+    func testRequestInvalidatedBeforeItStartsIsNeverSent() async throws {
+        let received = LockedBox(0)
+        let clientBox = LockedBox<LocalDeviceHTTP?>(nil)
+        let client = try makeClient(addressString: "10.0.1.41:8080", received: received) {
+            clientBox.value?.invalidate()
+        }
+        clientBox.value = client
+
+        do {
+            _ = try await client.data(LocalDeviceRequest(.post, "/v1/respring"))
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected
+        }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(received.value, 0, "An invalidated request must never reach the device")
+        clientBox.value = nil
+    }
+
     // MARK: - Confirmation tokens
 
     func testConfirmationTokenSuccessAndErrorPaths() async throws {

@@ -276,6 +276,48 @@ struct AudioPlaybackIntakeTests {
     }
 }
 
+@Suite("Audio stop races")
+struct AudioStopRaceTests {
+    @Test("A start that runs after stop leaves playback stopped")
+    func playbackStopAfterQueuedStart() async {
+        let playback = RctlAudioPlayback()
+        let gate = DispatchSemaphore(value: 0)
+        playback.queue.async { gate.wait() }
+        // The start's queue block (flag set after starting) is queued before stop.
+        playback.queue.async { playback.enableForTesting(.playback) }
+        playback.stop(.playback)
+        gate.signal()
+        await playback.drain()
+        #expect(!playback.isEnabled(.playback))
+        playback.receive(Data([1, 0xFC, 0xFF]), from: .playback)
+        await playback.drain()
+        #expect(playback.droppedPackets(of: .playback) == 0, "a stopped stream ignores packets")
+    }
+
+    @Test("A Talk start that runs after stop leaves Talk stopped")
+    func talkStopAfterQueuedStart() async {
+        let capture = RctlTalkCapture { _ in true }
+        let gate = DispatchSemaphore(value: 0)
+        capture.queue.async { gate.wait() }
+        capture.queue.async { _ = capture.markStartedOnQueueForTesting() }
+        capture.stop()
+        gate.signal()
+        await capture.drain()
+        #expect(!capture.isRunning)
+    }
+
+    @Test("A Talk failure stops the pipeline even without a failure handler")
+    func talkFailureWithoutHandlerStops() async throws {
+        let capture = RctlTalkCapture { _ in true }
+        let generation = try capture.armForTesting()
+        #expect(capture.isArmedForTesting)
+        capture.failForTesting(.routeChanged, generation: generation)
+        await capture.drain()
+        #expect(!capture.isRunning)
+        #expect(!capture.isArmedForTesting, "the engine, tap and encoder are released")
+    }
+}
+
 final class PacketBox: @unchecked Sendable {
     private let lock = NSLock()
     private var storage: [Data] = []
