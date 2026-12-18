@@ -12,34 +12,44 @@ export function LoginPage({ onSignedIn }: { onSignedIn: () => Promise<LoadResult
   const [secret, setSecret] = useState("")
   const [error, setError] = useState<string | null>(null)
   const [pending, setPending] = useState(false)
+  // The secret was accepted but the relay's state did not load: trying
+  // again only loads again. Posting the secret a second time would spend
+  // another attempt against the sign-in rate limit for nothing.
+  const [accepted, setAccepted] = useState(false)
 
   async function submit(e: FormEvent) {
     e.preventDefault()
-    if (!secret || pending) return
+    if (pending || (!secret && !accepted)) return
     setPending(true)
-    setError(null)
-    try {
-      await api.login(secret)
-    } catch (err) {
-      setError(
-        err instanceof ApiError && err.status === 401
-          ? "That admin secret is not recognized."
-          : errorText(err, "Sign-in failed. Try again.")
-      )
-      setPending(false)
-      return
+    if (!accepted) {
+      setError(null)
+      try {
+        await api.login(secret)
+      } catch (err) {
+        setError(
+          err instanceof ApiError && err.status === 401
+            ? "That admin secret is not recognized."
+            : errorText(err, "Sign-in failed. Try again.")
+        )
+        setPending(false)
+        return
+      }
     }
     // Signed in; the console opens once the relay's state has loaded. If
-    // that fails, say so here rather than spin.
+    // that fails, say so here rather than spin, and keep saying it while
+    // the next try runs.
     const loaded = await onSignedIn()
     if (loaded.ok) {
       setSecret("")
+      setAccepted(false)
+      setError(null)
+    } else if (loaded.error instanceof ApiError && loaded.error.status === 401) {
+      // The session is not there after all: back to signing in.
+      setAccepted(false)
+      setError("The relay did not keep the sign-in. Sign in again.")
     } else {
-      setError(
-        loaded.error instanceof ApiError && loaded.error.status === 401
-          ? "The relay did not keep the sign-in. Try again."
-          : errorText(loaded.error, "Signed in, but the relay’s state did not load. Try again.")
-      )
+      setAccepted(true)
+      setError(errorText(loaded.error, "Signed in, but the relay’s state did not load. Try again."))
     }
     setPending(false)
   }
@@ -63,7 +73,8 @@ export function LoginPage({ onSignedIn }: { onSignedIn: () => Promise<LoadResult
               aria-invalid={!!error}
               onChange={(e) => {
                 setSecret(e.target.value)
-                setError(null)
+                // Signed in already: the load error is still true.
+                if (!accepted) setError(null)
               }}
               className="h-10"
             />
@@ -76,10 +87,10 @@ export function LoginPage({ onSignedIn }: { onSignedIn: () => Promise<LoadResult
             type="submit"
             size="lg"
             className="h-11 w-full text-[14px]"
-            disabled={!secret || pending}
+            disabled={(!secret && !accepted) || pending}
           >
             {pending && <Spinner />}
-            {pending ? "Signing in…" : "Sign in"}
+            {accepted ? (pending ? "Loading…" : "Try again") : pending ? "Signing in…" : "Sign in"}
           </Button>
         </FieldGroup>
       </form>
