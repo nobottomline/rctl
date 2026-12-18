@@ -176,6 +176,9 @@ export function useAuditEntry(
     api
       .auditBefore(n + 1, 1)
       .then(async (r) => {
+        // Gone or signed out meanwhile: start nothing, least of all the
+        // 20 000-row fallback, and leave wholeLog to the session it is for.
+        if (cancelled || asking !== generation) return
         const row = r.audit?.[0]
         if (!row || row.id <= n) return settle(row?.id === n ? row : null)
         // A row newer than asked for: this relay ignored before_id.
