@@ -36,6 +36,8 @@ class HttpError extends Error {
 }
 
 const now = () => Math.floor(Date.now() / 1000)
+// Set through /__fixture/fail?match=update-rollback.
+let failNextUpdate = false
 const ok = { ok: true }
 
 function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -210,7 +212,9 @@ route('POST', '/api/admin/devices/:id/update', (ctx) => {
   const d = find(ctx.state.devices, ctx.params.id, 'device')
   if (!d.online) throw new HttpError(409, 'device_offline')
   const job_id = hex(32)
-  ctx.state.updateJobs.set(d.id, { job_id, started: now(), from: d.package_version || '', to: DEVICE_TARGET })
+  // ?fail on the fixture switch makes the next job fail verification and roll back.
+  ctx.state.updateJobs.set(d.id, { job_id, started: now(), from: d.package_version || '', to: DEVICE_TARGET, fail: failNextUpdate })
+  failNextUpdate = false
   record(ctx.state, ctx, 'admin_device_update_started', { device_id: d.id, target: DEVICE_TARGET })
   ctx.res.statusCode = 202
   return { accepted: true, job_id }
@@ -277,11 +281,31 @@ route('GET', '/proxy/devices/:id/v1/update_status', ({ state, params }) => {
   const job = state.updateJobs.get(d.id)
   if (!job) return { phase: 'idle', terminal: true }
   const elapsed = now() - job.started
-  const phase = elapsed < 5 ? 'downloading' : elapsed < 12 ? 'installing' : elapsed < 16 ? 'verifying' : 'succeeded'
-  if (phase === 'succeeded' && d.package_version !== job.to) {
+  // The updater's own phases (updater/main.mm), with its messages.
+  const steps: [number, string, string][] = [
+    [2, 'downloading_manifest', 'Downloading signed release catalog'],
+    [6, 'downloading_artifacts', `Downloading ${job.to}`],
+    [12, 'installing', 'Installing verified package'],
+    [16, 'verifying', 'Checking daemon, SpringBoard IPC, and relay'],
+  ]
+  const step = steps.find(([until]) => elapsed < until)
+  if (!step && job.fail) {
+    const rolling = elapsed < 19
+    return {
+      job_id: job.job_id,
+      phase: rolling ? 'rolling_back' : 'rolled_back',
+      message: rolling ? 'Verification failed; restoring the previous package' : 'Verification failed; previous package restored',
+      from_version: job.from,
+      to_version: job.to,
+      terminal: !rolling,
+      updated_at: now(),
+    }
+  }
+  if (!step && d.package_version !== job.to) {
     Object.assign(d, { package_version: job.to, daemon_version: job.to, update_available: false })
   }
-  return { job_id: job.job_id, phase, from_version: job.from, to_version: job.to, terminal: phase === 'succeeded', updated_at: now() }
+  const [, phase, message] = step ?? [0, 'complete', 'Update verified']
+  return { job_id: job.job_id, phase, message, from_version: job.from, to_version: job.to, terminal: !step, updated_at: now() }
 })
 
 // ── Enrollment ───────────────────────────────────────────────────────────────
@@ -494,6 +518,11 @@ const CONTROL_PAGE = `<!doctype html><meta charset="utf-8"><meta name="viewport"
  *   ADMIN_FIXTURE_SCENARIO=empty   a relay with no devices, guests or tokens
  *   POST /__fixture/outage?on=1    every API call answers 503 until ?on=0,
  *                                  as a relay that stopped answering would
+ *   /__fixture/fail?match=<path part>&status=409&error=<code>&times=1
+ *                                  the next matching calls fail that way;
+ *                                  match=update-rollback fails the next
+ *                                  device update's verification; no match
+ *                                  clears pending failures
  */
 export function fixtureApi(options: { latency?: number } = {}): Plugin {
   const state = createFixtureState()
@@ -504,6 +533,7 @@ export function fixtureApi(options: { latency?: number } = {}): Plugin {
     state.audit = state.audit.filter((e) => e.actor_kind === 'admin' && e.event.startsWith('admin_log'))
   }
   let outage = false
+  const failures: { match: string; status: number; error: string; left: number }[] = []
   const latency = options.latency ?? 160
   return {
     name: 'rctl-admin-fixture-api',
@@ -517,6 +547,23 @@ export function fixtureApi(options: { latency?: number } = {}): Plugin {
           res.end(CONTROL_PAGE)
           return
         }
+        if (path === '/__fixture/fail') {
+          // One-shot failures: the next `times` requests whose path contains
+          // `match` answer `status` with `error`; `match=update-rollback`
+          // makes the next device update fail and roll back instead.
+          const match = url.searchParams.get('match') || ''
+          if (match === 'update-rollback') failNextUpdate = true
+          else if (match)
+            failures.push({
+              match,
+              status: Number(url.searchParams.get('status')) || 500,
+              error: url.searchParams.get('error') || 'fixture_failure',
+              left: Number(url.searchParams.get('times')) || 1,
+            })
+          else failures.length = 0
+          res.end(JSON.stringify({ failures: failures.length, failNextUpdate }))
+          return
+        }
         if (path === '/__fixture/outage') {
           outage = url.searchParams.get('on') === '1'
           res.end(JSON.stringify({ outage }))
@@ -526,6 +573,15 @@ export function fixtureApi(options: { latency?: number } = {}): Plugin {
         if (outage) {
           res.statusCode = 503
           res.end('{"error":"unavailable"}')
+          return
+        }
+        const failure = failures.find((f) => f.left > 0 && path.includes(f.match))
+        if (failure) {
+          failure.left--
+          await new Promise((r) => setTimeout(r, latency))
+          res.statusCode = failure.status
+          res.setHeader('Content-Type', 'application/json')
+          res.end(JSON.stringify({ error: failure.error }))
           return
         }
 

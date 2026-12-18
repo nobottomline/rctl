@@ -57,7 +57,7 @@ export interface FixtureState {
   grants: GuestGrant[]
   audit: AuditEntry[]
   hostUpdates: HostUpdateStatus
-  updateJobs: Map<string, { job_id: string; started: number; from: string; to: string }>
+  updateJobs: Map<string, { job_id: string; started: number; from: string; to: string; fail?: boolean }>
 }
 
 const BASE_FEATURES = [

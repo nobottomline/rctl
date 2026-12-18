@@ -46,6 +46,29 @@ type DeviceActions = {
 
 const Context = createContext<DeviceActions | null>(null)
 
+/** An action that went through, for views that show its effect. */
+export type DeviceActionDone =
+  | { action: "approve" | "revoke" | "delete" | "update"; deviceId: string }
+  | { action: "local-access"; deviceId: string; lan: boolean }
+
+const doneListeners = new Set<(done: DeviceActionDone) => void>()
+
+/**
+ * Called after an action succeeds (an update accepted, a policy applied),
+ * so an open inspector can follow it without waiting for the next poll.
+ * Returns the unsubscribe function.
+ */
+export function onDeviceActionDone(listener: (done: DeviceActionDone) => void): () => void {
+  doneListeners.add(listener)
+  return () => {
+    doneListeners.delete(listener)
+  }
+}
+
+function announce(done: DeviceActionDone) {
+  for (const listener of doneListeners) listener(done)
+}
+
 // After a policy change the device restarts its listener and reconnects.
 const RECONNECT_RELOAD_MS = 4500
 
@@ -70,6 +93,7 @@ export function DeviceActionsProvider({ children }: { children: ReactNode }) {
         if (action === "approve") {
           await api.approveDevice(device.id)
           toast.success(`${device.name} approved`)
+          announce({ action: "approve", deviceId: device.id })
         } else {
           const policy = await api.localAccess(device.id)
           setLocal({ device, current: policy.enabled, selected: policy.enabled })
@@ -100,6 +124,7 @@ export function DeviceActionsProvider({ children }: { children: ReactNode }) {
         toast.success(`${device.name} access revoked`)
       }
       setConfirming(null)
+      announce({ action: kind, deviceId: device.id })
       await reload({ silent: true })
     } catch (err) {
       handleError(err)
@@ -126,6 +151,7 @@ export function DeviceActionsProvider({ children }: { children: ReactNode }) {
           ? "LAN access on. The device is reconnecting."
           : "Relay only. The device is reconnecting."
       )
+      announce({ action: "local-access", deviceId: local.device.id, lan: local.selected })
       setLocal(null)
       setConfirmRelayOnly(false)
       window.setTimeout(() => void reload({ silent: true }), RECONNECT_RELOAD_MS)
