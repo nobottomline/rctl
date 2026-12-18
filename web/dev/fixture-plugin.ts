@@ -323,7 +323,7 @@ export default function fixtures(): Plugin {
           RCTL_RELAY_VERSION: productVersion, RCTL_RELAY_PROTOCOL_MAJOR: protocolVersion.major, RCTL_RELAY_PROTOCOL_MINOR: protocolVersion.minor,
         })
         if (page.entry === 'guest') Object.assign(globals, { RCTL_GUEST_BOOTSTRAP: guestAccess(page.perms, page.label), RCTL_WEBRTC: 1 })
-        const assign = Object.entries(globals).map(([key, value]) => `window.${key}=${JSON.stringify(value)};`).join('')
+        const assign = Object.entries(globals).map(([key, value]) => `window.${key}=${inlineJSON(value)};`).join('')
         // Same placement as the relay: globals first in <head>, then the fake
         // device, which must evaluate before the app's modules read them.
         return html
@@ -332,4 +332,11 @@ export default function fixtures(): Plugin {
       },
     },
   }
+}
+
+// JSON for an inline <script>: `<` can close the element (`</script>`) and
+// U+2028/U+2029 end a line in older JavaScript parsers, so all three are
+// escaped. Query values (`?label=`) reach these globals.
+function inlineJSON(value: unknown): string {
+  return JSON.stringify(value).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')
 }
