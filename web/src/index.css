@@ -1,4 +1,7 @@
 @import "tailwindcss";
+/* Prose that names CSS properties is not markup. */
+@source not "../README.md";
+@source not "../../docs";
 
 /*
  * Fonts, inlined into the single-file bundle. Golos Text (variable weight)
