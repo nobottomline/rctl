@@ -11,7 +11,7 @@ import { Link, navigate, type Route } from "@/lib/router"
 import { byGuest } from "@/lib/sort"
 import { cn } from "@/lib/utils"
 import type { Device } from "@/types"
-import { guestState, isOpenGrant } from "@/features/guests/guest-state"
+import { guestPhase, isOpenGrant, phaseLook } from "@/features/guests/guest-state"
 import { deviceActivity } from "./facts"
 
 /*
@@ -70,7 +70,7 @@ export function DeviceGuestLinks({ device }: { device: Device }) {
       ) : (
         <ItemList label={`Guest links to ${device.name}`} style={rowColumns({ status: "5.5rem" })} className="border-foreground/8">
           {shown.map((g) => {
-            const state = guestState(g)
+            const state = phaseLook(guestPhase(g, Date.now()))
             const live = isOpenGrant(g)
             const title = g.label || "Guest link"
             return (
