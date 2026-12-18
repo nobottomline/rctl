@@ -121,6 +121,23 @@ final class RCCollectionListTests: XCTestCase {
         XCTAssertEqual(afterRefresh?.accessibilityValue, "Controller action, now")
     }
 
+    /// Actions can depend on state outside the item (a name that loads
+    /// later); applying the same items again refreshes them on visible cells.
+    func testVisibleCellsRefreshAccessibilityActions() {
+        let list = makeList()
+        var label = "Filter by Unknown"
+        list.accessibilityActionsProvider = { _ in
+            [UIAccessibilityCustomAction(name: label, target: nil, selector: #selector(NSObject.description))]
+        }
+        let entries = makeEntries(count: 3)
+        list.apply(items: entries, animated: false)
+        list.collectionView.layoutIfNeeded()
+        label = "Filter by Studio iPhone"
+        list.apply(items: entries, animated: false)
+        let cell = list.collectionView.cellForItem(at: IndexPath(item: 0, section: 0))
+        XCTAssertEqual(cell?.accessibilityCustomActions?.first?.name, "Filter by Studio iPhone")
+    }
+
     func testOnReachEndFiresOncePerPageAndResetsForNextPage() {
         let list = makeList(frame: CGRect(x: 0, y: 0, width: 402, height: 320))
         var reachEndCalls = 0

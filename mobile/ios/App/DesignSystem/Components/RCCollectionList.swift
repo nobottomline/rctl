@@ -243,6 +243,9 @@ final class RCCollectionList<Item: Identifiable & Hashable>: RCView, UICollectio
             } else {
                 cell.setSeparator(visible: !isLast, inset: separatorInset)
             }
+            // Actions can depend on state outside the item (a name that loads
+            // later), so refresh them for every visible cell.
+            cell.accessibilityCustomActions = accessibilityActionsProvider?(item)
         }
         if needsLayoutInvalidation {
             collectionView.collectionViewLayout.invalidateLayout()

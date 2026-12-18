@@ -140,6 +140,10 @@ final class RelayAdminPairingFormViewController: AdminPageViewController {
         // The relay this code is confirmed for, captured before the prompt.
         guard let relay = admin.context else { return }
         view.endEditing(true)
+        // Ending editing commits an IME composition without an editing-changed
+        // event, so take the name from the field itself.
+        draft.setName(nameField.text)
+        if nameField.text != draft.name { nameField.text = draft.name }
         let request = draft
         isCreating = true
         failure = nil

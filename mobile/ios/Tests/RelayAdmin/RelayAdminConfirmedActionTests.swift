@@ -115,6 +115,18 @@ final class RelayAdminConfirmedActionTests: XCTestCase {
         XCTAssertEqual(harness.service.count("createControllerPairing"), 0)
     }
 
+    /// Ending editing commits an IME composition without an editing-changed
+    /// event; the code is created for the name the field shows.
+    func testThePairingFormUsesTheCommittedFieldText() async throws {
+        let form = RelayAdminPairingFormViewController(environment: environment)
+        try await show(form)
+        let field = try XCTUnwrap(find("admin-pairing-name", in: form.view) as? UITextField)
+        field.text = "Hallway iPad"
+        try tap("admin-pairing-create", in: form)
+        try await awaitCondition("prompt up") { self.auth.isPrompting }
+        XCTAssertEqual(auth.reasons.last, "create a pairing code for “Hallway iPad”")
+    }
+
     /// The local access sheet holds its host weakly, keeps its task, and a
     /// close from outside (administration ending) cancels the prompt.
     func testClosingTheLocalAccessSheetDuringThePromptSendsNothing() async throws {

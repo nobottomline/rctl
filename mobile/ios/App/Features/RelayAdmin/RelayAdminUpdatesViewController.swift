@@ -576,7 +576,9 @@ final class RelayAdminUpdatesViewController: AdminSectionViewController {
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
-        if navigationController == nil, parent == nil {
+        // Leaving covers being popped, administration closing, and the hub
+        // detaching this screen from its column (another area chosen).
+        if navigationController == nil || isMovingFromParent {
             actionTask?.cancel()
             actionTask = nil
         }
