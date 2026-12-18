@@ -51,7 +51,7 @@ final class RemoteCameraViewController: UIViewController, RCSheetScrollable {
         content.onToggleRecord = { [weak self] in self?.viewModel.toggleRecording() }
         content.onSaveRecording = { [weak self] in self?.handleSaveRecording() }
         content.onShareRecording = { [weak self] sourceView in self?.handleShareRecording(from: sourceView) }
-        content.onDiscardRecording = { [weak self] in self?.viewModel.discardRecording() }
+        content.onDiscardRecording = { [weak self] in self?.confirmDiscardRecording() }
         content.onCaptureStill = { [weak self] pos in self?.handleCaptureStill(position: pos) }
 
         let center = NotificationCenter.default
@@ -111,6 +111,27 @@ final class RemoteCameraViewController: UIViewController, RCSheetScrollable {
     private func render() {
         content.apply(viewModel)
         view.setNeedsLayout()
+    }
+
+    /// Deleting the on-device recording cannot be undone, so it is confirmed
+    /// with the device and the recording named, like Audio's recordings.
+    func confirmDiscardRecording() {
+        guard viewModel.hasFinishedRecording else { return }
+        RCHaptics.play(.warning)
+        let copy = RemoteCameraViewModel.discardConfirmation(deviceName: viewModel.deviceName, status: viewModel.status)
+        RCDialog.present(
+            title: copy.title,
+            message: copy.message,
+            icon: .trash2,
+            tone: .danger,
+            actions: [
+                RCDialogAction("Cancel", style: .cancel),
+                RCDialogAction("Delete Recording", style: .destructive) { [weak self] in
+                    self?.viewModel.discardRecording()
+                },
+            ],
+            from: self
+        )
     }
 
     @objc private func handleDidEnterBackground() {
@@ -447,7 +468,8 @@ private final class RemoteCameraContentView: RCView {
             let busy = vm.isCapturingStill || vm.isBusy
             rearStillButton.isEnabled = !busy
             frontStillButton.isEnabled = !busy
-            rearStillButton.isLoading = vm.isCapturingStill
+            rearStillButton.isLoading = vm.capturingStillPosition == .back
+            frontStillButton.isLoading = vm.capturingStillPosition == .front
             if vm.isLiveActive {
                 stillNoteLabel.text = "Stop live camera before taking a still photo."
                 stillNoteLabel.isHidden = false
