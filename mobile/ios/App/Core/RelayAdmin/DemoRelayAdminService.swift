@@ -435,7 +435,8 @@ final class DemoRelayAdminService: RelayAdminService {
         grant.authorizationRevision = 1
         grant.createdAt = seconds(now())
         grant.expiresAt = seconds(now()) + Int64(request.ttlSeconds)
-        grant.claimDeadline = seconds(now()) + 900
+        // The relay closes the claim window after 15 minutes or at expiry, whichever is first.
+        grant.claimDeadline = min(grant.expiresAt, seconds(now()) + 900)
         grant.allowDirect = request.allowDirect
         grants.insert(grant, at: 0)
         record("guest_grant_created", detail: ["grant_id": id, "device_id": device.id, "label": request.label])
@@ -446,7 +447,8 @@ final class DemoRelayAdminService: RelayAdminService {
     func updateGuestPermissions(id: String, permissions: [String], expectedRevision: Int64) async throws -> RelayAdminGuestDisconnect {
         try await pause()
         let index = try grantIndex(id)
-        guard grants[index].status.isLive else { throw http(409, "invalid_guest_grant") }
+        // The relay answers a revoked or expired grant like a stale revision.
+        guard grants[index].status.isLive else { throw http(409, "guest_permissions_changed") }
         guard grants[index].authorizationRevision == expectedRevision else { throw http(409, "guest_permissions_changed") }
         let changed = Set(permissions) != Set(grants[index].permissions)
         if changed {
