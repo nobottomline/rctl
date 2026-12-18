@@ -47,5 +47,24 @@ for (const path of await findJSONFiles(resolve(root, 'fixtures'))) {
   }
 }
 
+// The basic guest set must name real permissions; clients rely on it to tell
+// which choices work on devices without guest.operations_v1.
+const guestPolicy = JSON.parse(await readFile(resolve(root, 'guest-permissions.json'), 'utf8'))
+const guestIDs = new Set(guestPolicy.permissions.map((permission) => permission.id))
+const basic = guestPolicy.basic_permissions
+if (!Array.isArray(basic) || basic.length === 0 || new Set(basic).size !== basic.length) {
+  failed = true
+  process.stderr.write('guest-permissions.json: basic_permissions must be a non-empty list without duplicates\n')
+} else {
+  for (const id of basic.filter((id) => !guestIDs.has(id))) {
+    failed = true
+    process.stderr.write(`guest-permissions.json: basic permission ${id} is not a permission id\n`)
+  }
+  if (!basic.includes('screen.view')) {
+    failed = true
+    process.stderr.write('guest-permissions.json: basic_permissions must include screen.view\n')
+  }
+}
+
 if (failed) process.exitCode = 1
 else process.stdout.write(`validated ${manifest.fixtures.length} protocol fixtures\n`)

@@ -41,7 +41,7 @@ enum DevicesDemoFixture: String, CaseIterable {
                 .init(id: Self.service("Old iPad"), error: .unsupportedVersion),
                 .init(id: Self.service("Hallway iPad"), endpointAddress: Self.address("192.168.1.64:8080"), isPresent: false),
             ]
-            snapshot.relay = Self.relay(devices: [
+            snapshot.relay = Self.relay(administration: .init(pendingApprovals: 2), devices: [
                 .init(id: "dev-office", name: "Office iPad", online: true, daemonVersion: "0.3.0-180", protocolMajor: 1, protocolMinor: 4),
                 .init(id: "dev-travel", name: "Travel iPad", online: false, daemonVersion: "0.3.0-176", protocolMajor: 1, protocolMinor: 4),
                 .init(id: "dev-shop", name: "Shop iPad", online: true, daemonVersion: "0.2.9", protocolMajor: 1, protocolMinor: 2,
@@ -82,12 +82,13 @@ enum DevicesDemoFixture: String, CaseIterable {
     private static let kitchen = LocalDeviceProfile(id: uuid(3), name: "Kitchen iPad", address: address("192.168.1.30:8080"))
     private static let garage = LocalDeviceProfile(id: uuid(4), name: "Garage iPad mini", address: address("10.0.0.7:8080"))
 
-    private static func relay(devices: [DevicesSnapshot.RelayDevice]) -> DevicesSnapshot.Relay {
+    private static func relay(administration: DevicesSnapshot.Relay.Administration? = nil,
+                              devices: [DevicesSnapshot.RelayDevice]) -> DevicesSnapshot.Relay {
         let controller = PairedController(id: "ctl_demo", name: "Demo iPhone", platform: "ios",
                                           scopes: [.screenView, .deviceControl, .camera])
         let selected = ControllerProfile(origin: "https://relay.example.net", relayID: "relay-demo-primary", controller: controller)
         let other = ControllerProfile(origin: "https://home.example.org", relayID: "relay-demo-home", controller: controller)
-        return DevicesSnapshot.Relay(selected: selected, saved: [selected, other], devices: devices)
+        return DevicesSnapshot.Relay(selected: selected, saved: [selected, other], devices: devices, administration: administration)
     }
 
     private static func address(_ value: String) -> LocalDeviceAddress {

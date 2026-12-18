@@ -10,6 +10,10 @@ import UIKit
 /// - `--rctl-scanner-demo` replays scripted detections in the scanner (read by the scanner).
 /// - `--rctl-demo` renders screens from synthetic fixtures where a screen supports it
 ///   (read by the screens; never touches stored data or the network).
+/// - `--rctl-route=relay-admin` with `--rctl-demo` opens relay administration
+///   on the in-memory demo relay; `--rctl-admin-section=<section>` opens an area.
+/// - `--rctl-device-auth=allow|deny|cancel` answers device-owner prompts without
+///   Face ID or a passcode (read by `AppEnvironment`).
 @MainActor
 enum DebugLaunch {
     static func argument(_ name: String) -> String? {
@@ -75,6 +79,11 @@ enum DebugLaunch {
                 ?? (try? LocalDeviceAddress("192.168.1.2:8080")).map { LocalDeviceProfile(id: UUID(), name: "Studio", address: $0) }
             return saved.map { [.localDevice(editing: $0)] }
         case "gallery": return [.gallery]
+        case "relay-admin":
+            // Demo only: the live hub needs a paired relay with administration.
+            guard isDemo else { return nil }
+            let section = argument("rctl-admin-section").flatMap(RelayAdminSection.init(rawValue:))
+            return environment.router.relayAdminRoutes(section: section)
         case "first-local", "remote":
             // Remote demo states render without a connection, so a synthetic
             // device is enough when nothing is saved.

@@ -3,7 +3,7 @@ import Foundation
 import Security
 
 public struct ControllerAPIClient: Sendable {
-    private static let responseLimit = 1 << 20
+    static let responseLimit = 1 << 20
     private let session: URLSession
     private let delegation: RequestDelegation
 
@@ -287,21 +287,8 @@ public struct ControllerAPIClient: Sendable {
         }
         let tokenID = try controllerTokenID(token, expectedPrefix: expectedTokenPrefix)
         let canonicalQuery = try Self.canonicalQuery(queryItems)
-        guard var components = URLComponents(string: origin), components.host != nil,
-              components.user == nil, components.password == nil,
-              components.query == nil, components.fragment == nil,
-              components.path.isEmpty || components.path == "/" else {
-            throw ControllerClientError.invalidRelayOrigin
-        }
-        if components.scheme != "https" {
-            let loopback = components.host == "127.0.0.1" || components.host == "localhost" || components.host == "::1"
-            guard allowInsecureLoopback, components.scheme == "http", loopback else {
-                throw ControllerClientError.insecureRelayOrigin
-            }
-        }
-        components.percentEncodedPath = path
-        components.percentEncodedQuery = canonicalQuery.isEmpty ? nil : canonicalQuery
-        guard let url = components.url else { throw ControllerClientError.invalidRelayOrigin }
+        let url = try Self.relayURL(origin: origin, path: path, percentEncodedQuery: canonicalQuery,
+                                    allowInsecureLoopback: allowInsecureLoopback)
 
         let nonceData = try nonce ?? randomNonce()
         guard (16...32).contains(nonceData.count) else { throw ControllerClientError.invalidResponse }
@@ -334,6 +321,28 @@ public struct ControllerAPIClient: Sendable {
         return request
     }
 
+    /// A URL on the relay origin. HTTPS only, except an explicit loopback
+    /// origin when the caller opted in (Debug test relays).
+    static func relayURL(origin: String, path: String, percentEncodedQuery: String = "",
+                         allowInsecureLoopback: Bool) throws -> URL {
+        guard var components = URLComponents(string: origin), components.host != nil,
+              components.user == nil, components.password == nil,
+              components.query == nil, components.fragment == nil,
+              components.path.isEmpty || components.path == "/" else {
+            throw ControllerClientError.invalidRelayOrigin
+        }
+        if components.scheme != "https" {
+            let loopback = components.host == "127.0.0.1" || components.host == "localhost" || components.host == "::1"
+            guard allowInsecureLoopback, components.scheme == "http", loopback else {
+                throw ControllerClientError.insecureRelayOrigin
+            }
+        }
+        components.percentEncodedPath = path
+        components.percentEncodedQuery = percentEncodedQuery.isEmpty ? nil : percentEncodedQuery
+        guard let url = components.url else { throw ControllerClientError.invalidRelayOrigin }
+        return url
+    }
+
     static func canonicalQuery(_ items: [URLQueryItem]) throws -> String {
         var pairs: [(String, String)] = []
         pairs.reserveCapacity(items.count)
@@ -349,22 +358,35 @@ public struct ControllerAPIClient: Sendable {
         return pairs.map { "\($0.0)=\($0.1)" }.joined(separator: "&")
     }
 
-    private func send<Response: Decodable>(_ request: URLRequest, as type: Response.Type) async throws -> Response {
-        let operation = BoundedControllerRequest(session: session, request: request, limit: Self.responseLimit,
-                                                 delegation: delegation)
-        let (data, http) = try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { operation.start($0) }
-        } onCancel: { operation.cancel() }
-        try Task.checkCancellation()
+    func send<Response: Decodable>(_ request: URLRequest, as type: Response.Type,
+                                   limit: Int = Self.responseLimit) async throws -> Response {
+        let (data, http) = try await perform(request, limit: limit)
         guard (200..<300).contains(http.statusCode) else {
-            let code = (try? JSONDecoder().decode(ErrorEnvelope.self, from: data).error) ?? "http_error"
-            throw ControllerClientError.http(status: http.statusCode, code: code)
+            throw Self.httpError(status: http.statusCode, body: data)
         }
         do {
             return try JSONDecoder().decode(type, from: data)
         } catch {
             throw ControllerClientError.invalidResponse
         }
+    }
+
+    /// Runs one bounded request. Non-2xx responses are returned, not thrown,
+    /// so callers decide how to read them.
+    func perform(_ request: URLRequest, limit: Int, deadline: TimeInterval = 20,
+                 destination: ResponseDestination = .memory) async throws -> (Data, HTTPURLResponse) {
+        let operation = BoundedControllerRequest(session: session, request: request, limit: limit,
+                                                 delegation: delegation, deadline: deadline, destination: destination)
+        let result = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { operation.start($0) }
+        } onCancel: { operation.cancel() }
+        try Task.checkCancellation()
+        return result
+    }
+
+    static func httpError(status: Int, body: Data) -> ControllerClientError {
+        let code = (try? JSONDecoder().decode(ErrorEnvelope.self, from: body).error) ?? "http_error"
+        return .http(status: status, code: code)
     }
 
     private func normalizedControllerName(_ input: String) -> String {

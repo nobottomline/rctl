@@ -12,6 +12,51 @@ public enum ControllerScope: String, Codable, CaseIterable, Hashable, Sendable {
     case terminal
     case systemDestructive = "system.destructive"
     case deviceUpdate = "device.update"
+    /// Relay authority, never part of a preset and never forwarded to devices.
+    /// Only a password-authenticated browser admin can grant or remove it.
+    case relayAdmin = "relay.admin"
+
+    /// Scopes a device session can use, in the relay admin's display order.
+    public static let deviceScopes: [ControllerScope] = [
+        .screenView, .deviceControl, .audioListen, .microphoneTalk, .camera,
+        .filesRead, .filesWrite, .terminal, .deviceUpdate, .systemDestructive,
+    ]
+
+    public var isDeviceScope: Bool { self != .relayAdmin }
+}
+
+/// A scope list as the relay sends it, split into scopes this build knows and
+/// the raw strings it does not. A newer relay may add scopes; ignoring them
+/// instead of failing keeps `/me`, claims and saved profiles working.
+struct ControllerScopeList: Equatable, Sendable {
+    var known: [ControllerScope]
+    var unrecognized: [String]
+    /// Every reported string, in relay order, including duplicates.
+    var raw: [String]
+
+    init(raw: [String]) {
+        self.raw = raw
+        var known: [ControllerScope] = []
+        var unrecognized: [String] = []
+        for value in raw {
+            if let scope = ControllerScope(rawValue: value) {
+                if !known.contains(scope) { known.append(scope) }
+            } else if !unrecognized.contains(value) {
+                unrecognized.append(value)
+            }
+        }
+        self.known = known
+        self.unrecognized = unrecognized
+    }
+
+    /// Relay invariants: at least one scope, no duplicates, bounded strings.
+    /// Unknown scopes are acceptable; malformed ones are not.
+    var isValid: Bool {
+        !raw.isEmpty && raw.count <= Self.maximumCount && Set(raw).count == raw.count &&
+            raw.allSatisfy { !$0.isEmpty && $0.utf8.count <= 64 && $0.utf8.allSatisfy(\.isScopeByte) }
+    }
+
+    static let maximumCount = 64
 }
 
 public struct ControllerPairingPayload: Codable, Equatable, Sendable {
@@ -82,26 +127,67 @@ extension UInt8 {
         (48...57).contains(self) || (65...90).contains(self) ||
             (97...122).contains(self) || self == 45 || self == 95
     }
+
+    /// Lowercase scope tokens such as `screen.view` or `relay.admin`.
+    var isScopeByte: Bool {
+        (48...57).contains(self) || (97...122).contains(self) || self == 46 || self == 95 || self == 45
+    }
 }
 
 public struct PairedController: Codable, Equatable, Sendable {
     public let id: String
     public let name: String
     public let platform: String
+    /// Scopes this build understands, in relay order.
     public let scopes: [ControllerScope]
+    /// Scope strings from a newer relay that this build does not know. Kept so
+    /// a saved profile round-trips, never interpreted.
+    public let unrecognizedScopes: [String]
     public let authorizationRevision: Int64?
+    /// What the relay reported, for validation only (not persisted separately).
+    private let reportedScopes: [String]
 
     private enum CodingKeys: String, CodingKey {
         case id, name, platform, scopes
         case authorizationRevision = "authorization_revision"
     }
 
-    public init(id: String, name: String, platform: String, scopes: [ControllerScope], authorizationRevision: Int64? = nil) {
+    public init(id: String, name: String, platform: String, scopes: [ControllerScope],
+                unrecognizedScopes: [String] = [], authorizationRevision: Int64? = nil) {
         self.id = id
         self.name = name
         self.platform = platform
         self.scopes = scopes
+        self.unrecognizedScopes = unrecognizedScopes
         self.authorizationRevision = authorizationRevision
+        reportedScopes = scopes.map(\.rawValue) + unrecognizedScopes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        platform = try container.decode(String.self, forKey: .platform)
+        let list = ControllerScopeList(raw: try container.decode([String].self, forKey: .scopes))
+        scopes = list.known
+        unrecognizedScopes = list.unrecognized
+        reportedScopes = list.raw
+        authorizationRevision = try container.decodeIfPresent(Int64.self, forKey: .authorizationRevision)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(name, forKey: .name)
+        try container.encode(platform, forKey: .platform)
+        try container.encode(scopes.map(\.rawValue) + unrecognizedScopes, forKey: .scopes)
+        try container.encodeIfPresent(authorizationRevision, forKey: .authorizationRevision)
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id == rhs.id && lhs.name == rhs.name && lhs.platform == rhs.platform &&
+            lhs.scopes == rhs.scopes && lhs.unrecognizedScopes == rhs.unrecognizedScopes &&
+            lhs.authorizationRevision == rhs.authorizationRevision
     }
 
     func validated() throws -> Self {
@@ -112,8 +198,7 @@ public struct PairedController: Codable, Equatable, Sendable {
               id.utf8.allSatisfy({ $0.isBase64URLByte }),
               !name.isEmpty, name.unicodeScalars.count <= 80,
               platform == "ios",
-              !scopes.isEmpty, scopes.count <= ControllerScope.allCases.count,
-              Set(scopes).count == scopes.count else {
+              ControllerScopeList(raw: reportedScopes).isValid else {
             throw ControllerClientError.invalidResponse
         }
         return self
