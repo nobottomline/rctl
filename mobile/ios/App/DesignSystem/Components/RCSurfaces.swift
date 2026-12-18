@@ -555,6 +555,12 @@ final class RCEmptyStateView: RCView {
         setNeedsLayout()
     }
 
+    /// The glyph in the tile, e.g. one view switching between an empty and an error state.
+    var icon: RCIconGlyph {
+        get { tile.glyph }
+        set { if tile.glyph != newValue { tile.glyph = newValue } }
+    }
+
     /// Replaces the stacked actions (first is the primary one). Buttons use the
     /// medium size and span the action column.
     func setActions(_ actions: [RCButton]) {

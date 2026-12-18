@@ -58,9 +58,22 @@ enum RCDialog {
         presentProgress(title: title, message: message, from: presenter, clock: RCSystemModalClock.shared)
     }
 
+    /// Progress the user can stop (a download): the card adds a `cancelTitle`
+    /// button. Tapping it, or the VoiceOver escape gesture, runs `onCancel`
+    /// at once and then dismisses the card (still after its minimum time).
+    /// Tapping outside the card does nothing, as for every progress card.
+    static func presentProgress(title: String, message: String? = nil, cancelTitle: String,
+                                onCancel: @escaping @MainActor () -> Void, from presenter: UIViewController) -> RCProgressHandle {
+        presentProgress(title: title, message: message, cancelTitle: cancelTitle, onCancel: onCancel, from: presenter,
+                        clock: RCSystemModalClock.shared)
+    }
+
     /// Clock-injectable variant used by tests.
-    static func presentProgress(title: String, message: String?, from presenter: UIViewController, clock: RCModalClock, minimumVisibleDuration: TimeInterval = RCProgressRequest.minimumVisibleDuration) -> RCProgressHandle {
+    static func presentProgress(title: String, message: String?, cancelTitle: String? = nil, onCancel: (@MainActor () -> Void)? = nil,
+                                from presenter: UIViewController, clock: RCModalClock,
+                                minimumVisibleDuration: TimeInterval = RCProgressRequest.minimumVisibleDuration) -> RCProgressHandle {
         let request = RCProgressRequest(title: title, message: message, presenter: presenter, clock: clock, minimumVisibleDuration: minimumVisibleDuration)
+        if let cancelTitle, let onCancel { request.cancellation = (cancelTitle, onCancel) }
         RCModalQueue.shared.enqueue(request)
         return RCProgressHandle(request: request)
     }

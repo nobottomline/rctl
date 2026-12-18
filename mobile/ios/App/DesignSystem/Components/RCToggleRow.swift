@@ -221,7 +221,10 @@ final class RCToggleRow: RCControl, RCListGroupRow {
         if toggleSwitch.isOn != content.isOn {
             toggleSwitch.setOn(content.isOn, animated: animate)
         }
-        toggleSwitch.isEnabled = content.isEnabled && !content.isBusy
+        toggleSwitch.isEnabled = canInteract
+        // Kept in step with `isEnabled` on every change, not only busy ones:
+        // re-enabling a row that was never busy must make the switch tappable.
+        toggleSwitch.isUserInteractionEnabled = canInteract
         if firstConfigure || old.isBusy != content.isBusy {
             applyBusyState(content.isBusy, animated: animate)
         }
@@ -261,7 +264,6 @@ final class RCToggleRow: RCControl, RCListGroupRow {
             spinner.isHidden = false
             spinner.startAnimating()
         }
-        toggleSwitch.isUserInteractionEnabled = !busy && content.isEnabled
         let changes: @MainActor () -> Void = {
             self.toggleSwitch.alpha = busy ? 0 : 1
             self.spinner.alpha = busy ? 1 : 0
