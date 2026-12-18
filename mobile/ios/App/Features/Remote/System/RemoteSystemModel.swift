@@ -36,7 +36,7 @@ final class RemoteSystemModel: ObservableObject {
 
     init(services: RemoteDeviceServices, service: (any RemoteSystemServicing)? = nil) {
         self.services = services
-        self.service = service ?? (services.isDemo ? DemoRemoteSystemService() : LiveRemoteSystemService(services: services))
+        self.service = service ?? RemoteToolServiceFactory(services: services).system()
         featureContext = services.featureContext
 
         featureObserver = services.$featureContext.sink { [weak self] next in

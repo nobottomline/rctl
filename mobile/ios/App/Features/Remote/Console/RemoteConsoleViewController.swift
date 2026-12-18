@@ -2,9 +2,10 @@ import Combine
 import RctlRealtime
 import UIKit
 
-/// Native Console workspace for direct LAN sessions: device info + brightness,
-/// on-demand diagnostics, applications + open URL, text + JSON script,
-/// notifications + effects, and confirmed respring.
+/// Native Console workspace: device info + brightness, on-demand diagnostics,
+/// applications + open URL, text + JSON script, notifications + effects, and
+/// confirmed respring. Each control follows its own capability, so a relay
+/// grant with `screen.view` alone still shows device information.
 @MainActor
 final class RemoteConsoleViewController: RCViewController, UIScrollViewDelegate {
     private let model: RemoteConsoleModel
@@ -193,12 +194,13 @@ final class RemoteConsoleViewController: RCViewController, UIScrollViewDelegate 
 
     private func render() {
         let consoleAvailable = model.availability(of: .console).isAvailable
+        let infoAvailable = model.availability(of: .deviceInfo).isAvailable
         let brightnessAvailable = model.availability(of: .brightness).isAvailable
         let automationAvailable = model.availability(of: .automation).isAvailable
         let respringAvail = model.availability(of: .respring)
 
-        refreshButton.isEnabled = consoleAvailable && !model.isRefreshing
-        diagnosticsRunButton.isEnabled = consoleAvailable && !model.diagnostics.isLoading
+        refreshButton.isEnabled = (infoAvailable || consoleAvailable) && !model.isRefreshing
+        diagnosticsRunButton.isEnabled = infoAvailable && !model.diagnostics.isLoading
         brightnessRow.setEnabled(brightnessAvailable)
         brightnessRow.setValue(model.brightness)
 
@@ -226,6 +228,8 @@ final class RemoteConsoleViewController: RCViewController, UIScrollViewDelegate 
 
         var scriptContent = scriptRow.content
         scriptContent.appearsEnabled = automationAvailable
+        // Scripts never travel over the relay; say so where the row is.
+        scriptContent.detail = model.availability(of: .automation).block?.shortLabel ?? "Execute a JSON action sequence"
         scriptRow.configure(scriptContent, animated: false)
 
         respringButton.isEnabled = respringAvail.isAvailable

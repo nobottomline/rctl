@@ -139,7 +139,11 @@ final class RemoteFeatureContextTests: XCTestCase {
             )
             if rule.relay {
                 XCTAssertEqual(fullRelay.availability(of: capability), .available, "Full relay should allow \(capability)")
+            } else if rule.relayLater {
+                XCTAssertEqual(fullRelay.availability(of: capability), .unavailable(.relayLater), "\(capability) is not on the relay yet")
             } else {
+                // Includes capabilities carried by controller operations: this
+                // device does not advertise `controller.operations_v1`.
                 XCTAssertEqual(fullRelay.availability(of: capability), .unavailable(.localNetworkOnly), "Relay must reject LAN-only \(capability)")
             }
 

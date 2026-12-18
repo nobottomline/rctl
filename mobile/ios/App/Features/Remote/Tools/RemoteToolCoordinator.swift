@@ -57,6 +57,18 @@ final class RemoteToolCoordinator {
         RCSheet.present(controller, from: host, detents: detents, onDismiss: onDismiss)
     }
 
+    /// The session's device APIs for tools, picked by access path.
+    var serviceFactory: RemoteToolServiceFactory {
+        var factory = RemoteToolServiceFactory(services: services)
+#if DEBUG
+        if services.isDemo, let sessionHost = host as? RemoteSessionViewController {
+            factory.demo = .init(camera: sessionHost.demoCameraService, clipboard: sessionHost.demoClipboardService,
+                                 quality: sessionHost.demoQualityService)
+        }
+#endif
+        return factory
+    }
+
     func explainUnavailable(_ tool: RemoteTool, _ block: RemoteFeatureBlock) {
         RCHaptics.play(.warning)
         RCToast.show(tool.title, message: block.message, tone: .warning, icon: tool.icon, duration: 3.5)

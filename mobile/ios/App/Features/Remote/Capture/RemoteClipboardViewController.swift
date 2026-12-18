@@ -1,7 +1,8 @@
 import UIKit
 
-/// Dark-stage Clipboard tool sheet (LAN only): read the remote device's clipboard,
-/// edit text, copy to this phone, or send this phone's clipboard to the device.
+/// Dark-stage Clipboard tool sheet: read the remote device's clipboard, edit
+/// text, copy to this phone, or send this phone's clipboard to the device
+/// (LAN HTTP, or `clipboard.*` operations over the relay).
 @MainActor
 final class RemoteClipboardViewController: UIViewController, RCSheetScrollable {
     private let viewModel: RemoteClipboardViewModel
@@ -194,7 +195,7 @@ private final class RemoteClipboardContentView: RCView, UITextViewDelegate {
     private let sendButton = RCButton(title: "Send to device", icon: .send, variant: .accent, size: .large)
     private let copyHereButton: RCButton
     private let sendFromHereButton: RCButton
-    private let noteLabel = RCLabel("Plain text up to 64 KB over local network.", style: .footnote, color: RCColor.textTertiary, lines: 0)
+    private let noteLabel = RCLabel("Plain text up to 64 KB.", style: .footnote, color: RCColor.textTertiary, lines: 0)
 
     private var updatingTextProgrammatically = false
     private static let gutter: CGFloat = 20
@@ -248,6 +249,8 @@ private final class RemoteClipboardContentView: RCView, UITextViewDelegate {
     }
 
     func apply(_ vm: RemoteClipboardViewModel) {
+        let note = "Plain text up to \(vm.sendLimitBytes / 1_024) KB."
+        if noteLabel.text != note { noteLabel.text = note }
         if let block = vm.availability.block {
             errorCallout.text = block.message
             errorCallout.isHidden = false
@@ -276,7 +279,7 @@ private final class RemoteClipboardContentView: RCView, UITextViewDelegate {
         let bytes = vm.utf8ByteCount
         if bytes > 0 {
             let formatted = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
-            byteCountLabel.text = vm.isOverLimit ? "\(formatted) / 64 KB" : formatted
+            byteCountLabel.text = vm.isOverLimit ? "\(formatted) / \(vm.sendLimitBytes / 1_024) KB" : formatted
             byteCountLabel.color = vm.isOverLimit ? RCColor.dangerText : RCColor.textTertiary
             byteCountLabel.isHidden = false
         } else {

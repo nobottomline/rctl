@@ -50,6 +50,7 @@ final class RemoteCameraViewModel: ObservableObject {
     @Published private(set) var switchAvailability: RemoteFeatureAvailability
     @Published private(set) var recordingAvailability: RemoteFeatureAvailability
     @Published private(set) var stillAvailability: RemoteFeatureAvailability
+    @Published private(set) var recordingExportAvailability: RemoteFeatureAvailability
 
     let deviceName: String
     let photoSaver: any RemotePhotoLibrarySaving
@@ -72,6 +73,7 @@ final class RemoteCameraViewModel: ObservableObject {
     private var isVisible = false
     private var isAppActive = true
     private var isCleanedUp = false
+    private var controlWasAvailable = false
 
     init(
         services: RemoteDeviceServices,
@@ -103,6 +105,9 @@ final class RemoteCameraViewModel: ObservableObject {
         self.switchAvailability = services.availability(of: .cameraSwitch)
         self.recordingAvailability = services.availability(of: .cameraRecording)
         self.stillAvailability = services.availability(of: .cameraStill)
+        self.recordingExportAvailability = services.availability(of: .cameraRecordingExport)
+        controlWasAvailable = cameraService != nil &&
+            (switchAvailability.isAvailable || recordingAvailability.isAvailable || stillAvailability.isAvailable)
 
         contextObservation = services.$featureContext.sink { [weak self] _ in
             MainActor.assumeIsolated {
@@ -126,6 +131,19 @@ final class RemoteCameraViewModel: ObservableObject {
 
     var isLocalCameraControlAvailable: Bool {
         cameraService != nil && (switchAvailability.isAvailable || recordingAvailability.isAvailable || stillAvailability.isAvailable)
+    }
+
+    /// The service starts and stops the device camera itself (LAN). Over
+    /// the relay, watching is a media switch and the track is the lease.
+    var controlsLiveCapture: Bool {
+        isLocalCameraControlAvailable && cameraService?.startsLiveCapture == true
+    }
+
+    /// A finished recording exists on the device. It may not be
+    /// downloadable on this path; it can still be discarded.
+    var hasFinishedRecording: Bool {
+        guard let status, !status.recording else { return false }
+        return recordingExportAvailability.isAvailable ? status.hasDownloadableRecording : status.recordBytes > 0
     }
 
     var isLiveActive: Bool {
@@ -208,8 +226,8 @@ final class RemoteCameraViewModel: ObservableObject {
         errorMessage = nil
         noticeMessage = nil
 
-        guard isLocalCameraControlAvailable, let cameraService else {
-            // Relay path: source switch only.
+        guard controlsLiveCapture, let cameraService else {
+            // The camera track is the lease: watching is a source switch.
             let next: ControllerMediaRole = currentMedia == .camera ? .screen : .camera
             currentMedia = next
             onSelectMedia(next)
@@ -330,7 +348,8 @@ final class RemoteCameraViewModel: ObservableObject {
     /// remuxes it natively to `.mp4`. If remux fails, retains the `.ts` file as
     /// `.rawTSFallback` so the user can still share the original recording.
     func prepareRecordingExport() async -> ExportedCameraRecording? {
-        guard !isCleanedUp, recordingAvailability.isAvailable, let cameraService else { return nil }
+        guard !isCleanedUp, recordingAvailability.isAvailable, recordingExportAvailability.isAvailable,
+              let cameraService else { return nil }
         guard let status, status.hasDownloadableRecording, let remotePath = status.recordPath else {
             errorMessage = "No finished recording is available on the device."
             return nil
@@ -499,8 +518,19 @@ final class RemoteCameraViewModel: ObservableObject {
         switchAvailability = services.availability(of: .cameraSwitch)
         recordingAvailability = services.availability(of: .cameraRecording)
         stillAvailability = services.availability(of: .cameraStill)
+        recordingExportAvailability = services.availability(of: .cameraRecordingExport)
         if !recordingAvailability.isAvailable {
             stopRecordingPoll()
+        }
+        // A status read over a path that is gone (the relay screen peer was
+        // replaced by the camera peer) no longer describes the device; when
+        // the path returns, read it again.
+        let controlAvailable = isLocalCameraControlAvailable
+        defer { controlWasAvailable = controlAvailable }
+        if !controlAvailable {
+            if status != nil { status = nil }
+        } else if !controlWasAvailable, isVisible {
+            refreshStatus()
         }
     }
 

@@ -446,29 +446,59 @@ the screen, decides what a tool may do:
 |---|---|---|
 | Screen, touch, keyboard, hardware buttons, macros | yes | `screen.view` / `device.control` over DataChannels |
 | Trackpad / pointer | yes | `device.control` (`pointer`, `pointer-motion`) |
-| Talk (phone microphone to iPad) | yes | `microphone.talk` (`mic-in`) |
-| Live camera | yes, with front/back switch | `camera`; the track is the lease, last selected position |
-| Listen (iPad playback), room microphone | yes | no: capture is started over HTTP |
-| Camera switch, recording, stills | yes | no |
-| Files, Photos, Terminal, Console, System | yes | no |
-| Clipboard, quality, orientation, brightness | yes | no |
+| Talk (phone microphone to iPad) | yes | `microphone.talk` (`mic-in`); the route is per session (`talk.route.*`) |
+| Live camera | yes, with front/back switch | `camera`; the track is the lease |
+| Listen (iPad playback), room microphone | yes | `audio.listen`: `audio.playback.*` / `audio.microphone.*` join shared capture, packets on `audio` / `room-mic` |
+| Microphone recording | yes, with download | `audio.listen`: start, stop, discard, status; download waits for the transfer channel |
+| iPad speaker | yes | `device.control` (`audio.output.*`) |
+| Camera switch, recording | yes, with download | `camera`, while the session shows the screen; download waits for the transfer channel |
+| Camera stills, full-resolution screenshot | yes | no (transfer channel) |
+| Console: device info, diagnostics | yes | `screen.view` |
+| Console: apps, URLs, typed text, alerts, effects, brightness | yes | `device.control`; typed text is US-ASCII only |
+| Console scripts (`/v1/script`) | yes | never |
+| Clipboard, orientation, pasted Unicode text | yes | `device.control`; clipboard text up to 32 KiB |
+| Quality | yes | `screen.view`; refused while a LAN `/stream` viewer is connected |
+| System inventory (packages, tweaks, libraries, owners) | yes | `device.control`, read-only |
+| Tweak toggle, package removal, respring | yes | no (confirmed operations of the transfer stage) |
+| Files, Photos, Terminal | yes | no (transfer and terminal channels) |
 | Screenshot | full-resolution PNG | latest decoded frame |
 
 Relay controllers have no generic device tunnel (see
 [CONTROLLER-AUTH.md](CONTROLLER-AUTH.md#relay-administration)); `/proxy`,
-`/stream` and `/term` stay browser-only. A relay row marked "no" is shown as
-unavailable with the reason instead of being routed another way. The device
-side of lighting these rows up exists: scoped
-[controller operations](../protocol/controller-operations-v1.md) with the
-`controller-transfer` and `controller-terminal` channels. A row changes only
-once the app uses them and that device path is physically qualified.
+`/stream` and `/term` stay browser-only. The relay rows above travel on the
+screen peer's `controller-operations` channel
+([controller operations v1](../protocol/controller-operations-v1.md)). A relay
+capability is offered only when the relay device list advertises
+`controller.operations_v1`, the channel is open on the current peer and the
+controller holds the scope the generated operation table names for each of
+its operations; otherwise it stays "Local network only", and there is no
+fallback route. Rows marked "no" are shown as unavailable with that reason;
+recording downloads say they are not on the relay yet. The device already
+offers the `controller-transfer` and `controller-terminal` channels for those
+rows; a row changes only once the app uses them and that device path is
+physically qualified.
 
 Invariants:
 
 - The table is a UI gate only. The relay and `rctld` enforce authorization
   again, and the LAN HTTP client is constructed only for LAN sessions.
 - Unknown device features fail closed once the device has answered; a closed
-  channel makes its capability unavailable until it reopens.
+  channel makes its capability unavailable until it reopens. On the relay,
+  unknown features always fail closed.
+- `RemoteToolServiceFactory` picks each tool's implementation for the
+  session (LAN HTTP, relay operations, or the demo). Tools check
+  capabilities, never the access path.
+- The operations channel exists only on the screen peer. While a relay
+  session shows the camera, operation-backed capabilities report "Screen view
+  only"; switching or recording the camera over the relay therefore needs
+  another viewer to keep the camera running.
+- The operations client mirrors the contract's limits (six outstanding, 120
+  per second, request and reply size) and refuses locally instead of
+  queueing. A timed-out or cancelled request keeps its slot until the late
+  reply or a grace period, because the device still runs it. `busy` is
+  retried only for reads. Closing or replacing the peer, suspension and
+  session end fail every pending request; the device releases what the
+  session held when its peer closes.
 - `RemoteDeviceServices` belongs to the session screen. Closing it invalidates
   the LAN client, sockets, audio pipelines, leases and timers of every tool;
   backgrounding stops media and input. Pushed workspaces keep the session

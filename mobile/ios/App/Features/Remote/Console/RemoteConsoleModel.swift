@@ -60,12 +60,19 @@ final class RemoteConsoleModel: ObservableObject {
 
     init(services: RemoteDeviceServices, service: (any RemoteConsoleServicing)? = nil) {
         self.services = services
-        self.service = service ?? (services.isDemo ? DemoRemoteConsoleService() : LiveRemoteConsoleService(services: services))
+        self.service = service ?? RemoteToolServiceFactory(services: services).console()
         featureContext = services.featureContext
 
         featureObserver = services.$featureContext.sink { [weak self] next in
             guard let self else { return }
+            // `$featureContext` fires before the services store `next`.
+            let infoWasAvailable = self.featureContext.availability(of: .deviceInfo).isAvailable
             self.featureContext = next
+            // A relay channel that opens after a failed first load: read again.
+            if !infoWasAvailable, next.availability(of: .deviceInfo).isAvailable,
+               self.deviceInfo.errorMessage != nil {
+                DispatchQueue.main.async { [weak self] in self?.refreshDeviceInfo() }
+            }
         }
         backgroundObserver = NotificationCenter.default
             .publisher(for: UIApplication.didEnterBackgroundNotification)
@@ -119,7 +126,7 @@ final class RemoteConsoleModel: ObservableObject {
     func loadInitial() {
         guard !isStopped else { return }
         if case .idle = deviceInfo { refreshDeviceInfo() }
-        if case .idle = apps { refreshApps() }
+        if case .idle = apps, availability(of: .console).isAvailable { refreshApps() }
     }
 
     func refreshAll() async {
@@ -127,7 +134,7 @@ final class RemoteConsoleModel: ObservableObject {
         isRefreshing = true
         defer { isRefreshing = false }
         await loadDeviceInfoAsync()
-        await loadAppsAsync()
+        if availability(of: .console).isAvailable { await loadAppsAsync() }
         if diagnostics.value != nil {
             await loadDiagnosticsAsync()
         }

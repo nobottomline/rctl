@@ -58,7 +58,9 @@ final class RemoteClipboardViewModel: ObservableObject {
     }
 
     var utf8ByteCount: Int { draftText.utf8.count }
-    var isOverLimit: Bool { utf8ByteCount > Self.maxSendBytes }
+    /// 64 KB on a local network, 32 KB over the relay.
+    var sendLimitBytes: Int { clipboardService?.maximumSendBytes ?? Self.maxSendBytes }
+    var isOverLimit: Bool { utf8ByteCount > sendLimitBytes }
     var canSendDraft: Bool {
         availability.isAvailable && !isSending && !draftText.isEmpty && !isOverLimit
     }
@@ -83,10 +85,14 @@ final class RemoteClipboardViewModel: ObservableObject {
             guard let self else { return }
             defer { self.isLoading = false }
             do {
-                let text = try await clipboardService.fetchClipboard()
+                let content = try await clipboardService.fetchClipboardContent()
                 guard !Task.isCancelled else { return }
-                self.deviceText = text
-                self.draftText = text
+                self.deviceText = content.text
+                self.draftText = content.text
+                if content.truncated {
+                    let limit = max(1, self.sendLimitBytes / 1_024)
+                    self.errorMessage = "The device clipboard holds more text. This shows the first \(limit) KB."
+                }
             } catch is CancellationError {
                 return
             } catch {
@@ -127,7 +133,8 @@ final class RemoteClipboardViewModel: ObservableObject {
     private func send(text: String) async -> Bool {
         guard !isCleanedUp, availability.isAvailable, let clipboardService else { return false }
         do {
-            _ = try LocalDeviceHTTP.validateClipboardText(text)
+            let payload = try LocalDeviceHTTP.validateClipboardText(text)
+            guard payload.count <= sendLimitBytes else { throw DeviceClipboardError.tooLarge(limitBytes: sendLimitBytes) }
         } catch {
             errorMessage = error.localizedDescription
             return false

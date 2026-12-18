@@ -10,6 +10,8 @@ final class RemoteQualityViewModel: ObservableObject {
     @Published private(set) var liveBitsPerSecond: Double?
     @Published private(set) var errorMessage: String?
     @Published private(set) var availability: RemoteFeatureAvailability
+    /// A local `/stream` viewer sets the encoder; presets would be refused.
+    @Published private(set) var lockedByLocalViewer = false
 
     let deviceName: String
     let presets: [DeviceQualityPreset] = DeviceQualityPreset.all
@@ -66,7 +68,26 @@ final class RemoteQualityViewModel: ObservableObject {
 
     deinit {
         applyTask?.cancel()
+        readTask?.cancel()
     }
+
+    private var readTask: Task<Void, Never>?
+
+    /// Reads the encoder's current profile where the path can (relay), so
+    /// the sheet shows the device's choice instead of a guess.
+    func loadCurrentQuality() {
+        guard !isCleanedUp, availability.isAvailable, let qualityService, readTask == nil else { return }
+        readTask = Task { [weak self] in
+            let reading = try? await qualityService.currentQuality()
+            guard let self, !Task.isCancelled, !self.isCleanedUp else { return }
+            self.readTask = nil
+            guard let reading else { return }
+            if let preset = reading.config.matchingPreset, !self.isApplying { self.selectedPreset = preset }
+            self.lockedByLocalViewer = reading.localViewerActive
+        }
+    }
+
+    var canSelectPresets: Bool { availability.isAvailable && !isApplying && !lockedByLocalViewer }
 
     var isApplying: Bool { applyingPresetID != nil }
 
@@ -109,10 +130,12 @@ final class RemoteQualityViewModel: ObservableObject {
         diagnosticsObservation = nil
         applyTask?.cancel()
         applyTask = nil
+        readTask?.cancel()
+        readTask = nil
     }
 
     func selectPreset(_ preset: DeviceQualityPreset) async -> Bool {
-        guard !isCleanedUp, !isApplying, availability.isAvailable, let qualityService else { return false }
+        guard !isCleanedUp, !isApplying, !lockedByLocalViewer, availability.isAvailable, let qualityService else { return false }
         errorMessage = nil
         applyingPresetID = preset.id
 

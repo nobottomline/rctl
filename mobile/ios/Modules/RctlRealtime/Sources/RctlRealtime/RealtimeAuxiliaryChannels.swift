@@ -1,5 +1,6 @@
 @preconcurrency import Foundation
 @preconcurrency import LiveKitWebRTC
+import RctlProtocol
 
 /// Playback streams the device sends as `[channels:1][Opus packet]` messages.
 public enum RctlAudioStream: String, CaseIterable, Sendable {
@@ -23,11 +24,14 @@ public protocol RctlPointerReplyReceiver: AnyObject, Sendable {
 /// The DataChannels whose payloads bypass the session queue. Audio packets
 /// arrive at 50 Hz per stream and Talk sends at the same rate, so routing them
 /// through the serial transport queue would make media latency depend on
-/// signaling and statistics work. The registry holds only channels the
+/// signaling and statistics work. Controller operations replies go straight
+/// to their client for the same reason. The registry holds only channels the
 /// current peer adopted; `reset()` detaches all of them synchronously, so a
-/// replaced peer can neither deliver nor accept a packet.
+/// replaced peer can neither deliver nor accept a packet, and pending
+/// operations fail with it.
 final class RealtimeAuxiliaryChannels: @unchecked Sendable {
-    static let labels: Set<String> = ["audio", "room-mic", "mic-in", "pointer", "pointer-motion"]
+    static let operationsLabel = ControllerOperationsContract.operationsChannel
+    static let labels: Set<String> = ["audio", "room-mic", "mic-in", "pointer", "pointer-motion", operationsLabel]
 
     /// Talk is realtime: a backlog beyond ~160 ms of Opus is stale, so new
     /// frames are dropped instead of queued behind it.
@@ -36,11 +40,15 @@ final class RealtimeAuxiliaryChannels: @unchecked Sendable {
     static let maximumMicrophonePacketBytes = 1_275
     static let maximumPointerMessageBytes = 1_024
     static let maximumAudioPacketBytes = 4_000
+    /// Requests are at most 48 KiB; a few of them may wait in the buffer, a
+    /// backlog beyond that means the peer stopped reading.
+    static let maximumOperationsBufferedBytes: UInt64 = 256 * 1_024
 
     private let lock = NSLock()
     private var channels: [String: LKRTCDataChannel] = [:]
     private weak var audioReceiver: (any RctlAudioPacketReceiver)?
     private weak var pointerReceiver: (any RctlPointerReplyReceiver)?
+    private weak var operations: ControllerOperationsClient?
 
     func adopt(_ channel: LKRTCDataChannel) {
         lock.lock(); defer { lock.unlock() }
@@ -48,13 +56,25 @@ final class RealtimeAuxiliaryChannels: @unchecked Sendable {
     }
 
     func remove(_ channel: LKRTCDataChannel) {
-        lock.lock(); defer { lock.unlock() }
-        if channels[channel.label] === channel { channels.removeValue(forKey: channel.label) }
+        lock.lock()
+        let removed = channels[channel.label] === channel
+        if removed { channels.removeValue(forKey: channel.label) }
+        let operations = removed && channel.label == Self.operationsLabel ? operations : nil
+        lock.unlock()
+        operations?.transportDidClose()
     }
 
     func reset() {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         channels.removeAll(keepingCapacity: false)
+        let operations = operations
+        lock.unlock()
+        operations?.transportDidClose()
+    }
+
+    func setOperationsClient(_ client: ControllerOperationsClient?) {
+        lock.lock(); defer { lock.unlock() }
+        operations = client
     }
 
     func setAudioReceiver(_ receiver: (any RctlAudioPacketReceiver)?) {
@@ -76,6 +96,7 @@ final class RealtimeAuxiliaryChannels: @unchecked Sendable {
         let current = channels[label] === channel
         let audio = audioReceiver
         let pointer = pointerReceiver
+        let operations = operations
         lock.unlock()
         guard current else { return true }
         switch label {
@@ -88,6 +109,11 @@ final class RealtimeAuxiliaryChannels: @unchecked Sendable {
             guard !buffer.isBinary, !buffer.data.isEmpty,
                   buffer.data.count <= Self.maximumPointerMessageBytes else { return true }
             pointer?.receivePointerReply(buffer.data)
+        case Self.operationsLabel:
+            // Binary replies are not part of the contract.
+            guard !buffer.isBinary, !buffer.data.isEmpty,
+                  buffer.data.count <= WireLimits.controllerReplyBytes else { return true }
+            operations?.receive(buffer.data)
         default:
             break
         }
@@ -111,11 +137,22 @@ final class RealtimeAuxiliaryChannels: @unchecked Sendable {
     }
 
     private func send(_ data: Data, on label: String, binary: Bool, limit: UInt64) -> Bool {
+        sendResult(data, on: label, binary: binary, limit: limit) == .sent
+    }
+
+    private func sendResult(_ data: Data, on label: String, binary: Bool, limit: UInt64) -> ControllerOperationsSendResult {
         lock.lock()
         let channel = channels[label]
         lock.unlock()
-        guard let channel, channel.readyState == .open,
-              channel.bufferedAmount + UInt64(data.count) <= limit else { return false }
-        return channel.sendData(LKRTCDataBuffer(data: data, isBinary: binary))
+        guard let channel, channel.readyState == .open else { return .closed }
+        guard channel.bufferedAmount + UInt64(data.count) <= limit else { return .congested }
+        return channel.sendData(LKRTCDataBuffer(data: data, isBinary: binary)) ? .sent : .closed
+    }
+}
+
+extension RealtimeAuxiliaryChannels: ControllerOperationsTransport {
+    func sendControllerOperation(_ request: Data) -> ControllerOperationsSendResult {
+        guard !request.isEmpty, request.count <= WireLimits.controllerRequestBytes else { return .closed }
+        return sendResult(request, on: Self.operationsLabel, binary: false, limit: Self.maximumOperationsBufferedBytes)
     }
 }
