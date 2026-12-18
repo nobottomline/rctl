@@ -32,8 +32,12 @@ selects it explicitly when creating a pairing or editing permissions.
   device scopes, rename, revoke and delete controllers, and revoke browser admin
   sessions. Revocation only removes access, so it is not restricted to the
   browser: an owner can revoke a lost admin phone from another phone. The
-  password-authenticated browser remains the final authority: revoking every
-  browser session never changes the admin secret.
+  password-authenticated browser remains the final authority: a controller
+  cannot revoke a browser session signed in during the last ten minutes
+  (`409 session_recently_authenticated`; `revoke-all` skips those sessions), so
+  a stolen admin phone cannot evict a fresh password sign-in faster than that
+  browser can revoke the phone. Revoking browser sessions never changes the
+  admin secret.
 - `relay.admin` is a relay authority, not a device authority. It is never
   forwarded to devices in the signaling open envelope and grants no WebRTC
   channel.
@@ -70,8 +74,8 @@ for relay updates.
 | `GET updates` | `GET /api/admin/updates` | |
 | `POST updates/{check,install,policy}` | same | |
 | `GET sessions` | same | `current` is always `false` |
-| `POST sessions/{id}/revoke` | same | never sets or clears a cookie; `current_revoked` is `false` |
-| `POST sessions/revoke-all` | same | browser sessions only |
+| `POST sessions/{id}/revoke` | same | never sets or clears a cookie; `current_revoked` is `false`; `409 session_recently_authenticated` for a session younger than ten minutes |
+| `POST sessions/revoke-all` | same | revokes browser sessions older than ten minutes; never sets or clears a cookie; `current_revoked` is `false` |
 | `GET audit?limit=&before_id=` | `GET /api/admin/audit` | `limit` 1...500 (larger values are clamped), default 100; `before_id` returns rows with a smaller `id`; a malformed `before_id` is `400 invalid_before_id` |
 | `GET devices` | `GET /api/admin/devices` | all statuses, unlike `/api/controller/devices` |
 | `POST devices/{id}/{approve,revoke,delete,update}` | same | |

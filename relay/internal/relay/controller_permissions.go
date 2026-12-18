@@ -48,12 +48,17 @@ func (s *server) handleUpdateControllerPermissions(w http.ResponseWriter, r *htt
 	}
 	encoded, _ := json.Marshal(scopes)
 	var oldScopes []string
-	_ = json.Unmarshal([]byte(previous), &oldScopes)
+	if err := json.Unmarshal([]byte(previous), &oldScopes); err != nil {
+		writeErr(w, http.StatusInternalServerError, "controller_scopes_unreadable")
+		return
+	}
 	normalizedOld, _ := normalizeControllerScopes(oldScopes)
 	oldJSON, _ := json.Marshal(normalizedOld)
 	// Checked after the revision so a stale editor reloads instead of being
-	// told it touched a membership it never saw change.
-	if containsRelayAdmin(normalizedOld) != containsRelayAdmin(scopes) && !requireBrowserForRelayAdmin(w, r) {
+	// told it touched a membership it never saw change. Membership comes from
+	// the stored list itself: normalization drops a list holding a scope this
+	// build does not know, which must not read as "not an administrator".
+	if containsRelayAdmin(oldScopes) != containsRelayAdmin(scopes) && !requireBrowserForRelayAdmin(w, r) {
 		return
 	}
 	changed := string(oldJSON) != string(encoded)

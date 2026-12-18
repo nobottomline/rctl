@@ -77,8 +77,10 @@ func (s *server) handleDeviceLocalAccess(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *server) handleDeviceRespring(w http.ResponseWriter, r *http.Request) {
-	var req struct{}
-	if readStrictJSON(r, &req) != nil {
+	// Decoding JSON null into a struct is a no-op, so an empty map is what
+	// proves the body is exactly {}.
+	var req map[string]json.RawMessage
+	if readStrictJSON(r, &req) != nil || req == nil || len(req) != 0 {
 		writeErr(w, http.StatusBadRequest, "invalid_respring_request")
 		return
 	}
@@ -114,7 +116,8 @@ func (s *server) confirmedDeviceMutation(w http.ResponseWriter, r *http.Request,
 	var confirmation struct {
 		Token string `json:"token"`
 	}
-	if json.Unmarshal(reply.Body, &confirmation) != nil || confirmation.Token == "" || len(confirmation.Token) > 128 {
+	if len(reply.Body) > deviceOperationReplyMax || json.Unmarshal(reply.Body, &confirmation) != nil ||
+		confirmation.Token == "" || len(confirmation.Token) > 128 {
 		writeErr(w, http.StatusBadGateway, "device_confirmation_failed")
 		return deviceReply{}, false
 	}
@@ -135,6 +138,10 @@ func writeDeviceTransportError(w http.ResponseWriter, err error) {
 	case errors.Is(err, errDeviceBusy):
 		w.Header().Set("Retry-After", "1")
 		writeErr(w, http.StatusServiceUnavailable, "device_busy")
+	case errors.Is(err, errDeviceResponseTooLarge):
+		writeErr(w, http.StatusBadGateway, "device_response_too_large")
+	case errors.Is(err, errDeviceResponseInvalid):
+		writeErr(w, http.StatusBadGateway, "invalid_device_response")
 	default:
 		writeErr(w, http.StatusBadGateway, "device_unreachable")
 	}

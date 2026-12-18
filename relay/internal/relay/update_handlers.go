@@ -12,8 +12,10 @@ import (
 )
 
 var (
-	errDeviceBusy    = errors.New("device busy")
-	errDeviceTimeout = errors.New("device timeout")
+	errDeviceBusy             = errors.New("device busy")
+	errDeviceTimeout          = errors.New("device timeout")
+	errDeviceResponseTooLarge = errors.New("device response too large")
+	errDeviceResponseInvalid  = errors.New("device response invalid")
 )
 
 // deviceReply is a device HTTP response received over the device connection.
@@ -47,12 +49,15 @@ func (s *server) deviceHTTPRaw(ctx context.Context, dc *deviceConn, method, path
 	}
 	select {
 	case response := <-responseCh:
+		if response.Error == "device_response_too_large" {
+			return deviceReply{}, errDeviceResponseTooLarge
+		}
 		if response.Error != "" {
 			return deviceReply{}, errors.New(response.Error)
 		}
 		raw, err := base64.StdEncoding.DecodeString(response.Body)
 		if err != nil {
-			return deviceReply{}, err
+			return deviceReply{}, errDeviceResponseInvalid
 		}
 		return deviceReply{Status: response.Status, Body: raw}, nil
 	case <-time.After(s.cfg.TunnelTimeout):

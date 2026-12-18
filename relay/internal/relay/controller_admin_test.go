@@ -180,6 +180,14 @@ func TestControllerAdminRejectsBrowserCredentialsAndOrigins(t *testing.T) {
 		expect(t, owner.do(t, ts, http.MethodGet, path, nil), http.StatusUnauthorized, "unauthorized")
 	}
 	expect(t, owner.do(t, ts, http.MethodPost, "/api/admin/enrollments", []byte(`{}`)), http.StatusUnauthorized, "unauthorized")
+	// No generic device tunnel exists for a controller, even a relay administrator.
+	for _, path := range []string{"/proxy/devices/dev1/v1/deviceinfo", "/stream/devices/dev1/v1/file", "/term/devices/dev1", "/signal/devices/dev1", "/client/devices/dev1", "/control/devices/dev1"} {
+		expect(t, owner.do(t, ts, http.MethodGet, path, nil), http.StatusUnauthorized, "unauthorized")
+	}
+	expect(t, owner.do(t, ts, http.MethodPost, "/proxy/devices/dev1/v1/confirmation", []byte(`{"action":"respring","target":"SpringBoard"}`)), http.StatusUnauthorized, "unauthorized")
+	// A refresh token authorizes only token refresh.
+	withRefresh := signedControllerRequest(t, ts, owner.key, owner.refresh, http.MethodGet, adminPath("status"), nil, time.Now(), randomControllerNonce(t))
+	expect(t, send(t, ts, withRefresh), http.StatusUnauthorized, "controller_unauthorized")
 	// Browser-only operations have no controller route.
 	for _, suffix := range []string{"login", "logout", "sessions/revoke-others"} {
 		if status, _ := result(t, owner.do(t, ts, http.MethodPost, adminPath(suffix), []byte(`{}`))); status != http.StatusMethodNotAllowed && status != http.StatusNotFound {
@@ -284,6 +292,26 @@ func TestRelayAdminGrantRules(t *testing.T) {
 	expect(t, deputy.do(t, ts, http.MethodGet, adminPath("status"), nil), http.StatusForbidden, "insufficient_scope")
 }
 
+// A stored list this build cannot normalize (for example after rolling back
+// from a relay that knew more scopes) still counts as relay.admin membership.
+func TestRelayAdminMembershipSurvivesUnknownStoredScope(t *testing.T) {
+	ts := newAdminSessionTestServer(t)
+	admin := ts.login(t)
+	owner := pairAdminController(t, ts, admin, "Owner phone", relayAdminScope)
+	deputy := pairAdminController(t, ts, admin, "Spare phone", relayAdminScope, "screen.view")
+	if _, err := ts.db.Exec(`UPDATE controllers SET scopes_json=? WHERE id=?`, `["relay.admin","relay.future","screen.view"]`, deputy.id); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, owner.do(t, ts, http.MethodPost, adminPath("controllers/"+deputy.id+"/permissions"),
+		[]byte(`{"scopes":["screen.view"],"expected_revision":1}`)), http.StatusForbidden, "relay_admin_requires_browser")
+
+	if _, err := ts.db.Exec(`UPDATE controllers SET scopes_json='not json' WHERE id=?`, deputy.id); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, owner.do(t, ts, http.MethodPost, adminPath("controllers/"+deputy.id+"/permissions"),
+		[]byte(`{"scopes":["screen.view"],"expected_revision":1}`)), http.StatusInternalServerError, "controller_scopes_unreadable")
+}
+
 func TestControllerAdminAuditAttribution(t *testing.T) {
 	ts := newAdminSessionTestServer(t)
 	admin := ts.login(t)
@@ -358,6 +386,8 @@ func TestControllerAdminSessionsNeverTouchCookies(t *testing.T) {
 		}
 	}
 
+	ageBrowserSession(t, ts, first.id)
+	ageBrowserSession(t, ts, second.id)
 	resp := owner.do(t, ts, http.MethodPost, adminPath("sessions/"+second.id+"/revoke"), []byte(`{}`))
 	if len(resp.Cookies()) != 0 {
 		t.Fatal("controller revoke set a cookie")
@@ -390,6 +420,41 @@ func TestControllerAdminSessionsNeverTouchCookies(t *testing.T) {
 		t.Fatalf("controller lost access with browser sessions: %d", status)
 	}
 	ts.login(t)
+}
+
+func ageBrowserSession(t *testing.T, ts adminSessionTestServer, id string) {
+	t.Helper()
+	old := time.Now().Add(-recentBrowserSessionWindow - time.Minute).Unix()
+	if _, err := ts.db.Exec(`UPDATE sessions SET created_at=? WHERE id=?`, old, id); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A stolen relay.admin phone must not be able to evict a fresh password
+// sign-in before that browser revokes the phone.
+func TestControllerAdminCannotEvictFreshBrowserSessions(t *testing.T) {
+	ts := newAdminSessionTestServer(t)
+	stale := ts.login(t)
+	owner := pairAdminController(t, ts, stale, "Owner phone", relayAdminScope)
+	ageBrowserSession(t, ts, stale.id)
+	fresh := ts.login(t)
+
+	expect(t, owner.do(t, ts, http.MethodPost, adminPath("sessions/"+fresh.id+"/revoke"), []byte(`{}`)), http.StatusConflict, "session_recently_authenticated")
+	expect(t, owner.do(t, ts, http.MethodPost, adminPath("sessions/sess_missing/revoke"), []byte(`{}`)), http.StatusNotFound, "session_not_found")
+
+	var all struct {
+		Revoked int64 `json:"revoked"`
+	}
+	decodeBody(t, owner.do(t, ts, http.MethodPost, adminPath("sessions/revoke-all"), []byte(`{}`)), http.StatusOK, &all)
+	if all.Revoked != 1 {
+		t.Fatalf("revoke-all revoked %d sessions, want only the stale one", all.Revoked)
+	}
+	ts.get(t, stale.cookie, "/api/admin/status", http.StatusUnauthorized).Body.Close()
+	ts.get(t, fresh.cookie, "/api/admin/status", http.StatusOK).Body.Close()
+
+	// The fresh browser keeps full authority, including over the phone.
+	ts.post(t, fresh.cookie, "/api/admin/controllers/"+owner.id+"/revoke", http.StatusOK).Body.Close()
+	expect(t, owner.do(t, ts, http.MethodGet, adminPath("status"), nil), http.StatusUnauthorized, "controller_unauthorized")
 }
 
 func TestControllerAdminHostUpdatesUseRouteAction(t *testing.T) {
@@ -678,6 +743,10 @@ func attachFakeAdminDevice(t *testing.T, ts adminSessionTestServer, id, status s
 			switch {
 			case code == 0:
 				continue
+			case code == fakeReplyTooLarge:
+				response = httpTunnelResponse{Type: "http_response", ID: req.ID, Status: http.StatusOK, Error: "device_response_too_large"}
+			case code == fakeReplyBadEncoding:
+				response = httpTunnelResponse{Type: "http_response", ID: req.ID, Status: http.StatusOK, Body: "!not-base64!"}
 			case code < 0:
 				response = httpTunnelResponse{Type: "http_response", ID: req.ID, Status: http.StatusBadGateway, Error: "local_request_failed"}
 			}
@@ -688,6 +757,13 @@ func attachFakeAdminDevice(t *testing.T, ts adminSessionTestServer, id, status s
 	}()
 	return fake
 }
+
+// Negative fake reply codes simulate connection-level outcomes instead of an
+// HTTP status from the daemon.
+const (
+	fakeReplyTooLarge    = -2
+	fakeReplyBadEncoding = -3
+)
 
 const testConfirmationToken = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
@@ -763,6 +839,8 @@ func TestTypedDeviceReplyRules(t *testing.T) {
 		{"invalid JSON", 200, `not json`, 502, "invalid_device_response"},
 		{"oversized reply", 200, `"` + strings.Repeat("a", deviceOperationReplyMax) + `"`, 502, "device_response_too_large"},
 		{"redirect", 302, `{}`, 502, "invalid_device_response"},
+		{"relay buffer exceeded", fakeReplyTooLarge, ``, 502, "device_response_too_large"},
+		{"undecodable tunnel body", fakeReplyBadEncoding, ``, 502, "invalid_device_response"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ts, owner := newDeviceOpsServer(t)
@@ -770,6 +848,14 @@ func TestTypedDeviceReplyRules(t *testing.T) {
 			expect(t, owner.do(t, ts, http.MethodGet, adminPath("devices/dev1/info"), nil), tc.want, tc.code)
 		})
 	}
+	t.Run("busy connection", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		writeDeviceTransportError(recorder, errDeviceBusy)
+		if recorder.Code != http.StatusServiceUnavailable || recorder.Header().Get("Retry-After") == "" ||
+			!strings.Contains(recorder.Body.String(), `"device_busy"`) {
+			t.Fatalf("busy=%d %q %s", recorder.Code, recorder.Header().Get("Retry-After"), recorder.Body.String())
+		}
+	})
 	t.Run("timeout", func(t *testing.T) {
 		ts := newAdminSessionTestServer(t, func(cfg *config) {
 			cfg.WriteTimeout = time.Second
@@ -836,7 +922,7 @@ func TestTypedDeviceRespring(t *testing.T) {
 	device := attachFakeAdminDevice(t, ts, "dev1", "approved", nil, confirmingDevice(func(fakeDeviceRequest) (int, string) {
 		return http.StatusOK, `{"ok":true}`
 	}))
-	for _, body := range []string{`{"target":"SpringBoard"}`, `[]`, ``} {
+	for _, body := range []string{`{"target":"SpringBoard"}`, `[]`, `null`, ``} {
 		expect(t, owner.do(t, ts, http.MethodPost, adminPath("devices/dev1/respring"), []byte(body)), http.StatusBadRequest, "invalid_respring_request")
 	}
 	if len(device.seen()) != 0 {

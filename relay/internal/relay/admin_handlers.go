@@ -229,7 +229,19 @@ LIMIT ?`, append(args, limit)...)
 // clears a cookie because it has none.
 func (s *server) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	currentID, _ := adminSessionFromContext(r.Context())
+	currentID, browser := adminSessionFromContext(r.Context())
+	if !browser {
+		var createdAt int64
+		err := s.db.QueryRowContext(r.Context(), `SELECT created_at FROM sessions WHERE id=?`, id).Scan(&createdAt)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, "session_not_found")
+			return
+		}
+		if createdAt >= recentBrowserSessionCutoff(time.Now()) {
+			writeErr(w, http.StatusConflict, "session_recently_authenticated")
+			return
+		}
+	}
 	res, err := s.db.ExecContext(r.Context(), `DELETE FROM sessions WHERE id=?`, id)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "session_revoke_failed")
@@ -263,19 +275,36 @@ func (s *server) handleRevokeOtherSessions(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "revoked": n})
 }
 
+// A controller signs out only browser sessions older than the recent-login
+// window, so a stolen relay.admin phone cannot keep evicting the owner faster
+// than a fresh password sign-in can revoke it.
 func (s *server) handleRevokeAllSessions(w http.ResponseWriter, r *http.Request) {
-	res, err := s.db.ExecContext(r.Context(), `DELETE FROM sessions`)
+	_, browser := adminSessionFromContext(r.Context())
+	var res sql.Result
+	var err error
+	if browser {
+		res, err = s.db.ExecContext(r.Context(), `DELETE FROM sessions`)
+	} else {
+		res, err = s.db.ExecContext(r.Context(), `DELETE FROM sessions WHERE created_at<?`, recentBrowserSessionCutoff(time.Now()))
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "session_revoke_failed")
 		return
 	}
 	n, _ := res.RowsAffected()
-	_, browser := adminSessionFromContext(r.Context())
 	if browser {
 		s.clearSessionCookie(w)
 	}
 	s.audit(r, "admin_all_sessions_revoked", "revoked", n)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "revoked": n, "current_revoked": browser})
+}
+
+// recentBrowserSessionWindow protects fresh password sign-ins from controller
+// revocation for long enough to revoke a compromised controller.
+const recentBrowserSessionWindow = 10 * time.Minute
+
+func recentBrowserSessionCutoff(now time.Time) int64 {
+	return now.Add(-recentBrowserSessionWindow).Unix()
 }
 
 func (s *server) clearSessionCookie(w http.ResponseWriter) {

@@ -191,12 +191,13 @@ the decisions behind it.
   browser session may grant or remove `relay.admin`, at pairing or in the
   permissions editor. A controller receives `403 relay_admin_requires_browser`
   for either, on itself as well as on others, so a stolen admin phone cannot
-  mint a second admin phone or entrench itself. Revoking every browser session
-  from a phone never changes the admin secret, so the password always recovers
-  the relay.
-- **Removal is not restricted.** Revoking or deleting a controller and revoking
-  browser sessions only remove access, so a phone may do them; an owner can
-  revoke a lost admin phone from another phone.
+  mint a second admin phone. A phone also cannot revoke a browser session
+  signed in during the last ten minutes, so a fresh password sign-in always has
+  time to revoke a stolen phone that keeps signing browsers out; revoking
+  sessions never changes the admin secret.
+- **Removal is otherwise not restricted.** Revoking or deleting a controller and
+  revoking older browser sessions only remove access, so a phone may do them;
+  an owner can revoke a lost admin phone from another phone.
 - **One implementation per operation.** Each controller route reuses the browser
   route's handler, registered from one table. Handlers read the caller from the
   verified request principal (admin session or controller), never from a raw
