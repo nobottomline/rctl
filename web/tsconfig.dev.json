@@ -1,0 +1,9 @@
+{
+  // The Vite config and the dev-only fixture server (dev/). They run in Node
+  // and the dev browser; none of it is part of the production bundle.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": ["node"]
+  },
+  "include": ["dev", "vite.config.ts"]
+}

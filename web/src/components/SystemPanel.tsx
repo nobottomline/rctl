@@ -1,7 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react'
 import {
-  Check,
-  ChevronDown,
   ChevronRight,
   Copy,
   Download,
@@ -9,7 +7,6 @@ import {
   FileText,
   Globe,
   Library,
-  ListFilter,
   MoreVertical,
   Package,
   Power,
@@ -21,8 +18,16 @@ import {
   type LucideProps,
 } from 'lucide-react'
 import { apiJSON, destructivePost, downloadFile } from '../lib/rctl'
-import { Sheet, DialogOverlay } from './Sheet'
+import { Sheet, DialogOverlay, ConfirmDialog } from './Sheet'
 import { cn } from '../lib/cn'
+import { toast } from '../lib/toast'
+import { OptionMenu } from './OptionMenu'
+import { Badge } from './ui/badge'
+import { Button } from './ui/button'
+import { IconButton } from './ui/icon-button'
+import { Input } from './ui/input'
+import { menuItem, menuSurface } from './ui/menu'
+import { Tabs, TabsList, TabsTrigger } from './ui/tabs'
 
 // System Inspector + manager: browse dpkg packages, MobileSubstrate tweaks (with
 // the bundles/processes they hook), and the dylibs mapped into rctld -- and act on
@@ -161,7 +166,11 @@ export default function SystemPanel({ onClose }: { onClose: () => void }) {
   const [removing, setRemoving] = useState(false)
   const [needRespring, setNeedRespring] = useState(false)
   const [filesFor, setFilesFor] = useState<{ id: string; name: string } | null>(null)
-  const [note, setNote] = useState<string | null>(null)
+  // Status notes are toasts; one at a time, a newer one replaces the last.
+  const setNote = (message: string | null, duration?: number) =>
+    message ? toast(message, { id: 'system-note', duration: duration ?? Infinity }) : toast.dismiss('system-note')
+  // A pending note ("Finding owning package…") leaves with the panel.
+  useEffect(() => () => { toast.dismiss('system-note') }, [])
   const [pkgMode, setPkgMode] = useState<PkgMode>('user')
   const [dylibFilter, setDylibFilter] = useState<DylibFilter>('all')
   const [meta, setMeta] = useState<Record<string, PkgMeta>>({})
@@ -235,7 +244,7 @@ export default function SystemPanel({ onClose }: { onClose: () => void }) {
     await destructivePost('/v1/tweak_toggle', 'tweak_toggle', t.path, {
       path: t.path,
       enabled: !t.enabled,
-    }).catch((error) => setNote(error instanceof Error ? error.message : 'Could not change tweak state'))
+    }).catch((error) => setNote(error instanceof Error ? error.message : 'Could not change tweak state', 8000))
     await load('tweaks', true)
     setNeedRespring(true)
   }
@@ -247,8 +256,7 @@ export default function SystemPanel({ onClose }: { onClose: () => void }) {
   const copy = (text: string) => {
     setMenu(null)
     copyText(text)
-    setNote('Copied')
-    window.setTimeout(() => setNote(null), 1500)
+    setNote('Copied', 1500)
   }
   const ownerSequence = useRef(0)
   const askUninstallTweak = async (t: Tweak) => {
@@ -261,7 +269,7 @@ export default function SystemPanel({ onClose }: { onClose: () => void }) {
     // Never replace an already-open confirmation (e.g. one opened from the
     // package list while this lookup was running).
     if (j?.package) setConfirm((current) => current ?? { id: j.package, name: j.package })
-    else setNote(`No package owns ${t.name.trim()}`)
+    else setNote(`No package owns ${t.name.trim()}`, 4000)
   }
   const doUninstall = async () => {
     if (!confirm) return
@@ -277,7 +285,7 @@ export default function SystemPanel({ onClose }: { onClose: () => void }) {
     // Only dismiss the confirmation this request started for.
     setConfirm((current) => current === target ? null : current)
     await Promise.all([load('packages', true), load('tweaks', true)])
-    if (j && !j.ok) setNote(j.output?.trim() || `Could not remove ${target.name}`)
+    if (j && !j.ok) setNote(j.output?.trim() || `Could not remove ${target.name}`, 8000)
     else setNeedRespring(true)
   }
   const doRespring = async () => {
@@ -297,45 +305,42 @@ export default function SystemPanel({ onClose }: { onClose: () => void }) {
 
   const toolbar = (
     <div className="space-y-2">
-      <div className="flex gap-1 rounded-lg bg-fg/6 p-1">
-        {TABS.map((t) => (
-          <button
-            key={t.id}
-            onClick={() => {
-              setTab(t.id)
-              setExpanded(null)
-              setQ('')
-            }}
-            className={cn(
-              'flex flex-1 items-center justify-center gap-1.5 rounded-md py-1.5 text-[12px] font-medium transition-colors',
-              tab === t.id ? 'bg-signal text-on-signal' : 'text-fg-dim hover:bg-fg/8 hover:text-fg active:bg-fg/10',
-            )}
-          >
-            <t.icon className="size-3.5" />
-            {t.label}
-            {counts[t.id] != null && (
-              <span className={cn('text-[10px] tabular-nums', tab === t.id ? 'text-on-signal/70' : 'text-faint')}>
-                {counts[t.id]}
-              </span>
-            )}
-          </button>
-        ))}
-      </div>
+      <Tabs
+        value={tab}
+        onValueChange={(next) => {
+          setTab(next as Tab)
+          setExpanded(null)
+          setQ('')
+        }}
+      >
+        <TabsList>
+          {TABS.map((t) => (
+            <TabsTrigger key={t.id} value={t.id}>
+              <t.icon />
+              {t.label}
+              {counts[t.id] != null && <span className="font-figure text-[11px] text-muted-foreground">{counts[t.id]}</span>}
+            </TabsTrigger>
+          ))}
+        </TabsList>
+      </Tabs>
       <div className="flex items-center gap-2">
-        <div className="relative flex-1">
-          <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-faint" />
-          <input
+        <div className="relative min-w-0 flex-1">
+          <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+          <Input
             value={q}
             onChange={(e) => {
               setQ(e.target.value)
               setExpanded(null)
             }}
             placeholder={`Search ${tab}…`}
-            className="h-9 w-full min-w-0 rounded-lg bg-fg/[0.06] pl-8 pr-2.5 text-[13px] text-fg outline-none ring-1 ring-line/70 transition placeholder:text-faint focus:ring-2 focus:ring-signal/70"
+            aria-label={`Search ${tab}`}
+            className="rounded-full pl-8"
           />
         </div>
         {tab === 'packages' && (
-          <FilterDropdown
+          <OptionMenu
+            label="Package filter"
+            className="w-auto shrink-0 rounded-full"
             value={pkgMode}
             onChange={(v) => {
               setPkgMode(v as PkgMode)
@@ -349,7 +354,9 @@ export default function SystemPanel({ onClose }: { onClose: () => void }) {
           />
         )}
         {tab === 'dylibs' && (
-          <FilterDropdown
+          <OptionMenu
+            label="Library filter"
+            className="w-auto shrink-0 rounded-full"
             value={dylibFilter}
             onChange={(v) => {
               setDylibFilter(v as DylibFilter)
@@ -362,39 +369,28 @@ export default function SystemPanel({ onClose }: { onClose: () => void }) {
             ]}
           />
         )}
-        <button
-          onClick={() => load(tab, true)}
-          aria-label="Refresh"
-          className="grid size-9 shrink-0 place-items-center rounded-lg bg-fg/8 text-fg-dim transition-colors hover:bg-fg/12 active:bg-fg/15"
-        >
-          <RotateCw className={cn('size-4', busy[tab] && 'animate-spin')} />
-        </button>
+        <IconButton variant="secondary" size="icon-lg" className="size-9" label="Refresh" onClick={() => load(tab, true)}>
+          <RotateCw className={cn(busy[tab] && 'animate-spin')} />
+        </IconButton>
       </div>
     </div>
   )
 
   return (
-    <Sheet title="System" onClose={onClose} wide toolbar={toolbar}>
+    <Sheet title="System" onClose={onClose} toolbar={toolbar}>
       {needRespring && (
-        <div className="sticky top-0 z-10 flex items-center gap-2 border-b border-amber-500/20 bg-amber-500/10 px-3 py-2 backdrop-blur">
-          <TriangleAlert className="size-3.5 shrink-0 text-amber-500" />
-          <span className="flex-1 text-[11.5px] text-fg-dim">Changes apply after a respring.</span>
-          <button
-            onClick={doRespring}
-            className="rounded-md bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-black transition active:opacity-80"
-          >
-            Respring
-          </button>
-          <button onClick={() => setNeedRespring(false)} className="px-1 text-[11px] text-muted active:text-fg">
-            Later
-          </button>
+        <div role="status" className="glass-pin sticky top-0 z-10 flex items-center gap-2.5 border-b border-border px-4 py-2">
+          <TriangleAlert className="size-4 shrink-0 text-warning" />
+          <span className="flex-1 text-[12.5px] text-text-2">Changes apply after a respring.</span>
+          <Button size="xs" onClick={doRespring}>Respring</Button>
+          <Button size="xs" variant="ghost" className="text-muted-foreground" onClick={() => setNeedRespring(false)}>Later</Button>
         </div>
       )}
       <div className="p-2">
         {loadErrors[tab] && (
           <Hint>
-            Couldn't load the list.{' '}
-            <button className="underline" onClick={() => load(tab, true)}>Retry</button>
+            <span>Couldn't load the list.</span>
+            <Button variant="secondary" size="sm" onClick={() => load(tab, true)}>Retry</Button>
           </Hint>
         )}
         {filtered == null ? (
@@ -449,13 +445,6 @@ export default function SystemPanel({ onClose }: { onClose: () => void }) {
         />
       )}
       {filesFor && <FilesOverlay pkg={filesFor} onClose={() => setFilesFor(null)} />}
-      {note && (
-        <div className="pointer-events-none fixed inset-x-0 bottom-6 z-[60] flex justify-center px-4">
-          <div className="rounded-lg bg-black/80 px-3 py-1.5 text-[12px] font-medium text-white shadow-lg ring-1 ring-white/10">
-            {note}
-          </div>
-        </div>
-      )}
     </Sheet>
   )
 }
@@ -504,41 +493,25 @@ function Row({
         ? targetSummary(item as Tweak)
         : (item as Dylib).path
   return (
-    <li className={cn('overflow-hidden rounded-lg bg-fg/[0.04] ring-1 ring-line/40', disabledTweak && 'opacity-55')}>
-      <div className="flex items-center transition-colors hover:bg-fg/[0.05] active:bg-fg/[0.07]">
-        <button onClick={onToggle} className="flex min-w-0 flex-1 items-center gap-2.5 px-2.5 py-2 text-left">
-          <ChevronRight className={cn('size-3.5 shrink-0 text-faint transition-transform', open && 'rotate-90')} />
+    <li className={cn('card-surface overflow-hidden rounded-xl', disabledTweak && 'opacity-60')}>
+      <div className="flex items-center transition-colors hover:bg-wash">
+        <button onClick={onToggle} aria-expanded={open} className="flex min-h-12 min-w-0 flex-1 items-center gap-2.5 px-2.5 py-2 text-left outline-none focus-visible:ring-3 focus-visible:ring-ring/40 focus-visible:ring-inset">
+          <ChevronRight className={cn('size-3.5 shrink-0 text-muted-foreground transition-transform duration-200', open && 'rotate-90')} />
           {tab === 'packages' && <RepoIcon icon={(item as Pkg).icon} />}
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5">
-              <span className="truncate text-[13px] font-medium text-fg">{title.trim()}</span>
-              {disabledTweak && (
-                <span className="shrink-0 rounded bg-fg/10 px-1 py-px text-[9px] font-semibold uppercase tracking-wide text-muted">
-                  off
-                </span>
-              )}
-              {tab === 'dylibs' && (item as Dylib).injected && (
-                <span className="shrink-0 rounded bg-amber-500/15 px-1 py-px text-[9px] font-semibold uppercase tracking-wide text-amber-500">
-                  injected
-                </span>
-              )}
-              {tab === 'tweaks' && !(item as Tweak).present && (
-                <span className="shrink-0 rounded bg-fg/10 px-1 py-px text-[9px] font-semibold uppercase tracking-wide text-muted">
-                  no dylib
-                </span>
-              )}
+              <span className="truncate text-[13.5px] font-medium text-foreground">{title.trim()}</span>
+              {disabledTweak && <Badge variant="secondary" className="h-[18px] px-1.5 text-[10.5px] text-muted-foreground">Off</Badge>}
+              {tab === 'dylibs' && (item as Dylib).injected && <Badge variant="outline" className="h-[18px] border-warning/40 px-1.5 text-[10.5px] text-warning">Injected</Badge>}
+              {tab === 'tweaks' && !(item as Tweak).present && <Badge variant="secondary" className="h-[18px] px-1.5 text-[10.5px] text-muted-foreground">No dylib</Badge>}
             </div>
-            <div className="truncate text-[11px] text-muted">{sub}</div>
+            <div className="truncate text-[12px] text-muted-foreground">{sub}</div>
           </div>
         </button>
-        {size > 0 && <span className="shrink-0 text-[11px] tabular-nums text-faint">{fmtSize(size)}</span>}
-        <button
-          onClick={onMenu}
-          aria-label="Actions"
-          className="ml-1 mr-1.5 grid size-7 shrink-0 place-items-center rounded-md text-fg-dim transition-colors hover:bg-fg/10 hover:text-fg active:bg-fg/15"
-        >
-          <MoreVertical className="size-4" />
-        </button>
+        {size > 0 && <span className="shrink-0 font-figure text-[11.5px] text-muted-foreground">{fmtSize(size)}</span>}
+        <Button variant="ghost" size="icon-sm" onClick={onMenu} aria-label="Actions" className="mr-1.5 ml-1 text-muted-foreground hover:text-foreground">
+          <MoreVertical />
+        </Button>
       </div>
       {open && <Detail tab={tab} item={item} meta={meta} />}
     </li>
@@ -573,7 +546,7 @@ function RowMenu({
     <DialogOverlay onClose={onClose} aria-label="Actions">
       <button tabIndex={-1} className="fixed inset-0 z-50 cursor-default" aria-label="Close menu" onClick={onClose} />
       <div
-        className="fixed z-50 w-52 overflow-hidden rounded-xl bg-elevated p-1 shadow-2xl shadow-black/50 ring-1 ring-line-2"
+        className={cn(menuSurface, 'animate-pop fixed z-50 w-52')}
         style={{ left, top }}
       >
         {tab === 'tweaks' &&
@@ -628,12 +601,9 @@ function MenuItem({
   return (
     <button
       onClick={onClick}
-      className={cn(
-        'flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] transition-colors',
-        danger ? 'text-red-500 hover:bg-red-500/10 active:bg-red-500/15' : 'text-fg hover:bg-fg/8 active:bg-fg/12',
-      )}
+      className={cn(menuItem, danger && 'text-destructive hover:bg-destructive/10 focus-visible:bg-destructive/10')}
     >
-      <Icon className="size-4 shrink-0" />
+      <Icon />
       {label}
     </button>
   )
@@ -651,35 +621,20 @@ function ConfirmUninstall({
   onConfirm: () => void
 }) {
   return (
-    <DialogOverlay onClose={onCancel} guardClose={() => !busy} className="fixed inset-0 z-[55] flex items-center justify-center p-5" aria-label="Uninstall confirmation">
-      <button tabIndex={-1} className="absolute inset-0 cursor-default bg-black/60 backdrop-blur-sm" aria-label="Cancel" onClick={onCancel} />
-      <div className="relative z-10 w-full max-w-sm rounded-2xl bg-elevated p-4 text-fg shadow-2xl shadow-black/50 ring-1 ring-line-2">
-        <div className="mb-1 flex items-center gap-2">
-          <Trash2 className="size-4 text-red-500" />
-          <h2 className="text-[14px] font-semibold">Uninstall {name}?</h2>
-        </div>
-        <p className="mb-4 text-[12px] leading-relaxed text-muted">
-          Runs <span className="font-mono text-fg-dim">dpkg -r {name}</span> on the device. This removes the package and
-          takes effect after a respring. It can’t be undone from here.
-        </p>
-        <div className="flex justify-end gap-2">
-          <button
-            onClick={onCancel}
-            disabled={busy}
-            className="rounded-lg bg-fg/8 px-3 py-1.5 text-[12px] font-medium text-fg-dim transition active:bg-fg/15 disabled:opacity-50"
-          >
-            Cancel
-          </button>
-          <button
-            onClick={onConfirm}
-            disabled={busy}
-            className="rounded-lg bg-red-500 px-3 py-1.5 text-[12px] font-semibold text-white transition active:opacity-80 disabled:opacity-60"
-          >
-            {busy ? 'Removing…' : 'Uninstall'}
-          </button>
-        </div>
-      </div>
-    </DialogOverlay>
+    <ConfirmDialog
+      aria-label="Uninstall confirmation"
+      className="z-[55]"
+      title={`Uninstall ${name}?`}
+      icon={<Trash2 />}
+      busy={busy}
+      confirmLabel="Uninstall"
+      busyLabel="Removing…"
+      onCancel={onCancel}
+      onConfirm={onConfirm}
+    >
+      Runs <span className="font-figure text-text-2">dpkg -r {name}</span> on the device. This removes the package and
+      takes effect after a respring. It can’t be undone from here.
+    </ConfirmDialog>
   )
 }
 
@@ -690,20 +645,20 @@ function FilesOverlay({ pkg, onClose }: { pkg: { id: string; name: string }; onC
   }, [pkg.id])
   return (
     <DialogOverlay onClose={onClose} className="fixed inset-0 z-[55] flex items-center justify-center p-5" aria-label={`Files of ${pkg.name}`}>
-      <button tabIndex={-1} className="absolute inset-0 cursor-default bg-black/60 backdrop-blur-sm" aria-label="Close" onClick={onClose} />
-      <div className="relative z-10 flex max-h-[70dvh] w-full max-w-lg flex-col rounded-2xl bg-elevated text-fg shadow-2xl shadow-black/50 ring-1 ring-line-2">
-        <header className="flex items-center gap-2 border-b border-line px-3.5 py-2.5">
-          <FileText className="size-4 text-fg-dim" />
-          <span className="mr-auto truncate text-[13px] font-semibold">{pkg.name}</span>
-          <span className="text-[11px] tabular-nums text-faint">{files?.length ?? ''}</span>
+      <button tabIndex={-1} className="animate-appear absolute inset-0 cursor-default bg-black/45" aria-label="Close" onClick={onClose} />
+      <div className="glass-panel animate-pop relative z-10 flex max-h-[70dvh] w-full max-w-lg flex-col overflow-hidden rounded-3xl text-popover-foreground">
+        <header className="flex h-13 items-center gap-2.5 border-b border-border px-4">
+          <FileText className="size-4 shrink-0 text-muted-foreground" />
+          <span className="mr-auto truncate text-[15px] font-semibold tracking-[-0.015em]">{pkg.name}</span>
+          <span className="font-figure text-[12px] text-muted-foreground">{files?.length ?? ''}</span>
         </header>
-        <div className="min-h-0 flex-1 overflow-y-auto p-2">
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-2">
           {files == null ? (
             <Hint>Loading…</Hint>
           ) : (
-            <ul className="space-y-px font-mono text-[11px] text-fg-dim">
+            <ul className="space-y-px font-figure text-[11.5px] text-text-2">
               {files.map((f) => (
-                <li key={f} className="truncate rounded px-2 py-1 hover:bg-fg/[0.05]">
+                <li key={f} className="truncate rounded-md px-2 py-1 hover:bg-wash">
                   {f}
                 </li>
               ))}
@@ -724,7 +679,7 @@ function targetSummary(t: Tweak): string {
 
 function Detail({ tab, item, meta }: { tab: Tab; item: Item; meta?: PkgMeta }) {
   return (
-    <div className="border-t border-line/40 bg-fg/[0.02] px-3 py-2.5 text-[11.5px]">
+    <div className="border-t border-border bg-wash/50 px-3.5 py-3 text-[12.5px]">
       {tab === 'packages' && <PkgDetail p={item as Pkg} meta={meta} />}
       {tab === 'tweaks' && <TweakDetail t={item as Tweak} />}
       {tab === 'dylibs' && <KV label="Path" value={(item as Dylib).path} mono />}
@@ -747,15 +702,15 @@ function PkgDetail({ p, meta }: { p: Pkg; meta?: PkgMeta }) {
       <div className="flex items-start gap-3">
         <RepoIcon icon={meta?.icon || p.icon} big />
         <div className="min-w-0 flex-1 space-y-0.5">
-          <div className="truncate text-[13px] font-semibold text-fg">{p.name.trim()}</div>
-          <div className="truncate text-[11px] text-muted">
+          <div className="truncate text-[14px] font-semibold text-foreground">{p.name.trim()}</div>
+          <div className="truncate text-[12px] text-muted-foreground">
             {p.version}
             {author ? ` · ${author}` : ''}
           </div>
-          {repo && <div className="truncate text-[11px] text-faint">{repo}</div>}
+          {repo && <div className="truncate text-[12px] text-muted-foreground">{repo}</div>}
         </div>
       </div>
-      {desc && <div className="leading-relaxed text-fg-dim">{desc}</div>}
+      {desc && <div className="leading-relaxed text-text-2">{desc}</div>}
       <div className="space-y-1">
         <KV label="Identifier" value={p.id} mono />
         {section && <KV label="Section" value={section} />}
@@ -777,7 +732,7 @@ function LinkBtn({ href, icon: Icon, label }: { href: string; icon: ComponentTyp
       href={href}
       target="_blank"
       rel="noopener noreferrer"
-      className="flex items-center gap-1.5 rounded-lg bg-fg/8 px-2.5 py-1.5 text-[12px] font-medium text-fg transition-colors hover:bg-fg/12 active:bg-signal active:text-on-signal"
+      className="flex h-7 items-center gap-1.5 rounded-full bg-wash px-3 text-[12.5px] font-medium text-foreground outline-none transition-colors hover:bg-wash-strong focus-visible:ring-3 focus-visible:ring-ring/40"
     >
       <Icon className="size-3.5" />
       {label}
@@ -791,72 +746,19 @@ function LinkBtn({ href, icon: Icon, label }: { href: string; icon: ComponentTyp
 function RepoIcon({ icon, big }: { icon?: string; big?: boolean }) {
   const url = httpUrl(icon)
   const [failed, setFailed] = useState(false)
-  const box = big ? 'size-12 rounded-xl ring-line/40' : 'size-6 rounded-md ring-line/30'
+  const box = big ? 'size-12 rounded-xl' : 'size-7 rounded-lg'
   if (url && !failed)
     return (
       <img
         src={url}
         alt=""
         onError={() => setFailed(true)}
-        className={cn('shrink-0 bg-fg/5 object-cover ring-1', box)}
+        className={cn('shrink-0 bg-wash object-cover ring-1 ring-foreground/8', box)}
       />
     )
   return (
-    <div className={cn('grid shrink-0 place-items-center bg-fg/5 ring-1', box)}>
-      <Package className={cn('text-faint', big ? 'size-5' : 'size-3.5')} />
-    </div>
-  )
-}
-
-// A compact filter affordance: a button showing the current option that opens a
-// dropdown -- tidier than a second segmented bar under the tabs.
-function FilterDropdown({
-  value,
-  options,
-  onChange,
-}: {
-  value: string
-  options: [string, string][]
-  onChange: (v: string) => void
-}) {
-  const [open, setOpen] = useState(false)
-  const current = options.find((o) => o[0] === value)?.[1] ?? ''
-  return (
-    <div className="relative shrink-0">
-      <button
-        onClick={() => setOpen((o) => !o)}
-        className={cn(
-          'flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-[12px] font-medium transition-colors',
-          open ? 'bg-fg/12 text-fg' : 'bg-fg/8 text-fg-dim hover:bg-fg/12 hover:text-fg',
-        )}
-      >
-        <ListFilter className="size-3.5" />
-        {current}
-        <ChevronDown className={cn('size-3.5 text-faint transition-transform', open && 'rotate-180')} />
-      </button>
-      {open && (
-        <DialogOverlay onClose={() => setOpen(false)} aria-label="Filter options">
-          <button tabIndex={-1} className="fixed inset-0 z-40 cursor-default" aria-label="Close" onClick={() => setOpen(false)} />
-          <div className="absolute right-0 top-full z-50 mt-1 w-36 overflow-hidden rounded-xl bg-elevated p-1 shadow-2xl shadow-black/50 ring-1 ring-line-2">
-            {options.map(([v, label]) => (
-              <button
-                key={v}
-                onClick={() => {
-                  onChange(v)
-                  setOpen(false)
-                }}
-                className={cn(
-                  'flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-[13px] transition-colors hover:bg-fg/8',
-                  v === value ? 'font-medium text-signal' : 'text-fg',
-                )}
-              >
-                {label}
-                {v === value && <Check className="size-3.5" />}
-              </button>
-            ))}
-          </div>
-        </DialogOverlay>
-      )}
+    <div className={cn('grid shrink-0 place-items-center bg-wash ring-1 ring-foreground/8', box)}>
+      <Package className={cn('text-muted-foreground', big ? 'size-5' : 'size-3.5')} />
     </div>
   )
 }
@@ -868,7 +770,7 @@ function TweakDetail({ t }: { t: Tweak }) {
       {t.bundles.length > 0 && <Chips label="Bundles" items={t.bundles} />}
       {t.executables.length > 0 && <Chips label="Executables" items={t.executables} />}
       {t.bundles.length === 0 && t.executables.length === 0 && (
-        <div className="text-muted">No filter — loads into every process.</div>
+        <div className="text-muted-foreground">No filter — loads into every process.</div>
       )}
     </div>
   )
@@ -877,10 +779,10 @@ function TweakDetail({ t }: { t: Tweak }) {
 function Chips({ label, items }: { label: string; items: string[] }) {
   return (
     <div>
-      <div className="mb-1 text-[9px] font-medium uppercase tracking-wider text-faint">{label}</div>
+      <div className="mb-1.5 text-[11px] font-medium text-muted-foreground">{label}</div>
       <div className="flex flex-wrap gap-1">
         {items.map((s) => (
-          <span key={s} className="rounded bg-fg/8 px-1.5 py-0.5 font-mono text-[10px] text-fg-dim">
+          <span key={s} className="rounded-full bg-wash px-2 py-0.5 font-figure text-[11px] text-text-2">
             {s}
           </span>
         ))}
@@ -892,14 +794,14 @@ function Chips({ label, items }: { label: string; items: string[] }) {
 function KV({ label, value, mono }: { label: string; value: string; mono?: boolean }) {
   return (
     <div className="flex gap-2">
-      <span className="w-20 shrink-0 text-[9px] font-medium uppercase tracking-wider text-faint" style={{ paddingTop: 2 }}>
+      <span className="w-20 shrink-0 text-[12px] text-muted-foreground">
         {label}
       </span>
-      <span className={cn('min-w-0 flex-1 break-words text-fg-dim', mono && 'font-mono text-[11px]')}>{value}</span>
+      <span className={cn('min-w-0 flex-1 break-words text-text-2', mono && 'font-figure text-[11.5px] leading-5')}>{value}</span>
     </div>
   )
 }
 
 function Hint({ children }: { children: ReactNode }) {
-  return <div className="grid h-32 place-items-center text-[12px] text-muted">{children}</div>
+  return <div className="flex min-h-32 flex-col items-center justify-center gap-3 text-[13px] text-muted-foreground">{children}</div>
 }

@@ -17,7 +17,13 @@ import {
 import { apiJSON, downloadFile, rctlPath } from '../lib/rctl'
 import { fmtSize, type FileTransfer } from '../lib/files'
 import { cn } from '../lib/cn'
-import { Sheet, DialogOverlay } from './Sheet'
+import { toast } from '../lib/toast'
+import { Sheet, DialogOverlay, ConfirmDialog } from './Sheet'
+import { Button } from './ui/button'
+import { IconButton } from './ui/icon-button'
+import { Input } from './ui/input'
+import { Segmented } from './ui/segmented'
+import { menuItem, menuSurface } from './ui/menu'
 
 type Kind = 'all' | 'photo' | 'video'
 type Asset = {
@@ -110,7 +116,6 @@ export default function MediaPanel({ transfer, onClose }: { transfer: FileTransf
   const [selected, setSelected] = useState<Asset | null>(null)
   const [generation, setGeneration] = useState(0)
   const [menu, setMenu] = useState<Menu | null>(null)
-  const [note, setNote] = useState('')
   // Each confirmation opening gets a sequence number: the same Asset object
   // can be re-confirmed while an earlier delete request is still running, so
   // object identity alone cannot tell the stale completion from the new one.
@@ -121,10 +126,9 @@ export default function MediaPanel({ transfer, onClose }: { transfer: FileTransf
   const loadRef = useRef<(cursor?: number, refresh?: boolean) => Promise<void>>(async () => {})
   useEffect(() => { loadRef.current = load })
 
-  const notify = (message: string) => {
-    setNote(message)
-    window.setTimeout(() => setNote(''), 2400)
-  }
+  // One note at a time: a newer message replaces the one on screen.
+  const notify = (message: string) => toast(message, { id: 'media-note', duration: 2400 })
+  const clearNote = () => toast.dismiss('media-note')
 
   const download = (asset: Asset) => {
     setMenu(null)
@@ -158,9 +162,9 @@ export default function MediaPanel({ transfer, onClose }: { transfer: FileTransf
       if (navigator.canShare && !navigator.canShare({ files: [file] }))
         throw new Error('This browser cannot share the original file type.')
       await navigator.share({ files: [file], title: asset.name })
-      setNote('')
+      clearNote()
     } catch (error) {
-      if (error instanceof DOMException && error.name === 'AbortError') setNote('')
+      if (error instanceof DOMException && error.name === 'AbortError') clearNote()
       else notify(error instanceof Error ? error.message : 'Could not share the original.')
     }
   }
@@ -244,48 +248,37 @@ export default function MediaPanel({ transfer, onClose }: { transfer: FileTransf
   const emptyLabel = kind === 'photo' ? 'No photos found' : kind === 'video' ? 'No videos found' : 'No media found'
 
   const toolbar = (
-    <div className="flex items-center gap-2">
-      <div className="flex rounded-lg bg-fg/6 p-1">
-        {(['all', 'photo', 'video'] as const).map((value) => (
-          <button
-            key={value}
-            onClick={() => setKind(value)}
-            className={cn(
-              'rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors',
-              kind === value ? 'bg-signal text-on-signal' : 'text-fg-dim active:bg-fg/10',
-            )}
-          >
-            {value === 'all' ? 'All' : value === 'photo' ? 'Photos' : 'Videos'}
-          </button>
-        ))}
-      </div>
-      <div className="relative min-w-0 flex-1">
-        <Search className="pointer-events-none absolute left-2 top-1/2 size-3.5 -translate-y-1/2 text-faint" />
-        <input
+    <div className="flex flex-wrap items-center gap-2">
+      <Segmented<Kind>
+        label="Show"
+        value={kind}
+        onChange={setKind}
+        className="shrink-0"
+        options={[{ value: 'all', label: 'All' }, { value: 'photo', label: 'Photos' }, { value: 'video', label: 'Videos' }]}
+      />
+      <div className="relative min-w-0 flex-1 basis-40">
+        <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+        <Input
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           placeholder="Search"
-          className="h-8 w-full rounded-lg bg-fg/6 pl-7 pr-2 text-[12px] text-fg outline-none placeholder:text-faint"
+          aria-label="Search media"
+          className="h-8 rounded-full pl-8"
         />
       </div>
-      <button
-        onClick={() => load(0, true)}
-        aria-label="Refresh library"
-        title="Refresh library"
-        className="grid size-8 shrink-0 place-items-center rounded-lg bg-fg/8 text-fg-dim active:bg-fg/15"
-      >
-        <RefreshCw className={cn('size-4', busy && 'animate-spin')} />
-      </button>
+      <IconButton variant="secondary" label="Refresh library" onClick={() => load(0, true)}>
+        <RefreshCw className={cn(busy && 'animate-spin')} />
+      </IconButton>
     </div>
   )
 
   return (
     <>
-      <Sheet title={<span>{title} <span className="ml-1 font-mono text-[11px] font-normal text-muted">{total}</span></span>} onClose={onClose} toolbar={toolbar} wide>
+      <Sheet title={<span>{title} <span className="ml-1 font-figure text-[12px] font-normal text-muted-foreground">{total}</span></span>} onClose={onClose} toolbar={toolbar}>
         {loadError && items.length > 0 && (
-          <div className="flex items-center justify-between gap-2 border-b border-line bg-fg/5 px-3 py-2 text-[12px] text-muted">
+          <div role="alert" className="glass-pin sticky top-0 z-10 flex items-center justify-between gap-2 border-b border-border px-4 py-2 text-[12.5px] text-muted-foreground">
             <span>Couldn't load media.</span>
-            <button className="underline text-fg" onClick={() => load(loadError.cursor, loadError.refresh)}>Retry</button>
+            <Button variant="secondary" size="xs" onClick={() => load(loadError.cursor, loadError.refresh)}>Retry</Button>
           </div>
         )}
         {busy && items.length === 0 ? (
@@ -293,19 +286,17 @@ export default function MediaPanel({ transfer, onClose }: { transfer: FileTransf
         ) : loadError && items.length === 0 ? (
           <Empty>
             <ImageIcon className="size-5" />
-            <span>
-              Couldn't load media.{' '}
-              <button className="underline text-fg" onClick={() => load(loadError.cursor, loadError.refresh)}>Retry</button>
-            </span>
+            <span>Couldn't load media.</span>
+            <Button variant="secondary" size="sm" onClick={() => load(loadError.cursor, loadError.refresh)}>Retry</Button>
           </Empty>
         ) : items.length === 0 ? (
           <Empty><ImageIcon className="size-5" />{emptyLabel}</Empty>
         ) : (
-          <div className="grid grid-cols-3 gap-px bg-line p-px sm:grid-cols-5 md:grid-cols-6">
+          <div className="grid grid-cols-3 gap-0.5 p-0.5 @lg:grid-cols-4 @xl:grid-cols-5 @3xl:grid-cols-6">
             {items.map((asset) => (
               <div
                 key={asset.id}
-                className="group relative aspect-square min-w-0 overflow-hidden bg-surface"
+                className="group relative aspect-square min-w-0 overflow-hidden rounded-[4px] bg-wash"
                 onContextMenu={(event) => {
                   event.preventDefault()
                   openMenu(asset, event.clientX, event.clientY)
@@ -331,17 +322,17 @@ export default function MediaPanel({ transfer, onClose }: { transfer: FileTransf
                   }}
                   aria-label={`Actions for ${asset.name}`}
                   title="Actions"
-                  className="absolute right-1 top-1 z-10 grid size-7 place-items-center rounded-md bg-black/65 text-white opacity-100 ring-1 ring-white/15 transition sm:opacity-0 sm:group-hover:opacity-100 sm:focus:opacity-100"
+                  className="stage-pin absolute top-1 right-1 z-10 grid size-7 place-items-center rounded-full opacity-100 transition-opacity pointer-fine:opacity-0 pointer-fine:group-hover:opacity-100 pointer-fine:focus-visible:opacity-100"
                 >
                   <MoreVertical className="size-4" />
                 </button>
                 {asset.live && (
-                  <span className="pointer-events-none absolute bottom-1 left-1 rounded-md bg-black/70 px-1.5 py-1 text-[10px] font-semibold text-white ring-1 ring-white/15">
+                  <span className="stage-pin pointer-events-none absolute bottom-1 left-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold tracking-wide">
                     LIVE
                   </span>
                 )}
                 {asset.type === 'video' && (
-                  <span className="pointer-events-none absolute bottom-1 right-1 flex h-6 items-center gap-1 rounded-md bg-black/70 px-1.5 text-[10px] font-medium text-white ring-1 ring-white/15">
+                  <span className="stage-pin pointer-events-none absolute right-1 bottom-1 flex h-5 items-center gap-1 rounded-full px-1.5 font-figure text-[10px]">
                     <Play className="size-2.5 fill-current" />
                     {asset.duration && asset.duration > 0 ? fmtDuration(asset.duration) : 'Video'}
                   </span>
@@ -351,17 +342,17 @@ export default function MediaPanel({ transfer, onClose }: { transfer: FileTransf
           </div>
         )}
         {next !== null && (
-          <div className="flex justify-center border-t border-line p-3">
-            <button
+          <div className="flex justify-center p-3">
+            <Button
+              variant="secondary"
               // A pending search debounce or kind switch keeps its old
               // cursor; the click must not fetch the old cursor under new
               // filters.
               disabled={busy || next.q !== query.trim() || next.kind !== kind}
               onClick={() => load(next.cursor)}
-              className="rounded-lg bg-fg/8 px-4 py-2 text-[12px] font-medium text-fg disabled:opacity-50"
             >
               {busy ? 'Loading…' : `Load more · ${items.length} of ${total}`}
-            </button>
+            </Button>
           </div>
         )}
       </Sheet>
@@ -394,13 +385,6 @@ export default function MediaPanel({ transfer, onClose }: { transfer: FileTransf
           onConfirm={remove}
         />
       )}
-      {note && (
-        <div className="pointer-events-none fixed inset-x-0 bottom-6 z-[70] flex justify-center px-4">
-          <div className="max-w-md rounded-lg bg-black/85 px-3 py-2 text-center text-[12px] font-medium text-white shadow-xl ring-1 ring-white/10">
-            {note}
-          </div>
-        </div>
-      )}
     </>
   )
 }
@@ -409,7 +393,7 @@ function MediaThumbnail({ src, video, className }: { src: string; video: boolean
   const [failed, setFailed] = useState(false)
   if (failed) {
     const Icon = video ? Film : ImageIcon
-    return <span className="grid size-full place-items-center text-muted" title="Preview unavailable"><Icon className="size-8" /></span>
+    return <span className="grid size-full place-items-center text-muted-foreground" title="Preview unavailable"><Icon className="size-7" /></span>
   }
   return <img src={src} alt="" loading="lazy" className={className} onError={() => setFailed(true)} />
 }
@@ -436,7 +420,7 @@ function MediaMenu({
     <DialogOverlay onClose={onClose} aria-label="Actions">
       <button tabIndex={-1} className="fixed inset-0 z-[55] cursor-default bg-transparent" aria-label="Close actions" onClick={onClose} />
       <div
-        className="fixed z-[56] w-[13.5rem] overflow-hidden rounded-lg bg-elevated p-1 text-fg shadow-2xl shadow-black/50 ring-1 ring-line-2"
+        className={cn(menuSurface, 'animate-pop fixed z-[56] w-[13.5rem]')}
         style={{ left, top }}
       >
         <MediaMenuItem icon={Download} label="Download original" onClick={() => onDownload(menu.asset)} />
@@ -464,12 +448,9 @@ function MediaMenuItem({
   return (
     <button
       onClick={onClick}
-      className={cn(
-        'flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-[13px] transition-colors',
-        danger ? 'text-red-500 hover:bg-red-500/10 active:bg-red-500/15' : 'text-fg hover:bg-fg/8 active:bg-fg/12',
-      )}
+      className={cn(menuItem, danger && 'text-destructive hover:bg-destructive/10 focus-visible:bg-destructive/10')}
     >
-      <Icon className="size-4 shrink-0" />
+      <Icon />
       {label}
     </button>
   )
@@ -524,30 +505,30 @@ function MediaViewer({
 
   return (
     <DialogOverlay onClose={onClose} className="fixed inset-0 z-50 flex flex-col bg-black text-white" aria-label={`Preview of ${asset.name}`}>
-      <header className="flex h-12 shrink-0 items-center gap-2 border-b border-white/10 bg-black/85 px-3 backdrop-blur-xl">
+      <header className="flex h-13 shrink-0 items-center gap-1.5 border-b border-white/8 bg-[rgb(14_14_16)] pr-2.5 pl-4">
         <div className="min-w-0 flex-1">
-          <div className="truncate text-[13px] font-medium">{asset.name}</div>
-          <div className="truncate font-mono text-[10px] text-white/45">
+          <div className="truncate text-[13.5px] font-medium">{asset.name}</div>
+          <div className="truncate font-figure text-[10.5px] text-white/50">
             {date.toLocaleString()} · {fmtSize(asset.size)}{asset.live ? ' · Live Photo' : asset.animated ? ' · GIF' : ''}
           </div>
         </div>
         {asset.type === 'photo' && canCopyImage() && (
-          <button onClick={() => onCopy(asset)} title="Copy image" aria-label="Copy image" className="grid size-8 place-items-center rounded-lg bg-white/10 text-white/80 active:bg-white/20">
+          <button onClick={() => onCopy(asset)} title="Copy image" aria-label="Copy image" className="grid size-8 place-items-center rounded-full text-white/80 outline-none transition-colors hover:bg-white/12 hover:text-white focus-visible:ring-2 focus-visible:ring-white/50 active:bg-white/20">
             <Copy className="size-4" />
           </button>
         )}
-        {canShareFiles() && <button onClick={() => onShare(asset)} title="Share original" aria-label="Share original" className="grid size-8 place-items-center rounded-lg bg-white/10 text-white/80 active:bg-white/20">
+        {canShareFiles() && <button onClick={() => onShare(asset)} title="Share original" aria-label="Share original" className="grid size-8 place-items-center rounded-full text-white/80 outline-none transition-colors hover:bg-white/12 hover:text-white focus-visible:ring-2 focus-visible:ring-white/50 active:bg-white/20">
           <Share2 className="size-4" />
         </button>}
-        <button onClick={() => onDownload(asset)} title="Download original" aria-label="Download original" className="grid size-8 place-items-center rounded-lg bg-white/10 text-white/80 active:bg-white/20">
+        <button onClick={() => onDownload(asset)} title="Download original" aria-label="Download original" className="grid size-8 place-items-center rounded-full text-white/80 outline-none transition-colors hover:bg-white/12 hover:text-white focus-visible:ring-2 focus-visible:ring-white/50 active:bg-white/20">
           <Download className="size-4" />
         </button>
         {asset.deletable && (
-          <button onClick={() => onDelete(asset)} title="Delete" aria-label="Delete" className="grid size-8 place-items-center rounded-lg bg-red-500/15 text-red-400 active:bg-red-500/25">
+          <button onClick={() => onDelete(asset)} title="Delete" aria-label="Delete" className="grid size-8 place-items-center rounded-full text-[#ff8a80] outline-none transition-colors hover:bg-[#ff8a80]/15 focus-visible:ring-2 focus-visible:ring-white/50">
             <Trash2 className="size-4" />
           </button>
         )}
-        <button onClick={onClose} aria-label="Close preview" className="grid size-8 place-items-center rounded-lg bg-white/10 text-white/80 active:bg-white/20">
+        <button onClick={onClose} aria-label="Close preview" className="grid size-8 place-items-center rounded-full text-white/80 outline-none transition-colors hover:bg-white/12 hover:text-white focus-visible:ring-2 focus-visible:ring-white/50 active:bg-white/20">
           <X className="size-4" />
         </button>
       </header>
@@ -572,7 +553,7 @@ function MediaViewer({
         {!loaded && (asset.type === 'video' || asset.animated || asset.live) && (
           <div className="absolute inset-0 grid place-items-center bg-black/25">
             {cannotLoad ? (
-              <div className="max-w-sm rounded-lg bg-black/75 px-4 py-3 text-center text-[12px] text-white/75">
+              <div className="stage-pin max-w-sm rounded-2xl px-4 py-3 text-center text-[12.5px] text-white/80">
                 Download the {fmtSize(playableSize)} original to view it without exhausting browser memory.
               </div>
             ) : (
@@ -583,7 +564,7 @@ function MediaViewer({
                   else loadResource(asset.path, asset.name, asset.animated ? 'image' : 'video')
                 }}
                 disabled={busy}
-                className="flex items-center gap-2 rounded-full bg-white px-5 py-2.5 text-[13px] font-semibold text-black shadow-xl disabled:opacity-60"
+                className="flex h-10 items-center gap-2 rounded-full bg-white px-5 text-[13.5px] font-semibold text-black shadow-[0_8px_24px_-8px_rgb(0_0_0/0.6)] outline-none transition-[scale,opacity] focus-visible:ring-3 focus-visible:ring-white/50 active:scale-[0.97] disabled:opacity-60"
               >
                 {busy ? <LoaderCircle className="size-4 animate-spin" /> : asset.animated ? <ImageIcon className="size-4" /> : <Film className="size-4" />}
                 {busy ? 'Loading original…' : `${playableLabel} · ${fmtSize(playableSize)}`}
@@ -591,7 +572,7 @@ function MediaViewer({
             )}
           </div>
         )}
-        {error && <div className="absolute bottom-5 max-w-md rounded-lg bg-danger/90 px-3 py-2 text-center text-[12px] text-white">{error}</div>}
+        {error && <div role="alert" className="stage-pin absolute bottom-5 mx-4 max-w-md rounded-2xl px-3.5 py-2.5 text-center text-[12.5px] text-[#ff8a80]">{error}</div>}
       </div>
     </DialogOverlay>
   )
@@ -609,37 +590,22 @@ function ConfirmMediaDelete({
   onConfirm: () => void
 }) {
   return (
-    <DialogOverlay onClose={onCancel} guardClose={() => !busy} className="fixed inset-0 z-[65] flex items-center justify-center p-5" aria-label="Delete confirmation">
-      <button tabIndex={-1} className="absolute inset-0 cursor-default bg-black/60 backdrop-blur-sm" aria-label="Cancel delete" onClick={onCancel} />
-      <div className="relative z-10 w-full max-w-sm rounded-lg bg-elevated p-4 text-fg shadow-2xl shadow-black/50 ring-1 ring-line-2">
-        <div className="mb-1 flex items-center gap-2">
-          <Trash2 className="size-4 text-red-500" />
-          <h2 className="min-w-0 truncate text-[14px] font-semibold">Delete {asset.name}?</h2>
-        </div>
-        <p className="mb-4 text-[12px] leading-relaxed text-muted">
-          This moves the {asset.live ? 'Live Photo and its motion resource' : asset.type === 'video' ? 'video' : 'photo'} to Recently Deleted on the device. It can be recovered there until Photos removes it permanently.
-        </p>
-        <div className="flex justify-end gap-2">
-          <button
-            onClick={onCancel}
-            disabled={busy}
-            className="rounded-lg bg-fg/8 px-3 py-1.5 text-[12px] font-medium text-fg-dim active:bg-fg/15 disabled:opacity-50"
-          >
-            Cancel
-          </button>
-          <button
-            onClick={onConfirm}
-            disabled={busy}
-            className="rounded-lg bg-red-500 px-3 py-1.5 text-[12px] font-semibold text-white active:opacity-80 disabled:opacity-60"
-          >
-            {busy ? 'Deleting…' : 'Delete'}
-          </button>
-        </div>
-      </div>
-    </DialogOverlay>
+    <ConfirmDialog
+      aria-label="Delete confirmation"
+      className="z-[65]"
+      title={`Delete ${asset.name}?`}
+      icon={<Trash2 />}
+      busy={busy}
+      confirmLabel="Delete"
+      busyLabel="Deleting…"
+      onCancel={onCancel}
+      onConfirm={onConfirm}
+    >
+      This moves the {asset.live ? 'Live Photo and its motion resource' : asset.type === 'video' ? 'video' : 'photo'} to Recently Deleted on the device. It can be recovered there until Photos removes it permanently.
+    </ConfirmDialog>
   )
 }
 
 function Empty({ children }: { children: ReactNode }) {
-  return <div className="flex min-h-56 flex-col items-center justify-center gap-2 text-[12px] text-muted">{children}</div>
+  return <div className="flex min-h-56 flex-col items-center justify-center gap-3 text-[13px] text-muted-foreground">{children}</div>
 }

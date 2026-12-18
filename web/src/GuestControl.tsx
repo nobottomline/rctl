@@ -1,8 +1,17 @@
 import { useEffect, useRef, useState } from 'react'
-import { Boxes, Camera, ChevronDown, Clock3, FolderOpen, House, Images, Keyboard, Lock, LogOut, Moon, RotateCw, Settings2, ShieldCheck, SlidersHorizontal, SquareTerminal, Sun, Volume1, Volume2, Wand2, Headphones } from 'lucide-react'
+import { Boxes, Camera, Clock3, CornerDownLeft, FolderOpen, House, Images, Keyboard, Lock, LogOut, Palette, PanelTopOpen, RotateCw, ShieldCheck, SlidersHorizontal, SquareTerminal, Volume1, Volume2, Wand2, Headphones } from 'lucide-react'
 import { Sheet } from './components/Sheet'
-import { applyTheme, getStoredTheme, type Theme } from './lib/theme'
-import { guestEndState, guestTime, guestTools, type GuestTool } from './lib/guestNavigation'
+import { ThemePicker } from './components/ThemePicker'
+import { Toaster } from './components/ui/sonner'
+import { TooltipProvider } from './components/ui/tooltip'
+import { Button } from './components/ui/button'
+import { MenuItem, MenuSeparator } from './components/ui/menu'
+import { StageLayout, useLayout } from './components/StageLayout'
+import { LinkDetails, LinkDot, Rail, type RailAction, type RailIdentity } from './components/rail/Rail'
+import { LinkNotice } from './components/rail/LinkNotice'
+import { Key } from './components/DeviceControls'
+import { useLink } from './hooks/useLink'
+import { guestEndState, guestRemaining, guestShortTime, guestTime, guestTools, type GuestTool } from './lib/guestNavigation'
 import { ControlEngine, codeToUsage } from './lib/engine'
 import { GUEST_ACCESS, guestHas, guestButtonHas, type GuestAccess } from './lib/rctl'
 import { GUEST_PERMISSIONS } from './lib/guestPermissions.generated'
@@ -11,6 +20,15 @@ import GuestWorkspace from './components/GuestWorkspace'
 import { GuestOperations } from './lib/guestOperations'
 import { AudioPlayer } from './lib/audio'
 import { MicTalk } from './lib/mic'
+import { closeOverlays } from './lib/overlays'
+import { GuestKeys } from './lib/guestKeys'
+
+// Which tool a running activity (GuestWorkspace) belongs to, for its rail dot.
+const ACTIVITY_TOOL: [RegExp, GuestTool][] = [[/^Camera/, 'camera'], [/^(Microphone|Listening|Talking)/, 'sound'], [/input$/, 'console'], [/^Terminal/, 'terminal']]
+function activityTool(activities: string[], tool: GuestTool): 'on' | 'rec' | undefined {
+  const mine = activities.filter((item) => ACTIVITY_TOOL.some(([pattern, owner]) => owner === tool && pattern.test(item)))
+  return mine.some((item) => /recording/i.test(item)) ? 'rec' : mine.length ? 'on' : undefined
+}
 
 // This entry point does not mount owner panels or their privileged API effects.
 export default function GuestControl() {
@@ -33,36 +51,36 @@ export default function GuestControl() {
   const [leaving, setLeaving] = useState(false)
   const [keyboard, setKeyboard] = useState(false)
   const tools = guestTools(access.permissions)
-  const [controlsExpanded, setControlsExpanded] = useState(false)
   const [view, setView] = useState<GuestTool | 'access' | null>(() => guestHas('screen.view') ? null : tools[0]?.id ?? 'access')
-  const [theme, setTheme] = useState<Theme>(getStoredTheme)
   const [activities, setActivities] = useState<string[]>([])
+  const layout = useLayout()
+  const { side } = layout
+  const [collapsed, setCollapsed] = useState(false)
+  const [themeOpen, setThemeOpen] = useState(false)
+  const [detailsOpen, setDetailsOpen] = useState(false)
+  const identityRef = useRef<HTMLButtonElement>(null)
   const panel = useRef<HTMLDivElement>(null)
-  const controlsButton = useRef<HTMLButtonElement>(null)
   const activeTool = tools.find(tool => tool.id === view)
-
-  useEffect(() => {
-    const nav = panel.current?.querySelector<HTMLElement>('.guest-tool-nav')
-    if (!view || !nav || ended) return
-    const reveal = () => nav.querySelector<HTMLElement>('[aria-current]')?.scrollIntoView({ block: 'nearest', inline: 'center' })
-    reveal()
-    const observer = new ResizeObserver(reveal)
-    observer.observe(nav)
-    return () => observer.disconnect()
-  }, [view, ended])
+  const { stats, health } = useLink(() => engine.current?.sampleStats() ?? Promise.resolve(null), ended ? 'Session disconnected' : status, true, detailsOpen, !access.allow_direct)
 
   useEffect(() => {
     if (!view || ended) return
     setKeyboard(false)
-    panel.current?.querySelector<HTMLElement>('[data-panel-title]')?.focus()
   }, [view, ended])
 
-  const show = (next: GuestTool | 'access') => { setView(next); setControlsExpanded(false) }
-  const toggleTheme = () => {
-    const next = theme === 'dark' ? 'warm' : 'dark'
-    applyTheme(next); setTheme(next)
-  }
+  const show = (next: GuestTool | 'access') => setView(next)
 
+  // On a narrow card the tool tabs scroll: the chosen one moves to the
+  // middle, so it is whole and its neighbours show there is more.
+  const tabStrip = useRef<HTMLElement>(null)
+  useEffect(() => {
+    const strip = tabStrip.current
+    const tab = strip?.querySelector<HTMLElement>('[aria-current="page"]')
+    if (!strip || !tab || strip.scrollWidth <= strip.clientWidth) return
+    const offset = tab.getBoundingClientRect().left - strip.getBoundingClientRect().left
+    const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches
+    strip.scrollTo({ left: strip.scrollLeft + offset - (strip.clientWidth - tab.offsetWidth) / 2, behavior: reduce ? 'auto' : 'smooth' })
+  }, [view])
 
   // Keep expiry presentation current after transport teardown without polling
   // the network or retaining a per-second clock for a disconnected session.
@@ -103,6 +121,9 @@ export default function GuestControl() {
       control.stop()
       setEnded(true)
       setKeyboard(false)
+      // Nothing stays open over the ended screen (the rail and panels unmount with their own popups).
+      setThemeOpen(false)
+      setDetailsOpen(false)
       const endedAt = Date.now()
       setNow(endedAt)
       setStatus(endedAt >= access.expires_at * 1000 ? 'Access expired' : kind ?? 'Session disconnected')
@@ -130,7 +151,6 @@ export default function GuestControl() {
     }
     const surface = stage.current!
     const down = (event: PointerEvent) => {
-      setControlsExpanded(false)
       if (!guestHas('input.touch') || stopped || touches.size >= 10 || touches.has(event.pointerId)) return
       const finger = Array.from({ length: 10 }, (_, i) => i).find((i) => ![...touches.values()].some((p) => p.finger === i))!
       const contact = { finger, x: event.clientX, y: event.clientY }
@@ -176,8 +196,16 @@ export default function GuestControl() {
       finally { clearTimeout(timeout); pending = false }
     }, 5000)
     endSession.current = end
+    // The stage is not the window: the rail and the panel resize it, so the
+    // picture refits (and input remaps) on the stage's own size changes.
+    const refit = () => control.applyOrient()
+    const stageSize = new ResizeObserver(refit)
+    stageSize.observe(surface)
+    window.addEventListener('resize', refit)
     control.start()
     return () => {
+      stageSize.disconnect()
+      window.removeEventListener('resize', refit)
       stopped = true
       closedCheck.abort()
       abort.abort()
@@ -198,27 +226,15 @@ export default function GuestControl() {
 
   useEffect(() => {
     if (!keyboard || ended || !guestHas('input.keyboard')) return
-    const held = new Set<number>()
-    const key = (event: KeyboardEvent, down: number) => {
-      if (event.target instanceof Element && event.target.closest('button, a, input, textarea, select, summary, [contenteditable="true"]')) return
-      if (event.code === 'Escape') {
-        if (down === 1) { event.preventDefault(); setKeyboard(false) }
-        return
-      }
-      const usage = codeToUsage(event.code)
-      if (!usage) return
-      if (down === 1) held.add(usage)
-      else held.delete(usage)
-      event.preventDefault()
-      engine.current?.key(usage, down)
-    }
-    const down = (event: KeyboardEvent) => { if (!event.repeat) key(event, 1) }
-    const up = (event: KeyboardEvent) => key(event, 0)
-    const release = () => { for (const usage of held) engine.current?.key(usage, 0); held.clear() }
+    const keys = new GuestKeys((usage, down) => engine.current?.key(usage, down), codeToUsage, () => setKeyboard(false))
+    const down = (event: KeyboardEvent) => keys.keydown(event)
+    const up = (event: KeyboardEvent) => keys.keyup(event)
+    const focusin = (event: FocusEvent) => keys.focusin(event)
+    const release = () => keys.release()
     const visibility = () => { if (document.hidden) release() }
     document.addEventListener('visibilitychange', visibility)
-    window.addEventListener('keydown', down); window.addEventListener('keyup', up); window.addEventListener('blur', release)
-    return () => { release(); document.removeEventListener('visibilitychange', visibility); window.removeEventListener('keydown', down); window.removeEventListener('keyup', up); window.removeEventListener('blur', release) }
+    window.addEventListener('keydown', down); window.addEventListener('keyup', up); window.addEventListener('blur', release); window.addEventListener('focusin', focusin)
+    return () => { release(); document.removeEventListener('visibilitychange', visibility); window.removeEventListener('keydown', down); window.removeEventListener('keyup', up); window.removeEventListener('blur', release); window.removeEventListener('focusin', focusin) }
   }, [keyboard, ended])
 
   async function leave() {
@@ -235,47 +251,99 @@ export default function GuestControl() {
   const seconds = Math.max(0, Math.ceil((access.expires_at * 1000 - now) / 1000))
   const toolIcons = { console: Wand2, sound: Headphones, camera: Camera, media: Images, files: FolderOpen, system: Boxes, terminal: SquareTerminal }
   const screen = guestHas('screen.view')
-  const viewOnly = access.permissions.length === 1 && screen
-  const closePanel = () => setView(null)
+  const input = access.permissions.some((permission) => permission.startsWith('input.'))
+  const mode = !screen ? 'Tools only' : input ? 'Can control' : 'View only'
+  // Without a screen the tools are the page: a card of tabs, never closed.
+  const toolsOnly = !screen
+  const closePanel = () => setView(toolsOnly && tools.length ? tools[0].id : null)
   const panelTitle = <h2 id="guest-panel-title" data-panel-title tabIndex={-1}>{view === 'access' ? 'Your access' : activeTool?.label}</h2>
-  return <main className={`guest-control${screen ? '' : ' guest-tools-only'}`}>
-    <div ref={stage} className="guest-stage" aria-label="Device screen" tabIndex={guestHas('input.keyboard') ? 0 : undefined} style={{ touchAction: guestHas('input.touch') ? 'none' : 'auto' }}>
-      <canvas ref={canvas} /><video ref={video} />
-    </div>
-    <header className="guest-hud">
-      <button className="guest-session" onClick={() => !ended && show('access')} disabled={ended} aria-label="View access permissions">
-        <ShieldCheck size={16} aria-hidden="true" />
-        <span className="guest-session-name">{access.label}</span>
-        {viewOnly && <span className="guest-mode">View only</span>}
-      </button>
-      <div className="guest-connection" role="status"><i className={ended ? 'is-ended' : status === 'Connected' ? 'is-live' : ''} />{seconds === 0 ? 'Access expired' : status}</div>
-      {!ended && <div className="guest-clock" title="Access time remaining"><Clock3 size={13} aria-hidden="true" /><span>{guestTime(seconds)}</span></div>}
-      {!ended && keyboard && <span className="guest-mode">Keyboard captured · Esc to release</span>}
-      {!ended && activities.length > 0 && <span className="guest-activity" title={activities.join(' · ')}>{activities.join(' · ')}</span>}
-    </header>
+  const canPress = !inputBlocked && !ended
+  // The same rail as the owner's, holding only what this grant allows: the
+  // relay refuses the rest anyway, so the UI does not offer it.
+  const actions: RailAction[] = []
+  if (canPress && guestButtonHas('home')) actions.push({ id: 'home', label: 'Home', icon: House, group: 'device', priority: 100, onSelect: () => engine.current?.sysPress('home') })
+  if (canPress && guestButtonHas('lock')) actions.push({ id: 'lock', label: 'Lock', icon: Lock, group: 'device', priority: 99, onSelect: () => engine.current?.sysPress('lock') })
+  if (canPress && guestHas('input.keyboard')) actions.push({ id: 'keyboard', label: keyboard ? 'Release keyboard (Esc)' : 'Use keyboard', icon: Keyboard, group: 'device', priority: 90, pressed: keyboard, onSelect: () => { setKeyboard(!keyboard); if (!keyboard) stage.current?.focus() } })
+  if (canPress && guestButtonHas('volup')) actions.push({ id: 'volume', label: 'Volume', icon: Volume2, group: 'device', priority: 89, flyout: { title: 'Volume', content: <div className="grid grid-cols-2 gap-1.5"><Key icon={Volume1} label="Vol −" onClick={() => engine.current?.sysPress('voldn')} /><Key icon={Volume2} label="Vol +" onClick={() => engine.current?.sysPress('volup')} /></div> } })
+  if (screen) actions.push({ id: 'rotate', label: 'Rotate view', icon: RotateCw, group: 'device', priority: 79, onSelect: () => engine.current?.rotate() })
+  if (!toolsOnly) tools.forEach((tool, index) => actions.push({ id: tool.id, label: tool.label, icon: toolIcons[tool.id], group: 'tools', priority: 60 - index, pressed: view === tool.id, live: activityTool(activities, tool.id), onSelect: () => setView(view === tool.id ? null : tool.id) }))
+  // View-only and tools-only grants hold a few things: a short rail, not a long empty one.
+  const compact = toolsOnly || actions.length <= 1
 
-    {!ended && !screen && !view && <section className="guest-empty"><ShieldCheck size={28} /><h1>Shared device tools</h1><p>The owner has shared {tools.length ? 'the tools below' : 'limited access'}. Choose an available tool to continue.</p><div className="guest-launchers">{tools.map(tool => { const Icon = toolIcons[tool.id]; return <button key={tool.id} onClick={() => show(tool.id)}><Icon size={20} />{tool.label}</button> })}</div><button onClick={() => show('access')}>View permissions</button></section>}
+  const systemUI = canPress && guestHas('input.button.system_ui')
+  const sendEscape = canPress && guestHas('input.keyboard')
+  const menu = systemUI || sendEscape ? <>
+    {systemUI && <>
+      <MenuItem onClick={() => engine.current?.springboard(1)}><SlidersHorizontal />Control Center</MenuItem>
+      <MenuItem onClick={() => engine.current?.springboard(2)}><PanelTopOpen />Notifications</MenuItem>
+    </>}
+    {systemUI && sendEscape && <MenuSeparator />}
+    {sendEscape && <MenuItem onClick={() => engine.current?.key(0x29, 2)}><CornerDownLeft />Send Escape</MenuItem>}
+  </> : undefined
+  const details = <LinkDetails health={health} rows={[
+    ['Route', health.routeDetail],
+    ['Round trip', health.latency ?? '—'],
+    ...(screen ? [
+      ['Frame rate', stats?.video ? `${stats.fps} fps` : '—'],
+      ['Resolution', stats?.video ? stats.res : '—'],
+      ['Freezes', stats?.video ? `${stats.freezes} (${stats.freezeS} s)` : '—'],
+    ] satisfies [string, string][] : []),
+  ]} />
 
-    {!ended && <>
-      <button ref={controlsButton} className={`guest-controls-button${controlsExpanded ? ' is-active' : ''}`} aria-label="Controls" aria-expanded={controlsExpanded} aria-controls="guest-controls" onClick={() => { setView(null); setControlsExpanded(!controlsExpanded) }}><Settings2 size={20} /></button>
-      <aside id="guest-controls" className="guest-control-center" hidden={!controlsExpanded} aria-label="Guest controls">
-        <header><strong>Control</strong><button className="guest-icon-button" onClick={toggleTheme} aria-label="Change theme">{theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}</button></header>
-        {!inputBlocked && access.permissions.some(right => right.startsWith('input.button.')) && <section><h3>Device</h3><div className="guest-quick-grid">
-          {(['home', 'lock', 'volup', 'voldn'] as const).filter(guestButtonHas).map(key => { const Icon = { home: House, lock: Lock, volup: Volume2, voldn: Volume1 }[key]; return <button key={key} onClick={() => engine.current?.sysPress(key)}><Icon size={15} />{({ home: 'Home', lock: 'Lock', volup: 'Volume +', voldn: 'Volume −' })[key]}</button> })}
-          {guestHas('input.button.system_ui') && <><button onClick={() => engine.current?.springboard(1)}><SlidersHorizontal size={15} />Control Center</button><button onClick={() => engine.current?.springboard(2)}><ChevronDown size={15} />Notifications</button></>}
-        </div></section>}
-        {!inputBlocked && guestHas('input.keyboard') && <section><h3>Keyboard</h3><div className="guest-quick-grid"><button aria-pressed={keyboard} onClick={() => { setKeyboard(!keyboard); if (!keyboard) stage.current?.focus() }}><Keyboard size={15} />{keyboard ? 'Release · Esc' : 'Use keyboard'}</button><button onClick={() => engine.current?.key(0x29, 2)}>Send Escape</button></div></section>}
-        {screen && <section><h3>Display</h3><button className="guest-wide-action" onClick={() => engine.current?.rotate()}><RotateCw size={15} />Rotate view</button></section>}
-        {tools.length > 0 && <section><h3>Tools</h3><div className="guest-launchers">{tools.map(tool => { const Icon = toolIcons[tool.id]; return <button key={tool.id} title={tool.description} onClick={() => show(tool.id)}><Icon size={19} />{tool.label}</button> })}</div></section>}
-        <footer><button onClick={() => show('access')}><ShieldCheck size={14} />Permissions</button><button className="guest-end-button" disabled={leaving} onClick={() => void leave()}><LogOut size={14} />End access</button></footer>
-      </aside>
-      <div ref={panel} hidden={!view}>
-        <Sheet active={Boolean(view)} title={panelTitle} onClose={closePanel} wide={view !== 'access'} toolbar={view !== 'access' && <nav className="guest-tool-nav" aria-label="Permitted tools">{tools.map(tool => { const Icon = toolIcons[tool.id]; return <button key={tool.id} aria-current={view === tool.id ? 'page' : undefined} onClick={() => show(tool.id)}><Icon size={15} />{tool.label}</button> })}</nav>}>
+  // Who shared this, for how long, and what this guest may do: at the head of
+  // the rail, never on the device's picture.
+  const identity: RailIdentity = {
+    label: `Guest access: ${access.label}, ${guestRemaining(seconds)}, ${mode}${activities.length ? `. ${activities.join(', ')}` : ''}. Details`,
+    live: activities.length > 0 || keyboard,
+    face: <span className="flex flex-col items-center gap-[3px] leading-none"><ShieldCheck aria-hidden className="size-[17px] text-brand" strokeWidth={1.9} /><span className="font-figure text-[11px] text-foreground/80">{guestShortTime(seconds)}</span></span>,
+    content: <div className="flex flex-col gap-3">
+      <div className="flex min-w-0 items-start gap-2.5 px-0.5">
+        <span className="mt-0.5 grid size-8 shrink-0 place-items-center rounded-full bg-brand/12 text-brand"><ShieldCheck className="size-4" /></span>
+        <div className="min-w-0">
+          <div className="text-[14px] leading-snug font-semibold tracking-[-0.01em] [overflow-wrap:anywhere]">{access.label}</div>
+          <div className="mt-0.5 text-[12px] text-muted-foreground">Guest · <span className="tabular-nums">{guestRemaining(seconds)}</span> · {mode}</div>
+        </div>
+      </div>
+      {(keyboard || activities.length > 0) && <ul className="flex flex-col gap-1 px-0.5 text-[12px]">
+        {keyboard && <li className="flex items-center gap-2"><span aria-hidden className="size-1.5 shrink-0 rounded-full bg-brand" />Keyboard goes to the device · Esc releases it</li>}
+        {activities.map((item) => <li key={item} className="flex items-center gap-2"><span aria-hidden className="size-1.5 shrink-0 rounded-full bg-brand" />{item}</li>)}
+      </ul>}
+      <div className="flex items-center gap-1.5 border-t border-border pt-3">
+        <Button variant="secondary" size="sm" className="flex-1" onClick={() => { closeOverlays(); show('access') }}><ShieldCheck />Permissions</Button>
+        <Button variant="secondary" size="icon-sm" aria-label="Appearance" onClick={() => { closeOverlays(); setThemeOpen(true) }}><Palette className="size-3.5" /></Button>
+        <Button variant="destructive" size="sm" className="flex-1" disabled={leaving} onClick={() => void leave()}><LogOut />{leaving ? 'Ending…' : 'End access'}</Button>
+      </div>
+    </div>,
+  }
+
+  const toolTabs = toolsOnly && tools.length > 1 && <nav ref={tabStrip} className="guest-tool-nav" aria-label="Permitted tools">{tools.map(tool => { const Icon = toolIcons[tool.id]; return <button key={tool.id} type="button" aria-current={view === tool.id ? 'page' : undefined} onClick={() => show(tool.id)}><Icon size={15} aria-hidden />{tool.label}</button> })}</nav>
+
+  return <TooltipProvider><main className={`guest-control${screen ? '' : ' guest-tools-only'}`}>
+    <StageLayout
+      layout={layout}
+      className={screen ? undefined : 'bg-background'}
+      stageRef={stage}
+      stageProps={{ className: 'guest-stage', tabIndex: guestHas('input.keyboard') ? 0 : undefined, style: { touchAction: guestHas('input.touch') ? 'none' : 'auto' } }}
+      stage={<><canvas ref={canvas} /><video ref={video} /></>}
+      stageVisible={screen}
+      overStage={!ended && screen && <LinkNotice health={health} />}
+      pane={!ended && <div ref={panel} className="flex h-full w-full">
+        <Sheet active={Boolean(view)} title={panelTitle} onClose={closePanel} closable={!toolsOnly || view === 'access'} toolbar={view !== 'access' && toolTabs}>
           {view === 'access' && <section className="guest-access-panel"><div className="guest-access-heading"><ShieldCheck size={24} /><div><h3>{access.label}</h3><p>Temporary device access</p></div></div><p>The owner can change permissions or end this session at any time.</p><div className="guest-access-time"><Clock3 size={16} />{guestTime(seconds)} remaining</div>{[...new Set(GUEST_PERMISSIONS.filter(p => access.permissions.includes(p.id)).map(p => p.group))].map(group => <section key={group}><h4>{group}</h4><ul>{GUEST_PERMISSIONS.filter(p => p.group === group && access.permissions.includes(p.id)).map(p => <li key={p.id}>{p.label}</li>)}</ul></section>)}<button className="guest-end-button" disabled={leaving} onClick={() => void leave()}><LogOut size={16} />{leaving ? 'Ending access…' : 'End my access'}</button></section>}
           {tools.length > 0 && <div hidden={view === 'access'}><GuestWorkspace visible={Boolean(activeTool)} section={activeTool?.id ?? tools[0].id} engine={engine} operations={operations} ready={toolsReady} audio={audio} microphone={microphone} talk={talk} onActivity={setActivities} /></div>}
         </Sheet>
-      </div>
-    </>}
+      </div>}
+      paneOpen={!ended && Boolean(view)}
+      paneLabel="Guest panel"
+      onPaneClose={closePanel}
+      railCompact={compact}
+      collapsed={collapsed && !compact}
+      onExpand={() => setCollapsed(false)}
+      collapsedTab={<LinkDot health={health} />}
+      rail={!ended && <Rail side={side} coarse={layout.coarse} label="Guest controls" actions={actions} menu={menu} identity={identity} identityRef={identityRef} compact={compact} link={{ health, details, onOpenChange: setDetailsOpen }} onCollapse={compact ? undefined : () => setCollapsed(true)} />}
+    />
+    <ThemePicker open={themeOpen && !ended} onOpenChange={setThemeOpen} anchor={identityRef} side={side === 'right' ? 'left' : 'top'} align="start" />
+    <Toaster />
     {ended && <section className="guest-ended" aria-labelledby="guest-ended-title"><ShieldCheck size={28} /><p className="guest-eyebrow">Temporary access</p><h1 id="guest-ended-title">{seconds === 0 ? 'Access expired' : status === 'Access ended' ? 'Access ended' : status === 'Permissions changed' ? 'Permissions changed' : 'Connection closed'}</h1><p>{seconds === 0 || status === 'Access ended' ? 'Ask the owner for a new invitation to connect again.' : status === 'Permissions changed' ? 'The owner changed your permissions. Reconnect to continue with the updated access.' : 'Your screen and device tools have been disconnected. You can reconnect if the owner still allows access.'}</p>{error && seconds > 0 && <p className="guest-error" role="alert">{error}</p>}<div className="guest-ended-actions">{seconds > 0 && status !== 'Access ended' && <button className="guest-primary" onClick={() => window.location.reload()}>Reconnect</button>}{seconds > 0 && status !== 'Access ended' && <button disabled={leaving} onClick={() => void leave()}>{leaving ? 'Ending access…' : 'End my access'}</button>}</div></section>}
-  </main>
+  </main></TooltipProvider>
 }
