@@ -45,15 +45,21 @@ if (
   throw new Error('invalid protocol/version.json')
 }
 
-export default defineConfig({
+// `--mode fixtures` (npm run dev:fixtures) adds the dev-only device stand-in
+// from dev/; it is imported lazily so a production build never loads it.
+export default defineConfig(async ({ mode }) => ({
   base: './',
-  plugins: [stripOpusDynEncode(), react(), tailwindcss(), viteSingleFile()],
+  plugins: [
+    stripOpusDynEncode(), react(), tailwindcss(), viteSingleFile(),
+    ...(mode === 'fixtures' ? [(await import('./dev/fixture-plugin')).default()] : []),
+  ],
+  server: mode === 'fixtures' ? { host: '0.0.0.0', port: Number(process.env.RCTL_WEB_DEV_PORT) || 5185, strictPort: true } : undefined,
   build: { outDir: 'dist', emptyOutDir: true, assetsInlineLimit: 100000000, cssCodeSplit: false },
   // Force ASCII output so no stray non-ASCII byte can corrupt the inlined HTML.
-  esbuild: { charset: 'ascii' },
+  esbuild: { charset: 'ascii' as const },
   define: {
     __RCTL_BROWSER_VERSION__: JSON.stringify(productVersion),
     __RCTL_PROTOCOL_MAJOR__: String(protocolVersion.major),
     __RCTL_PROTOCOL_MINOR__: String(protocolVersion.minor),
   },
-})
+}))
