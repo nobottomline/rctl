@@ -204,13 +204,15 @@ export function useUpdateStatus(id: string, enabled: boolean, onFinished: () => 
             setStarting(false)
           }
           // Idle after a job's last word is the device back on its new
-          // package with the job file gone: keep the last word.
+          // package with the job file gone: keep the last word. Idle after
+          // a phase that was not the last word (it went quiet mid-install)
+          // ends the job without one: show idle, not a step that is over.
           const last = shown.current
-          if (!(next.phase === "idle" && last && last.phase !== "idle")) {
+          if (!(next.phase === "idle" && last?.terminal && last.phase !== "idle")) {
             shown.current = next
             setStatus(next)
           }
-          if (next.terminal) {
+          if (next.terminal || (next.phase === "idle" && w.sawRunning)) {
             w.done = true
             setStarting(false)
             if (w.sawRunning || kick.n) finished.current()

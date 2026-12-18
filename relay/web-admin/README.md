@@ -44,6 +44,8 @@ administration from a phone (it advertises `controller.relay_admin_v1`, one
 phone holds `relay.admin`, and the log shows what it did). It is off by
 default because the relay on `main` rejects that scope; the console offers
 it only when the relay advertises the feature.
+`/__fixture/fail?match=update-vanish` makes the next device update's job
+vanish mid-install: the device answers idle with no final status.
 `/__fixture/fail?path=<api path>` is the same as `match=`; `/__fixture/unconfirmed?on=1` makes guest
 revokes and permission changes report a disconnect the device did not confirm.
 A new enrollment token or package is "installed" six seconds later: a device

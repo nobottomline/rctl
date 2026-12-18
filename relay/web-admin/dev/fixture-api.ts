@@ -38,6 +38,9 @@ class HttpError extends Error {
 const now = () => Math.floor(Date.now() / 1000)
 // Set through /__fixture/fail?match=update-rollback.
 let failNextUpdate = false
+// Set through /__fixture/fail?match=update-vanish: the next device update's
+// job file disappears mid-install, so the device answers idle with no last word.
+let vanishNextUpdate = false
 const ok = { ok: true }
 
 function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -234,8 +237,16 @@ route('POST', '/api/admin/devices/:id/update', (ctx) => {
   if (!d.online) throw new HttpError(409, 'device_offline')
   const job_id = hex(32)
   // ?fail on the fixture switch makes the next job fail verification and roll back.
-  ctx.state.updateJobs.set(d.id, { job_id, started: now(), from: d.package_version || '', to: DEVICE_TARGET, fail: failNextUpdate })
+  ctx.state.updateJobs.set(d.id, {
+    job_id,
+    started: now(),
+    from: d.package_version || '',
+    to: DEVICE_TARGET,
+    fail: failNextUpdate,
+    vanish: vanishNextUpdate,
+  })
   failNextUpdate = false
+  vanishNextUpdate = false
   record(ctx.state, ctx, 'admin_device_update_started', { device_id: d.id, target: DEVICE_TARGET })
   ctx.res.statusCode = 202
   return { accepted: true, job_id }
@@ -301,8 +312,12 @@ route('GET', '/proxy/devices/:id/v1/update_status', ({ state, params }) => {
   const d = find(state.devices, params.id, 'device')
   const job = state.updateJobs.get(d.id)
   if (!job) return { phase: 'idle', terminal: true }
-  if (restarting(state, d.id)) throw new HttpError(502, 'device_offline')
   const elapsed = now() - job.started
+  if (job.vanish && elapsed >= 9) {
+    state.updateJobs.delete(d.id)
+    return { phase: 'idle', terminal: true }
+  }
+  if (restarting(state, d.id)) throw new HttpError(502, 'device_offline')
   // The updater's own phases (updater/main.mm), with its messages.
   const steps: [number, string, string][] = [
     [2, 'downloading_manifest', 'Downloading signed release catalog'],
@@ -686,8 +701,10 @@ const CONTROL_PAGE = `<!doctype html><meta charset="utf-8"><meta name="viewport"
  *   /__fixture/fail?match=<path part>&status=409&error=<code>&times=1
  *                                  the next matching calls fail that way;
  *                                  match=update-rollback fails the next
- *                                  device update's verification; no match
- *                                  clears pending failures
+ *                                  device update's verification;
+ *                                  match=update-vanish makes its job file
+ *                                  vanish mid-install (idle, no last word);
+ *                                  no match clears pending failures
  *   /__fixture/unconfirmed?on=1    guest revoke and permission changes report
  *                                  a disconnect the device did not confirm
  */
@@ -733,6 +750,7 @@ export function fixtureApi(options: { latency?: number } = {}): Plugin {
           // makes the next device update fail and roll back instead.
           const match = url.searchParams.get('match') || url.searchParams.get('path') || ''
           if (match === 'update-rollback') failNextUpdate = true
+          else if (match === 'update-vanish') vanishNextUpdate = true
           else if (match)
             failures.push({
               match,
@@ -741,7 +759,7 @@ export function fixtureApi(options: { latency?: number } = {}): Plugin {
               left: Number(url.searchParams.get('times')) || 1,
             })
           else failures.length = 0
-          res.end(JSON.stringify({ failures: failures.length, failNextUpdate }))
+          res.end(JSON.stringify({ failures: failures.length, failNextUpdate, vanishNextUpdate }))
           return
         }
         if (path === '/__fixture/latency') {

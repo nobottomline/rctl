@@ -66,7 +66,7 @@ export interface FixtureState {
   grants: GuestGrant[]
   audit: AuditEntry[]
   hostUpdates: HostUpdateStatus
-  updateJobs: Map<string, { job_id: string; started: number; from: string; to: string; fail?: boolean }>
+  updateJobs: Map<string, { job_id: string; started: number; from: string; to: string; fail?: boolean; vanish?: boolean }>
   /** Guest disconnects report as unconfirmed (/__fixture/unconfirmed). */
   unconfirmed?: boolean
 }
