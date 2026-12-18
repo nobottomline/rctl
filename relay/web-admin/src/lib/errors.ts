@@ -51,6 +51,9 @@ const MESSAGES: Record<string, string> = {
   guest_permissions_changed: "Permissions changed meanwhile. Review them and save again.",
   guest_https_required: "Guest links need the relay to be reached over HTTPS.",
   invalid_permissions: "Choose at least one valid permission.",
+  invalid_guest_grant: "The relay refused this link. Check the name and duration.",
+  turn_unavailable: "This relay has no TURN server. Allow a direct connection, or set up TURN.",
+  webrtc_disabled: "WebRTC is turned off on this relay, so guests cannot connect.",
   // Sessions
   session_not_found: "This session already ended.",
   end_current_session_first: "Sign out of this session instead.",

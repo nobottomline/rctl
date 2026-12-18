@@ -27,6 +27,11 @@ of `vite build`; it is not evidence of relay or device behavior.
 Fixture scenarios: `ADMIN_FIXTURE_SCENARIO=empty` starts a relay with no
 devices (the first run), and `curl 'http://localhost:<port>/__fixture/outage?on=1'`
 makes every API call answer 503 until `?on=0` (the relay-unreachable state).
+`/__fixture/fail?path=<api path>&status=409&error=<code>` makes the next
+request to that path fail once, and `/__fixture/unconfirmed?on=1` makes guest
+revokes and permission changes report a disconnect the device did not confirm.
+A new enrollment token or package is "installed" six seconds later: a device
+checks in and waits for approval.
 
 ## UI structure
 

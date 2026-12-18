@@ -8,7 +8,7 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Plugin } from 'vite'
-import { createFixtureState, DEVICE_TARGET, hex, relayStatus, token, type FixtureState } from './fixture-data'
+import { arrivingDevice, createFixtureState, DEVICE_TARGET, hex, relayStatus, token, type FixtureState } from './fixture-data'
 import type { ControllerScope } from '../src/types'
 import type { GuestPermission } from '../src/lib/guestPermissions.generated'
 
@@ -286,13 +286,27 @@ route('GET', '/proxy/devices/:id/v1/update_status', ({ state, params }) => {
 
 // ── Enrollment ───────────────────────────────────────────────────────────────
 
+// A new token or package is "installed" a few seconds later: the device
+// checks in and waits for approval, as a real one would.
+const ARRIVAL_MS = 6000
+function arriveLater(state: FixtureState, enrollmentId: string, name: string, rootless: boolean) {
+  setTimeout(() => {
+    const e = state.enrollments.find((x) => x.id === enrollmentId)
+    if (!e || e.status !== 'active') return
+    Object.assign(e, { status: 'used', used_at: now() })
+    state.devices.push(arrivingDevice(now(), name || 'New iPad', rootless))
+  }, ARRIVAL_MS)
+}
+
 route('GET', '/api/admin/enrollments', ({ state }) => ({ enrollments: state.enrollments }))
 route('POST', '/api/admin/enrollments', (ctx) => {
   const ttl = Number(ctx.body.ttl_seconds) || 86400
   const t = now()
   const expires = ttl < 0 ? 4102444800 : t + ttl
-  ctx.state.enrollments.unshift({ id: token('enr'), label: String(ctx.body.label || ''), status: 'active', created_at: t, expires_at: expires })
+  const enrollmentId = token('enr')
+  ctx.state.enrollments.unshift({ id: enrollmentId, label: String(ctx.body.label || ''), status: 'active', created_at: t, expires_at: expires })
   record(ctx.state, ctx, 'admin_enrollment_created', { label: ctx.body.label || '' })
+  arriveLater(ctx.state, enrollmentId, String(ctx.body.label || ''), false)
   ctx.res.statusCode = 201
   return {
     token: `${token('enr')}.${hex(40)}`,
@@ -324,7 +338,10 @@ route('POST', '/api/admin/device-package', (ctx) => {
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-|-$/g, '')
   const arch = ctx.body.architecture === 'iphoneos-arm64' ? 'iphoneos-arm64' : 'iphoneos-arm'
-  ctx.state.enrollments.unshift({ id: token('enr'), label: String(ctx.body.device_name || ''), status: 'active', created_at: now(), expires_at: now() + 86400 })
+  const ttl = Number(ctx.body.ttl_seconds) || 86400
+  const enrollmentId = token('enr')
+  ctx.state.enrollments.unshift({ id: enrollmentId, label: String(ctx.body.label || ''), status: 'active', created_at: now(), expires_at: ttl < 0 ? 4102444800 : now() + ttl })
+  arriveLater(ctx.state, enrollmentId, String(ctx.body.device_name || ''), arch === 'iphoneos-arm64')
   record(ctx.state, ctx, 'admin_device_package_created', { device_name: ctx.body.device_name, architecture: arch })
   ctx.res.setHeader('Content-Type', 'application/octet-stream')
   ctx.res.setHeader('Content-Disposition', `attachment; filename="rctl-relay-${name || 'device'}-fixture_${arch}.deb"`)
@@ -387,7 +404,7 @@ route('POST', '/api/admin/controllers/:id/rename', (ctx) => {
 route('POST', '/api/admin/controllers/:id/permissions', (ctx) => {
   const c = find(ctx.state.controllers, ctx.params.id, 'controller')
   if (Number(ctx.body.expected_revision) !== (c.authorization_revision ?? 0))
-    throw new HttpError(409, 'authorization_revision_conflict')
+    throw new HttpError(409, 'guest_permissions_changed')
   const scopes = (Array.isArray(ctx.body.scopes) ? ctx.body.scopes : []) as ControllerScope[]
   const changed = scopes.join() !== c.scopes.join()
   if (changed) {
@@ -424,6 +441,14 @@ route('GET', '/api/admin/guest-grants', ({ state }) => ({
 }))
 route('POST', '/api/admin/guest-grants', (ctx) => {
   const d = find(ctx.state.devices, String(ctx.body.device_id || ''), 'device')
+  // The relay's own checks, in its order.
+  if (d.status !== 'approved') throw new HttpError(403, 'device_not_approved')
+  if (!d.online) throw new HttpError(409, 'device_offline')
+  if (!d.features.includes('guest.scoped_sessions_v1')) throw new HttpError(409, 'device_guest_access_not_supported')
+  const basic = ['screen.view', 'input.touch', 'input.keyboard', 'input.button.home', 'input.button.lock', 'input.button.volume', 'input.button.system_ui']
+  const asked = (ctx.body.permissions || []) as string[]
+  if ((!asked.includes('screen.view') || asked.some((p) => !basic.includes(p))) && !d.features.includes('guest.operations_v1'))
+    throw new HttpError(409, 'device_guest_operations_not_supported')
   const id = token('gst')
   const t = now()
   const ttl = Number(ctx.body.ttl_seconds) || 3600
@@ -454,7 +479,7 @@ route('POST', '/api/admin/guest-grants', (ctx) => {
 route('POST', '/api/admin/guest-grants/:id/permissions', (ctx) => {
   const g = find(ctx.state.grants, ctx.params.id, 'guest_grant')
   if (Number(ctx.body.expected_revision) !== g.authorization_revision)
-    throw new HttpError(409, 'authorization_revision_conflict')
+    throw new HttpError(409, 'guest_permissions_changed')
   const permissions = (ctx.body.permissions || []) as GuestPermission[]
   const changed = permissions.join() !== g.permissions.join()
   if (changed) {
@@ -462,19 +487,19 @@ route('POST', '/api/admin/guest-grants/:id/permissions', (ctx) => {
     g.authorization_revision += 1
     record(ctx.state, ctx, 'guest_permissions_changed', { grant_id: g.id })
   }
-  return { ok: true, changed, authorization_revision: g.authorization_revision, permissions, disconnect_confirmed: true }
+  return { ok: true, changed, authorization_revision: g.authorization_revision, permissions, disconnect_confirmed: !ctx.state.unconfirmed }
 })
 route('POST', '/api/admin/guest-grants/revoke-all', (ctx) => {
   for (const g of ctx.state.grants)
     if (g.status === 'active' || g.status === 'invited') Object.assign(g, { status: 'revoked', connections: 0 })
   record(ctx.state, ctx, 'guest_access_revoked', { all: true })
-  return { ok: true, disconnect_confirmed: true }
+  return { ok: true, disconnect_confirmed: !ctx.state.unconfirmed }
 })
 route('POST', '/api/admin/guest-grants/:id/revoke', (ctx) => {
   const g = find(ctx.state.grants, ctx.params.id, 'guest_grant')
-  Object.assign(g, { status: 'revoked', connections: 0 })
+  Object.assign(g, { status: 'revoked', connections: 0, authorization_revision: g.authorization_revision + 1 })
   record(ctx.state, ctx, 'guest_access_revoked', { grant_id: g.id })
-  return { ok: true, disconnect_confirmed: true }
+  return { ok: true, disconnect_confirmed: !ctx.state.unconfirmed }
 })
 route('POST', '/api/admin/guest-grants/:id/delete', (ctx) => {
   ctx.state.grants = ctx.state.grants.filter((g) => g.id !== ctx.params.id)
@@ -494,6 +519,10 @@ const CONTROL_PAGE = `<!doctype html><meta charset="utf-8"><meta name="viewport"
  *   ADMIN_FIXTURE_SCENARIO=empty   a relay with no devices, guests or tokens
  *   POST /__fixture/outage?on=1    every API call answers 503 until ?on=0,
  *                                  as a relay that stopped answering would
+ *   /__fixture/fail?path=<api path>&status=409&error=<code>
+ *                                  the next request to that path fails once
+ *   /__fixture/unconfirmed?on=1    guest revoke and permission changes report
+ *                                  a disconnect the device did not confirm
  */
 export function fixtureApi(options: { latency?: number } = {}): Plugin {
   const state = createFixtureState()
@@ -504,6 +533,7 @@ export function fixtureApi(options: { latency?: number } = {}): Plugin {
     state.audit = state.audit.filter((e) => e.actor_kind === 'admin' && e.event.startsWith('admin_log'))
   }
   let outage = false
+  const failures = new Map<string, { status: number; error: string }>()
   const latency = options.latency ?? 160
   return {
     name: 'rctl-admin-fixture-api',
@@ -522,7 +552,28 @@ export function fixtureApi(options: { latency?: number } = {}): Plugin {
           res.end(JSON.stringify({ outage }))
           return
         }
+        if (path === '/__fixture/fail') {
+          // The next request to `path` fails once with `status` and `error`.
+          const target = url.searchParams.get('path') || ''
+          failures.set(target, { status: Number(url.searchParams.get('status')) || 500, error: url.searchParams.get('error') || 'fixture_error' })
+          res.end(JSON.stringify({ failing: [...failures.keys()] }))
+          return
+        }
+        if (path === '/__fixture/unconfirmed') {
+          state.unconfirmed = url.searchParams.get('on') === '1'
+          res.end(JSON.stringify({ unconfirmed: state.unconfirmed }))
+          return
+        }
         if (!path.startsWith('/api/') && !path.startsWith('/proxy/')) return next()
+        const failure = failures.get(path)
+        if (failure) {
+          failures.delete(path)
+          await new Promise((r) => setTimeout(r, latency))
+          res.statusCode = failure.status
+          res.setHeader('Content-Type', 'application/json')
+          res.end(JSON.stringify({ error: failure.error }))
+          return
+        }
         if (outage) {
           res.statusCode = 503
           res.end('{"error":"unavailable"}')
