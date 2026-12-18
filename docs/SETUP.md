@@ -89,9 +89,9 @@ SHA256SUMS
 ```
 
 The binaries and catalogs are version-scoped by their immutable release URL,
-not by an extra version component in their filenames. The dual-package release
-contract applies to `0.4.4` and the preceding `0.4.x` qualification prereleases;
-older rootful-only releases remain valid inputs to the bootstrap. Each package
+not by an extra version component in their filenames. Releases in the `0.4.x`
+series carry both package architectures; older rootful-only releases remain
+valid inputs to the bootstrap. Each package
 has its own architecture-bound update catalog; see `UPDATES.md`.
 
 The relay container is published separately as:
@@ -131,28 +131,22 @@ available release assets and a public GHCR image; a successful authenticated
 maintainer download does not establish that availability.
 
 Both release workflows must be dispatched from the release tag itself, not
-from a branch. Draft creation uses:
+from a branch. [RELEASING.md](RELEASING.md) is the operator runbook;
+`scripts/release.sh cut` creates the tag and dispatches the draft workflow.
 
-```sh
-gh workflow run release-draft.yml --ref "$TAG" \
-  -f tag="$TAG" -f rollback_tags="$ROOTFUL_ROLLBACK_TAGS" \
-  -f rootless_rollback_tags="$ROOTLESS_ROLLBACK_TAGS"
-```
-
-Set `TAG` to the existing candidate tag and `ROOTFUL_ROLLBACK_TAGS` to a
-non-empty comma-separated list of prior immutable published tags whose rootful
-packages must remain available for rollback. `ROOTLESS_ROLLBACK_TAGS` is the
-separate list for rootless packages; leave it empty only for the first rootless
-release. A target-only first-rootless catalog cannot transactionally update an
-installed RC package: qualification must supply that exact RC rollback artifact
-through a separately signed, private test catalog. See [device updates](UPDATES.md).
+The draft takes two comma-separated lists of prior immutable published tags:
+`rollback_tags` for rootful packages and `rootless_rollback_tags` for rootless
+packages. Both are required; the workflow validates them before it builds
+anything. `scripts/release.sh rollback-tags` derives them from verified
+published releases. See [device updates](UPDATES.md) for the catalog contract.
 
 This binds GitHub OIDC provenance to the same immutable source ref and commit
 that supply the device package and binaries. Branch-based dispatch is rejected
 before an image or release is created.
 
 After publishing a qualified draft, maintainers run `gh release verify TAG`
-and `gh release verify-asset TAG PATH` for every downloaded asset. A release
+and `gh release verify-asset TAG PATH` for every downloaded asset
+(`scripts/release.sh publish` and `preview` run these checks). A release
 that does not report immutable, or any asset that does not match its signed
 release attestation, is not an install source.
 

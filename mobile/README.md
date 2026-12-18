@@ -8,7 +8,8 @@ release-gated and Android is still planned.
 
 - `ios/`: UIKit application (`ios/Rctl.xcodeproj`, iOS 13+, own design
   system) and the local Swift packages it consumes.
-- `android/`: Kotlin/Compose application with Android View-hosted realtime media.
+- `android/`: planned Kotlin/Compose application with Android View-hosted
+  realtime media. Only its README exists today.
 
 Read `docs/MOBILE.md` for architecture and `docs/MOBILE-PLAN.md` for delivery
 order and qualification gates. `docs/MOBILE-DESIGN.md` defines the shared
