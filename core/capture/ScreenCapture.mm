@@ -12,34 +12,58 @@
 #import <ImageIO/ImageIO.h>
 #import <objc/message.h>
 #import <dlfcn.h>
+#import <pthread.h>
+#import <stdatomic.h>
 #import <stdio.h>
 #import <unistd.h>
 #include <stdlib.h>
 
 typedef void (*CARenderServerRenderDisplay_f)(uint32_t client, CFStringRef display,
                                               IOSurfaceRef surface, int x, int y);
+typedef int (*PMAssert_f)(CFStringRef type, uint32_t level, CFStringRef name, uint32_t *out);
+typedef int (*PMRelease_f)(uint32_t assertion);
 
 static CARenderServerRenderDisplay_f gRender = NULL;
 static CFStringRef gDisplayName = NULL;
 static id gDisplay = nil;
+static pthread_mutex_t gPowerLock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t gPowerAssertionID = 0;
+static _Atomic bool gKeepAwakeActive = false;
 static bool gIdleTimerStateSaved = false;
 static bool gPreviousIdleTimerDisabled = false;
+static PMAssert_f gPMAssert = NULL;
+static PMRelease_f gPMRelease = NULL;
+
+static void ensure_iokit_pm(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
+        gPMAssert = (PMAssert_f)dlsym(RTLD_DEFAULT, "IOPMAssertionCreateWithName");
+        gPMRelease = (PMRelease_f)dlsym(RTLD_DEFAULT, "IOPMAssertionRelease");
+    });
+}
 
 // Bind geometry and rendering to the same main display, never an external panel.
 static id main_display(void) {
     Class cls = NSClassFromString(@"CADisplay");
     if (!cls) return nil;
-    SEL main = NSSelectorFromString(@"mainDisplay");
-    if ([cls respondsToSelector:main]) {
-        id display = ((id (*)(id, SEL))objc_msgSend)(cls, main);
+    static SEL selMain = NULL;
+    static SEL selDisplays = NULL;
+    static SEL selExternal = NULL;
+    static dispatch_once_t selOnce;
+    dispatch_once(&selOnce, ^{
+        selMain = NSSelectorFromString(@"mainDisplay");
+        selDisplays = NSSelectorFromString(@"displays");
+        selExternal = NSSelectorFromString(@"isExternal");
+    });
+    if ([cls respondsToSelector:selMain]) {
+        id display = ((id (*)(id, SEL))objc_msgSend)(cls, selMain);
         if (display) return display;
     }
-    if (![cls respondsToSelector:NSSelectorFromString(@"displays")]) return nil;
-    NSArray *displays = ((id (*)(id, SEL))objc_msgSend)(cls, NSSelectorFromString(@"displays"));
+    if (![cls respondsToSelector:selDisplays]) return nil;
+    NSArray *displays = ((id (*)(id, SEL))objc_msgSend)(cls, selDisplays);
     for (id d in displays) {
-        SEL external = NSSelectorFromString(@"isExternal");
-        if (![d respondsToSelector:external] || ((BOOL (*)(id, SEL))objc_msgSend)(d, external)) continue;
+        if (![d respondsToSelector:selExternal] || ((BOOL (*)(id, SEL))objc_msgSend)(d, selExternal)) continue;
         return d;
     }
     return nil;
@@ -64,61 +88,67 @@ static void ensure_init(void) {
     });
 }
 
-static void set_idle_timer_disabled_on_main(bool disabled) {
+static void set_idle_timer_disabled_on_main(bool disabled, bool requireKeepAwake) {
     UIApplication *app = [UIApplication sharedApplication];
     if (!app) return;
     if (disabled) {
+        if (requireKeepAwake && !atomic_load_explicit(&gKeepAwakeActive, memory_order_acquire)) return;
         if (!gIdleTimerStateSaved) {
             gPreviousIdleTimerDisabled = app.idleTimerDisabled;
             gIdleTimerStateSaved = true;
         }
         app.idleTimerDisabled = YES;
     } else if (gIdleTimerStateSaved) {
+        if (atomic_load_explicit(&gKeepAwakeActive, memory_order_acquire)) return;
         app.idleTimerDisabled = gPreviousIdleTimerDisabled;
         gIdleTimerStateSaved = false;
     }
 }
 
-static void set_idle_timer_disabled(bool disabled) {
+static void set_idle_timer_disabled(bool disabled, bool requireKeepAwake = false) {
     if ([NSThread isMainThread]) {
-        set_idle_timer_disabled_on_main(disabled);
+        set_idle_timer_disabled_on_main(disabled, requireKeepAwake);
     } else {
-        dispatch_async(dispatch_get_main_queue(), ^{ set_idle_timer_disabled_on_main(disabled); });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            set_idle_timer_disabled_on_main(disabled, requireKeepAwake);
+        });
     }
 }
 
 void rctl_capture_wake_display(void) {
-    set_idle_timer_disabled(true);
+    set_idle_timer_disabled(true, false);
 }
 
 void rctl_capture_undim(void) {
-    set_idle_timer_disabled(true);
+    if (!atomic_load_explicit(&gKeepAwakeActive, memory_order_acquire)) return;
+    set_idle_timer_disabled(true, true);
 }
 
 void rctl_capture_set_keep_awake(bool awake) {
-    typedef int (*PMAssert_f)(CFStringRef type, uint32_t level, CFStringRef name, uint32_t *out);
-    typedef int (*PMRelease_f)(uint32_t assertion);
-    dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
+    ensure_iokit_pm();
+    pthread_mutex_lock(&gPowerLock);
+    atomic_store_explicit(&gKeepAwakeActive, awake, memory_order_release);
     if (awake) {
-        set_idle_timer_disabled(true);
-        if (gPowerAssertionID) return;
-        PMAssert_f create = (PMAssert_f)dlsym(RTLD_DEFAULT, "IOPMAssertionCreateWithName");
-        if (create) {
+        if (!gPowerAssertionID && gPMAssert) {
             uint32_t assertion = 0;
-            int result = create(CFSTR("PreventUserIdleDisplaySleep"), 255,
-                                CFSTR("rctl remote session"), &assertion);
+            int result = gPMAssert(CFSTR("PreventUserIdleDisplaySleep"), 255,
+                                   CFSTR("rctl remote session"), &assertion);
             if (result == 0) gPowerAssertionID = assertion;
             fprintf(stderr, "[capture] keep-awake acquire result=%d id=%u\n",
                     result, assertion);
         }
+        pthread_mutex_unlock(&gPowerLock);
+        set_idle_timer_disabled(true, true);
     } else {
-        set_idle_timer_disabled(false);
-        if (!gPowerAssertionID) return;
-        PMRelease_f release = (PMRelease_f)dlsym(RTLD_DEFAULT, "IOPMAssertionRelease");
-        int result = release ? release(gPowerAssertionID) : -1;
-        fprintf(stderr, "[capture] keep-awake release result=%d id=%u\n",
-                result, gPowerAssertionID);
+        uint32_t assertion = gPowerAssertionID;
         gPowerAssertionID = 0;
+        if (assertion) {
+            int result = gPMRelease ? gPMRelease(assertion) : -1;
+            fprintf(stderr, "[capture] keep-awake release result=%d id=%u\n",
+                    result, assertion);
+        }
+        pthread_mutex_unlock(&gPowerLock);
+        set_idle_timer_disabled(false, false);
     }
 }
 
@@ -157,6 +187,8 @@ static bool display_geometry(rctl_display_geometry *geometry) {
 struct rctl_capture {
     IOSurfaceRef native;
     IOSurfaceRef canonical;
+    size_t native_w, native_h, native_bpr;
+    size_t canon_w, canon_h, canon_bpr;
     unsigned char rotation;
     bool failure_logged;
 };
@@ -186,6 +218,14 @@ rctl_capture *rctl_capture_create(size_t *outW, size_t *outH) {
         rctl_capture_destroy(capture);
         return NULL;
     }
+    capture->native_w = IOSurfaceGetWidth(capture->native);
+    capture->native_h = IOSurfaceGetHeight(capture->native);
+    capture->native_bpr = IOSurfaceGetBytesPerRow(capture->native);
+    if (capture->canonical) {
+        capture->canon_w = IOSurfaceGetWidth(capture->canonical);
+        capture->canon_h = IOSurfaceGetHeight(capture->canonical);
+        capture->canon_bpr = IOSurfaceGetBytesPerRow(capture->canonical);
+    }
     if (outW) *outW = geometry.width;
     if (outH) *outH = geometry.height;
     return capture;
@@ -206,13 +246,13 @@ IOSurfaceRef rctl_capture_render(rctl_capture *capture) {
     bool ok = false;
     if (IOSurfaceLock(capture->native, kIOSurfaceLockReadOnly, NULL) == 0) {
         if (IOSurfaceLock(capture->canonical, 0, NULL) == 0) {
-            vImage_Buffer src = {IOSurfaceGetBaseAddress(capture->native),
-                IOSurfaceGetHeight(capture->native), IOSurfaceGetWidth(capture->native),
-                IOSurfaceGetBytesPerRow(capture->native)};
-            vImage_Buffer dst = {IOSurfaceGetBaseAddress(capture->canonical),
-                IOSurfaceGetHeight(capture->canonical), IOSurfaceGetWidth(capture->canonical),
-                IOSurfaceGetBytesPerRow(capture->canonical)};
-            ok = rctl_display_normalize(&src, &dst, capture->rotation);
+            void *srcBase = IOSurfaceGetBaseAddress(capture->native);
+            void *dstBase = IOSurfaceGetBaseAddress(capture->canonical);
+            if (srcBase && dstBase) {
+                vImage_Buffer src = {srcBase, capture->native_h, capture->native_w, capture->native_bpr};
+                vImage_Buffer dst = {dstBase, capture->canon_h, capture->canon_w, capture->canon_bpr};
+                ok = rctl_display_normalize(&src, &dst, capture->rotation);
+            }
             IOSurfaceUnlock(capture->canonical, 0, NULL);
         }
         IOSurfaceUnlock(capture->native, kIOSurfaceLockReadOnly, NULL);
@@ -228,28 +268,29 @@ int rctl_surface_to_png(IOSurfaceRef dst, const char *path) {
     if (!dst || !path) return 4;
     @autoreleasepool {
         int rc = 4;
-        IOSurfaceLock(dst, kIOSurfaceLockReadOnly, NULL);
+        if (IOSurfaceLock(dst, kIOSurfaceLockReadOnly, NULL) != 0) return 4;
         size_t w = IOSurfaceGetWidth(dst), h = IOSurfaceGetHeight(dst);
         void *base = IOSurfaceGetBaseAddress(dst);
         size_t bpr = IOSurfaceGetBytesPerRow(dst);
-        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-        CGContextRef ctx = CGBitmapContextCreate(base, w, h, 8, bpr, cs,
-            kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+        CGColorSpaceRef cs = base ? CGColorSpaceCreateDeviceRGB() : NULL;
+        CGContextRef ctx = (base && cs) ? CGBitmapContextCreate(base, w, h, 8, bpr, cs,
+            kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little) : NULL;
         CGImageRef img = ctx ? CGBitmapContextCreateImage(ctx) : NULL;
         if (img) {
             CFStringRef p   = CFStringCreateWithCString(NULL, path, kCFStringEncodingUTF8);
-            CFURLRef    url = CFURLCreateWithFileSystemPath(NULL, p, kCFURLPOSIXPathStyle, false);
-            CGImageDestinationRef dest = CGImageDestinationCreateWithURL(url, CFSTR("public.png"), 1, NULL);
+            CFURLRef    url = p ? CFURLCreateWithFileSystemPath(NULL, p, kCFURLPOSIXPathStyle, false) : NULL;
+            CGImageDestinationRef dest = url ? CGImageDestinationCreateWithURL(url, CFSTR("public.png"), 1, NULL) : NULL;
             if (dest) {
                 CGImageDestinationAddImage(dest, img, NULL);
                 rc = CGImageDestinationFinalize(dest) ? 0 : 5;
                 CFRelease(dest);
             }
-            CFRelease(url); CFRelease(p);
+            if (url) CFRelease(url);
+            if (p) CFRelease(p);
             CGImageRelease(img);
         }
         if (ctx) CGContextRelease(ctx);
-        CGColorSpaceRelease(cs);
+        if (cs) CGColorSpaceRelease(cs);
         IOSurfaceUnlock(dst, kIOSurfaceLockReadOnly, NULL);
         return rc;
     }
@@ -257,13 +298,19 @@ int rctl_surface_to_png(IOSurfaceRef dst, const char *path) {
 
 int rctl_capture_one_png(const char *path) {
     @autoreleasepool {
-        rctl_capture_wake_display();
+        bool transientWake = !atomic_load_explicit(&gKeepAwakeActive, memory_order_acquire);
+        if (transientWake) rctl_capture_wake_display();
         size_t w = 0, h = 0;
         rctl_capture *capture = rctl_capture_create(&w, &h);
-        if (!capture) { fprintf(stderr, "[capture] FAIL: no surface\n"); return 2; }
+        if (!capture) {
+            if (transientWake) set_idle_timer_disabled(false, false);
+            fprintf(stderr, "[capture] FAIL: no surface\n");
+            return 2;
+        }
         IOSurfaceRef dst = rctl_capture_render(capture);
         int rc = rctl_surface_to_png(dst, path);
         rctl_capture_destroy(capture);
+        if (transientWake) set_idle_timer_disabled(false, false);
         return rc;
     }
 }

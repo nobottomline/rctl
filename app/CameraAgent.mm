@@ -10,9 +10,14 @@
 
 #include <arpa/inet.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -29,20 +34,36 @@ static int gCameraFPS = 10;
 static int gCameraBitrate = 1500000;
 static int gCameraPosition = 1;
 static uint64_t gCameraGeneration;
+static _Atomic uint64_t gCameraActiveGeneration;
 static int64_t gCameraLastEncodedPTS;
 static _Atomic bool gCameraRunning;
 static _Atomic bool gCameraSyncInFlight;
+static _Atomic bool gCameraAppActive;
+static _Atomic long gCameraOrientation = 1;
 static _Atomic uint64_t gCameraStoppedGeneration;
 static char gCameraAgentIdentity[33];
 static int gCameraSocket = -1;
 static uint64_t gCameraSocketGeneration;
-static _Atomic int gCameraPendingFrames;
 static _Atomic uint64_t gCameraLastSampleMs;
 static _Atomic uint64_t gCameraLastEncodedMs;
 static _Atomic uint64_t gCameraLastDeliveredMs;
 static rctl_camera_tcc_callback gCameraTCCCallback;
 static BOOL gCameraIdleTimerStateSaved;
 static BOOL gCameraPreviousIdleTimerDisabled;
+
+// Three-slot reusable frame pool: preserves the exact 3-frame bounded network
+// queue while eliminating per-frame NSData heap allocations on live video.
+struct CameraFrameSlot {
+    _Atomic bool busy;
+    uint8_t *buf;
+    size_t cap;
+    size_t len;
+    uint64_t generation;
+    uint64_t pts_us;
+    bool keyframe;
+};
+static const size_t kCameraMaxRetainedSlotCap = 512U * 1024U;
+static CameraFrameSlot gCameraSlots[3];
 
 static void camera_set_tcc_active(BOOL active) {
     if (gCameraTCCCallback) gCameraTCCCallback(active);
@@ -83,10 +104,41 @@ static uint64_t camera_hton64(uint64_t value) {
 static BOOL camera_write_full(int fd, const void *buffer, size_t length) {
     const uint8_t *bytes = (const uint8_t *)buffer;
     while (length > 0) {
-        ssize_t count = send(fd, bytes, length, MSG_NOSIGNAL);
-        if (count <= 0) return NO;
+        ssize_t count = send(fd, bytes, length, 0);
+        if (count < 0) {
+            if (errno == EINTR) continue;
+            return NO;
+        }
+        if (count == 0) return NO;
         bytes += (size_t)count;
         length -= (size_t)count;
+    }
+    return YES;
+}
+
+static BOOL camera_writev_two(int fd, const void *a, size_t alen, const void *b, size_t blen) {
+    if (!blen) return camera_write_full(fd, a, alen);
+    struct iovec iov[2] = {
+        { (void *)a, alen },
+        { (void *)b, blen },
+    };
+    int idx = 0;
+    while (idx < 2) {
+        ssize_t n = writev(fd, iov + idx, 2 - idx);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return NO;
+        }
+        if (n == 0) return NO;
+        size_t sent = (size_t)n;
+        while (idx < 2 && sent >= iov[idx].iov_len) {
+            sent -= iov[idx].iov_len;
+            idx++;
+        }
+        if (idx < 2 && sent > 0) {
+            iov[idx].iov_base = (uint8_t *)iov[idx].iov_base + sent;
+            iov[idx].iov_len -= sent;
+        }
     }
     return YES;
 }
@@ -104,6 +156,11 @@ static BOOL camera_send_message(uint8_t type, uint16_t flags, uint64_t pts_us,
         camera_close_socket();
         int fd = socket(AF_INET, SOCK_STREAM, 0);
         if (fd < 0) return NO;
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        struct timeval timeout = {.tv_sec = 2, .tv_usec = 0};
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
         struct sockaddr_in address;
         memset(&address, 0, sizeof(address));
         address.sin_family = AF_INET;
@@ -113,8 +170,6 @@ static BOOL camera_send_message(uint8_t type, uint16_t flags, uint64_t pts_us,
             close(fd);
             return NO;
         }
-        struct timeval timeout = {.tv_sec = 2, .tv_usec = 0};
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
         gCameraSocket = fd;
         gCameraSocketGeneration = generation;
 
@@ -124,8 +179,7 @@ static BOOL camera_send_message(uint8_t type, uint16_t flags, uint64_t pts_us,
             htonl(RCTL_CAMERA_MAGIC), RCTL_CAMERA_VERSION, RCTL_CAMERA_MSG_HELLO,
             htons(0), htonl((uint32_t)ownerData.length), camera_hton64(0), camera_hton64(generation)
         };
-        if (!camera_write_full(fd, &hello, sizeof(hello)) ||
-            (ownerData.length && !camera_write_full(fd, ownerData.bytes, ownerData.length))) {
+        if (!camera_writev_two(fd, &hello, sizeof(hello), ownerData.bytes, ownerData.length)) {
             camera_close_socket();
             return NO;
         }
@@ -135,8 +189,7 @@ static BOOL camera_send_message(uint8_t type, uint16_t flags, uint64_t pts_us,
         htonl(RCTL_CAMERA_MAGIC), RCTL_CAMERA_VERSION, type, htons(flags), htonl(length),
         camera_hton64(pts_us), camera_hton64(generation)
     };
-    if (!camera_write_full(gCameraSocket, &header, sizeof(header)) ||
-        (length && !camera_write_full(gCameraSocket, payload, length))) {
+    if (!camera_writev_two(gCameraSocket, &header, sizeof(header), payload, length)) {
         camera_close_socket();
         return NO;
     }
@@ -147,19 +200,54 @@ static void camera_encoded(const uint8_t *data, size_t length, bool keyframe,
                            int64_t pts_us, void *context) {
     uint64_t generation = (uint64_t)(uintptr_t)context;
     if (!data || !length || length > RCTL_CAMERA_MAX_PAYLOAD) return;
-    if (atomic_fetch_add(&gCameraPendingFrames, 1) >= 3) {
-        atomic_fetch_sub(&gCameraPendingFrames, 1);
+    if (!atomic_load_explicit(&gCameraRunning, memory_order_acquire) ||
+        generation != atomic_load_explicit(&gCameraActiveGeneration, memory_order_acquire)) {
         return;
     }
-    NSData *copy = [NSData dataWithBytes:data length:length];
-    atomic_store(&gCameraLastEncodedMs, camera_now_ms());
+    int slotIdx = -1;
+    for (int i = 0; i < 3; ++i) {
+        if (!atomic_exchange_explicit(&gCameraSlots[i].busy, true, memory_order_acquire)) {
+            slotIdx = i;
+            break;
+        }
+    }
+    if (slotIdx < 0) return;
+
+    CameraFrameSlot *slot = &gCameraSlots[slotIdx];
+    if (slot->cap < length) {
+        size_t next = slot->cap ? slot->cap : 65536;
+        while (next < length) next *= 2;
+        uint8_t *resized = (uint8_t *)realloc(slot->buf, next);
+        if (!resized) {
+            atomic_store_explicit(&slot->busy, false, memory_order_release);
+            return;
+        }
+        slot->buf = resized;
+        slot->cap = next;
+    }
+    memcpy(slot->buf, data, length);
+    slot->len = length;
+    slot->generation = generation;
+    slot->pts_us = pts_us > 0 ? (uint64_t)pts_us : 0;
+    slot->keyframe = keyframe;
+    atomic_store_explicit(&gCameraLastEncodedMs, camera_now_ms(), memory_order_release);
+
     dispatch_async(gCameraNetworkQueue, ^{
-        if (camera_send_message(RCTL_CAMERA_MSG_VIDEO,
-                            keyframe ? RCTL_CAMERA_FLAG_KEYFRAME : 0,
-                            pts_us > 0 ? (uint64_t)pts_us : 0, generation,
-                            copy.bytes, (uint32_t)copy.length))
-            atomic_store(&gCameraLastDeliveredMs, camera_now_ms());
-        atomic_fetch_sub(&gCameraPendingFrames, 1);
+        if (atomic_load_explicit(&gCameraRunning, memory_order_acquire) &&
+            slot->generation == atomic_load_explicit(&gCameraActiveGeneration, memory_order_acquire)) {
+            if (camera_send_message(RCTL_CAMERA_MSG_VIDEO,
+                                    slot->keyframe ? RCTL_CAMERA_FLAG_KEYFRAME : 0,
+                                    slot->pts_us, slot->generation,
+                                    slot->buf, (uint32_t)slot->len)) {
+                atomic_store_explicit(&gCameraLastDeliveredMs, camera_now_ms(), memory_order_release);
+            }
+        }
+        if (slot->cap > kCameraMaxRetainedSlotCap) {
+            free(slot->buf);
+            slot->buf = NULL;
+            slot->cap = 0;
+        }
+        atomic_store_explicit(&slot->busy, false, memory_order_release);
     });
 }
 
@@ -169,12 +257,13 @@ static void camera_capture_output(id self, SEL command, id output,
     (void)command;
     (void)output;
     (void)connection;
-    if (!atomic_load(&gCameraRunning) || !sampleBuffer) return;
-    atomic_store(&gCameraLastSampleMs, camera_now_ms());
+    if (!atomic_load_explicit(&gCameraRunning, memory_order_acquire) || !sampleBuffer) return;
+    atomic_store_explicit(&gCameraLastSampleMs, camera_now_ms(), memory_order_release);
     CVPixelBufferRef pixel = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!pixel) return;
     int width = (int)CVPixelBufferGetWidth(pixel);
     int height = (int)CVPixelBufferGetHeight(pixel);
+    if (width <= 0 || height <= 0) return;
     if (!gCameraEncoder || width != gCameraWidth || height != gCameraHeight) {
         if (gCameraEncoder) rctl_encoder_destroy(gCameraEncoder);
         gCameraWidth = width;
@@ -187,7 +276,8 @@ static void camera_capture_output(id self, SEL command, id output,
     CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
     CMTime scaled = CMTIME_IS_VALID(pts) ? CMTimeConvertScale(pts, 1000000, kCMTimeRoundingMethod_Default) : kCMTimeZero;
     int64_t minInterval = 1000000 / (gCameraFPS > 0 ? gCameraFPS : 10);
-    if (gCameraLastEncodedPTS && scaled.value - gCameraLastEncodedPTS < minInterval) return;
+    if (gCameraLastEncodedPTS && scaled.value >= gCameraLastEncodedPTS &&
+        scaled.value - gCameraLastEncodedPTS < minInterval) return;
     gCameraLastEncodedPTS = scaled.value;
     rctl_encoder_encode_pixel_buffer(gCameraEncoder, pixel, scaled.value);
 }
@@ -226,7 +316,7 @@ static void camera_configure_connection(id output) {
     id connection = ((id (*)(id, SEL, id))objc_msgSend)(output,
         NSSelectorFromString(@"connectionWithMediaType:"), @"vide");
     if (!connection) return;
-    long orientation = [UIApplication sharedApplication].statusBarOrientation;
+    long orientation = atomic_load_explicit(&gCameraOrientation, memory_order_acquire);
     if (orientation >= 1 && orientation <= 4 &&
         ((BOOL (*)(id, SEL))objc_msgSend)(connection, NSSelectorFromString(@"isVideoOrientationSupported")))
         ((void (*)(id, SEL, long))objc_msgSend)(connection, NSSelectorFromString(@"setVideoOrientation:"), orientation);
@@ -240,7 +330,7 @@ static void camera_configure_connection(id output) {
 }
 
 static void camera_stop_locked(void) {
-    atomic_store(&gCameraRunning, false);
+    atomic_store_explicit(&gCameraRunning, false, memory_order_release);
     if (gCameraSession && [gCameraSession respondsToSelector:NSSelectorFromString(@"stopRunning")])
         ((void (*)(id, SEL))objc_msgSend)(gCameraSession, NSSelectorFromString(@"stopRunning"));
     if (gCameraOutput && [gCameraOutput respondsToSelector:NSSelectorFromString(@"setSampleBufferDelegate:queue:")])
@@ -252,19 +342,37 @@ static void camera_stop_locked(void) {
     gCameraOutput = nil;
     gCameraDelegate = nil;
     gCameraLastEncodedPTS = 0;
-    atomic_store(&gCameraLastSampleMs, 0);
-    atomic_store(&gCameraLastEncodedMs, 0);
-    atomic_store(&gCameraLastDeliveredMs, 0);
+    atomic_store_explicit(&gCameraLastSampleMs, 0, memory_order_relaxed);
+    atomic_store_explicit(&gCameraLastEncodedMs, 0, memory_order_relaxed);
+    atomic_store_explicit(&gCameraLastDeliveredMs, 0, memory_order_relaxed);
     camera_set_tcc_active(NO);
     camera_set_idle_timer_disabled(NO);
-    dispatch_async(gCameraNetworkQueue, ^{ camera_close_socket(); });
-    atomic_store(&gCameraStoppedGeneration,gCameraGeneration);
+    dispatch_async(gCameraNetworkQueue, ^{
+        camera_close_socket();
+        if (!atomic_load_explicit(&gCameraRunning, memory_order_acquire)) {
+            for (int i = 0; i < 3; ++i) {
+                if (!atomic_exchange_explicit(&gCameraSlots[i].busy, true, memory_order_acquire)) {
+                    if (!atomic_load_explicit(&gCameraRunning, memory_order_acquire)) {
+                        free(gCameraSlots[i].buf);
+                        gCameraSlots[i].buf = NULL;
+                        gCameraSlots[i].cap = 0;
+                        gCameraSlots[i].len = 0;
+                    }
+                    atomic_store_explicit(&gCameraSlots[i].busy, false, memory_order_release);
+                }
+            }
+        }
+    });
+    atomic_store_explicit(&gCameraStoppedGeneration, gCameraGeneration, memory_order_release);
 }
 
 static BOOL camera_start_locked(void) {
     camera_stop_locked();
     camera_set_tcc_active(YES);
-    dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", RTLD_LAZY);
+    static dispatch_once_t avfOnce;
+    dispatch_once(&avfOnce, ^{
+        dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", RTLD_LAZY);
+    });
     __block BOOL ready = NO;
     do {
         Class deviceClass = NSClassFromString(@"AVCaptureDevice");
@@ -317,11 +425,13 @@ static BOOL camera_start_locked(void) {
         gCameraOutput = output;
         camera_configure_connection(output);
         uint64_t now = camera_now_ms();
-        atomic_store(&gCameraLastSampleMs, now);
-        atomic_store(&gCameraLastEncodedMs, now);
-        atomic_store(&gCameraLastDeliveredMs, now);
-        if(atomic_load(&gCameraStoppedGeneration)>=gCameraGeneration)atomic_store(&gCameraStoppedGeneration,0);
-        atomic_store(&gCameraRunning, true);
+        atomic_store_explicit(&gCameraLastSampleMs, now, memory_order_release);
+        atomic_store_explicit(&gCameraLastEncodedMs, now, memory_order_release);
+        atomic_store_explicit(&gCameraLastDeliveredMs, now, memory_order_release);
+        atomic_store_explicit(&gCameraActiveGeneration, gCameraGeneration, memory_order_release);
+        if (atomic_load_explicit(&gCameraStoppedGeneration, memory_order_acquire) >= gCameraGeneration)
+            atomic_store_explicit(&gCameraStoppedGeneration, 0, memory_order_release);
+        atomic_store_explicit(&gCameraRunning, true, memory_order_release);
         camera_set_idle_timer_disabled(YES);
         ((void (*)(id, SEL))objc_msgSend)(session, NSSelectorFromString(@"startRunning"));
         ready = ((BOOL (*)(id, SEL))objc_msgSend)(session, NSSelectorFromString(@"isRunning"));
@@ -332,9 +442,19 @@ static BOOL camera_start_locked(void) {
 
 static NSDictionary *camera_fetch_state(void) {
     static dispatch_once_t identityOnce;
-    dispatch_once(&identityOnce, ^{unsigned char bytes[16];arc4random_buf(bytes,sizeof bytes);for(unsigned i=0;i<16;i++)snprintf(gCameraAgentIdentity+2*i,3,"%02x",bytes[i]);});
+    dispatch_once(&identityOnce, ^{
+        unsigned char bytes[16];
+        arc4random_buf(bytes, sizeof(bytes));
+        for (unsigned i = 0; i < 16; i++) snprintf(gCameraAgentIdentity + 2 * i, 3, "%02x", bytes[i]);
+    });
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return nil;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    struct timeval timeout = {.tv_sec = 2, .tv_usec = 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
     struct sockaddr_in address;
     memset(&address, 0, sizeof(address));
     address.sin_family = AF_INET;
@@ -344,80 +464,91 @@ static NSDictionary *camera_fetch_state(void) {
         close(fd);
         return nil;
     }
-    struct timeval timeout = {.tv_sec = 2, .tv_usec = 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
     char request[256];
-    snprintf(request,sizeof request,"GET /v1/cam_agent_state?agent=%s&stopped=%llu&pid=%d HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",gCameraAgentIdentity,(unsigned long long)atomic_load(&gCameraStoppedGeneration),getpid());
-    if (!camera_write_full(fd, request, strlen(request))) {
+    int reqLen = snprintf(request, sizeof(request),
+                          "GET /v1/cam_agent_state?agent=%s&stopped=%llu&pid=%d HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+                          gCameraAgentIdentity,
+                          (unsigned long long)atomic_load_explicit(&gCameraStoppedGeneration, memory_order_acquire),
+                          getpid());
+    if (reqLen <= 0 || (size_t)reqLen >= sizeof(request) || !camera_write_full(fd, request, (size_t)reqLen)) {
         close(fd);
         return nil;
     }
-    NSMutableData *response = [NSMutableData data];
-    uint8_t buffer[1024];
-    for (;;) {
-        ssize_t count = read(fd, buffer, sizeof(buffer));
-        if (count <= 0) break;
-        [response appendBytes:buffer length:(NSUInteger)count];
-        if (response.length > 8192) break;
+    uint8_t raw[8192];
+    size_t total = 0;
+    while (total < sizeof(raw)) {
+        ssize_t count = read(fd, raw + total, sizeof(raw) - total);
+        if (count < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (count == 0) break;
+        total += (size_t)count;
     }
     close(fd);
-    NSData *separator = [@"\r\n\r\n" dataUsingEncoding:NSUTF8StringEncoding];
-    NSRange boundary = [response rangeOfData:separator options:0 range:NSMakeRange(0, response.length)];
-    if (boundary.location == NSNotFound) return nil;
-    NSData *body = [response subdataWithRange:NSMakeRange(NSMaxRange(boundary), response.length - NSMaxRange(boundary))];
+    const uint8_t *sep = (const uint8_t *)memmem(raw, total, "\r\n\r\n", 4);
+    if (!sep) return nil;
+    const uint8_t *bodyPtr = sep + 4;
+    size_t bodyLen = total - (size_t)(bodyPtr - raw);
+    if (!bodyLen) return nil;
+    NSData *body = [NSData dataWithBytesNoCopy:(void *)bodyPtr length:bodyLen freeWhenDone:NO];
     id json = [NSJSONSerialization JSONObjectWithData:body options:0 error:nil];
     return [json isKindOfClass:[NSDictionary class]] ? json : nil;
 }
 
 void rctl_camera_agent_sync(void) {
-    if (atomic_exchange(&gCameraSyncInFlight, true)) return;
+    if (atomic_exchange_explicit(&gCameraSyncInFlight, true, memory_order_acq_rel)) return;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSDictionary *state = camera_fetch_state();
         dispatch_async(gCameraQueue, ^{
             @try {
-            UIApplication *application = [UIApplication sharedApplication];
-            BOOL foreground = application && application.applicationState == UIApplicationStateActive;
-            BOOL enabled = [state[@"enabled"] boolValue] && foreground;
-            uint64_t generation = [state[@"generation"] unsignedLongLongValue];
-            int position = [state[@"position"] isEqual:@"front"] ? 2 : 1;
-            int fps = [state[@"fps"] intValue];
-            int bitrate = [state[@"bitrate"] intValue];
-            BOOL changed = generation != gCameraGeneration || position != gCameraPosition ||
-                           fps != gCameraFPS || bitrate != gCameraBitrate;
-            if (atomic_load(&gCameraRunning)) {
-                BOOL sessionRunning = gCameraSession &&
-                    ((BOOL (*)(id, SEL))objc_msgSend)(gCameraSession,
-                        NSSelectorFromString(@"isRunning"));
-                uint64_t now = camera_now_ms();
-                uint64_t sample = atomic_load(&gCameraLastSampleMs);
-                uint64_t encoded = atomic_load(&gCameraLastEncodedMs);
-                uint64_t delivered = atomic_load(&gCameraLastDeliveredMs);
-                BOOL stalled = !sessionRunning || !sample || !encoded || !delivered ||
-                    now - sample > 4000 || now - encoded > 5000 || now - delivered > 7000;
-                if (stalled) {
-                    NSLog(@"[rctl-camera] restarting stalled pipeline running=%d sample=%llums encoded=%llums delivered=%llums",
-                          sessionRunning,
-                          (unsigned long long)(sample ? now - sample : 0),
-                          (unsigned long long)(encoded ? now - encoded : 0),
-                          (unsigned long long)(delivered ? now - delivered : 0));
-                    camera_stop_locked();
+                BOOL foreground = atomic_load_explicit(&gCameraAppActive, memory_order_acquire);
+                BOOL enabled = [state[@"enabled"] boolValue] && foreground;
+                uint64_t generation = [state[@"generation"] unsignedLongLongValue];
+                int position = [state[@"position"] isEqual:@"front"] ? 2 : 1;
+                int fps = [state[@"fps"] intValue];
+                int bitrate = [state[@"bitrate"] intValue];
+                BOOL changed = generation != gCameraGeneration || position != gCameraPosition ||
+                               fps != gCameraFPS || bitrate != gCameraBitrate;
+                if (atomic_load_explicit(&gCameraRunning, memory_order_acquire)) {
+                    BOOL sessionRunning = gCameraSession &&
+                        ((BOOL (*)(id, SEL))objc_msgSend)(gCameraSession,
+                            NSSelectorFromString(@"isRunning"));
+                    uint64_t now = camera_now_ms();
+                    uint64_t sample = atomic_load_explicit(&gCameraLastSampleMs, memory_order_acquire);
+                    uint64_t encoded = atomic_load_explicit(&gCameraLastEncodedMs, memory_order_acquire);
+                    uint64_t delivered = atomic_load_explicit(&gCameraLastDeliveredMs, memory_order_acquire);
+                    uint64_t sampleAge = (sample && now > sample) ? (now - sample) : 0;
+                    uint64_t encodedAge = (encoded && now > encoded) ? (now - encoded) : 0;
+                    uint64_t deliveredAge = (delivered && now > delivered) ? (now - delivered) : 0;
+                    BOOL stalled = !sessionRunning || !sample || !encoded || !delivered ||
+                        sampleAge > 4000 || encodedAge > 5000 || deliveredAge > 7000;
+                    if (stalled) {
+                        NSLog(@"[rctl-camera] restarting stalled pipeline running=%d sample=%llums encoded=%llums delivered=%llums",
+                              sessionRunning,
+                              (unsigned long long)sampleAge,
+                              (unsigned long long)encodedAge,
+                              (unsigned long long)deliveredAge);
+                        camera_stop_locked();
+                    }
                 }
+                if (!enabled) {
+                    if (atomic_load_explicit(&gCameraRunning, memory_order_acquire)) camera_stop_locked();
+                    // A registered response that never started is retired too.
+                    if ([state[@"enabled"] boolValue] && generation)
+                        atomic_store_explicit(&gCameraStoppedGeneration, generation, memory_order_release);
+                    return;
+                }
+                if (!atomic_load_explicit(&gCameraRunning, memory_order_acquire) || changed) {
+                    gCameraGeneration = generation;
+                    gCameraPosition = position;
+                    gCameraFPS = fps > 0 ? fps : 10;
+                    gCameraBitrate = bitrate > 0 ? bitrate : 1500000;
+                    camera_start_locked();
+                }
+            } @finally {
+                atomic_store_explicit(&gCameraSyncInFlight, false, memory_order_release);
             }
-            if (!enabled) {
-                if (atomic_load(&gCameraRunning)) camera_stop_locked();
-                // A registered response that never started is retired too.
-                if([state[@"enabled"] boolValue] && generation)atomic_store(&gCameraStoppedGeneration,generation);
-                return;
-            }
-            if (!atomic_load(&gCameraRunning) || changed) {
-                gCameraGeneration = generation;
-                gCameraPosition = position;
-                gCameraFPS = fps > 0 ? fps : 10;
-                gCameraBitrate = bitrate > 0 ? bitrate : 1500000;
-                camera_start_locked();
-            }
-            } @finally { atomic_store(&gCameraSyncInFlight, false); }
         });
     });
 }
@@ -434,26 +565,51 @@ static void camera_darwin_keyframe(CFNotificationCenterRef center, void *observe
     dispatch_async(gCameraQueue, ^{ if (gCameraEncoder) rctl_encoder_request_keyframe(gCameraEncoder); });
 }
 
+static void camera_refresh_ui_state_on_main(void) {
+    UIApplication *application = [UIApplication sharedApplication];
+    BOOL active = application && application.applicationState == UIApplicationStateActive;
+    atomic_store_explicit(&gCameraAppActive, active, memory_order_release);
+    if (application) {
+        long o = application.statusBarOrientation;
+        if (o >= 1 && o <= 4) atomic_store_explicit(&gCameraOrientation, o, memory_order_release);
+    }
+}
+
 void rctl_camera_agent_initialize(rctl_camera_tcc_callback tcc_callback) {
     NSString *process = [NSProcessInfo processInfo].processName;
     if ([process isEqualToString:@"SpringBoard"]) return;
     gCameraTCCCallback = tcc_callback;
     gCameraQueue = dispatch_queue_create("com.greatlove.rctl.camera.capture", DISPATCH_QUEUE_SERIAL);
     gCameraNetworkQueue = dispatch_queue_create("com.greatlove.rctl.camera.network", DISPATCH_QUEUE_SERIAL);
-    atomic_store(&gCameraPendingFrames, 0);
     atomic_store(&gCameraSyncInFlight, false);
+    atomic_store(&gCameraAppActive, false);
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        camera_refresh_ui_state_on_main();
+        if (atomic_load_explicit(&gCameraAppActive, memory_order_acquire)) rctl_camera_agent_sync();
+    });
 
     NSNotificationCenter *notifications = [NSNotificationCenter defaultCenter];
     [notifications addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
-        (void)note; rctl_camera_agent_sync();
+        (void)note;
+        camera_refresh_ui_state_on_main();
+        rctl_camera_agent_sync();
     }];
     [notifications addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
-        (void)note; dispatch_async(gCameraQueue, ^{ if (atomic_load(&gCameraRunning)) camera_stop_locked(); });
+        (void)note;
+        atomic_store_explicit(&gCameraAppActive, false, memory_order_release);
+        dispatch_async(gCameraQueue, ^{ if (atomic_load_explicit(&gCameraRunning, memory_order_acquire)) camera_stop_locked(); });
+    }];
+    [notifications addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        (void)note;
+        atomic_store_explicit(&gCameraAppActive, false, memory_order_release);
+        dispatch_async(gCameraQueue, ^{ if (atomic_load_explicit(&gCameraRunning, memory_order_acquire)) camera_stop_locked(); });
     }];
     [notifications addObserverForName:UIApplicationDidChangeStatusBarOrientationNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
         (void)note;
+        camera_refresh_ui_state_on_main();
         dispatch_async(gCameraQueue, ^{
-            if (atomic_load(&gCameraRunning)) camera_start_locked();
+            if (atomic_load_explicit(&gCameraRunning, memory_order_acquire)) camera_start_locked();
         });
     }];
 
@@ -468,10 +624,10 @@ void rctl_camera_agent_initialize(rctl_camera_tcc_callback tcc_callback) {
         dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), 5 * NSEC_PER_SEC,
         500 * NSEC_PER_MSEC);
     dispatch_source_set_event_handler(gCameraStateTimer, ^{
-        UIApplication *application = [UIApplication sharedApplication];
-        if (application.applicationState == UIApplicationStateActive)
+        if (atomic_load_explicit(&gCameraAppActive, memory_order_acquire) ||
+            atomic_load_explicit(&gCameraRunning, memory_order_acquire)) {
             rctl_camera_agent_sync();
+        }
     });
     dispatch_resume(gCameraStateTimer);
-    rctl_camera_agent_sync();
 }

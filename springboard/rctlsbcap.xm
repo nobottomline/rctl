@@ -11,7 +11,6 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <notify.h>
-#import <stdatomic.h>
 #import <substrate.h>
 #import <pthread.h>
 #import <string.h>
@@ -70,6 +69,7 @@ static void *rctl_bbs(void) {
     return h;
 }
 static void rctl_set_brightness(double v, bool immediate = false) {
+    if (!isfinite(v)) return;
     if (v < 0) v = 0; else if (v > 1) v = 1;
     static void  (*BKSSet)(float, int)        = NULL;
     static void *(*BKSTxn)(CFAllocatorRef)     = NULL;
@@ -125,6 +125,7 @@ static float rctl_get_output_volume(void) {
 }
 
 static bool rctl_set_output_volume(double v) {
+    if (!isfinite(v)) return false;
     if (v < 0) v = 0; else if (v > 1) v = 1;
     __block bool ok = false;
     void (^setVolume)(void) = ^{
@@ -148,6 +149,45 @@ static bool rctl_set_output_volume(double v) {
         usleep(25000);
     }
     return false;
+}
+
+// Coalesced serial volume worker: preserves slider order (last request always
+// wins) and avoids piling up concurrent GCD threads inside SpringBoard.
+static std::atomic<int> gPendingVolumeMilli{-1};
+static std::atomic<bool> gVolumeWorkerRunning{false};
+static dispatch_queue_t rctl_volume_queue(void) {
+    static dispatch_queue_t q = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        q = dispatch_queue_create("com.rctl.volume", DISPATCH_QUEUE_SERIAL);
+    });
+    return q;
+}
+
+static void rctl_schedule_output_volume(double v) {
+    if (!isfinite(v)) return;
+    if (v < 0.0) v = 0.0; else if (v > 1.0) v = 1.0;
+    int milli = (int)llround(v * 1000.0);
+    gPendingVolumeMilli.store(milli, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (!gVolumeWorkerRunning.exchange(true, std::memory_order_acq_rel)) {
+        dispatch_async(rctl_volume_queue(), ^{
+            for (;;) {
+                int target = gPendingVolumeMilli.exchange(-1, std::memory_order_acq_rel);
+                if (target >= 0) {
+                    rctl_set_output_volume((double)target / 1000.0);
+                    continue;
+                }
+                gVolumeWorkerRunning.store(false, std::memory_order_release);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (gPendingVolumeMilli.load(std::memory_order_acquire) >= 0 &&
+                    !gVolumeWorkerRunning.exchange(true, std::memory_order_acq_rel)) {
+                    continue;
+                }
+                break;
+            }
+        });
+    }
 }
 
 // Launch an app by bundle id via SpringBoardServices. Call OFF the main thread
@@ -243,7 +283,7 @@ static void rctl_show_toast(NSString *text, double seconds) {
         [plane addSubview:pill];
         [win addSubview:plane];
         win.hidden = NO;
-        double dur = seconds > 0 ? seconds : 2.0;
+        double dur = (isfinite(seconds) && seconds > 0) ? (seconds > 30.0 ? 30.0 : seconds) : 2.0;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(dur * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ win.hidden = YES; });
     });
@@ -277,9 +317,9 @@ static void rctl_fx_say(NSString *text, float pitch, float rate) {
         id u = ((id (*)(id, SEL, id))objc_msgSend)((id)NSClassFromString(@"AVSpeechUtterance"),
                                                    NSSelectorFromString(@"speechUtteranceWithString:"), text);
         if (!gSynth || !u) return;
-        if (pitch > 0) ((void (*)(id, SEL, float))objc_msgSend)(u, NSSelectorFromString(@"setPitchMultiplier:"),
+        if (isfinite(pitch) && pitch > 0) ((void (*)(id, SEL, float))objc_msgSend)(u, NSSelectorFromString(@"setPitchMultiplier:"),
                                                                 pitch < 0.5f ? 0.5f : (pitch > 2.0f ? 2.0f : pitch));
-        if (rate  > 0) ((void (*)(id, SEL, float))objc_msgSend)(u, NSSelectorFromString(@"setRate:"),
+        if (isfinite(rate) && rate > 0) ((void (*)(id, SEL, float))objc_msgSend)(u, NSSelectorFromString(@"setRate:"),
                                                                 rate > 1.0f ? 1.0f : rate);
         ((void (*)(id, SEL, id))objc_msgSend)(gSynth, NSSelectorFromString(@"speakUtterance:"), u);
     });
@@ -316,7 +356,8 @@ static void rctl_fx_flash(int times, uint8_t r, uint8_t g, uint8_t b) {
 // text reads upright to whoever is physically looking at the iPad.
 static void rctl_fx_banner(NSString *text, float secs) {
     if (!text.length) return;
-    if (secs <= 0) secs = 3;
+    if (!isfinite(secs) || secs <= 0) secs = 3;
+    else if (secs > 60) secs = 60;
     dispatch_async(dispatch_get_main_queue(), ^{
         CGRect fb = [UIScreen mainScreen].fixedCoordinateSpace.bounds;   // native, full panel
         int o = current_orientation();
@@ -354,14 +395,28 @@ static dispatch_source_t gOrientTimer = NULL;
 static dispatch_source_t gAwakeTimer = NULL;
 static id                gOrientObserver = nil;   // FBSOrientationObserver
 static uint64_t         gIpcGeneration = 0;
+static std::atomic<uint64_t> gIpcGenAtomic{0};
+static std::atomic<bool> gIpcConnected{false};
 static rctl_ipc         *gIpc = NULL;             // connection to rctld
 static pthread_mutex_t   gIpcLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t   gVideoBufLock = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t          *gVideoBuf = NULL;
+static size_t            gVideoBufCap = 0;
+static const size_t      kVideoBufMaxRetained = 2U * 1024U * 1024U;
 static bool              gCaptureActive = false;  // screen encoder state
 static bool              gKeepAwake = false;      // independent display/lock state
 static int               gFps = 30;               // current encode settings (for (re)start)
 static double            gScale = 1.0;
 static int               gBitrate = 20000000;
 static void rctl_set_media_state(bool capture, bool awake); // defined below; used by ipc_manager
+
+static void free_video_send_buf(void) {
+    pthread_mutex_lock(&gVideoBufLock);
+    free(gVideoBuf);
+    gVideoBuf = NULL;
+    gVideoBufCap = 0;
+    pthread_mutex_unlock(&gVideoBufLock);
+}
 
 static void put_be64(uint8_t *p, uint64_t v) {
     p[0] = (v >> 56) & 0xff; p[1] = (v >> 48) & 0xff;
@@ -373,20 +428,40 @@ static void put_be64(uint8_t *p, uint64_t v) {
 // Encoded frames go to the daemon (dropped if it isn't connected yet).
 // Payload: [1B keyframe][8B BE pts_us][Annex-B access unit].
 static void net_sink(const uint8_t *data, size_t len, bool keyframe, int64_t pts_us, void *ctx) {
-    if (len > UINT32_MAX - 9) return;
+    (void)ctx;
+    if (len > UINT32_MAX - 9 || !gIpcConnected.load(std::memory_order_acquire)) return;
     uint32_t blen = (uint32_t)len + 9;
-    uint8_t *buf = (uint8_t *)malloc(blen);
-    if (!buf) return;
-    buf[0] = keyframe ? 1 : 0;
-    put_be64(buf + 1, pts_us < 0 ? 0 : (uint64_t)pts_us);
-    memcpy(buf + 9, data, len);
+    pthread_mutex_lock(&gVideoBufLock);
+    if (gVideoBufCap < blen) {
+        size_t next = gVideoBufCap ? gVideoBufCap : 65536;
+        while (next < blen) {
+            if (next > SIZE_MAX / 2) { next = blen; break; }
+            next *= 2;
+        }
+        uint8_t *resized = (uint8_t *)realloc(gVideoBuf, next);
+        if (!resized) {
+            pthread_mutex_unlock(&gVideoBufLock);
+            return;
+        }
+        gVideoBuf = resized;
+        gVideoBufCap = next;
+    }
+    gVideoBuf[0] = keyframe ? 1 : 0;
+    put_be64(gVideoBuf + 1, pts_us < 0 ? 0 : (uint64_t)pts_us);
+    memcpy(gVideoBuf + 9, data, len);
     pthread_mutex_lock(&gIpcLock);
-    if (gIpc) (void)rctl_ipc_send(gIpc, RCTL_MSG_VIDEO, buf, blen);
+    if (gIpc) (void)rctl_ipc_send(gIpc, RCTL_MSG_VIDEO, gVideoBuf, blen);
     pthread_mutex_unlock(&gIpcLock);
-    free(buf);
+    if (gVideoBufCap > kVideoBufMaxRetained) {
+        free(gVideoBuf);
+        gVideoBuf = NULL;
+        gVideoBufCap = 0;
+    }
+    pthread_mutex_unlock(&gVideoBufLock);
 }
 
 static void send_orient(int o) {
+    if (!gIpcConnected.load(std::memory_order_acquire)) return;
     uint8_t b = (uint8_t)o;
     pthread_mutex_lock(&gIpcLock);
     if (gIpc) (void)rctl_ipc_send(gIpc, RCTL_MSG_ORIENT, &b, 1);
@@ -395,7 +470,29 @@ static void send_orient(int o) {
 
 // Reply to a daemon query: [4B BE reqid][UTF-8 payload].
 static void send_reply(uint32_t reqid, NSString *result, uint64_t expectedGeneration) {
-    NSData *d = [(result ?: @"") dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
+    if (!gIpcConnected.load(std::memory_order_acquire)) return;
+    NSString *str = result ?: @"";
+    // Fast stack path avoids NSData + malloc/free for all small control replies
+    // (including 125 Hz game pointer and keyboard responses).
+    uint8_t stackBuf[4100];
+    NSUInteger used = 0;
+    NSRange remaining = NSMakeRange(0, 0);
+    bool fitStack = (str.length == 0) ||
+        (str.length <= 4096 &&
+         [str getBytes:stackBuf + 4 maxLength:4096 usedLength:&used
+              encoding:NSUTF8StringEncoding options:0
+                 range:NSMakeRange(0, str.length) remainingRange:&remaining] &&
+         remaining.length == 0);
+    if (fitStack) {
+        stackBuf[0] = reqid >> 24; stackBuf[1] = reqid >> 16; stackBuf[2] = reqid >> 8; stackBuf[3] = (uint8_t)reqid;
+        pthread_mutex_lock(&gIpcLock);
+        if (gIpc && (!expectedGeneration || expectedGeneration == gIpcGeneration))
+            (void)rctl_ipc_send(gIpc, RCTL_MSG_REPLY, stackBuf, (uint32_t)(4 + used));
+        pthread_mutex_unlock(&gIpcLock);
+        return;
+    }
+    NSData *d = [str dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
+    if (d.length > UINT32_MAX - 4) return;
     uint32_t blen = 4 + (uint32_t)d.length;
     uint8_t *buf = (uint8_t *)malloc(blen);
     // SpringBoard runs under tight jetsam limits; a failed reply allocation
@@ -429,10 +526,13 @@ static NSString *rctl_media_delete_result(BOOL ok, NSString *error) {
 // the system Photos client; rctld only passes a UUID already resolved from the
 // current visible ZASSET index after a one-time browser confirmation token.
 static NSString *rctl_delete_media_asset(NSString *uuid) {
-    if (uuid.length < 8 || uuid.length > 128 ||
-        [uuid rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:
-            @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-"] invertedSet]].location != NSNotFound)
+    if (uuid.length < 8 || uuid.length > 128)
         return rctl_media_delete_result(NO, @"invalid_asset_identifier");
+    for (NSUInteger i = 0; i < uuid.length; ++i) {
+        unichar c = [uuid characterAtIndex:i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'))
+            return rctl_media_delete_result(NO, @"invalid_asset_identifier");
+    }
     @try {
         dlopen("/System/Library/Frameworks/Photos.framework/Photos", RTLD_LAZY);
         Class Asset = NSClassFromString(@"PHAsset");
@@ -495,10 +595,13 @@ static NSString *rctl_mg(const char *key) {
 static NSString *rctl_sysctl_str(const char *name) {
     size_t len = 0;
     if (sysctlbyname(name, NULL, &len, NULL, 0) != 0 || len == 0) return nil;
-    char *buf = (char *)malloc(len);
+    char *buf = (char *)calloc(len + 1, 1);
     if (!buf) return nil;
     NSString *s = nil;
-    if (sysctlbyname(name, buf, &len, NULL, 0) == 0) s = [NSString stringWithUTF8String:buf];
+    if (sysctlbyname(name, buf, &len, NULL, 0) == 0) {
+        buf[len] = '\0';
+        s = [NSString stringWithUTF8String:buf];
+    }
     free(buf);
     return s;
 }
@@ -621,7 +724,12 @@ static void *ipc_manager(void *unused) {
         rctl_ipc *peer = rctl_ipc_connect(RCTL_IPC_SOCK_PATH);
         if (!peer) { usleep(500000); continue; }      // daemon not up yet
         NSLog(@"[rctl-sbcap] connected to rctld");
-        pthread_mutex_lock(&gIpcLock); gIpc = peer; const uint64_t guestGeneration = ++gIpcGeneration; pthread_mutex_unlock(&gIpcLock);
+        pthread_mutex_lock(&gIpcLock);
+        gIpc = peer;
+        const uint64_t guestGeneration = ++gIpcGeneration;
+        gIpcGenAtomic.store(guestGeneration, std::memory_order_release);
+        gIpcConnected.store(true, std::memory_order_release);
+        pthread_mutex_unlock(&gIpcLock);
 
         // IPC ownership survives daemon failure. Retirement marks queued events
         // invalid before its main-queue release; the query reply is a real fence.
@@ -681,13 +789,21 @@ static void *ipc_manager(void *unused) {
                 }
             }
             for (const auto &state : expired) releaseGuest(state);
-            std::lock_guard<std::mutex> lock(guests->mutex);
-            for (auto it=guests->cancelled.begin();it!=guests->cancelled.end();) {
-                if(guestNow()>=it->second)it=guests->cancelled.erase(it);else ++it;
+            std::vector<rctl::RetainedState<GuestState>> retiredReady;
+            {
+                std::lock_guard<std::mutex> lock(guests->mutex);
+                double now = guestNow();
+                for (auto it = guests->cancelled.begin(); it != guests->cancelled.end();) {
+                    if (now >= it->second) it = guests->cancelled.erase(it); else ++it;
+                }
+                for (auto it = guests->retiring.begin(); it != guests->retiring.end();) {
+                    if (!it->second->pending) {
+                        retiredReady.push_back(it->second);
+                        it = guests->retiring.erase(it);
+                    } else ++it;
+                }
             }
-            for (auto it=guests->retiring.begin();it!=guests->retiring.end();) {
-                if(!it->second->pending) {releaseGuest(it->second);it=guests->retiring.erase(it);}else ++it;
-            }
+            for (const auto &state : retiredReady) releaseGuest(state);
         });
         dispatch_resume(guestTimer);
 
@@ -730,7 +846,9 @@ static void *ipc_manager(void *unused) {
                 rctl_ipc_key m; memcpy(&m, buf, sizeof m);
                 if (m.page == 0xF0) { if (m.down) rctl_system_action(m.usage); }
                 else if (m.page == 0xF1) rctl_set_brightness(m.usage / 1000.0);
-                else if (m.page == 0xF2) rctl_set_output_volume(m.usage / 1000.0);
+                else if (m.page == 0xF2) {
+                    rctl_schedule_output_volume(m.usage / 1000.0);
+                }
                 else rctl_input_key(m.page, m.usage, m.down);
             } else if (type == RCTL_MSG_CONFIG && len >= sizeof(rctl_ipc_config)) {
                 rctl_ipc_config m; memcpy(&m, buf, sizeof m);
@@ -766,11 +884,20 @@ static void *ipc_manager(void *unused) {
                     NSDictionary *arguments = [command[@"args"] isKindOfClass:[NSDictionary class]] ? command[@"args"] : nil;
                     double deadline = [command[@"deadline"] doubleValue];
                     rctl::RetainedState<GuestState> state;
-                    if (owner.length && owner.length < 64 && operation && arguments && std::isfinite(deadline) && deadline > guestNow() && deadline <= guestNow() + 20.1) {
+                    const char *ownerUTF8 = owner.length && owner.length < 64 ? owner.UTF8String : NULL;
+                    const size_t ownerUtf8Len = ownerUTF8 ? strnlen(ownerUTF8, 64) : 0;
+                    const double now = guestNow();
+                    if (ownerUtf8Len > 0 && ownerUtf8Len < 64 && ownerUtf8Len == [owner lengthOfBytesUsingEncoding:NSUTF8StringEncoding] &&
+                        operation && arguments && std::isfinite(deadline) && deadline > now && deadline <= now + 20.1) {
+                        std::string ownerStr(ownerUTF8, ownerUtf8Len);
                         std::lock_guard<std::mutex> lock(guests->mutex);
-                        auto it = guests->states.find(owner.UTF8String);
+                        auto it = guests->states.find(ownerStr);
                         if (it != guests->states.end()) state = it->second;
-                        else if (!guests->cancelled.count(owner.UTF8String) && guests->states.size() < 16 && guests->cancelled.size() < 512) { state = rctl::RetainedState<GuestState>::create(); state->owner = owner.UTF8String; guests->states.emplace(owner.UTF8String, state); }
+                        else if (!guests->cancelled.count(ownerStr) && guests->states.size() < 16 && guests->cancelled.size() < 512) {
+                            state = rctl::RetainedState<GuestState>::create();
+                            state->owner = ownerStr;
+                            guests->states.emplace(std::move(ownerStr), state);
+                        }
                         if (state) state->deadline = deadline;
                     }
                     if (!state || state->pending.fetch_add(1) >= 64) {
@@ -932,9 +1059,20 @@ static void *ipc_manager(void *unused) {
         auto closingGuests = retireGuest("");
         dispatch_async(dispatch_get_main_queue(), ^{ for (const auto &state : closingGuests) releaseGuest(state); });
         NSLog(@"[rctl-sbcap] rctld disconnected");
-        dispatch_async(dispatch_get_main_queue(), ^{ rctl_game_keyboard_stop(); });
-        dispatch_async(dispatch_get_main_queue(), ^{ rctl_game_pointer_stop(); });
-        pthread_mutex_lock(&gIpcLock); if (gIpc == peer) gIpc = NULL; pthread_mutex_unlock(&gIpcLock);
+        // Idle means idle: release capture, encoder, timers, power assertion,
+        // and held virtual/touch inputs when the daemon disconnects.
+        rctl_set_media_state(false, false);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            rctl_game_keyboard_stop();
+            rctl_game_pointer_stop();
+            rctl_input_release_all_touches();
+        });
+        pthread_mutex_lock(&gIpcLock);
+        if (gIpc == peer) {
+            gIpc = NULL;
+            gIpcConnected.store(false, std::memory_order_release);
+        }
+        pthread_mutex_unlock(&gIpcLock);
         rctl_ipc_close(peer);
         usleep(300000);
     }
@@ -944,8 +1082,10 @@ static void *ipc_manager(void *unused) {
 // Authoritative interface orientation from FrontBoard (matches the framebuffer).
 static int current_orientation(void) {
     if (!gOrientObserver) return 0;
-    long o = ((long (*)(id, SEL))objc_msgSend)(gOrientObserver,
-                NSSelectorFromString(@"activeInterfaceOrientation"));
+    static SEL selActiveOrientation = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ selActiveOrientation = NSSelectorFromString(@"activeInterfaceOrientation"); });
+    long o = ((long (*)(id, SEL))objc_msgSend)(gOrientObserver, selActiveOrientation);
     return (int)o;
 }
 
@@ -961,20 +1101,28 @@ static void start_awake_timer(void) {
 
 // Poll the foreground app's interface orientation and forward changes (debounced:
 // commit only after a reading holds for 2 ticks, to drop transients while rotating).
+// Sends only when the committed orientation or IPC connection generation changes,
+// avoiding 4 Hz redundant IPC + WebRTC state DataChannel broadcasts.
 static void start_orient_timer(void) {
     if (gOrientTimer) return;
+    __block int cand = 0, candN = 0, sent = 1, lastSent = 0;
+    __block uint64_t lastGen = 0;
     gOrientTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
     dispatch_source_set_timer(gOrientTimer, DISPATCH_TIME_NOW,
                               (uint64_t)(250 * NSEC_PER_MSEC), (uint64_t)(50 * NSEC_PER_MSEC));
     dispatch_source_set_event_handler(gOrientTimer, ^{
         int raw = current_orientation();
         if (raw < 1 || raw > 4) raw = rctl_input_window_orientation();
-        static int cand = 0, candN = 0, sent = 1;
         if (raw >= 1 && raw <= 4) {
             if (raw == cand) candN++; else { cand = raw; candN = 1; }
             if (candN >= 2) sent = cand;
         }
-        send_orient(sent);
+        uint64_t gen = gIpcGenAtomic.load(std::memory_order_acquire);
+        if (sent != lastSent || gen != lastGen) {
+            lastSent = sent;
+            lastGen = gen;
+            send_orient(sent);
+        }
     });
     dispatch_resume(gOrientTimer);
 }
@@ -996,6 +1144,8 @@ static void rctl_set_media_state(bool capture, bool awake) {
             } else {
                 if (gSession) { rctl_session_stop(gSession); gSession = NULL; }
                 stop_timer(&gOrientTimer);
+                free_video_send_buf();
+                rctl_input_release_all_touches();
             }
         }
         if (awake != gKeepAwake) {
@@ -1019,7 +1169,8 @@ static void rctl_set_media_state(bool capture, bool awake) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             // Connect to the daemon (retrying) on a background thread.
-            pthread_t t; pthread_create(&t, NULL, ipc_manager, NULL);
+            pthread_t t;
+            if (pthread_create(&t, NULL, ipc_manager, NULL) == 0) pthread_detach(t);
 
             // Prepare the orientation observer, but DON'T start capturing yet.
             // We stay IDLE (no capture, no keep-awake, device free to sleep) until
