@@ -76,6 +76,10 @@ const errorCodes = new Set(contract.errors)
 const fail = (message) => { failed = true; process.stderr.write(`${message}\n`) }
 
 const requestValidator = validators.get('controller-operations.schema.json')
+// Containers nested in a value, the value itself included. Requests deeper than
+// controller_request_depth are refused before parsing, like oversize ones.
+const nesting = (value) => value !== null && typeof value === 'object'
+  ? 1 + Math.max(0, ...Object.values(value).map(nesting)) : 0
 const corpus = JSON.parse(await readFile(resolve(root, 'fixtures/controller-operations-v1.json'), 'utf8'))
 for (const testCase of corpus.cases) {
   const where = `controller-operations-v1.json ${testCase.name}`
@@ -90,14 +94,16 @@ for (const testCase of corpus.cases) {
     if ((expect.result === undefined) === (expect.error === undefined)) fail(`${at}: expect exactly one of result and error`)
     if (expect.error !== undefined && !errorCodes.has(expect.error)) fail(`${at}: ${expect.error} is not a contract error`)
     const request = step.request
-    const correlated = request !== undefined && Number.isSafeInteger(request.id) && request.id > 0 &&
+    const tooDeep = request !== undefined && nesting(request) > limits.controller_request_depth
+    const correlated = request !== undefined && Number.isSafeInteger(request.id) && request.id > 0 && !tooDeep &&
       (step.request_bytes === undefined || step.request_bytes <= limits.controller_request_bytes)
     if (expect.id !== undefined && (!correlated || expect.id !== request.id)) fail(`${at}: expect.id must echo a valid request id`)
     if (expect.id === undefined && correlated) fail(`${at}: an error after a valid id is correlated`)
     if (!request) continue
-    const schemaValid = requestValidator(request)
+    const schemaValid = requestValidator(request) && !tooDeep
     const envelopeError = expect.error === 'invalid_request' || expect.error === 'request_too_large'
     if (schemaValid === envelopeError && expect.error !== 'request_too_large') fail(`${at}: schema validity disagrees with the expected envelope result`)
+    if (tooDeep && expect.error !== 'invalid_request') fail(`${at}: a request nested deeper than the limit must be invalid_request`)
     if (step.request_bytes > limits.controller_request_bytes && expect.error !== 'request_too_large') fail(`${at}: oversize must be request_too_large`)
     const operation = operations.get(request.op)
     if (!operation) {

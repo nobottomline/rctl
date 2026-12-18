@@ -119,8 +119,11 @@ struct Envelope {
 };
 
 // The id is recorded as soon as it is valid, so later envelope errors still
-// correlate. Errors before a valid id are sent without one.
+// correlate. Errors before a valid id are sent without one, also for a body
+// nested deeper than the contract allows: it is refused before it is parsed,
+// so no request value can recurse deeply when it is compared or serialized.
 const char *parseEnvelope(const char *body, size_t length, Envelope &out) {
+    if (!rctl::ops::nestingWithin(body, length, spec::requestDepth)) return "invalid_request";
     json message = json::parse(body, body + length, nullptr, false);
     if (message.is_discarded() || !message.is_object()) return "invalid_request";
     auto id = message.find("id");
@@ -392,13 +395,13 @@ json issueConfirmation(Session &session, const json &args) {
     rejectReserved(targetArgs);
     if (targetArgs.contains("token")) fail("invalid_argument");
     // Issuing a token never widens access: it requires the target's scope and
-    // a device that serves the target.
+    // a device that serves the target, and validates the target's arguments.
     auto scope = requiredScope(*target, targetArgs);
     if (scope.empty() || !session.has(scope)) fail("permission_denied");
     if (!available(target->feature)) fail("operation_unavailable");
-    (void)normalize(targetName, targetArgs);
+    const json canonical = normalize(targetName, targetArgs);
     std::lock_guard<std::mutex> lock(session.state);
-    auto token = session.confirmation.issue(targetName, targetArgs.dump(), clock(), spec::confirmationSeconds);
+    auto token = session.confirmation.issue(targetName, canonical.dump(), clock(), spec::confirmationSeconds);
     return {{"token", token}, {"expires_in", (int)spec::confirmationSeconds}};
 }
 
@@ -448,20 +451,17 @@ json run(const std::shared_ptr<Session> &owned, const Envelope &request) {
     auto scope = requiredScope(*operation, request.args);
     if (!session.has(scope)) fail("permission_denied");
     if (!available(operation->feature)) fail("operation_unavailable");
-    json arguments = request.args;
-    std::string token;
-    const bool confirm = needsConfirmation(*operation, arguments);
-    if (confirm) {
-        auto it = arguments.find("token");
-        if (it == arguments.end()) fail("confirmation_required");
+    // Arguments before confirmation (contract order of checks). The raw
+    // arguments are never copied or serialized: the canonical ones are flat,
+    // bounded, and what a confirmation token binds.
+    json canonical = normalize(request.op, request.args);
+    if (needsConfirmation(*operation, request.args)) {
+        auto it = request.args.find("token");
+        if (it == request.args.end()) fail("confirmation_required");
         if (!it->is_string() || it->get<std::string>().size() > 64) fail("invalid_or_expired_confirmation");
-        token = it->get<std::string>();
-        arguments.erase("token");
-    }
-    json canonical = normalize(request.op, arguments);
-    if (confirm) {
         std::lock_guard<std::mutex> lock(session.state);
-        if (!session.confirmation.consume(token, request.op, arguments.dump(), clock())) fail("invalid_or_expired_confirmation");
+        if (!session.confirmation.consume(it->get<std::string>(), request.op, canonical.dump(), clock()))
+            fail("invalid_or_expired_confirmation");
     }
     requireCurrent(session);
     json result;
@@ -528,7 +528,8 @@ void execute(void *raw) {
     task->reply(task->context, value.c_str());
 }
 
-std::shared_ptr<Session> sessionFor(const char *owner, const char *scopes) {
+std::shared_ptr<Session> sessionFor(const char *owner, const char *scopes, bool &created) {
+    created = false;
     std::lock_guard<std::mutex> lock(sessionsMutex);
     auto &slot = sessions[owner];
     if (!slot) {
@@ -542,6 +543,7 @@ std::shared_ptr<Session> sessionFor(const char *owner, const char *scopes) {
         slot->transferSink = std::make_unique<TransferSink>(owner);
         slot->pumpQueue = dispatch_queue_create("com.greatlove.rctl.controller-transfer", DISPATCH_QUEUE_SERIAL);
         if (slot->has("terminal")) slot->terminal = std::make_shared<rctl::terminal::Terminal>(std::make_shared<TerminalSink>(owner));
+        created = true;
     }
     return slot;
 }
@@ -553,8 +555,24 @@ void request(const char *owner, const char *scopes, const char *body, size_t len
     if (const char *error = parseEnvelope(body, length, envelope)) { reply(context, errorReply(envelope.id, error).c_str()); return; }
     // Check the lease before creating state: a retired owner gets no session.
     if (!rctl_webrtc_controller_operations_current(owner)) { reply(context, errorReply(envelope.id, "access_ended").c_str()); return; }
-    auto session = sessionFor(owner, scopes);
+    bool created = false;
+    auto session = sessionFor(owner, scopes, created);
     if (!session) { reply(context, errorReply(envelope.id, "busy").c_str()); return; }
+    // The lease may have been retired, and end() may have found no session to
+    // end, between the check above and the insertion. The bridge retires the
+    // lease before it calls end(), so checking again after the insertion is
+    // enough: a stale creator withdraws its session unless a request was
+    // admitted before the session was marked ended (then end() still runs).
+    if (created && !rctl_webrtc_controller_operations_current(owner)) {
+        session->ended.store(true);
+        if (session->pending.load() == 0) {
+            std::lock_guard<std::mutex> lock(sessionsMutex);
+            auto it = sessions.find(owner);
+            if (it != sessions.end() && it->second == session) sessions.erase(it);
+        }
+        reply(context, errorReply(envelope.id, "access_ended").c_str());
+        return;
+    }
     if (session->ended.load()) {
         reply(context, errorReply(envelope.id, "access_ended").c_str());
         return;

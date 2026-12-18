@@ -120,6 +120,26 @@ int main() {
         assert(recovered["id"]==72&&recovered["result"].contains("items"));
         assert(response(malformed->owner.c_str(), R"({"id":73,"op":"files.list","args":null})")["error"]=="invalid_request");
         assert(end(malformed->owner.c_str()));
+        // A ~48 KB body nested ~24,000 deep used to overflow the dispatch
+        // worker's stack while its arguments were copied or serialized; it is
+        // refused before parsing now, and the session keeps working.
+        auto deep=std::make_shared<Context>();
+        deep->owner="deep-owner";deep->deadline=now()+20;
+        deep->rights={"files.list","files.delete"};
+        deep->exchange=std::make_unique<rctl::GuestFiles>(open(directory,O_RDONLY|O_DIRECTORY));
+        contexts[deep->owner]=deep;
+        const std::string open(24000,'['),close(24000,']');
+        for(const std::string &body:{
+                "{\"id\":81,\"op\":\"confirmation.issue\",\"args\":{\"operation\":\"files.delete\",\"args\":{\"z\":"+open+close+"}}}",
+                "{\"id\":82,\"op\":\"files.list\",\"args\":{\"z\":"+open+close+"}}",
+                "{\"id\":83,\"op\":\"files.list\",\"args\":{\"z\":"+std::string(16,'[')+std::string(16,']')+"}}"}) {
+            assert(body.size()<=49152);
+            auto refused=response(deep->owner.c_str(),body);
+            assert(refused["error"]=="invalid_request");
+        }
+        auto shallow=response(deep->owner.c_str(),"{\"id\":84,\"op\":\"files.list\",\"args\":{\"z\":"+std::string(14,'[')+std::string(14,']')+"}}");
+        assert(shallow["id"]==84&&shallow["result"].contains("items"));
+        assert(deep->pending==0&&end(deep->owner.c_str()));
         std::filesystem::remove_all(root);
     }
 }

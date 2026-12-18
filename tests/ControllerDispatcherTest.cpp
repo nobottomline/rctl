@@ -15,9 +15,15 @@
 
 static std::mutex currentMutex;
 static std::set<std::string> currentOwners;
+// Owners whose lease answers "current" this many more times, then retires:
+// the bridge retiring a lease between two checks of one request.
+static std::map<std::string, int> retiringAfter;
 extern "C" bool rctl_webrtc_controller_operations_current(const char *owner) {
     std::lock_guard<std::mutex> lock(currentMutex);
-    return owner && currentOwners.count(owner);
+    if (!owner) return false;
+    auto flip = retiringAfter.find(owner);
+    if (flip != retiringAfter.end()) return flip->second-- > 0;
+    return currentOwners.count(owner) != 0;
 }
 static rctl_controller_request installedRequest = nullptr;
 static bool (*installedEnd)(const char *) = nullptr;
@@ -858,6 +864,53 @@ void testTerminalSessions() {
 
 // --- Review round 1 -------------------------------------------------------------
 
+// A ~48 KB request nested ~24,000 deep is refused before it is parsed, also
+// when it targets confirmation (whose arguments used to be copied and
+// serialized). Run from a dispatch worker with its 512 KiB stack, as in rctld.
+void testDeepNesting() {
+    enableFeatures({spec::Feature::OperationsV1, spec::Feature::TransferV2});
+    const std::string owner = "deep";
+    setCurrent(owner, true);
+    const json scopes = {"screen.view", "system.destructive"};
+    const std::string open(24000, '['), close(24000, ']');
+    const std::vector<std::string> bodies = {
+        "{\"id\":7,\"op\":\"confirmation.issue\",\"args\":{\"operation\":\"system.respring\",\"args\":{\"z\":" + open + close + "}}}",
+        "{\"id\":8,\"op\":\"device.info\",\"args\":{\"z\":" + open + close + "}}",
+        "{\"id\":9,\"op\":\"system.respring\",\"args\":{\"token\":\"x\",\"z\":" + open + close + "}}",
+        // Brackets inside strings do not count; 17 levels do.
+        "{\"id\":10,\"op\":\"device.info\",\"args\":{\"z\":\"" + std::string(2000, '[') + "\",\"y\":" + std::string(15, '[') + std::string(15, ']') + "}}",
+    };
+    for (const auto &body : bodies) assert(body.size() <= spec::requestBytes);
+    struct Context { const std::vector<std::string> *bodies; const json *scopes; const std::string *owner; std::vector<json> replies; } context{&bodies, &scopes, &owner, {}};
+    dispatch_sync_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &context, [](void *raw) {
+        auto &c = *static_cast<Context *>(raw);
+        for (const auto &body : *c.bodies) c.replies.push_back(send(*c.owner, *c.scopes, body));
+    });
+    for (const auto &reply : context.replies) assert(reply == json({{"error", "invalid_request"}}));
+    // At the limit (16 levels) a request is served and the extra field ignored.
+    auto served = send(owner, scopes, "{\"id\":11,\"op\":\"device.info\",\"args\":{\"y\":" + std::string(14, '[') + std::string(14, ']') + "}}");
+    assert(served["id"] == 11 && served.contains("result"));
+    assert(deviceCalls(owner) == 1);
+    assert(rctl::ops::nestingWithin("{\"a\":\"\\\"[[[\"}", 12, 1) && !rctl::ops::nestingWithin("[[", 2, 1));
+    finish(owner);
+    std::cout << "deep nesting refused before parsing on a dispatch worker (confirmation, plain and token paths)\n";
+}
+
+// The lease retires between request()'s check and the session's creation; the
+// bridge's end() has already found nothing. The fresh session is withdrawn
+// instead of leaking a queue and a session slot.
+void testStaleSessionCreation() {
+    enableFeatures({spec::Feature::OperationsV1});
+    const std::string owner = "stale-creation";
+    { std::lock_guard<std::mutex> lock(currentMutex); retiringAfter[owner] = 1; }
+    assert(installedEnd(owner.c_str()));   // end() ran first and found no session
+    auto reply = call(owner, {"screen.view"}, "device.info", json::object(), 12);
+    assert(reply["error"] == "access_ended" && reply["id"] == 12);
+    assert(!sessionOf(owner) && deviceCalls(owner) == 0);
+    { std::lock_guard<std::mutex> lock(currentMutex); retiringAfter.erase(owner); }
+    std::cout << "a session created after retirement is withdrawn, not leaked\n";
+}
+
 // Frames for a session without transfers are answered only while the peer reads.
 void testStrangerFloodBound() {
     const std::string stranger = "flood-stranger";
@@ -894,6 +947,8 @@ int main(int argc, char **argv) {
     testTransferSessions();
     testRevocationMidTransfer();
     testTerminalSessions();
+    testDeepNesting();
+    testStaleSessionCreation();
     testStrangerFloodBound();
     (void)system(("rm -rf '" + sandbox + "'").c_str());
     std::cout << "controller dispatcher tests passed\n";

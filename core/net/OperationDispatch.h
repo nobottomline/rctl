@@ -78,6 +78,35 @@ struct RequestGate {
     }
 };
 
+// Containers a request may nest, the envelope object included. The nlohmann
+// parser is iterative, but copying or serializing a value recurses once per
+// level: a 48 KB body nested 24,000 deep overflows a 512 KiB dispatch worker
+// stack. Bodies are scanned before they are parsed, so no deeper value exists.
+inline constexpr unsigned maxNesting = 16;
+
+// False when `text` nests objects or arrays deeper than `limit`. Brackets in
+// strings do not count. Malformed text may pass; the parser rejects it, and a
+// valid document passes only if it is within the limit.
+inline bool nestingWithin(const char *text, size_t length, unsigned limit = maxNesting) {
+    unsigned depth = 0;
+    bool inString = false, escaped = false;
+    for (size_t i = 0; i < length; ++i) {
+        const char c = text[i];
+        if (inString) {
+            if (escaped) escaped = false;
+            else if (c == '\\') escaped = true;
+            else if (c == '"') inString = false;
+        } else if (c == '"') {
+            inString = true;
+        } else if (c == '[' || c == '{') {
+            if (++depth > limit) return false;
+        } else if ((c == ']' || c == '}') && depth) {
+            --depth;
+        }
+    }
+    return true;
+}
+
 // Fixed one-second window. Rejected requests still count, so a flood cannot
 // buy capacity by being refused.
 struct RateWindow {

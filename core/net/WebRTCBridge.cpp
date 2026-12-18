@@ -18,6 +18,7 @@
 #include "net/GuestInputState.h"
 #include "net/GuestOperations.h"
 #include "net/ControllerOperations.h"
+#include "net/OperationDispatch.h"
 #include "protocol/ControllerOperations.generated.h"
 #include <mach/mach_time.h>
 #include <cstdlib>
@@ -1475,6 +1476,8 @@ extern "C" void rctl_webrtc_close_owner(void *ctx) {
 // {type, id, kind, payload} envelope handle_signal expects, and dispatch.
 extern "C" void rctl_webrtc_handle_local_signal(const char *id, const char *browser_json) {
     if (!id || !browser_json) return;
+    // Copying the payload below recurses once per nesting level.
+    if (!rctl::ops::nestingWithin(browser_json, strlen(browser_json))) return;
     json b;
     try { b = json::parse(browser_json); } catch (...) { return; }
     json m = {{"type", "webrtc_signal"}, {"id", std::string(id)}};
@@ -1698,6 +1701,9 @@ static void authorization_tick(double now) {
 
 extern "C" void rctl_webrtc_handle_signal(const char *jsonStr) {
     if (!jsonStr) return;
+    // Payloads are copied below; a deeply nested one would recurse past the
+    // relay or signaling thread's stack.
+    if (!rctl::ops::nestingWithin(jsonStr, strlen(jsonStr))) return;
     json m;
     try { m = json::parse(jsonStr); } catch (...) { return; }
     if (!m.is_object() || !m.contains("id") || !m["id"].is_string() ||

@@ -50,9 +50,10 @@ are rejected with an uncorrelated `invalid_request`.
 - `op` is a string of at most 64 bytes; `args` is a JSON object.
 - A reply carries `result` (an object) or `error` (a code from
   `controller-operations.json`), never both.
-- An error detected before a valid `id` (malformed JSON, oversize, bad id) is
-  sent without `id`. Clients enforce the limits below, so this indicates a
-  client defect, not a recoverable condition.
+- An error detected before a valid `id` (malformed JSON, oversize, nesting
+  deeper than the limit, bad id) is sent without `id`. The device scans the
+  nesting before it parses a request. Clients enforce the limits below, so
+  this indicates a client defect, not a recoverable condition.
 - Receivers ignore unknown object fields in requests and replies. Unknown
   operations are errors.
 - The client never supplies authority. Arguments named `owner`,
@@ -64,6 +65,7 @@ are rejected with an uncorrelated `invalid_request`.
 | Limit | Value | Source |
 | --- | --- | --- |
 | Request | 49,152 bytes | `controller_request_bytes` |
+| Request nesting (objects and arrays, the envelope included) | 16 levels | `controller_request_depth` |
 | Reply | 65,536 bytes | `controller_reply_bytes` |
 | Outstanding requests per session | 6 | `controller_in_flight` |
 | Requests per second per session | 120 | `controller_requests_per_second` |
@@ -79,7 +81,8 @@ are dropped, not queued, when the peer stops reading.
 
 ## Order of checks
 
-1. Envelope: `invalid_request`, or `request_too_large` above the request limit.
+1. Envelope: `invalid_request` (also for nesting beyond the limit), or
+   `request_too_large` above the request limit.
 2. Session: `access_ended` when the lease is retired or expired, `rate_limited`,
    then `busy`.
 3. `unknown_operation` for a name outside the table. Nothing touches the device.
@@ -104,8 +107,11 @@ with exactly the same arguments plus `"token"`.
 - Issuing requires the target operation's scope and a device that serves it, and
   validates the target arguments, so a token is never spent on a refusal.
 - The token is single-use, belongs to the session that issued it, expires after
-  30 s, and binds the exact operation and the canonical JSON of its arguments.
-  A mismatching attempt does not consume it; a later exact use still works.
+  30 s, and binds the exact operation and its canonical arguments: the
+  validated arguments the operation takes, with defaults applied. Unknown
+  fields are not part of them, so a newer client's metadata does not change
+  what a token authorizes. A mismatching attempt does not consume it; a later
+  exact use still works.
 - A session holds one outstanding token; issuing replaces the previous one.
 - `files.upload.begin` needs a token only when `overwrite` is true.
 - `terminal.open` binds `{cols, rows}`; the iOS app requires LocalAuthentication

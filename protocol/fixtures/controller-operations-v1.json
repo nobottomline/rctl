@@ -101,6 +101,16 @@
     {"name": "protected-tweak", "scopes": ["screen.view", "system.destructive"], "features": ["controller.operations_v1", "controller.transfer_v2"], "executor": "device",
      "steps": [
        {"request": {"id": 49, "op": "confirmation.issue", "args": {"operation": "system.tweak_toggle", "args": {"name": "rctlsbcap", "enabled": false}}}, "expect": {"id": 49, "result": true}, "capture_token": true},
-       {"request": {"id": 50, "op": "system.tweak_toggle", "args": {"name": "rctlsbcap", "enabled": false, "token": "$token"}}, "expect": {"id": 50, "error": "protected_package"}}]}
+       {"request": {"id": 50, "op": "system.tweak_toggle", "args": {"name": "rctlsbcap", "enabled": false, "token": "$token"}}, "expect": {"id": 50, "error": "protected_package"}}]},
+    {"name": "request-nested-too-deep", "scopes": ["screen.view"], "features": ["controller.operations_v1"], "executor": "dispatcher",
+     "steps": [{"request": {"id": 51, "op": "device.info", "args": {"nest": [[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]}}, "expect": {"error": "invalid_request"}, "device_calls": 0}]},
+    {"name": "request-nested-at-limit", "scopes": ["screen.view"], "features": ["controller.operations_v1"], "executor": "dispatcher",
+     "steps": [{"request": {"id": 52, "op": "device.info", "args": {"nest": [[[[[[[[[[[[[[1]]]]]]]]]]]]]]}}, "expect": {"id": 52, "result": true}, "device_calls": 1}]},
+    {"name": "arguments-checked-before-confirmation", "scopes": ["screen.view", "system.destructive"], "features": ["controller.operations_v1", "controller.transfer_v2"], "executor": "dispatcher",
+     "steps": [{"request": {"id": 53, "op": "system.tweak_toggle", "args": {"name": "../Example", "enabled": false}}, "expect": {"id": 53, "error": "invalid_argument"}, "device_calls": 0}]},
+    {"name": "token-binds-canonical-arguments", "scopes": ["screen.view", "system.destructive"], "features": ["controller.operations_v1", "controller.transfer_v2"], "executor": "dispatcher",
+     "steps": [
+       {"request": {"id": 54, "op": "confirmation.issue", "args": {"operation": "system.tweak_toggle", "args": {"name": "ExampleTweak", "enabled": false, "note": {"from": "a newer client"}}}}, "expect": {"id": 54, "result": true}, "capture_token": true},
+       {"request": {"id": 55, "op": "system.tweak_toggle", "args": {"name": "ExampleTweak", "enabled": false, "token": "$token"}}, "expect": {"id": 55, "result": true}, "device_calls": 1}]}
   ]
 }

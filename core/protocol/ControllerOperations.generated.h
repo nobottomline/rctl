@@ -12,6 +12,7 @@ inline constexpr std::string_view transferChannel = "controller-transfer";
 inline constexpr std::string_view terminalChannel = "controller-terminal";
 
 inline constexpr size_t requestBytes = 49152;
+inline constexpr unsigned requestDepth = 16;
 inline constexpr size_t replyBytes = 65536;
 inline constexpr unsigned inFlight = 6;
 inline constexpr unsigned requestsPerSecond = 120;
