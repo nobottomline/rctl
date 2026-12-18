@@ -830,4 +830,49 @@ final class AppPerformanceAndLifecycleRegressionTests: XCTestCase {
             }
         }
     }
+
+    func testRemoteAudioRegistryPrunesDeadServicesAndViewControllerDeallocates() {
+        weak var weakServices: RemoteDeviceServices?
+        weak var weakController: RemoteAudioController?
+        weak var weakVC: RemoteAudioViewController?
+
+        autoreleasepool {
+            let context = RemoteFeatureContext(
+                isLocal: true, scopes: nil,
+                deviceFeatures: ["audio.playback", "audio.room_mic", "audio.virtual_mic"],
+                channels: ["control": .open, "audio": .open, "room-mic": .open, "mic-in": .open],
+                connected: true
+            )
+            let services = RemoteDeviceServices(
+                http: nil, realtime: RctlRealtimeSession { _ in },
+                deviceName: "Audio iPad", featureContext: context, isDemo: true
+            )
+            weakServices = services
+            let controller = RemoteAudioController.controller(for: services)
+            weakController = controller
+            let vc = RemoteAudioViewController(controller: controller, shareFiles: TemporaryShareFiles())
+            weakVC = vc
+            let host = ListsTraitHost(category: .large)
+            defer { host.tearDown() }
+            vc.view.frame = CGRect(x: 0, y: 0, width: 393, height: 600)
+            host.host(vc.view)
+            controller.setListen(true)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            vc.view.removeFromSuperview()
+            // Intentionally drop services without calling invalidate() to prove registry pruning works.
+        }
+
+        XCTAssertNil(weakServices)
+        XCTAssertNil(weakVC, "RemoteAudioViewController must release without a CADisplayLink retain cycle")
+
+        // Trigger pruning via lookup on a fresh services instance.
+        let probe = RemoteDeviceServices(
+            http: nil, realtime: RctlRealtimeSession { _ in },
+            deviceName: "Probe", featureContext: RemoteFeatureContext(isLocal: true, scopes: nil, deviceFeatures: nil, channels: [:], connected: false),
+            isDemo: true
+        )
+        defer { probe.invalidate() }
+        XCTAssertNil(RemoteAudioController.existingController(for: probe))
+        XCTAssertNil(weakController, "Dead audio registry entry must be pruned and shut down")
+    }
 }

@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import Foundation
 
@@ -38,24 +39,86 @@ public final class RctlAudioPlayback: RctlAudioPacketReceiver, @unchecked Sendab
     }
 
     let queue = DispatchQueue(label: "com.greatlove.rctl.audio.playback", qos: .userInteractive)
-    private let gains: [RctlAudioStream: Float]
+    private let gains: StreamSlots<Float>
 
     // Guarded by `lock` (read on the network thread).
     private let lock = NSLock()
-    private var enabled: Set<RctlAudioStream> = []
-    private var pending: [RctlAudioStream: Int] = [:]
-    private var levels: [RctlAudioStream: (peak: Float, at: TimeInterval)] = [:]
-    private var dropped: [RctlAudioStream: Int] = [:]
+    private var enabled = StreamSlots(playback: false, roomMicrophone: false)
+    private var queued = StreamSlots<[(packet: Data, channels: Int)]>(playback: [], roomMicrophone: [])
+    private var drainScheduled = false
+    private var levels = StreamSlots<(peak: Float, at: TimeInterval)?>(playback: nil, roomMicrophone: nil)
+    private var dropped = StreamSlots(playback: 0, roomMicrophone: 0)
     private var failureHandler: (@Sendable (RctlAudioPipelineError) -> Void)?
 
     // Confined to `queue`.
     private var engine: AVAudioEngine?
-    private var players: [RctlAudioStream: StreamPlayer] = [:]
+    private var players = StreamSlots<StreamPlayer?>(playback: nil, roomMicrophone: nil)
     private var configurationObserver: NSObjectProtocol?
     private let outputFormat: AVAudioFormat
 
+    private struct StreamSlots<Value> {
+        var playback: Value
+        var roomMicrophone: Value
+
+        @inline(__always)
+        subscript(_ stream: RctlAudioStream) -> Value {
+            get {
+                switch stream {
+                case .playback: playback
+                case .roomMicrophone: roomMicrophone
+                }
+            }
+            set {
+                switch stream {
+                case .playback: playback = newValue
+                case .roomMicrophone: roomMicrophone = newValue
+                }
+            }
+        }
+    }
+
+    /// Bounded pool of reusable stereo output buffers returned by AVAudioPlayerNode's
+    /// `.dataConsumed` callback so steady-state 50 Hz playback allocates no PCM buffers.
+    private final class StereoBufferPool: @unchecked Sendable {
+        private let lock = NSLock()
+        private var free: [AVAudioPCMBuffer] = []
+        private let maxCount = 16
+
+        func acquire(format: AVAudioFormat, frameCapacity: AVAudioFrameCount) -> AVAudioPCMBuffer? {
+            let recycled: AVAudioPCMBuffer? = lock.audioLocked {
+                while let candidate = free.popLast() {
+                    if candidate.frameCapacity >= frameCapacity {
+                        return candidate
+                    }
+                }
+                return nil
+            }
+            if let recycled { return recycled }
+            let cap = max(frameCapacity, AVAudioFrameCount(RctlOpus.framesPerPacket * 2))
+            return AVAudioPCMBuffer(pcmFormat: format, frameCapacity: cap)
+        }
+
+        func release(_ buffer: AVAudioPCMBuffer) {
+            lock.audioLocked {
+                guard free.count < maxCount else { return }
+                free.append(buffer)
+            }
+        }
+
+        func clear() {
+            lock.audioLocked { free.removeAll(keepingCapacity: false) }
+        }
+    }
+
+    /// Transfers exclusive ownership of a scheduled buffer back to the pool once
+    /// AudioToolbox signals `.dataConsumed` (the producer retains no reference).
+    private struct SendablePCMBuffer: @unchecked Sendable {
+        let buffer: AVAudioPCMBuffer
+    }
+
     private final class StreamPlayer {
         let node = AVAudioPlayerNode()
+        let pool = StereoBufferPool()
         var decoder: RctlOpusDecoder?
         var timeline = RctlAudioJitterTimeline()
         let gain: Float
@@ -63,9 +126,14 @@ public final class RctlAudioPlayback: RctlAudioPacketReceiver, @unchecked Sendab
     }
 
     public init(gains: [RctlAudioStream: Float] = RctlAudioPlayback.defaultGains) {
-        self.gains = gains
+        self.gains = StreamSlots(
+            playback: gains[.playback] ?? 1,
+            roomMicrophone: gains[.roomMicrophone] ?? 1
+        )
         // Both streams play through stereo nodes; mono is copied to both sides.
         outputFormat = RctlOpus.pcmFormat(channels: 2)!
+        queued.playback.reserveCapacity(Self.maximumPendingPackets)
+        queued.roomMicrophone.reserveCapacity(Self.maximumPendingPackets)
     }
 
     deinit {
@@ -83,8 +151,8 @@ public final class RctlAudioPlayback: RctlAudioPacketReceiver, @unchecked Sendab
                 do {
                     try startOnQueue(stream)
                     lock.audioLocked {
-                        enabled.insert(stream)
-                        pending[stream] = 0
+                        enabled[stream] = true
+                        queued[stream].removeAll(keepingCapacity: true)
                     }
                     continuation.resume()
                 } catch {
@@ -98,7 +166,8 @@ public final class RctlAudioPlayback: RctlAudioPacketReceiver, @unchecked Sendab
     /// left, the engine stop on the queue.
     public func stop(_ stream: RctlAudioStream) {
         lock.audioLocked {
-            enabled.remove(stream)
+            enabled[stream] = false
+            queued[stream].removeAll(keepingCapacity: true)
             levels[stream] = nil
         }
         queue.async { [self] in stopOnQueue(stream) }
@@ -106,11 +175,16 @@ public final class RctlAudioPlayback: RctlAudioPacketReceiver, @unchecked Sendab
 
     public func stopAll() {
         lock.audioLocked {
-            enabled.removeAll()
-            levels.removeAll()
+            enabled.playback = false
+            enabled.roomMicrophone = false
+            queued.playback.removeAll(keepingCapacity: true)
+            queued.roomMicrophone.removeAll(keepingCapacity: true)
+            levels.playback = nil
+            levels.roomMicrophone = nil
         }
         queue.async { [self] in
-            for stream in RctlAudioStream.allCases { stopOnQueue(stream) }
+            stopOnQueue(.playback)
+            stopOnQueue(.roomMicrophone)
         }
     }
 
@@ -122,7 +196,7 @@ public final class RctlAudioPlayback: RctlAudioPacketReceiver, @unchecked Sendab
     }
 
     public func isEnabled(_ stream: RctlAudioStream) -> Bool {
-        lock.audioLocked { enabled.contains(stream) }
+        lock.audioLocked { enabled[stream] }
     }
 
     /// Recent peak in 0...1; 0 when nothing played for a quarter second.
@@ -135,7 +209,7 @@ public final class RctlAudioPlayback: RctlAudioPacketReceiver, @unchecked Sendab
     }
 
     public func droppedPackets(of stream: RctlAudioStream) -> Int {
-        lock.audioLocked { dropped[stream] ?? 0 }
+        lock.audioLocked { dropped[stream] }
     }
 
     // MARK: RctlAudioPacketReceiver
@@ -145,21 +219,20 @@ public final class RctlAudioPlayback: RctlAudioPacketReceiver, @unchecked Sendab
         guard packet.count >= 2, packet.count <= RctlOpus.maximumPacketBytes + 1 else { return }
         let channels = Int(packet[packet.startIndex])
         guard channels == 1 || channels == 2 else { return }
-        let accepted: Bool = lock.audioLocked {
-            guard enabled.contains(stream) else { return false }
-            let waiting = pending[stream] ?? 0
-            guard waiting < Self.maximumPendingPackets else {
-                dropped[stream, default: 0] += 1
+        let shouldSchedule: Bool = lock.audioLocked {
+            guard enabled[stream] else { return false }
+            guard queued[stream].count < Self.maximumPendingPackets else {
+                dropped[stream] += 1
                 return false
             }
-            pending[stream] = waiting + 1
+            queued[stream].append((packet, channels))
+            if drainScheduled { return false }
+            drainScheduled = true
             return true
         }
-        guard accepted else { return }
-        let opus = packet.dropFirst()
+        guard shouldSchedule else { return }
         queue.async { [self] in
-            lock.audioLocked { pending[stream] = max(0, (pending[stream] ?? 1) - 1) }
-            decodeOnQueue(Data(opus), channels: channels, stream: stream)
+            drainQueuedOnQueue()
         }
     }
 
@@ -168,7 +241,7 @@ public final class RctlAudioPlayback: RctlAudioPacketReceiver, @unchecked Sendab
     private func startOnQueue(_ stream: RctlAudioStream) throws {
         if players[stream] != nil, engine?.isRunning == true { return }
         let engine = engine ?? makeEngine()
-        let player = players[stream] ?? StreamPlayer(gain: gains[stream] ?? 1)
+        let player = players[stream] ?? StreamPlayer(gain: gains[stream])
         if players[stream] == nil {
             engine.attach(player.node)
             engine.connect(player.node, to: engine.mainMixerNode, format: outputFormat)
@@ -198,11 +271,13 @@ public final class RctlAudioPlayback: RctlAudioPacketReceiver, @unchecked Sendab
     }
 
     private func stopOnQueue(_ stream: RctlAudioStream) {
-        if let player = players.removeValue(forKey: stream) {
+        if let player = players[stream] {
+            players[stream] = nil
             player.node.stop()
+            player.pool.clear()
             engine?.detach(player.node)
         }
-        guard players.isEmpty, let engine else { return }
+        guard players.playback == nil, players.roomMicrophone == nil, let engine else { return }
         engine.stop()
         if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver) }
         configurationObserver = nil
@@ -212,48 +287,99 @@ public final class RctlAudioPlayback: RctlAudioPacketReceiver, @unchecked Sendab
     /// The route or hardware format changed and the engine stopped. Restart
     /// once with fresh timelines; if that fails, stop and report.
     private func restartAfterConfigurationChange() {
-        guard let engine, !players.isEmpty, !engine.isRunning else { return }
+        guard let engine, (players.playback != nil || players.roomMicrophone != nil), !engine.isRunning else { return }
         engine.prepare()
         do {
             try engine.start()
-            for player in players.values {
-                player.timeline.reset()
-                player.node.play()
+            if let p = players.playback {
+                p.timeline.reset()
+                p.node.play()
+            }
+            if let p = players.roomMicrophone {
+                p.timeline.reset()
+                p.node.play()
             }
         } catch {
-            let streams = Array(players.keys)
+            let hadPlayback = players.playback != nil
+            let hadRoom = players.roomMicrophone != nil
             lock.audioLocked {
-                for stream in streams { enabled.remove(stream) }
-                levels.removeAll()
+                if hadPlayback { enabled.playback = false; levels.playback = nil }
+                if hadRoom { enabled.roomMicrophone = false; levels.roomMicrophone = nil }
             }
-            for stream in streams { stopOnQueue(stream) }
+            if hadPlayback { stopOnQueue(.playback) }
+            if hadRoom { stopOnQueue(.roomMicrophone) }
             onFailure?(.routeChanged)
         }
     }
 
-    private func decodeOnQueue(_ opus: Data, channels: Int, stream: RctlAudioStream) {
-        guard lock.audioLocked({ enabled.contains(stream) }),
-              let player = players[stream], let engine, engine.isRunning else { return }
+    private func drainQueuedOnQueue() {
+        var playbackBatch: [(packet: Data, channels: Int)] = []
+        var roomBatch: [(packet: Data, channels: Int)] = []
+        playbackBatch.reserveCapacity(Self.maximumPendingPackets)
+        roomBatch.reserveCapacity(Self.maximumPendingPackets)
+
+        while true {
+            var playbackEnabled = false
+            var roomEnabled = false
+            let hasWork: Bool = lock.audioLocked {
+                if queued.playback.isEmpty && queued.roomMicrophone.isEmpty {
+                    drainScheduled = false
+                    return false
+                }
+                playbackEnabled = enabled.playback
+                roomEnabled = enabled.roomMicrophone
+                swap(&playbackBatch, &queued.playback)
+                swap(&roomBatch, &queued.roomMicrophone)
+                return true
+            }
+            if !hasWork { return }
+
+            if playbackEnabled && !playbackBatch.isEmpty {
+                for item in playbackBatch {
+                    decodeOnQueue(packet: item.packet, channels: item.channels, stream: .playback)
+                }
+            }
+            playbackBatch.removeAll(keepingCapacity: true)
+
+            if roomEnabled && !roomBatch.isEmpty {
+                for item in roomBatch {
+                    decodeOnQueue(packet: item.packet, channels: item.channels, stream: .roomMicrophone)
+                }
+            }
+            roomBatch.removeAll(keepingCapacity: true)
+        }
+    }
+
+    private func decodeOnQueue(packet: Data, channels: Int, stream: RctlAudioStream) {
+        guard let player = players[stream], let engine, engine.isRunning else { return }
         if player.decoder?.channels != channels {
             // A mono/stereo switch rebuilds the decoder; the schedule continues.
             player.decoder = try? RctlOpusDecoder(channels: channels)
         }
-        guard let decoder = player.decoder,
-              let decoded = (try? decoder.decode(opus)) ?? nil,
-              let buffer = stereo(from: decoded, gain: player.gain) else { return }
+        guard let decoder = player.decoder else { return }
+        let decoded: AVAudioPCMBuffer? = packet.withUnsafeBytes { raw in
+            guard raw.count >= 2 else { return nil }
+            let opus = UnsafeRawBufferPointer(rebasing: raw[1...])
+            return (try? decoder.decodeIntoScratch(opus)) ?? nil
+        }
+        guard let decoded else { return }
+        let frames = Int(decoded.frameLength)
+        guard frames > 0 else { return }
         let now = playheadSampleTime(of: player.node)
-        switch player.timeline.place(frames: Int(buffer.frameLength), now: now) {
+        switch player.timeline.place(frames: frames, now: now) {
         case let .schedule(at: start, primed: _):
+            guard let output = player.pool.acquire(format: outputFormat, frameCapacity: AVAudioFrameCount(frames)),
+                  let peak = Self.fillStereoAndPeak(from: decoded, into: output, gain: player.gain) else { return }
             let when = AVAudioTime(sampleTime: start, atRate: RctlOpus.sampleRate)
-            player.node.scheduleBuffer(buffer, at: when, options: [], completionHandler: nil)
-            let peak = buffer.floatChannelData.map {
-                max(RctlAudioLevel.peak(UnsafeBufferPointer(start: $0[0], count: Int(buffer.frameLength))),
-                    RctlAudioLevel.peak(UnsafeBufferPointer(start: $0[1], count: Int(buffer.frameLength))))
-            } ?? 0
+            let pool = player.pool
+            let boxed = SendablePCMBuffer(buffer: output)
+            player.node.scheduleBuffer(output, at: when, options: [], completionCallbackType: .dataConsumed) { [weak pool] _ in
+                pool?.release(boxed.buffer)
+            }
             let uptime = ProcessInfo.processInfo.systemUptime
-            lock.audioLocked { if enabled.contains(stream) { levels[stream] = (peak, uptime) } }
+            lock.audioLocked { if enabled[stream] { levels[stream] = (peak, uptime) } }
         case .drop:
-            lock.audioLocked { dropped[stream, default: 0] += 1 }
+            lock.audioLocked { dropped[stream] += 1 }
         }
     }
 
@@ -263,24 +389,59 @@ public final class RctlAudioPlayback: RctlAudioPacketReceiver, @unchecked Sendab
         return time.sampleTime
     }
 
-    /// Copies decoded audio into the stereo node format with the stream gain.
-    private func stereo(from decoded: AVAudioPCMBuffer, gain: Float) -> AVAudioPCMBuffer? {
+    /// Copies decoded audio into a reusable stereo buffer with stream gain and
+    /// computes the clamped peak level in one pass.
+    static func fillStereoAndPeak(from decoded: AVAudioPCMBuffer, into output: AVAudioPCMBuffer, gain: Float) -> Float? {
         let frames = Int(decoded.frameLength)
-        guard frames > 0, let source = decoded.floatChannelData,
-              let output = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: AVAudioFrameCount(frames)),
+        guard frames > 0,
+              AVAudioFrameCount(frames) <= output.frameCapacity,
+              let source = decoded.floatChannelData,
               let target = output.floatChannelData else { return nil }
         output.frameLength = AVAudioFrameCount(frames)
         let sourceChannels = Int(decoded.format.channelCount)
-        for channel in 0..<2 {
-            let input = source[min(channel, sourceChannels - 1)]
-            let out = target[channel]
+        if sourceChannels == 1 {
+            let input = source[0]
+            let left = target[0]
+            let right = target[1]
+            let peak: Float
             if gain == 1 {
-                out.update(from: input, count: frames)
+                left.update(from: input, count: frames)
+                right.update(from: input, count: frames)
+                peak = RctlAudioLevel.peak(UnsafeBufferPointer(start: left, count: frames))
             } else {
-                for index in 0..<frames { out[index] = min(1, max(-1, input[index] * gain)) }
+                peak = scaleClampAndPeak(input: input, output: left, count: frames, gain: gain)
+                right.update(from: left, count: frames)
             }
+            return peak
         }
-        return output
+        let in0 = source[0]
+        let in1 = source[1]
+        let out0 = target[0]
+        let out1 = target[1]
+        if gain == 1 {
+            out0.update(from: in0, count: frames)
+            out1.update(from: in1, count: frames)
+            let p0 = RctlAudioLevel.peak(UnsafeBufferPointer(start: out0, count: frames))
+            let p1 = RctlAudioLevel.peak(UnsafeBufferPointer(start: out1, count: frames))
+            return max(p0, p1)
+        }
+        let p0 = scaleClampAndPeak(input: in0, output: out0, count: frames, gain: gain)
+        let p1 = scaleClampAndPeak(input: in1, output: out1, count: frames, gain: gain)
+        return max(p0, p1)
+    }
+
+    private static func scaleClampAndPeak(
+        input: UnsafePointer<Float>,
+        output: UnsafeMutablePointer<Float>,
+        count: Int,
+        gain: Float
+    ) -> Float {
+        var g = gain
+        vDSP_vsmul(input, 1, &g, output, 1, vDSP_Length(count))
+        var low: Float = -1
+        var high: Float = 1
+        vDSP_vclip(output, 1, &low, &high, output, 1, vDSP_Length(count))
+        return RctlAudioLevel.peak(UnsafeBufferPointer(start: output, count: count))
     }
 }
 
@@ -290,8 +451,8 @@ extension RctlAudioPlayback {
     /// tests); they are validated, counted and discarded on the queue.
     func enableForTesting(_ stream: RctlAudioStream) {
         lock.audioLocked {
-            enabled.insert(stream)
-            pending[stream] = 0
+            enabled[stream] = true
+            queued[stream].removeAll(keepingCapacity: true)
         }
     }
 }

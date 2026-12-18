@@ -1,3 +1,4 @@
+import AVFoundation
 import Darwin
 import Foundation
 import RctlProtocol
@@ -255,5 +256,94 @@ struct RctlRealtimeOptimizationRegressionTests {
             DispatchQueue.main.async { cont.resume() }
         }
         #expect(received == [.connection(.connected)])
+    }
+
+    @Test("Audio scratch decode, stereo gain/clamp/peak, and streaming chunker match reference behavior")
+    func audioDecodeStereoAndChunkerParity() throws {
+        // 1. Streaming UnsafeBufferPointer chunker matches array-returning append across odd sizes and overflow
+        var refChunker = RctlAudioFrameChunker(frameLength: 960, capacity: 4)
+        var fastChunker = RctlAudioFrameChunker(frameLength: 960, capacity: 4)
+        var counter: Float = 0
+        for size in [100, 1_000, 960, 5, 2_000, 960 * 8 + 77, 333, 1, 960 * 2] {
+            let block = (0..<size).map { _ -> Float in counter += 1; return counter }
+            let expected = refChunker.append(block)
+            var actual: [[Float]] = []
+            block.withUnsafeBufferPointer { ptr in
+                fastChunker.append(ptr) { frame in
+                    actual.append(Array(frame))
+                }
+            }
+            #expect(actual == expected)
+            #expect(fastChunker.pendingSamples == refChunker.pendingSamples)
+            #expect(fastChunker.discardedSamples == refChunker.discardedSamples)
+        }
+
+        // 2. RctlAudioLevel.peak matches scalar behavior on normal, saturated, NaN, and +/-Inf
+        let normal: [Float] = [-0.25, 0.75, -0.5]
+        #expect(normal.withUnsafeBufferPointer { RctlAudioLevel.peak($0) } == 0.75)
+        let withNaN: [Float] = [0.2, .nan, -0.6, 0.1]
+        #expect(withNaN.withUnsafeBufferPointer { RctlAudioLevel.peak($0) } == 0.6)
+        let withInf: [Float] = [0.2, .infinity, 0.3]
+        #expect(withInf.withUnsafeBufferPointer { RctlAudioLevel.peak($0) } == 0)
+
+        // 3. decodeIntoScratch reuses the same AVAudioPCMBuffer instance and matches public decode
+        let encoder = try RctlOpusEncoder()
+        let refDecoder = try RctlOpusDecoder(channels: 1)
+        let scratchDecoder = try RctlOpusDecoder(channels: 1)
+        let stereoFormat = try #require(RctlOpus.pcmFormat(channels: 2))
+        let stereoOut = try #require(AVAudioPCMBuffer(pcmFormat: stereoFormat, frameCapacity: AVAudioFrameCount(RctlOpus.framesPerPacket * 2)))
+        var firstScratchPtr: ObjectIdentifier?
+        for index in 0..<10 {
+            let tone = (0..<RctlOpus.framesPerPacket).map { i in
+                Float(0.6 * sin(2 * Double.pi * 440 * Double(i + index * RctlOpus.framesPerPacket) / RctlOpus.sampleRate))
+            }
+            guard let pkt = try tone.withUnsafeBufferPointer({ try encoder.encode($0) }) else { continue }
+            let refPCM = try refDecoder.decode(pkt)
+            let scratchPCM = try pkt.withUnsafeBytes { try scratchDecoder.decodeIntoScratch($0) }
+            #expect((refPCM == nil) == (scratchPCM == nil))
+            guard let refPCM, let scratchPCM else { continue }
+            let id = ObjectIdentifier(scratchPCM)
+            if let existing = firstScratchPtr {
+                #expect(id == existing, "decodeIntoScratch must reuse its scratch AVAudioPCMBuffer")
+            } else {
+                firstScratchPtr = id
+            }
+            #expect(refPCM.frameLength == scratchPCM.frameLength)
+            let peak = try #require(RctlAudioPlayback.fillStereoAndPeak(from: scratchPCM, into: stereoOut, gain: 3.0))
+            #expect(peak > 0 && peak <= 1)
+            let frames = Int(stereoOut.frameLength)
+            let l = stereoOut.floatChannelData![0]
+            let r = stereoOut.floatChannelData![1]
+            let src = refPCM.floatChannelData![0]
+            for i in 0..<frames {
+                let expected = min(1, max(-1, src[i] * 3.0))
+                #expect(abs(l[i] - expected) < 1e-5)
+                #expect(abs(r[i] - expected) < 1e-5)
+            }
+        }
+        #expect(firstScratchPtr != nil)
+    }
+
+    @Test("Talk capture pooled ingest is TSan-clean across concurrent tap callbacks and stops")
+    func talkCapturePooledIngestStress() async throws {
+        let capture = RctlTalkCapture { _ in true }
+        let fmt48 = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
+        let buf48 = AVAudioPCMBuffer(pcmFormat: fmt48, frameCapacity: 480)!
+        buf48.frameLength = 480
+        let fmt44 = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1)!
+        let buf44 = AVAudioPCMBuffer(pcmFormat: fmt44, frameCapacity: 441)!
+        buf44.frameLength = 441
+
+        for cycle in 0..<4 {
+            let gen = try capture.armForTesting()
+            let buf = cycle % 2 == 0 ? buf48 : buf44
+            for _ in 0..<40 {
+                capture.ingestForTesting(buf, generation: gen)
+            }
+            await capture.drain()
+            capture.stop()
+            await capture.drain()
+        }
+        #expect(!capture.isRunning)
     }
 }

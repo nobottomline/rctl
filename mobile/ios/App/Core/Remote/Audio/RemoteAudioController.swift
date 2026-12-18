@@ -573,7 +573,7 @@ final class RemoteAudioController: ObservableObject {
     }
 
     private func featureContextChanged(_ context: RemoteFeatureContext) {
-        guard !isShutDown else { return }
+        guard !isShutDown, context != featureContext else { return }
         featureContext = context
         let lost = [RemoteAudioSource.listen, .roomMicrophone, .talk].filter { source in
             state(of: source) != .off && !availability(of: Self.capability(of: source)).isAvailable
@@ -770,6 +770,7 @@ extension RemoteAudioController {
     /// Registry core; `make` builds the controller on first use (tests pass fakes).
     static func controller(for services: RemoteDeviceServices,
                            make: () -> RemoteAudioController) -> RemoteAudioController {
+        pruneDeadRegistryEntries()
         let key = ObjectIdentifier(services)
         if let entry = registry[key], entry.services === services { return entry.controller }
         let controller = make()
@@ -783,7 +784,15 @@ extension RemoteAudioController {
 
     /// The existing controller, without creating one.
     static func existingController(for services: RemoteDeviceServices) -> RemoteAudioController? {
+        pruneDeadRegistryEntries()
         guard let entry = registry[ObjectIdentifier(services)], entry.services === services else { return nil }
         return entry.controller
+    }
+
+    private static func pruneDeadRegistryEntries() {
+        for (key, entry) in registry where entry.services == nil {
+            entry.controller.shutdown()
+            registry.removeValue(forKey: key)
+        }
     }
 }

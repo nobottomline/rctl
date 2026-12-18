@@ -12,7 +12,7 @@ final class RemoteAudioViewController: UIViewController, RCSheetScrollable {
     private let scrollView = UIScrollView()
     private let content: RemoteAudioContentView
     private lazy var renderer = RenderScheduler { [weak self] in self?.render() }
-    private var meterLink: CADisplayLink?
+    private let meterLink = MeterLinkHolder()
     private var lastMessage: String?
     /// The press started Talk (hold); its release decides hold vs latch.
     private var pressStartedTalk = false
@@ -41,6 +41,7 @@ final class RemoteAudioViewController: UIViewController, RCSheetScrollable {
     deinit {
         talkTask?.cancel()
         shareTask?.cancel()
+        meterLink.invalidate()
     }
 
     override func viewDidLoad() {
@@ -138,14 +139,13 @@ final class RemoteAudioViewController: UIViewController, RCSheetScrollable {
 
     private func updateMeterLink() {
         let wanted = view.window != nil && controller.liveSources.contains { controller.state(of: $0) == .on }
-        if wanted, meterLink == nil {
-            let link = CADisplayLink(target: MeterLinkTarget(self), selector: #selector(MeterLinkTarget.tick))
+        if wanted, !meterLink.isActive {
+            let link = CADisplayLink(target: MeterLinkTarget(self), selector: #selector(MeterLinkTarget.tick(_:)))
             link.preferredFramesPerSecond = 20
             link.add(to: .main, forMode: .common)
-            meterLink = link
-        } else if !wanted, let link = meterLink {
-            link.invalidate()
-            meterLink = nil
+            meterLink.set(link)
+        } else if !wanted, meterLink.isActive {
+            meterLink.invalidate()
         }
     }
 
@@ -304,7 +304,31 @@ final class RemoteAudioViewController: UIViewController, RCSheetScrollable {
 #endif
 }
 
-/// Breaks the display link's strong reference to its target.
+/// Owns the meter display link so `RemoteAudioViewController.deinit` always
+/// invalidates it even if teardown skips `viewDidDisappear`.
+private final class MeterLinkHolder: @unchecked Sendable {
+    // Only accessed on the main thread (UIKit lifecycle + deinit).
+    private var link: CADisplayLink?
+
+    var isActive: Bool { link != nil }
+
+    func set(_ next: CADisplayLink) {
+        link?.invalidate()
+        link = next
+    }
+
+    func invalidate() {
+        link?.invalidate()
+        link = nil
+    }
+
+    deinit {
+        link?.invalidate()
+    }
+}
+
+/// Breaks the display link's strong reference to its target and self-invalidates
+/// if the view controller was already released.
 @MainActor
 private final class MeterLinkTarget: NSObject {
     weak var owner: RemoteAudioViewController?
@@ -313,8 +337,12 @@ private final class MeterLinkTarget: NSObject {
         self.owner = owner
     }
 
-    @objc func tick() {
-        owner?.tickMeters()
+    @objc func tick(_ link: CADisplayLink) {
+        guard let owner else {
+            link.invalidate()
+            return
+        }
+        owner.tickMeters()
     }
 }
 

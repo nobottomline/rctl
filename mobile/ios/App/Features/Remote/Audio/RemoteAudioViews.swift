@@ -385,7 +385,15 @@ final class RemoteAudioRecordingView: RCView {
     private(set) var content: Content?
     /// Every title and detail the card can show; its height fits the
     /// tallest, so changing state never moves the rows around it.
-    var reservedTexts: [(title: String, detail: String)] = [] { didSet { setNeedsLayout() } }
+    var reservedTexts: [(title: String, detail: String)] = [] {
+        didSet {
+            cachedReservedWidth = -1
+            setNeedsLayout()
+        }
+    }
+    private var cachedReservedWidth: CGFloat = -1
+    private var cachedReservedCategory: UIContentSizeCategory?
+    private var cachedReservedHeight: CGFloat = 0
     private let sizingTitle = RCLabel(style: .bodyStrong, lines: 2)
     private let sizingDetail = RCLabel(style: .footnote, lines: 0)
     private let tile = RCIconTile(glyph: .mic, tone: .accent, side: 40)
@@ -467,12 +475,19 @@ final class RemoteAudioRecordingView: RCView {
         let titleHeight = titleLabel.sizeThatFits(fit).height
         let detailHeight = detailLabel.sizeThatFits(fit).height
         let textHeight = titleHeight + 2 + detailHeight
-        var reserved = textHeight
-        for text in reservedTexts {
-            sizingTitle.text = text.title
-            sizingDetail.text = text.detail
-            reserved = max(reserved, sizingTitle.sizeThatFits(fit).height + 2 + sizingDetail.sizeThatFits(fit).height)
+        let category = traitCollection.preferredContentSizeCategory
+        if cachedReservedWidth != textWidth || cachedReservedCategory != category {
+            var measured: CGFloat = 0
+            for text in reservedTexts {
+                sizingTitle.text = text.title
+                sizingDetail.text = text.detail
+                measured = max(measured, sizingTitle.sizeThatFits(fit).height + 2 + sizingDetail.sizeThatFits(fit).height)
+            }
+            cachedReservedWidth = textWidth
+            cachedReservedCategory = category
+            cachedReservedHeight = measured
         }
+        let reserved = max(textHeight, cachedReservedHeight)
         let headerHeight = max(40, reserved)
         var y = inset
         if apply {
