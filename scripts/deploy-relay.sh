@@ -365,19 +365,20 @@ backup() {
   mkdir -p "$BACKUPS" || fail "cannot create $BACKUPS"
   own 0700 root:root "$BACKUPS"
   mkdir -m 0700 "$dir" || fail "cannot create backup $stamp"
-  cp -p "$BIN" "$dir/rctl-relay" || fail "cannot back up the binary"
-  cp -pR "$WEB_DIR" "$dir/web" || fail "cannot back up the web client"
-  install -m 0600 "$ENV_FILE" "$dir/relay.env" || fail "cannot back up relay.env"
+  cp -p "$BIN" "$dir/rctl-relay" || { rm -rf "$dir"; fail "cannot back up the binary"; }
+  cp -pR "$WEB_DIR" "$dir/web" || { rm -rf "$dir"; fail "cannot back up the web client"; }
+  install -m 0600 "$ENV_FILE" "$dir/relay.env" || { rm -rf "$dir"; fail "cannot back up relay.env"; }
   : >"$dir/MANIFEST"
   chmod 0600 "$dir/MANIFEST"
   if [[ -f "$DB" ]]; then
-    mode_owner="$(file_meta "$DB")" || fail "cannot read database metadata"
+    mode_owner="$(file_meta "$DB")" || { rm -rf "$dir"; fail "cannot read database metadata"; }
     if command -v sqlite3 >/dev/null 2>&1; then
-      sqlite3 "$DB" ".backup '$dir/rctl-relay.db'" || fail "sqlite3 database backup failed"
-      [[ -s "$dir/rctl-relay.db" ]] || fail "sqlite3 database backup is empty"
-      integrity="$(sqlite3 "$dir/rctl-relay.db" 'PRAGMA integrity_check;')" ||
-        fail "cannot check the database backup"
-      [[ "$integrity" == ok ]] || fail "database backup failed its integrity check"
+      sqlite3 -batch -init /dev/null "$DB" ".backup '$dir/rctl-relay.db'" || { rm -rf "$dir"; fail "sqlite3 database backup failed"; }
+      [[ -s "$dir/rctl-relay.db" ]] || { rm -rf "$dir"; fail "sqlite3 database backup is empty"; }
+      integrity="$(sqlite3 -batch -init /dev/null "$dir/rctl-relay.db" 'PRAGMA integrity_check;')" || {
+        rm -rf "$dir"; fail "cannot check the database backup"
+      }
+      [[ "$integrity" == ok ]] || { rm -rf "$dir"; fail "database backup failed its integrity check"; }
       chmod 0600 "$dir/rctl-relay.db"
       echo "db_method=sqlite3" >>"$dir/MANIFEST"
     else
@@ -604,7 +605,10 @@ main() {
   say "applying on the host"
   if ! result="$(remote apply "$stage" "$EXPECTED_VERSION" "$bin_sha" "$html_sha" "$KEEP")"; then
     printf '%s\n' "$result"
-    die "deployment failed; the host was rolled back to its backup"
+    if printf '%s\n' "$result" | grep -q '^BACKUP='; then
+      die "deployment failed; the host was rolled back to its backup"
+    fi
+    die "deployment failed before replacing the service"
   fi
   printf '%s\n' "$result"
   say "relay $EXPECTED_VERSION deployed and verified"

@@ -411,6 +411,22 @@ if grep -q 0.4.5 "$host/state/version" && grep -q '<title>old' "$host/opt/rctl-r
 else
   bad "backup failure left the relay running unchanged"
 fi
+if [[ "$(find "$host/opt/rctl-relay/backups" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d ' ')" == 0 ]]; then
+  ok "failed backup removed incomplete backup directory"
+else
+  bad "failed backup removed incomplete backup directory"
+fi
+
+if command -v sqlite3 >/dev/null 2>&1; then
+  sqliterc_home="$TMP/sqliterc-home"
+  mkdir -p "$sqliterc_home"
+  printf '.headers on\n.mode column\n' >"$sqliterc_home/.sqliterc"
+  make_candidate "$good"
+  reset_host
+  expect "deploy ignores formatted host .sqliterc during integrity check" 0 "DEPLOYED_VERSION=$good" -- \
+    env HOME="$sqliterc_home" PATH="$bin:$PATH" RCTL_RELAY_SSH=relay-host RCTL_RELAY_REMOTE_PREFIX="$host" \
+    RCTL_REPO=example/rctl "$DEPLOY" --candidate "$tag" --yes
+fi
 
 make_candidate "$good"
 printf 'tampered\n' >>"$fixtures/control.html"
