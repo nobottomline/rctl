@@ -11,6 +11,7 @@ import {
 import {
   memo,
   useDeferredValue,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -176,7 +177,7 @@ export function ThemeSection() {
                           <Button
                             variant="ghost"
                             size="icon-xs"
-                            aria-label="Theme actions"
+                            aria-label={`${th.name}, theme actions`}
                             className="text-muted-foreground"
                           />
                         }
@@ -280,6 +281,7 @@ const ThemePreview = memo(function ThemePreview({
     tokens.accent.toLowerCase() === tokens.text.toLowerCase() ? tokens.warning : tokens.accent
   return (
     <div
+      aria-hidden
       className={cn("relative overflow-hidden rounded-md border", className)}
       style={{ background: tokens.background, borderColor: tokens.border }}
     >
@@ -378,10 +380,12 @@ function ThemeCard({
   onSelect: () => void
   menu: React.ReactNode
 }) {
+  // One toggle per theme, named by the theme: the preview and the name
+  // are its face. The actions menu sits beside it, not inside it.
   return (
     <div
       className={cn(
-        "group rounded-2xl border bg-card p-2 shadow-lift transition-[border-color,box-shadow] duration-150",
+        "group relative rounded-2xl border bg-card p-2 shadow-lift transition-[border-color,box-shadow] duration-150",
         selected
           ? "border-transparent ring-2 ring-ring"
           : "hover:border-foreground/15"
@@ -390,22 +394,16 @@ function ThemeCard({
       <button
         type="button"
         onClick={onSelect}
-        className="block w-full rounded-md text-left outline-none focus-visible:ring-1 focus-visible:ring-ring/40"
         aria-pressed={selected}
+        className="block w-full rounded-lg text-left outline-none focus-visible:ring-3 focus-visible:ring-ring/40"
       >
         <ThemePreview tokens={theme.tokens} className="aspect-[16/9]" />
+        <span className="mt-2 flex min-h-6 items-center gap-1.5 px-0.5 pr-7">
+          {selected && <CheckIcon className="size-3.5 shrink-0 text-brand" aria-hidden />}
+          <span className="min-w-0 flex-1 truncate text-[13px] font-medium">{theme.name}</span>
+        </span>
       </button>
-      <div className="mt-2 flex items-center gap-1.5 px-0.5">
-        {selected && <CheckIcon className="size-3.5 text-brand" />}
-        <button
-          type="button"
-          onClick={onSelect}
-          className="min-w-0 flex-1 truncate rounded-sm text-left text-[13px] font-medium outline-none focus-visible:ring-1 focus-visible:ring-ring/40"
-        >
-          {theme.name}
-        </button>
-        {menu}
-      </div>
+      <div className="absolute right-2 bottom-2">{menu}</div>
     </div>
   )
 }
@@ -484,6 +482,7 @@ function EditorBody({
     const v = value.startsWith("#") ? value : `#${value}`
     setTokens((prev) => ({ ...prev, [role]: v }))
   }
+  const id = useId()
 
   return (
     <div className="grid gap-6 md:grid-cols-[minmax(0,1fr)_17rem]">
@@ -493,10 +492,11 @@ function EditorBody({
             value={name}
             onChange={(e) => setName(e.target.value)}
             placeholder="Name"
+            aria-label="Theme name"
             maxLength={40}
           />
           <Select value={base} onValueChange={(v) => setBase(v as string)}>
-            <SelectTrigger className="w-full">
+            <SelectTrigger className="w-full" aria-label="Based on">
               <SelectValue>
                 {(v: string) => BUILTIN_THEMES.find((b) => b.id === v)?.name}
               </SelectValue>
@@ -517,30 +517,23 @@ function EditorBody({
             </div>
             <div className="grid grid-cols-1 gap-x-4 gap-y-1.5 sm:grid-cols-2">
               {group.roles.map((role) => (
-                <label
-                  key={role}
-                  className="flex items-center gap-2 text-[13px]"
-                >
+                <div key={role} className="flex items-center gap-2 text-[13px]">
                   <input
                     type="color"
                     value={resolved.tokens[role].toLowerCase()}
                     onChange={(e) => setRole(role, e.target.value)}
+                    aria-label={`${ROLE_LABELS[role]}, color picker`}
                     className="size-7 shrink-0 cursor-pointer rounded-lg border border-foreground/12 bg-transparent p-0.5"
                   />
-                  <span className="min-w-0 flex-1 truncate">
+                  <label htmlFor={`${id}-${role}`} className="min-w-0 flex-1 truncate">
                     {ROLE_LABELS[role]}
-                  </span>
-                  <input
+                  </label>
+                  <HexInput
+                    id={`${id}-${role}`}
                     value={resolved.tokens[role]}
-                    onChange={(e) =>
-                      /^#?[0-9a-fA-F]{0,6}$/.test(e.target.value) &&
-                      e.target.value.replace("#", "").length === 6 &&
-                      setRole(role, e.target.value)
-                    }
-                    className="w-20 rounded-lg border border-foreground/12 bg-transparent px-2 py-1 font-figure text-[12px] uppercase outline-hidden transition-[color,background-color,border-color,box-shadow] focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring dark:bg-wash"
-                    aria-label={role}
+                    onCommit={(v) => setRole(role, v)}
                   />
-                </label>
+                </div>
               ))}
             </div>
           </div>
@@ -637,5 +630,40 @@ function EditorBody({
         </div>
       </div>
     </div>
+  )
+}
+
+/**
+ * A hex color typed by hand. What is typed stays as typed while the field
+ * has focus (a half-typed value is not a color yet); each complete value is
+ * applied as it is reached, and leaving the field shows the applied one.
+ */
+function HexInput({
+  id,
+  value,
+  onCommit,
+}: {
+  id: string
+  value: string
+  onCommit: (hex: string) => void
+}) {
+  const [draft, setDraft] = useState<string | null>(null)
+  return (
+    <input
+      id={id}
+      value={draft ?? value}
+      inputMode="text"
+      autoComplete="off"
+      spellCheck={false}
+      maxLength={7}
+      onChange={(e) => {
+        const next = e.target.value.trim()
+        if (!/^#?[0-9a-fA-F]{0,6}$/.test(next)) return
+        setDraft(next)
+        if (next.replace("#", "").length === 6) onCommit(next)
+      }}
+      onBlur={() => setDraft(null)}
+      className="w-20 rounded-lg border border-foreground/12 bg-transparent px-2 py-1 font-figure text-[12px] uppercase outline-hidden transition-[color,background-color,border-color,box-shadow] focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring dark:bg-wash"
+    />
   )
 }
