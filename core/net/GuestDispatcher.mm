@@ -3,6 +3,7 @@
 #import "net/WebRTCBridge.h"
 #import "platform/Paths.h"
 #include "security/GuestFiles.h"
+#include <streambuf>
 #include <nlohmann/json.hpp>
 #include <mach/mach_time.h>
 #include <util.h>

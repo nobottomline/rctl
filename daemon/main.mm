@@ -50,6 +50,7 @@
 #include "input/PointerLease.h"
 #import "net/WebRTCBridge.h"
 #import "net/GuestDispatcher.h"
+#include <streambuf>
 #include <nlohmann/json.hpp>
 #include <mutex>
 #include <map>

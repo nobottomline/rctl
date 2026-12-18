@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include "net/VirtualMicServer.h"
 #include "rtc/rtc.hpp"
+#include <streambuf>
 #include "nlohmann/json.hpp"
 #include <opus/opus.h>
 #include <AudioToolbox/AudioToolbox.h>
