@@ -62,6 +62,23 @@ int main() {
     assert(registry.listenerCount(SharedCapture::Playback) == 0 && !registry.reserved(ExclusiveCapture::MicRecord));
     assert(registry.reserve(ExclusiveCapture::CameraControl, b));          // free again after retirement
 
-    std::cout << "capture registry reference counting, exclusivity and retirement passed\n";
+    // Starting a recording: a second start by the holder while it records
+    // keeps that recording; others are refused while it runs or its artifact
+    // is unexported; the holder may record again after stopping.
+    CaptureRegistry recorder;
+    using rctl::RecordStart;
+    assert(recorder.startRecording(ExclusiveCapture::MicRecord, a, false, true) == RecordStart::Refused);    // someone's artifact
+    assert(recorder.startRecording(ExclusiveCapture::MicRecord, a, true, false) == RecordStart::Refused);    // someone records
+    assert(!recorder.reserved(ExclusiveCapture::MicRecord));
+    assert(recorder.startRecording(ExclusiveCapture::MicRecord, a, false, false) == RecordStart::Start);
+    assert(recorder.holds(ExclusiveCapture::MicRecord, a));
+    assert(recorder.startRecording(ExclusiveCapture::MicRecord, a, true, true) == RecordStart::AlreadyRecording);
+    assert(recorder.startRecording(ExclusiveCapture::MicRecord, b, true, true) == RecordStart::Refused);
+    assert(recorder.startRecording(ExclusiveCapture::MicRecord, a, false, true) == RecordStart::Start);     // after stop: a new take
+    assert(recorder.startRecording(ExclusiveCapture::CameraRecord, b, false, false) == RecordStart::Start);
+    assert(recorder.startRecording(ExclusiveCapture::CameraRecord, b, true, true) == RecordStart::AlreadyRecording);
+    assert(recorder.startRecording(ExclusiveCapture::CameraRecord, a, false, true) == RecordStart::Refused);
+
+    std::cout << "capture registry reference counting, exclusivity, retirement and idempotent recording start passed\n";
     return 0;
 }

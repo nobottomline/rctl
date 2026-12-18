@@ -11,17 +11,24 @@ the root terminal uses [controller-terminal v1](datachannel/controller-terminal-
 
 ## Channels and negotiation
 
-All three channels are created by the device, as offerer, on the
-lease-authorized **screen** PeerConnection of a scoped native controller
-session. They never exist on the camera PeerConnection, for guests, for
-admin-browser or LAN sessions, or for a scoped open without
+The device creates the channels, as offerer, on the lease-authorized
+PeerConnections of a scoped native controller. They never exist for guests,
+for admin-browser or LAN sessions, or for a scoped open without
 `authorization_revision` (a relay without leases).
 
-| Label | Device feature | Created when the session holds |
+| Label | Device feature | Created on |
 | --- | --- | --- |
-| `controller-operations` | `controller.operations_v1` | `screen.view` (always, on the screen role) |
-| `controller-transfer` | `controller.transfer_v2` | `screen.view` |
-| `controller-terminal` | `controller.terminal_v1` | `terminal` |
+| `controller-operations` | `controller.operations_v1` | the screen and the camera PeerConnection |
+| `controller-transfer` | `controller.transfer_v2` | the screen PeerConnection |
+| `controller-terminal` | `controller.terminal_v1` | the screen PeerConnection, when the session holds `terminal` |
+
+The screen and camera PeerConnections are separate sessions, each with its
+own lease, limits and confirmation slot; the same scopes authorize the same
+operations on both. The camera PeerConnection has no transfer or terminal
+channel, so the operations of those features answer `operation_unavailable`
+there, and `talk.route.set` does too (it has no `mic-in` channel). A client
+recognizes a device that serves operations on the camera PeerConnection by
+the channel opening there; no separate feature is advertised.
 
 A device advertises a feature only when it serves that channel. A client offers
 a relay capability only when the feature is advertised in the relay device
@@ -50,9 +57,10 @@ are rejected with an uncorrelated `invalid_request`.
 - `op` is a string of at most 64 bytes; `args` is a JSON object.
 - A reply carries `result` (an object) or `error` (a code from
   `controller-operations.json`), never both.
-- An error detected before a valid `id` (malformed JSON, oversize, bad id) is
-  sent without `id`. Clients enforce the limits below, so this indicates a
-  client defect, not a recoverable condition.
+- An error detected before a valid `id` (malformed JSON, oversize, nesting
+  deeper than the limit, bad id) is sent without `id`. The device scans the
+  nesting before it parses a request. Clients enforce the limits below, so
+  this indicates a client defect, not a recoverable condition.
 - Receivers ignore unknown object fields in requests and replies. Unknown
   operations are errors.
 - The client never supplies authority. Arguments named `owner`,
@@ -64,6 +72,7 @@ are rejected with an uncorrelated `invalid_request`.
 | Limit | Value | Source |
 | --- | --- | --- |
 | Request | 49,152 bytes | `controller_request_bytes` |
+| Request nesting (objects and arrays, the envelope included) | 16 levels | `controller_request_depth` |
 | Reply | 65,536 bytes | `controller_reply_bytes` |
 | Outstanding requests per session | 6 | `controller_in_flight` |
 | Requests per second per session | 120 | `controller_requests_per_second` |
@@ -79,7 +88,8 @@ are dropped, not queued, when the peer stops reading.
 
 ## Order of checks
 
-1. Envelope: `invalid_request`, or `request_too_large` above the request limit.
+1. Envelope: `invalid_request` (also for nesting beyond the limit), or
+   `request_too_large` above the request limit.
 2. Session: `access_ended` when the lease is retired or expired, `rate_limited`,
    then `busy`.
 3. `unknown_operation` for a name outside the table. Nothing touches the device.
@@ -88,9 +98,12 @@ are dropped, not queued, when the peer stops reading.
 6. Feature: `operation_unavailable` when the device does not serve the
    operation's feature (for example a files operation without
    `controller.transfer_v2`).
-7. Arguments: `invalid_argument` (or `unsupported_text`).
-8. Confirmation, for destructive operations: `confirmation_required`, then
-   `invalid_or_expired_confirmation`.
+7. Arguments: `invalid_argument` (or `unsupported_text`). For
+   `files.upload.begin` and `files.delete`, the write area follows:
+   `protected_path`, then `outside_user_area` for a session without
+   `terminal` (see [Files](#filesread-fileswrite-systemdestructive-terminal)).
+8. Confirmation, for destructive operations and writes outside the user area:
+   `confirmation_required`, then `invalid_or_expired_confirmation`.
 9. Execution; the lease is checked again immediately before and after the
    device effect. A reply for retired work is never sent.
 
@@ -104,10 +117,16 @@ with exactly the same arguments plus `"token"`.
 - Issuing requires the target operation's scope and a device that serves it, and
   validates the target arguments, so a token is never spent on a refusal.
 - The token is single-use, belongs to the session that issued it, expires after
-  30 s, and binds the exact operation and the canonical JSON of its arguments.
-  A mismatching attempt does not consume it; a later exact use still works.
+  30 s, and binds the exact operation and its canonical arguments: the
+  validated arguments the operation takes, with defaults applied. Unknown
+  fields are not part of them, so a newer client's metadata does not change
+  what a token authorizes. A write outside the user area is bound as such: a
+  token issued for a user file does not authorize the same path once a link
+  makes it a system path. A mismatching attempt does not consume it; a later
+  exact use still works.
 - A session holds one outstanding token; issuing replaces the previous one.
-- `files.upload.begin` needs a token only when `overwrite` is true.
+- `files.upload.begin` needs a token when `overwrite` is true or when its
+  target is outside the user area; `files.delete` always needs one.
 - `terminal.open` binds `{cols, rows}`; the iOS app requires LocalAuthentication
   before it asks for that token.
 
@@ -195,7 +214,9 @@ channels; a listener whose lease is expired or retired receives no packet.
 Recording is exclusive: one session owns the single recording artifact until it
 discards it or ends. Starting fails with `resource_in_use` while a guest,
 another controller or the LAN owner has a recording armed or an unexported
-artifact. `stop` keeps the artifact for export; `discard` deletes it. A guest's
+artifact. Starting again while this session records keeps that recording and
+returns its status; after `stop`, a start replaces the artifact with a new
+recording. `stop` keeps the artifact for export; `discard` deletes it. A guest's
 exclusive reservation causes `resource_in_use` for every listen operation.
 
 ### `microphone.talk`
@@ -224,12 +245,14 @@ The camera PeerConnection's track remains the live lease; these operations do
 not start the camera. Switching and recording are exclusive per session: the
 first session to switch or record takes camera control, and another controller
 can watch but receives `resource_in_use` for both until that session ends.
-`camera_not_live` means no camera is running. A guest's camera reservation
-refuses control.
+`camera_not_live` means no camera is running; a switch never restarts a camera
+whose last viewer has left. `camera.record.start` while this session records
+keeps the recording. A guest's camera reservation refuses control.
 
 ### `files.read`, `files.write`, `system.destructive`, `terminal`
 
-A device that does not advertise their feature answers `operation_unavailable`.
+A device that does not advertise their feature answers `operation_unavailable`,
+and so does the camera PeerConnection for the transfer and terminal operations.
 
 | Operation | Scope | Arguments | Result |
 | --- | --- | --- | --- |
@@ -262,8 +285,20 @@ handle's scope is the scope of the operation that opened it; a handle from
 another session is `unknown_transfer`. `files.list` pages like other lists and
 adds `truncated: true` for a directory beyond 20,000 entries.
 
-Files operations see the whole filesystem like the LAN browser, except
-protected paths, which answer `protected_path`. Reads refuse the relay
+Reads (`files.list`, `files.stat`, `files.open`) see the whole filesystem like
+the LAN browser, except protected paths, which answer `protected_path`.
+
+Writes (`files.upload.begin`, `files.delete`) are confined to the user data
+tree: entries strictly below `/var/mobile` (or `/private/var/mobile`). A target
+outside it is `outside_user_area` unless the session also holds `terminal`,
+which is root-equivalent already; then the write needs a confirmation token
+like `terminal.open`, and the iOS app requires LocalAuthentication before it
+asks for one. The area is checked on the lexical path, again after the parent
+directory and a final link (also a dangling one, through a chain of links) are
+resolved, and on the opened parent descriptor, so a link inside the user area
+cannot carry a write out of it; deleting such a link counts as a write outside.
+Protected paths are refused for every session, before a token can be spent on
+them. `media.delete` works through PhotoKit and is unaffected. Reads refuse the relay
 credential and device secret (with their atomic-write and upgrade copies),
 in-progress upload temporaries, and every path at or below an entry of the
 device's destructive-action protected lists (system, package-manager and rctl
@@ -276,6 +311,9 @@ bootstrap and its ancestors, like the LAN delete. `files.delete` removes the
 named entry itself (a symlink, not its target, or an empty directory) and
 refuses a link into a protected path.
 
+A file name that is not valid UTF-8 cannot be carried in a reply; listings
+omit such entries, like the LAN browser.
+
 `system.tweak_toggle` refuses rctl's own tweaks, and `system.package_remove`
 refuses rctl, the package manager, firmware, the tweak loaders, OpenSSH and
 essential or required packages, both with `protected_package`. A package removal
@@ -286,12 +324,18 @@ failure is a result with `ok: false` and dpkg's output.
 
 Revocation, a revision change, lease expiry and a terminal PeerConnection state
 retire the session's lease first. The device then stops accepting requests and
-frames, drains admitted work, closes descriptors, deletes temporary uploads and
+frames, tells work that waits on the device (a camera still) to stop, drains
+admitted work, closes descriptors, deletes temporary uploads and
 unexported recordings, releases owned capture and camera control, restores a
 speaker it muted, closes the PTY and releases this session's held input only.
 The device answers the relay's `close` with `closed` only after that cleanup is
-confirmed; an unconfirmed step keeps retirement pending and is retried, and
-`close` is answered with `close` until then. Already delivered bytes and
+confirmed and the PeerConnection is closed; an unconfirmed step keeps
+retirement pending and is retried, and `close` is answered with `close` until
+then. A `close` that arrives while another teardown of the session is still
+running (an expiry, for example) is answered with `close` as well. In both cases
+the device sends `closed` once the teardown has finished, over the session's
+signaling route, which it keeps until then even after the relay asked to
+remove it; a relay disconnect drops the route at once. Already delivered bytes and
 completed actions cannot be recalled.
 
 ## Versioning

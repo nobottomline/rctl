@@ -232,6 +232,11 @@ test-rootless-paths:
 		tests/DestructiveActionsTest.mm core/security/DestructiveActions.mm \
 		-framework Foundation -o /tmp/rctl-rootless-paths-test
 	@/tmp/rctl-rootless-paths-test
+	@xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -Icore -I$(THEOS)/vendor/include \
+		-DRCTL_ROOTLESS=1 -DTHEOS_PACKAGE_INSTALL_PREFIX='""' -DRCTL_TEST_UNRESOLVED_BOOTSTRAP=1 \
+		tests/DestructiveActionsTest.mm core/security/DestructiveActions.mm \
+		-framework Foundation -o /tmp/rctl-rootless-unresolved-test
+	@/tmp/rctl-rootless-unresolved-test
 	@xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -Icore -I$(THEOS)/vendor/include -DRCTL_ROOTLESS=1 \
 		-DTHEOS_PACKAGE_INSTALL_PREFIX='"/private/preboot/rctl-test/jb"' \
 		tests/RootlessUpdateTest.mm core/update/UpdateLauncher.mm core/protocol/Capabilities.mm \

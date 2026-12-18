@@ -49,6 +49,33 @@ std::string join(const std::string &directory, const std::string &name) {
 }
 bool temporaryUpload(const std::string &name) { return name.compare(0, sizeof kUploadPrefix - 1, kUploadPrefix) == 0; }
 
+// The same refusal as writeAllowed without the temporary-upload name rule: an
+// orphaned temporary upload stays removable.
+bool protectedTarget(const std::string &path) {
+    char reason[96];
+    return !rctl_destructive_path_allowed(path.c_str(), reason, sizeof reason) ||
+           !rctl_destructive_read_allowed(path.c_str(), reason, sizeof reason);
+}
+
+std::vector<std::string> userAreaRoots = {"/var/mobile", "/private/var/mobile"};
+
+// True when `entry` (whose parent is already resolved) and every link it leads
+// through, also a dangling one, stay inside the user area.
+bool staysInsideUserArea(const std::string &entry, int depth) {
+    if (depth > kLinkDepth || !insideUserArea(entry)) return false;
+    struct stat own {};
+    if (lstat(entry.c_str(), &own) != 0 || !S_ISLNK(own.st_mode)) return true;
+    char target[PATH_MAX];
+    const ssize_t length = readlink(entry.c_str(), target, sizeof target - 1);
+    if (length < 0) return false;
+    target[length] = 0;
+    const std::string next = lexical(target[0] == '/' ? std::string(target) : join(parentOf(entry), target));
+    if (next.empty() || !insideUserArea(next)) return false;
+    char parent[PATH_MAX];
+    if (!realpath(parentOf(next).c_str(), parent)) return true;   // dangles inside the user area
+    return staysInsideUserArea(join(parent, baseName(next)), depth + 1);
+}
+
 // The relay credential is refused by path, and also by identity, so a hard
 // link or a swapped path still cannot reach it.
 bool credentialObject(const struct stat &object) {
@@ -123,9 +150,58 @@ bool readAllowed(const std::string &normalized) {
     return rctl_destructive_read_allowed(normalized.c_str(), reason, sizeof reason) && !temporaryUpload(baseName(normalized));
 }
 
+bool validUTF8(const std::string &text) {
+    const auto *p = reinterpret_cast<const unsigned char *>(text.data());
+    const auto *end = p + text.size();
+    while (p < end) {
+        const unsigned char c = *p;
+        size_t extra = 0;
+        uint32_t code = 0;
+        if (c < 0x80) { ++p; continue; }
+        if (c >= 0xC2 && c <= 0xDF) { extra = 1; code = c & 0x1F; }
+        else if (c >= 0xE0 && c <= 0xEF) { extra = 2; code = c & 0x0F; }
+        else if (c >= 0xF0 && c <= 0xF4) { extra = 3; code = c & 0x07; }
+        else return false;
+        if ((size_t)(end - p) <= extra) return false;
+        for (size_t i = 1; i <= extra; ++i) {
+            if ((p[i] & 0xC0) != 0x80) return false;
+            code = (code << 6) | (p[i] & 0x3F);
+        }
+        if ((extra == 2 && (code < 0x800 || (code >= 0xD800 && code <= 0xDFFF))) || (extra == 3 && (code < 0x10000 || code > 0x10FFFF)))
+            return false;
+        p += extra + 1;
+    }
+    return true;
+}
+
 bool writeAllowed(const std::string &normalized) {
     char reason[96];
     return readAllowed(normalized) && rctl_destructive_path_allowed(normalized.c_str(), reason, sizeof reason);
+}
+
+bool insideUserArea(const std::string &normalized) {
+    for (const auto &root : userAreaRoots)
+        if (normalized.size() > root.size() && normalized.compare(0, root.size(), root) == 0 && normalized[root.size()] == '/') return true;
+    return false;
+}
+
+void setUserAreaRootsForTesting(std::vector<std::string> roots) { userAreaRoots = std::move(roots); }
+
+const char *classifyWrite(const std::string &path, bool &outside) {
+    const std::string normalized = lexical(path);
+    if (normalized.empty()) return "invalid_argument";
+    if (protectedTarget(normalized)) return "protected_path";
+    outside = !insideUserArea(normalized);
+    char parent[PATH_MAX];
+    if (!realpath(parentOf(normalized).c_str(), parent)) return nullptr;
+    const std::string entry = join(parent, baseName(normalized));
+    if (protectedTarget(entry)) return "protected_path";
+    char target[PATH_MAX];
+    struct stat own {};
+    if (lstat(entry.c_str(), &own) == 0 && S_ISLNK(own.st_mode) && realpath(entry.c_str(), target) && protectedTarget(target))
+        return "protected_path";
+    outside = outside || !staysInsideUserArea(entry, 0);
+    return nullptr;
 }
 
 const char *resolveRead(const std::string &path, std::string &resolved) {
@@ -158,7 +234,7 @@ const char *list(const std::string &path, int64_t cursor, json &result) {
     bool truncated = false;
     while (auto *item = readdir(stream.get())) {
         const std::string name = item->d_name;
-        if (name == "." || name == "..") continue;
+        if (name == "." || name == ".." || !validUTF8(name)) continue;   // like the LAN listing
         // Credential artifacts are not listed at all; other protected entries
         // are, and refuse access when opened.
         if (rctl_relay_credential_path(join(actual, name).c_str())) continue;
@@ -215,24 +291,28 @@ const char *openRead(const std::string &path, int &fd, std::string &name) {
     std::string actual;
     if (!descriptorPath(file.fd, actual) || !readAllowed(actual) || credentialObject(st)) return "protected_path";
     name = baseName(actual);
+    if (!validUTF8(name)) name = baseName(lexical(path));   // a link may resolve to a name JSON cannot carry
     fd = file.release();
     return nullptr;
 }
 
-const char *prepareUpload(const std::string &path, uint64_t size, bool overwrite, Destination &out) {
+const char *prepareUpload(const std::string &path, uint64_t size, bool overwrite, bool allowSystem, Destination &out) {
     const std::string normalized = lexical(path);
     if (normalized.empty() || normalized == "/") return "invalid_argument";
     const std::string name = baseName(normalized);
     if (name.empty() || name.size() > NAME_MAX) return "invalid_argument";
     if (!writeAllowed(normalized)) return "protected_path";
+    if (!allowSystem && !insideUserArea(normalized)) return "outside_user_area";
     char parent[PATH_MAX];
     if (!realpath(parentOf(normalized).c_str(), parent)) return missing(errno);
     const std::string entry = join(parent, name);
     if (!writeAllowed(entry)) return "protected_path";
+    if (!allowSystem && !staysInsideUserArea(entry, 0)) return "outside_user_area";
     Descriptor directory(open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     if (directory.fd < 0) return missing(errno);
     std::string actual;
     if (!descriptorPath(directory.fd, actual) || !writeAllowed(join(actual, name))) return "protected_path";
+    if (!allowSystem && !insideUserArea(join(actual, name))) return "outside_user_area";
     struct stat existing {};
     if (fstatat(directory.fd, name.c_str(), &existing, AT_SYMLINK_NOFOLLOW) == 0) {
         if (!overwrite) return "target_exists";
@@ -247,10 +327,11 @@ const char *prepareUpload(const std::string &path, uint64_t size, bool overwrite
     out.directory = directory.release();
     out.name = name;
     out.path = join(actual, name);
+    if (!validUTF8(out.path)) out.path = normalized;   // reported to the controller as JSON
     return nullptr;
 }
 
-const char *remove(const std::string &path) {
+const char *remove(const std::string &path, bool allowSystem) {
     const std::string normalized = lexical(path);
     if (normalized.empty()) return "invalid_argument";
     const std::string name = baseName(normalized);
@@ -263,6 +344,7 @@ const char *remove(const std::string &path) {
                (!temporary && temporaryUpload(baseName(candidate)));
     };
     if (refused(normalized)) return "protected_path";
+    if (!allowSystem && !insideUserArea(normalized)) return "outside_user_area";
     char parent[PATH_MAX];
     if (!realpath(parentOf(normalized).c_str(), parent)) return missing(errno);
     Descriptor directory(open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
@@ -271,13 +353,16 @@ const char *remove(const std::string &path) {
     if (!descriptorPath(directory.fd, actual)) return "file_unavailable";
     const std::string entry = join(actual, name);
     if (refused(entry)) return "protected_path";
+    if (!allowSystem && !insideUserArea(entry)) return "outside_user_area";
     struct stat own {};
     if (fstatat(directory.fd, name.c_str(), &own, AT_SYMLINK_NOFOLLOW) != 0) return missing(errno);
     if (S_ISLNK(own.st_mode)) {
         // Removing a link does not touch its target, but a link into a
-        // protected path is refused like the LAN delete: fail safe.
+        // protected path, or out of the user area, is refused like the LAN
+        // delete: fail safe.
         char target[PATH_MAX];
         if (realpath(entry.c_str(), target) && !writeAllowed(target)) return "protected_path";
+        if (!allowSystem && !staysInsideUserArea(entry, 0)) return "outside_user_area";
     } else if (credentialObject(own)) {
         return "protected_path";
     }
@@ -298,12 +383,13 @@ json perform(const std::string &operation, const json &arguments) {
         check(openRead(path, fd, name));
         return {{"_fd", fd}, {"name", name}};
     }
+    const bool allowSystem = arguments.value("_system_write", false);
     if (operation == "files.upload.begin") {
         Destination destination;
-        check(prepareUpload(path, arguments.value("size", (uint64_t)0), arguments.value("overwrite", false), destination));
+        check(prepareUpload(path, arguments.value("size", (uint64_t)0), arguments.value("overwrite", false), allowSystem, destination));
         return {{"_dir_fd", destination.directory}, {"name", destination.name}, {"path", destination.path}};
     }
-    if (operation == "files.delete") { check(remove(path)); return {{"ok", true}}; }
+    if (operation == "files.delete") { check(remove(path, allowSystem)); return {{"ok", true}}; }
     throw rctl::transfer::Failure("operation_unavailable");
 }
 
@@ -311,6 +397,22 @@ const char *tweakToggleRefusal(const std::string &name) {
     std::string lower = name;
     std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return (char)std::tolower(c); });
     return lower.rfind("rctl", 0) == 0 || lower.find("com.greatlove.rctl") != std::string::npos ? "protected_package" : nullptr;
+}
+
+int openTweakDirectory(const std::string &root) {
+    char base[PATH_MAX], resolved[PATH_MAX];
+    if (root.empty() || !realpath(root.c_str(), base)) return -1;
+    const std::string jailbreak = base;
+    const std::string named = join(jailbreak, "Library/MobileSubstrate/DynamicLibraries");
+    if (!realpath(named.c_str(), resolved)) return -1;
+    // The directory itself, or the one ElleKit and libhooker alias it to.
+    const std::string target = resolved;
+    if (target != named && target != join(jailbreak, "usr/lib/TweakInject")) return -1;
+    Descriptor directory(open(resolved, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    std::string actual;
+    // A component swapped after resolution shows up in the descriptor's path.
+    if (directory.fd < 0 || !descriptorPath(directory.fd, actual) || actual != target) return -1;
+    return directory.release();
 }
 
 const char *packageRemovalRefusal(const std::string &id, const char *statusDatabase) {

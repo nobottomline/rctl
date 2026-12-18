@@ -96,11 +96,39 @@
      "steps": [{"request": {"id": 46, "op": "files.upload.begin", "args": {"path": "/usr/local/bin/tool", "size": 4}}, "expect": {"id": 46, "error": "protected_path"}}]},
     {"name": "delete-relay-credential", "scopes": ["screen.view", "files.write"], "features": ["controller.operations_v1", "controller.transfer_v2"], "executor": "device",
      "steps": [
-       {"request": {"id": 47, "op": "confirmation.issue", "args": {"operation": "files.delete", "args": {"path": "/var/mobile/Library/Preferences/com.greatlove.rctl.relay.plist"}}}, "expect": {"id": 47, "result": true}, "capture_token": true},
-       {"request": {"id": 48, "op": "files.delete", "args": {"path": "/var/mobile/Library/Preferences/com.greatlove.rctl.relay.plist", "token": "$token"}}, "expect": {"id": 48, "error": "protected_path"}}]},
+       {"request": {"id": 47, "op": "confirmation.issue", "args": {"operation": "files.delete", "args": {"path": "/var/mobile/Library/Preferences/com.greatlove.rctl.relay.plist"}}}, "expect": {"id": 47, "error": "protected_path"}},
+       {"request": {"id": 48, "op": "files.delete", "args": {"path": "/var/mobile/Library/Preferences/com.greatlove.rctl.relay.plist"}}, "expect": {"id": 48, "error": "protected_path"}, "device_calls": 0}]},
     {"name": "protected-tweak", "scopes": ["screen.view", "system.destructive"], "features": ["controller.operations_v1", "controller.transfer_v2"], "executor": "device",
      "steps": [
        {"request": {"id": 49, "op": "confirmation.issue", "args": {"operation": "system.tweak_toggle", "args": {"name": "rctlsbcap", "enabled": false}}}, "expect": {"id": 49, "result": true}, "capture_token": true},
-       {"request": {"id": 50, "op": "system.tweak_toggle", "args": {"name": "rctlsbcap", "enabled": false, "token": "$token"}}, "expect": {"id": 50, "error": "protected_package"}}]}
+       {"request": {"id": 50, "op": "system.tweak_toggle", "args": {"name": "rctlsbcap", "enabled": false, "token": "$token"}}, "expect": {"id": 50, "error": "protected_package"}}]},
+    {"name": "request-nested-too-deep", "scopes": ["screen.view"], "features": ["controller.operations_v1"], "executor": "dispatcher",
+     "steps": [{"request": {"id": 51, "op": "device.info", "args": {"nest": [[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]}}, "expect": {"error": "invalid_request"}, "device_calls": 0}]},
+    {"name": "request-nested-at-limit", "scopes": ["screen.view"], "features": ["controller.operations_v1"], "executor": "dispatcher",
+     "steps": [{"request": {"id": 52, "op": "device.info", "args": {"nest": [[[[[[[[[[[[[[1]]]]]]]]]]]]]]}}, "expect": {"id": 52, "result": true}, "device_calls": 1}]},
+    {"name": "arguments-checked-before-confirmation", "scopes": ["screen.view", "system.destructive"], "features": ["controller.operations_v1", "controller.transfer_v2"], "executor": "dispatcher",
+     "steps": [{"request": {"id": 53, "op": "system.tweak_toggle", "args": {"name": "../Example", "enabled": false}}, "expect": {"id": 53, "error": "invalid_argument"}, "device_calls": 0}]},
+    {"name": "token-binds-canonical-arguments", "scopes": ["screen.view", "system.destructive"], "features": ["controller.operations_v1", "controller.transfer_v2"], "executor": "dispatcher",
+     "steps": [
+       {"request": {"id": 54, "op": "confirmation.issue", "args": {"operation": "system.tweak_toggle", "args": {"name": "ExampleTweak", "enabled": false, "note": {"from": "a newer client"}}}}, "expect": {"id": 54, "result": true}, "capture_token": true},
+       {"request": {"id": 55, "op": "system.tweak_toggle", "args": {"name": "ExampleTweak", "enabled": false, "token": "$token"}}, "expect": {"id": 55, "result": true}, "device_calls": 1}]},
+    {"name": "write-inside-user-area", "scopes": ["screen.view", "files.write"], "features": ["controller.operations_v1", "controller.transfer_v2"], "executor": "device",
+     "steps": [{"request": {"id": 56, "op": "files.upload.begin", "args": {"path": "/var/mobile/Documents/inside.txt", "size": 4}}, "expect": {"id": 56, "result": true}, "device_calls": 1}]},
+    {"name": "write-outside-user-area-without-terminal", "scopes": ["screen.view", "files.write"], "features": ["controller.operations_v1", "controller.transfer_v2"], "executor": "device",
+     "steps": [
+       {"request": {"id": 57, "op": "files.upload.begin", "args": {"path": "/var/root/notes.txt", "size": 4}}, "expect": {"id": 57, "error": "outside_user_area"}, "device_calls": 0},
+       {"request": {"id": 58, "op": "confirmation.issue", "args": {"operation": "files.delete", "args": {"path": "/var/root/notes.txt"}}}, "expect": {"id": 58, "error": "outside_user_area"}},
+       {"request": {"id": 59, "op": "files.delete", "args": {"path": "/var/root/notes.txt"}}, "expect": {"id": 59, "error": "outside_user_area"}, "device_calls": 0}]},
+    {"name": "write-outside-user-area-with-terminal", "scopes": ["screen.view", "files.write", "terminal"], "features": ["controller.operations_v1", "controller.transfer_v2"], "executor": "device",
+     "steps": [
+       {"request": {"id": 60, "op": "files.upload.begin", "args": {"path": "/var/root/notes.txt", "size": 4}}, "expect": {"id": 60, "error": "confirmation_required"}, "device_calls": 0},
+       {"request": {"id": 61, "op": "confirmation.issue", "args": {"operation": "files.upload.begin", "args": {"path": "/var/root/notes.txt", "size": 4}}}, "expect": {"id": 61, "result": true}, "capture_token": true},
+       {"request": {"id": 62, "op": "files.upload.begin", "args": {"path": "/var/root/other.txt", "size": 4, "token": "$token"}}, "expect": {"id": 62, "error": "invalid_or_expired_confirmation"}, "device_calls": 0},
+       {"request": {"id": 63, "op": "files.upload.begin", "args": {"path": "/var/root/notes.txt", "size": 4, "token": "$token"}}, "expect": {"id": 63, "result": true}, "device_calls": 1}]},
+    {"name": "symlink-from-user-area-to-root", "scopes": ["screen.view", "files.write"], "features": ["controller.operations_v1", "controller.transfer_v2"], "executor": "device",
+     "setup": "a symlink /var/mobile/Documents/rootlink points at /var/root",
+     "steps": [
+       {"request": {"id": 64, "op": "files.upload.begin", "args": {"path": "/var/mobile/Documents/rootlink/notes.txt", "size": 4}}, "expect": {"id": 64, "error": "outside_user_area"}, "device_calls": 0},
+       {"request": {"id": 65, "op": "files.delete", "args": {"path": "/var/mobile/Documents/rootlink"}}, "expect": {"id": 65, "error": "outside_user_area"}, "device_calls": 0}]}
   ]
 }

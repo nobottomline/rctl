@@ -37,9 +37,10 @@ authenticated device-side `open` envelope. A daemon advertising
 authorized by that set. Browser-admin and direct-LAN opens omit scopes and retain
 their existing full-trust behavior. The controller never supplies its own scopes.
 The legacy `files` channel, with its process-global upload slot, is never offered
-to scoped native sessions. A revision-bearing screen open also gets
-`controller-operations` and, when the device advertises them, the transfer and
-terminal channels of [controller operations v1](controller-operations-v1.md).
+to scoped native sessions. A revision-bearing screen or camera open also gets
+`controller-operations`; a screen open gets, when the device advertises them,
+the transfer and terminal channels of
+[controller operations v1](controller-operations-v1.md) as well.
 
 ## Controller Authorization Lease v1
 
@@ -127,7 +128,10 @@ does not wait for a browser close handshake. It sends device `close` and awaits
 device `closed` (with null/absent payload), emitted only after lease retirement,
 media send draining and, for interactive sessions, acknowledged SpringBoard
 input cleanup. Failed cleanup sends `close`, not `closed`; repeated close must
-retry the pending cleanup fence. The administrative result reports
+retry the pending cleanup fence. So does a close that arrives while the device
+is still tearing that session down for another reason. Either way the device
+sends `closed` once the cleanup has finished, over the session's route, which it
+keeps until then; a dropped device transport removes it. The administrative result reports
 `disconnect_confirmed` separately from persisted authorization denial. Device
 transport failure uses the bounded lease fallback and cannot claim instant
 cross-partition revocation. Native controller sessions follow the same device

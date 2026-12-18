@@ -15,9 +15,15 @@
 
 static std::mutex currentMutex;
 static std::set<std::string> currentOwners;
+// Owners whose lease answers "current" this many more times, then retires:
+// the bridge retiring a lease between two checks of one request.
+static std::map<std::string, int> retiringAfter;
 extern "C" bool rctl_webrtc_controller_operations_current(const char *owner) {
     std::lock_guard<std::mutex> lock(currentMutex);
-    return owner && currentOwners.count(owner);
+    if (!owner) return false;
+    auto flip = retiringAfter.find(owner);
+    if (flip != retiringAfter.end()) return flip->second-- > 0;
+    return currentOwners.count(owner) != 0;
 }
 static rctl_controller_request installedRequest = nullptr;
 static bool (*installedEnd)(const char *) = nullptr;
@@ -53,6 +59,12 @@ extern "C" size_t rctl_webrtc_controller_channel_buffered(const char *owner, int
     if (!rctl_webrtc_controller_operations_current(owner)) return SIZE_MAX;
     std::lock_guard<std::mutex> lock(channelMutex);
     return fakeChannels[{owner, channel}].queued;
+}
+// Sessions opened on a camera PeerConnection have the operations channel only.
+static std::set<std::string> cameraOwners;
+extern "C" bool rctl_webrtc_controller_has_channel(const char *owner, int) {
+    std::lock_guard<std::mutex> lock(currentMutex);
+    return owner && !cameraOwners.count(owner);
 }
 
 #include "../core/net/ControllerDispatcher.cpp"
@@ -93,6 +105,8 @@ struct FakeDevice {
     std::map<std::string, std::string> lastArguments;           // operation -> canonical JSON
     bool block = false;
     unsigned blocked = 0;
+    unsigned cancels = 0;
+    bool cancelReleases = false;   // session.cancel unblocks waiting work, like a camera still
     std::string failSessionEndFor;
     std::map<std::string, std::string> errors;                  // operation -> error code
 } device;
@@ -100,9 +114,13 @@ struct FakeDevice {
 // The fixtures name device paths; the golden symlink case maps its documents
 // folder into the sandbox, where the link points at the real credential path.
 std::string devicePath(const std::string &path) {
-    const std::string documents = "/var/mobile/Documents/";
-    return path.rfind(documents, 0) == 0 ? sandbox + "/Documents/" + path.substr(documents.size()) : path;
+    const std::string documents = "/var/mobile/Documents/", root = "/var/root/";
+    if (path.rfind(documents, 0) == 0) return sandbox + "/Documents/" + path.substr(documents.size());
+    if (path.rfind(root, 0) == 0) return sandbox + "/root/" + path.substr(root.size());
+    return path;
 }
+// Golden "device" cases classify write targets where the adapter will act.
+const char *mappedClassify(const std::string &path, bool &outside) { return rctl::files::classifyWrite(devicePath(path), outside); }
 json policyResult(const std::string &op, json args, int *status) {
     try {
         if (op.rfind("files.", 0) == 0) {
@@ -131,6 +149,11 @@ char *fakeDeviceAction(const char *owner, const char *operation, const char *arg
     device.lastArguments[operation] = arguments;
     if (std::string(operation) == "session.end") {
         if (device.failSessionEndFor == owner) { *status = 503; return strdup("{\"error\":\"operation_failed\"}"); }
+        return strdup("{\"ok\":true}");
+    }
+    if (std::string(operation) == "session.cancel") {
+        ++device.cancels;
+        if (device.cancelReleases) { device.block = false; device.changed.notify_all(); }
         return strdup("{\"ok\":true}");
     }
     ++device.blocked;
@@ -164,7 +187,8 @@ unsigned deviceCalls(const std::string &owner, const std::string &operation = ""
     std::lock_guard<std::mutex> lock(device.mutex);
     unsigned count = 0;
     for (const auto &call : device.calls)
-        if (call.first == owner && call.second != "session.end" && (operation.empty() || call.second == operation)) ++count;
+        if (call.first == owner && call.second != "session.end" && call.second != "session.cancel" &&
+            (operation.empty() || call.second == operation)) ++count;
     return count;
 }
 unsigned sessionEnds(const std::string &owner) {
@@ -556,10 +580,13 @@ void testGoldenCases(const char *path) {
     clock = testClock;
     unsigned executed = 0, onDevicePolicy = 0;
     mkdir((sandbox + "/Documents").c_str(), 0700);
+    mkdir((sandbox + "/root").c_str(), 0700);
     symlink("/var/mobile/Library/Preferences/com.greatlove.rctl.relay.plist", (sandbox + "/Documents/link").c_str());
+    symlink("/var/root", (sandbox + "/Documents/rootlink").c_str());
     { std::ofstream status(sandbox + "/status"); status << "Package: com.example.tool\nStatus: install ok installed\n\n"; }
     for (const auto &testCase : corpus["cases"]) {
         realPolicy = testCase["executor"] == "device";
+        writeClassifier = realPolicy ? mappedClassify : rctl::files::classifyWrite;
         onDevicePolicy += realPolicy;
         featureMask = 0;
         for (const auto &feature : testCase["features"])
@@ -607,7 +634,8 @@ void testGoldenCases(const char *path) {
     }
     clock = rctl::ops::continuousSeconds;
     realPolicy = false;
-    assert(executed >= 38 && onDevicePolicy >= 7);
+    writeClassifier = rctl::files::classifyWrite;
+    assert(executed >= 46 && onDevicePolicy >= 11);
     std::cout << "golden controller-operations cases passed: " << executed << " (" << onDevicePolicy << " through the device file and package policy)\n";
 }
 
@@ -855,6 +883,110 @@ void testTerminalSessions() {
     std::cout << "terminal sessions: token-gated open, frames, resize, close, scope and revocation mid-PTY passed\n";
 }
 
+
+// --- Review round 1 -------------------------------------------------------------
+
+// A ~48 KB request nested ~24,000 deep is refused before it is parsed, also
+// when it targets confirmation (whose arguments used to be copied and
+// serialized). Run from a dispatch worker with its 512 KiB stack, as in rctld.
+void testDeepNesting() {
+    enableFeatures({spec::Feature::OperationsV1, spec::Feature::TransferV2});
+    const std::string owner = "deep";
+    setCurrent(owner, true);
+    const json scopes = {"screen.view", "system.destructive"};
+    const std::string open(24000, '['), close(24000, ']');
+    const std::vector<std::string> bodies = {
+        "{\"id\":7,\"op\":\"confirmation.issue\",\"args\":{\"operation\":\"system.respring\",\"args\":{\"z\":" + open + close + "}}}",
+        "{\"id\":8,\"op\":\"device.info\",\"args\":{\"z\":" + open + close + "}}",
+        "{\"id\":9,\"op\":\"system.respring\",\"args\":{\"token\":\"x\",\"z\":" + open + close + "}}",
+        // Brackets inside strings do not count; 17 levels do.
+        "{\"id\":10,\"op\":\"device.info\",\"args\":{\"z\":\"" + std::string(2000, '[') + "\",\"y\":" + std::string(15, '[') + std::string(15, ']') + "}}",
+    };
+    for (const auto &body : bodies) assert(body.size() <= spec::requestBytes);
+    struct Context { const std::vector<std::string> *bodies; const json *scopes; const std::string *owner; std::vector<json> replies; } context{&bodies, &scopes, &owner, {}};
+    dispatch_sync_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &context, [](void *raw) {
+        auto &c = *static_cast<Context *>(raw);
+        for (const auto &body : *c.bodies) c.replies.push_back(send(*c.owner, *c.scopes, body));
+    });
+    for (const auto &reply : context.replies) assert(reply == json({{"error", "invalid_request"}}));
+    // At the limit (16 levels) a request is served and the extra field ignored.
+    auto served = send(owner, scopes, "{\"id\":11,\"op\":\"device.info\",\"args\":{\"y\":" + std::string(14, '[') + std::string(14, ']') + "}}");
+    assert(served["id"] == 11 && served.contains("result"));
+    assert(deviceCalls(owner) == 1);
+    assert(rctl::ops::nestingWithin("{\"a\":\"\\\"[[[\"}", 12, 1) && !rctl::ops::nestingWithin("[[", 2, 1));
+    finish(owner);
+    std::cout << "deep nesting refused before parsing on a dispatch worker (confirmation, plain and token paths)\n";
+}
+
+// The lease retires between request()'s check and the session's creation; the
+// bridge's end() has already found nothing. The fresh session is withdrawn
+// instead of leaking a queue and a session slot.
+void testStaleSessionCreation() {
+    enableFeatures({spec::Feature::OperationsV1});
+    const std::string owner = "stale-creation";
+    { std::lock_guard<std::mutex> lock(currentMutex); retiringAfter[owner] = 1; }
+    assert(installedEnd(owner.c_str()));   // end() ran first and found no session
+    auto reply = call(owner, {"screen.view"}, "device.info", json::object(), 12);
+    assert(reply["error"] == "access_ended" && reply["id"] == 12);
+    assert(!sessionOf(owner) && deviceCalls(owner) == 0);
+    { std::lock_guard<std::mutex> lock(currentMutex); retiringAfter.erase(owner); }
+    std::cout << "a session created after retirement is withdrawn, not leaked\n";
+}
+
+// Revocation tells the device to stop waiting work before draining it.
+void testCancelBeforeDrain() {
+    enableFeatures({spec::Feature::OperationsV1, spec::Feature::TransferV2});
+    const std::string owner = "cancel-first";
+    setCurrent(owner, true);
+    { std::lock_guard<std::mutex> lock(device.mutex); device.cancelReleases = true; device.cancels = 0; }
+    setBlocking(true);
+    PendingReply still;
+    sendAsync(owner, {"camera", "screen.view"}, json{{"id", 13}, {"op", "camera.snapshot"}, {"args", json::object()}}.dump(), still);
+    waitBlocked(1);
+    setCurrent(owner, false);
+    const auto started = std::chrono::steady_clock::now();
+    assert(installedEnd(owner.c_str()));
+    assert(std::chrono::steady_clock::now() - started < std::chrono::milliseconds(700));
+    assert(still.wait()["error"] == "access_ended");
+    { std::lock_guard<std::mutex> lock(device.mutex); assert(device.cancels == 1); device.cancelReleases = false; }
+    assert(sessionEnds(owner) == 1 && !sessionOf(owner));
+    std::cout << "session.cancel reaches the device before the drain\n";
+}
+
+// A camera PeerConnection session has controller-operations only: transfer and
+// terminal operations are unavailable there, the rest is the same dispatcher.
+void testCameraSession() {
+    enableFeatures({spec::Feature::OperationsV1, spec::Feature::TransferV2, spec::Feature::TerminalV1});
+    const std::string owner = "camera-pc";
+    { std::lock_guard<std::mutex> lock(currentMutex); cameraOwners.insert(owner); }
+    setCurrent(owner, true);
+    const json scopes = {"camera", "files.read", "screen.view", "terminal"};
+    assert(call(owner, scopes, "camera.live.status", json::object()).contains("result"));
+    assert(call(owner, scopes, "device.info", json::object()).contains("result"));
+    assert(call(owner, scopes, "files.open", {{"path", "/var/mobile/Media/a.jpg"}})["error"] == "operation_unavailable");
+    assert(call(owner, scopes, "camera.snapshot", json::object())["error"] == "operation_unavailable");
+    assert(call(owner, scopes, "transfer.status", {{"transfer", "x"}})["error"] == "operation_unavailable");
+    assert(call(owner, scopes, "terminal.status", json::object())["error"] == "operation_unavailable");
+    assert(call(owner, scopes, "confirmation.issue", {{"operation", "terminal.open"}, {"args", {{"cols", 80}, {"rows", 24}}}})["error"] == "operation_unavailable");
+    assert(!sessionOf(owner)->terminal && deviceCalls(owner) == 2);
+    finish(owner);
+    { std::lock_guard<std::mutex> lock(currentMutex); cameraOwners.erase(owner); }
+    std::cout << "camera session: operations served, transfer and terminal unavailable\n";
+}
+
+// Frames for a session without transfers are answered only while the peer reads.
+void testStrangerFloodBound() {
+    const std::string stranger = "flood-stranger";
+    setCurrent(stranger, true);
+    configureChannel(stranger, RCTL_CONTROLLER_TRANSFER, true);
+    const auto frame = rctl::transfer::encode(0, 3, 0, "xy", 2);
+    for (int i = 0; i < 20000; ++i) sendFrame(stranger, RCTL_CONTROLLER_TRANSFER, frame);
+    const auto sent = channelFrames(stranger, RCTL_CONTROLLER_TRANSFER).size();
+    assert(sent > 0 && sent * (16 + 16) <= rctl::transfer::controlQueueLimit + 64);
+    setCurrent(stranger, false);
+    std::cout << "unknown-transfer replies stop at the control bound: " << sent << " of 20000\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -866,6 +998,9 @@ int main(int argc, char **argv) {
     downloadPath = sandbox + "/download.bin";
     { std::ofstream out(downloadPath); out << "download"; }
     mkdir((sandbox + "/uploads").c_str(), 0700);
+    // The fixtures' /var/mobile/Documents lives in the sandbox (devicePath);
+    // it is user data there as on the device.
+    rctl::files::setUserAreaRootsForTesting({"/var/mobile", "/private/var/mobile", sandbox + "/Documents"});
     signal(SIGPIPE, SIG_IGN);
     rctl_controller_dispatcher_init(fakeDeviceAction);
     assert(installedRequest && installedEnd && installedMessage && installedWritable);
@@ -878,6 +1013,11 @@ int main(int argc, char **argv) {
     testTransferSessions();
     testRevocationMidTransfer();
     testTerminalSessions();
+    testDeepNesting();
+    testStaleSessionCreation();
+    testCancelBeforeDrain();
+    testCameraSession();
+    testStrangerFloodBound();
     (void)system(("rm -rf '" + sandbox + "'").c_str());
     std::cout << "controller dispatcher tests passed\n";
     return 0;

@@ -2,7 +2,8 @@
 // Bridge side of the native controller operations channel
 // (protocol/controller-operations-v1.md). The owner is the relay-created
 // session id and the scopes are the protected open envelope's device scopes;
-// neither comes from the controller's RPC payload.
+// neither comes from the controller's RPC payload. A controller's screen and
+// camera PeerConnections are separate sessions with separate leases.
 #include <stddef.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -34,8 +35,13 @@ typedef void (*rctl_controller_channel_message)(const char *owner, int channel,
 typedef void (*rctl_controller_channel_writable)(const char *owner, int channel);
 void rctl_webrtc_set_controller_channels(rctl_controller_channel_message message,
     rctl_controller_channel_writable writable, size_t low_water);
+// True when the session was created with that channel. A screen session of a
+// device whose dispatcher serves the channels has controller-transfer (and,
+// with `terminal`, controller-terminal); a camera session has neither.
+bool rctl_webrtc_controller_has_channel(const char *owner, int channel);
 // Fenced like replies: false once the session is retired or expired, or the
-// channel is not open. Never blocks on the peer.
+// channel is not open. Never blocks on the peer, and refuses to queue once the
+// peer stops reading (more than 1 MiB above the transport's own buffer).
 bool rctl_webrtc_controller_channel_send(const char *owner, int channel,
     const void *data, size_t len, bool binary);
 // Bytes queued in the channel; SIZE_MAX while it cannot send.

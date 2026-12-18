@@ -245,7 +245,9 @@ json readMetadata(Context &context,std::shared_ptr<FD> file,const char *right,co
     auto id=resourceID(); context.reads[id]=file; context.readPermission[id]=right;
     return {{"transfer",id},{"size",st.st_size},{"name",name}};
 }
-json run(Context &context,const std::string &op,const json &args) {
+// `args` is the request's own value (moved out of the parsed message, never
+// copied): the confirmation step removes the token from it in place.
+json run(Context &context,const std::string &op,json args) {
     context.current();
     if(op=="capture.status") {
         if(!context.has("audio.microphone.record")&&!context.has("camera.record"))throw std::runtime_error("permission_denied");
@@ -288,10 +290,9 @@ json run(Context &context,const std::string &op,const json &args) {
         if(mode!="mic") context.require("talk.speaker");
         if(mode!="speaker") context.require("talk.virtual_microphone");
     } else context.require(right);
-    json effectiveArgs=args;
     if(op=="media.delete"||op=="files.delete"||op=="system.tweak_toggle"||op=="system.package_remove"||op=="system.respring") {
-        auto token=text(args,"token",64);effectiveArgs.erase("token");
-        if(!context.confirmation.consume(token,op,effectiveArgs.dump(),now()))throw std::runtime_error("invalid_or_expired_confirmation");
+        auto token=text(args,"token",64);args.erase("token");
+        if(!context.confirmation.consume(token,op,args.dump(),now()))throw std::runtime_error("invalid_or_expired_confirmation");
     }
     if(op.rfind("files.",0)==0) {
         if(!context.exchange) {
@@ -421,7 +422,7 @@ json run(Context &context,const std::string &op,const json &args) {
     }
     if(!deviceAction) throw std::runtime_error("operation_unavailable");
     int status=200,length=0;const char *contentType="application/json";
-    std::unique_ptr<char,decltype(&free)> output(deviceAction(context.owner.c_str(),context.deadline,op.c_str(),effectiveArgs.dump().c_str(),&status,&length,&contentType),free);
+    std::unique_ptr<char,decltype(&free)> output(deviceAction(context.owner.c_str(),context.deadline,op.c_str(),args.dump().c_str(),&status,&length,&contentType),free);
     if(!output) throw std::runtime_error("operation_failed");
     if(length==0 && contentType && std::string(contentType)=="application/json") {
         auto result=json::parse(output.get());
@@ -483,12 +484,15 @@ void request(const char *owner,double deadline,const char *rights,const char *bo
             {
                 std::lock_guard<std::mutex> gate(context->gate);
                 try {
+                    // Refused before parsing: copying or serializing a deeply
+                    // nested value recurses past the worker's stack.
+                    if(!rctl::ops::nestingWithin(payload->data(),payload->size()))throw std::runtime_error("invalid_request");
                     context->current();auto message=json::parse(*payload);
                     id=integer(message,"id",9007199254740991ULL);
                     if(id==0||!message.contains("args")||!message["args"].is_object())throw std::runtime_error("invalid_request");
                     auto operation=text(message,"op",64);
                     if(!context->rate.admit(now(),100))throw std::runtime_error("rate_limited");
-                    result={{"id",id},{"result",run(*context,operation,message["args"])}};
+                    result={{"id",id},{"result",run(*context,operation,std::move(message["args"]))}};
                 } catch(const json::exception &) {result={{"id",id},{"error","invalid_request"}};}
                   catch(const std::exception &error) {result={{"id",id},{"error",error.what()}};}
             }

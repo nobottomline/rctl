@@ -562,6 +562,9 @@ void rctl_signal_handle_ws(int fd, const char *req) {
              "{\"type\":\"webrtc_signal\",\"id\":\"%s\",\"kind\":\"close\"}", id);
     rctl_webrtc_handle_signal(closemsg);
     rctl_webrtc_unroute_session(id);
+    // `s` lives on this stack: no route may outlive it, even one kept for an
+    // owed `closed` (LAN sessions have no leases, so none is expected).
+    rctl_webrtc_close_owner(&s);
     close(fd);
     pthread_mutex_destroy(&s.send_mtx);
 }

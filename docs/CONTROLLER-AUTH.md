@@ -36,6 +36,14 @@ relay.admin
 
 Device scopes are enforced by the relay and again by the device. `relay.admin`
 is relay authority only; see [Relay Administration](#relay-administration).
+
+`files.read` reads the whole filesystem except protected files and trees.
+`files.write` uploads, overwrites and deletes only inside the user data tree
+(`/var/mobile`), judged after symlinks are resolved. Writing anywhere else also
+needs `terminal`, which is root-equivalent already, and a confirmation token
+for that exact target, like opening the terminal; protected files and trees
+stay refused for everyone. `media.delete` goes through Photos and is not a path
+write.
 Unknown scopes are rejected when a pairing is created; a newer client hides
 features whose scopes or capabilities are absent, and ignores scope strings it
 does not recognize instead of rejecting its profile.
@@ -164,8 +172,8 @@ would expose every P2P DataChannel regardless of scope.
 
 The device creates `control` only for `device.control`, `audio` and `room-mic`
 only for `audio.listen`, and `mic-in` only for `microphone.talk`. A lease-bound
-scoped screen session also gets `controller-operations` (device feature
-`controller.operations_v1`, contract
+scoped screen or camera session also gets `controller-operations` (device
+feature `controller.operations_v1`, contract
 [controller-operations-v1](../protocol/controller-operations-v1.md)). Each typed
 operation there is authorized by exactly one scope from the generated table, so
 every device scope is meaningful on the device, including `terminal` and
@@ -179,9 +187,10 @@ session-owned `controller-transfer` v2 channel instead (device feature
 session, and protected paths are refused after symlinks are resolved. The root
 terminal uses `controller-terminal` v1 (`controller.terminal_v1`), a channel
 the device creates only for a session holding `terminal`; no shell exists
-until `terminal.open` succeeds with its confirmation token. A device that does
-not advertise one of these features answers `operation_unavailable` for its
-operations. A scoped open without `authorization_revision` (a
+until `terminal.open` succeeds with its confirmation token. Both exist only on
+the screen PeerConnection. A device that does not advertise one of these
+features, and the camera PeerConnection, answer `operation_unavailable` for
+their operations. A scoped open without `authorization_revision` (a
 relay without leases) gets no operations channel. Missing, malformed, unknown,
 or self-asserted scopes grant nothing. Admin-browser and local-LAN sessions omit
 the scopes field and preserve their existing full-access behavior.

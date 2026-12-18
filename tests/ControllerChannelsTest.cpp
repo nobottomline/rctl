@@ -575,31 +575,32 @@ void testFilePolicy() {
     }
     assert(total == 1202);
 
-    // Uploads and deletes refuse protected targets before touching anything.
+    // Uploads and deletes refuse protected targets before touching anything,
+    // also for a confirmed write outside the user area (allowSystem).
     files::Destination destination;
-    assert(!strcmp(files::prepareUpload("/usr/local/bin/tool", 1, false, destination), "protected_path"));
-    assert(!strcmp(files::prepareUpload(links + "/etcdir/evil", 1, false, destination), "protected_path"));
-    assert(!strcmp(files::prepareUpload("/var/mobile/Library/Preferences/com.greatlove.rctl.relay.plist", 1, true, destination), "protected_path"));
-    assert(!strcmp(files::prepareUpload(links + "/.rctl-upload-x.part", 1, true, destination), "protected_path"));
-    assert(!strcmp(files::prepareUpload(sandbox + "/absent/file", 1, false, destination), "not_found"));
-    assert(!strcmp(files::prepareUpload(links + "/plain.txt", 1, false, destination), "target_exists"));
-    assert(!strcmp(files::prepareUpload(links + "/etcdir", 1, true, destination), "file_unavailable"));   // a link, not a file
-    assert(!strcmp(files::prepareUpload(sandbox + "/many", 1, true, destination), "file_unavailable"));
-    assert(!strcmp(files::prepareUpload(links + "/new.txt", 1ULL << 60, false, destination), "insufficient_space"));
-    assert(files::prepareUpload(links + "/new.txt", 4, false, destination) == nullptr && destination.directory >= 0);
+    assert(!strcmp(files::prepareUpload("/usr/local/bin/tool", 1, false, true, destination), "protected_path"));
+    assert(!strcmp(files::prepareUpload(links + "/etcdir/evil", 1, false, true, destination), "protected_path"));
+    assert(!strcmp(files::prepareUpload("/var/mobile/Library/Preferences/com.greatlove.rctl.relay.plist", 1, true, true, destination), "protected_path"));
+    assert(!strcmp(files::prepareUpload(links + "/.rctl-upload-x.part", 1, true, true, destination), "protected_path"));
+    assert(!strcmp(files::prepareUpload(sandbox + "/absent/file", 1, false, true, destination), "not_found"));
+    assert(!strcmp(files::prepareUpload(links + "/plain.txt", 1, false, true, destination), "target_exists"));
+    assert(!strcmp(files::prepareUpload(links + "/etcdir", 1, true, true, destination), "file_unavailable"));   // a link, not a file
+    assert(!strcmp(files::prepareUpload(sandbox + "/many", 1, true, true, destination), "file_unavailable"));
+    assert(!strcmp(files::prepareUpload(links + "/new.txt", 1ULL << 60, false, true, destination), "insufficient_space"));
+    assert(files::prepareUpload(links + "/new.txt", 4, false, true, destination) == nullptr && destination.directory >= 0);
     assert(destination.name == "new.txt" && destination.path.size() > 8);
     close(destination.directory);
 
-    assert(!strcmp(files::remove("/"), "protected_path"));
-    assert(!strcmp(files::remove("/etc/hosts"), "protected_path"));
-    assert(!strcmp(files::remove(links + "/hosts"), "protected_path"));   // a link into a protected tree
-    assert(!strcmp(files::remove(links + "/missing"), "not_found"));
-    assert(!strcmp(files::remove(many), "operation_failed"));             // not empty
-    assert(files::remove(links + "/alias") == nullptr && !exists(links + "/alias") && exists(links + "/plain.txt"));
-    assert(files::remove(many + "/zdir") == nullptr && !exists(many + "/zdir"));
+    assert(!strcmp(files::remove("/", true), "protected_path"));
+    assert(!strcmp(files::remove("/etc/hosts", true), "protected_path"));
+    assert(!strcmp(files::remove(links + "/hosts", true), "protected_path"));   // a link into a protected tree
+    assert(!strcmp(files::remove(links + "/missing", true), "not_found"));
+    assert(!strcmp(files::remove(many, true), "operation_failed"));             // not empty
+    assert(files::remove(links + "/alias", true) == nullptr && !exists(links + "/alias") && exists(links + "/plain.txt"));
+    assert(files::remove(many + "/zdir", true) == nullptr && !exists(many + "/zdir"));
     writeFile(links + "/.rctl-upload-orphan.part", "x");
     assert(!strcmp(files::openRead(links + "/.rctl-upload-orphan.part", fd, name), "protected_path"));
-    assert(files::remove(links + "/.rctl-upload-orphan.part") == nullptr);
+    assert(files::remove(links + "/.rctl-upload-orphan.part", true) == nullptr);
 
     // The adapter entry points return internal descriptors only for openers.
     json opened = files::perform("files.open", {{"path", links + "/plain.txt"}});
@@ -732,6 +733,207 @@ void testTerminal() {
     std::cout << "terminal: open, frames, resize, backpressure, group hangup, natural exit and the shared cap passed\n";
 }
 
+
+// --- Review round 1 -------------------------------------------------------------
+
+// files.write confinement: the user area on the lexical path, after the parent
+// and a final link (also a dangling one) are resolved, and by descriptor.
+void testWriteArea() {
+    namespace files = rctl::files;
+    const std::string mobile = sandbox + "/area/mobile", root = sandbox + "/area/root";
+    for (const auto &directory : {sandbox + "/area", mobile, mobile + "/Documents", root}) mkdir(directory.c_str(), 0700);
+    files::setUserAreaRootsForTesting({mobile});
+    writeFile(mobile + "/Documents/own.txt", "own");
+    writeFile(root + "/secret.txt", "root");
+    symlink(root.c_str(), (mobile + "/Documents/rootlink").c_str());                  // directory link out
+    symlink((root + "/secret.txt").c_str(), (mobile + "/Documents/rootfile").c_str());  // file link out
+    symlink((root + "/missing/x").c_str(), (mobile + "/Documents/dangling").c_str());   // dangling link out
+    symlink((mobile + "/Documents/own.txt").c_str(), (mobile + "/Documents/inner").c_str());
+    symlink((mobile + "/Documents/rootfile").c_str(), (mobile + "/Documents/chain").c_str());   // inside, then out
+
+    auto classify = [](const std::string &path, bool &outside) { outside = false; return files::classifyWrite(path, outside); };
+    bool outside = false;
+    assert(classify(mobile + "/Documents/new.txt", outside) == nullptr && !outside);
+    assert(classify(mobile + "/Documents/inner", outside) == nullptr && !outside);
+    assert(classify(mobile + "/absent-dir/new.txt", outside) == nullptr && !outside);   // lexical answer; execution decides
+    for (const auto &path : {root + "/new.txt", mobile, mobile + "/Documents/rootlink/new.txt", mobile + "/Documents/rootlink",
+                             mobile + "/Documents/rootfile", mobile + "/Documents/dangling", mobile + "/Documents/chain",
+                             mobile + "/../root/x"})
+        assert(classify(path, outside) == nullptr && outside);
+    assert(!strcmp(classify("/usr/local/bin/tool", outside), "protected_path"));
+    assert(!strcmp(classify("/var/mobile/Library/Preferences/com.greatlove.rctl.relay.plist", outside), "protected_path"));
+    assert(!strcmp(classify("relative", outside), "invalid_argument"));
+
+    // Execution without the terminal authority refuses the same targets.
+    files::Destination destination;
+    assert(files::prepareUpload(mobile + "/Documents/new.txt", 4, false, false, destination) == nullptr);
+    close(destination.directory);
+    assert(!strcmp(files::prepareUpload(root + "/new.txt", 4, false, false, destination), "outside_user_area"));
+    assert(!strcmp(files::prepareUpload(mobile + "/Documents/rootlink/new.txt", 4, false, false, destination), "outside_user_area"));
+    assert(!strcmp(files::prepareUpload(mobile + "/../root/new.txt", 4, false, false, destination), "outside_user_area"));
+    assert(!strcmp(files::remove(mobile + "/Documents/rootfile", false), "outside_user_area") && exists(mobile + "/Documents/rootfile"));
+    assert(!strcmp(files::remove(mobile + "/Documents/dangling", false), "outside_user_area"));
+    assert(!strcmp(files::remove(mobile + "/Documents/chain", false), "outside_user_area"));
+    assert(!strcmp(files::remove(root + "/secret.txt", false), "outside_user_area") && exists(root + "/secret.txt"));
+    // Protected targets stay refused for an authorized system write too.
+    assert(!strcmp(files::prepareUpload("/usr/local/bin/tool", 4, false, true, destination), "protected_path"));
+    // A confirmed terminal holder writes outside; removing a link never touches its target.
+    assert(files::prepareUpload(mobile + "/Documents/rootlink/new.txt", 4, false, true, destination) == nullptr);
+    close(destination.directory);
+    assert(files::remove(mobile + "/Documents/rootfile", true) == nullptr && exists(root + "/secret.txt"));
+    assert(files::remove(mobile + "/Documents/inner", false) == nullptr && exists(mobile + "/Documents/own.txt"));
+    assert(files::remove(mobile + "/Documents/own.txt", false) == nullptr);
+    // The adapter entry point honors only the dispatcher's marker.
+    try { files::perform("files.upload.begin", {{"path", root + "/x"}, {"size", 1}}); assert(false); }
+    catch (const transfer::Failure &e) { assert(std::string(e.what()) == "outside_user_area"); }
+    json prepared = files::perform("files.upload.begin", {{"path", root + "/x"}, {"size", 1}, {"_system_write", true}});
+    close(prepared["_dir_fd"].get<int>());
+    files::setUserAreaRootsForTesting({"/var/mobile", "/private/var/mobile"});
+    assert(files::insideUserArea("/var/mobile/Media/a.jpg") && files::insideUserArea("/private/var/mobile/Documents") &&
+           !files::insideUserArea("/var/mobile") && !files::insideUserArea("/var/mobilex/a") && !files::insideUserArea("/var/root/a"));
+    std::cout << "files.write user area: lexical, resolved parent, final and dangling links, chains, descriptors and the terminal marker passed\n";
+}
+
+// Rootless ElleKit links DynamicLibraries to TweakInject; only that alias, or
+// the real directory, inside the resolved jailbreak root is accepted.
+void testTweakDirectory() {
+    namespace files = rctl::files;
+    auto layout = [](const std::string &name) {
+        const std::string jb = sandbox + "/" + name;
+        for (const auto &directory : {jb, jb + "/Library", jb + "/Library/MobileSubstrate", jb + "/usr", jb + "/usr/lib",
+                                      jb + "/usr/lib/TweakInject", jb + "/elsewhere"})
+            mkdir(directory.c_str(), 0700);
+        return jb;
+    };
+    auto pathOf = [](int fd) { char buffer[PATH_MAX] = {}; assert(fcntl(fd, F_GETPATH, buffer) == 0); close(fd); return std::string(buffer); };
+    const std::string rootful = layout("rootful");
+    mkdir((rootful + "/Library/MobileSubstrate/DynamicLibraries").c_str(), 0700);
+    int fd = files::openTweakDirectory(rootful);
+    assert(fd >= 0 && pathOf(fd) == rootful + "/Library/MobileSubstrate/DynamicLibraries");
+    const std::string rootless = layout("rootless");
+    symlink((rootless + "/usr/lib/TweakInject").c_str(), (rootless + "/Library/MobileSubstrate/DynamicLibraries").c_str());
+    fd = files::openTweakDirectory(rootless + "/");
+    assert(fd >= 0 && pathOf(fd) == rootless + "/usr/lib/TweakInject");
+    // A jailbreak root reached through a link resolves the same way.
+    symlink(rootless.c_str(), (sandbox + "/jb-alias").c_str());
+    fd = files::openTweakDirectory(sandbox + "/jb-alias");
+    assert(fd >= 0 && pathOf(fd) == rootless + "/usr/lib/TweakInject");
+    const std::string redirected = layout("redirected");
+    symlink((redirected + "/elsewhere").c_str(), (redirected + "/Library/MobileSubstrate/DynamicLibraries").c_str());
+    assert(files::openTweakDirectory(redirected) == -1);
+    const std::string escaping = layout("escaping");
+    symlink((rootless + "/usr/lib/TweakInject").c_str(), (escaping + "/Library/MobileSubstrate/DynamicLibraries").c_str());
+    assert(files::openTweakDirectory(escaping) == -1);   // another tree's TweakInject
+    const std::string missing = layout("missing");
+    assert(files::openTweakDirectory(missing) == -1 && files::openTweakDirectory("") == -1);
+    std::cout << "tweak directory: rootful directory, rootless TweakInject alias and rejected redirections passed\n";
+}
+
+// A peer that floods frames and stops reading: acks and error frames stop at
+// the control bound instead of growing the send queue.
+void testControlFrameBound() {
+    const std::string directory = sandbox + "/flood";
+    mkdir(directory.c_str(), 0700);
+    transfer::Engine engine;
+    transfer::UploadTarget target;
+    target.directory = open(directory.c_str(), O_RDONLY | O_DIRECTORY);
+    target.name = "object";
+    target.path = directory + "/object";
+    auto opened = engine.openWrite(target, 8, "files.write");
+    RecordingSink sink;   // accumulates: nothing is ever read
+    const auto bogus = transfer::encode(0, 999, 0, "x", 1);
+    for (int i = 0; i < 20000; ++i) engine.receive(reinterpret_cast<const uint8_t *>(bogus.data()), bogus.size(), sink);
+    assert(sink.queued <= transfer::controlQueueLimit + transfer::headerBytes + 64);
+    assert(sink.frames.size() < 20000 / 4);
+    // The upload itself is unaffected; with room again its ack goes out.
+    sink.queued = 0;
+    sink.frames.clear();
+    const auto data = transfer::encode(transfer::FlagEof, opened["transfer_num"], 0, "12345678", 8);
+    engine.receive(reinterpret_cast<const uint8_t *>(data.data()), data.size(), sink);
+    assert(sink.frames.size() == 1 && decode(sink.frames[0]).flags == transfer::FlagAck);
+    // A repeated eof is refused once and ends the upload; later frames name an
+    // ended transfer and stop at the bound as well.
+    sink.frames.clear();
+    const auto again = transfer::encode(transfer::FlagEof, opened["transfer_num"], 8, nullptr, 0);
+    engine.receive(reinterpret_cast<const uint8_t *>(again.data()), again.size(), sink);
+    assert(sink.frames.size() == 1 && errorCode(sink.frames[0]) == "size_mismatch");
+    assert(engine.status(opened["transfer"])["state"] == "failed" && temporaries(directory) == 0);
+    sink.queued = transfer::controlQueueLimit + 1;
+    sink.frames.clear();
+    for (int i = 0; i < 100; ++i) engine.receive(reinterpret_cast<const uint8_t *>(again.data()), again.size(), sink);
+    assert(sink.frames.empty());
+    assert(engine.closeAll());
+    std::cout << "control frames: flood bounded, acks resume with room, repeated eof refused once\n";
+}
+
+// finish() rehashes a resumed download from byte 0; it stops when asked.
+void testFinishCancellation() {
+    const std::string path = sandbox + "/rehash.bin";
+    writeFile(path, randomBytes(3 * 1024 * 1024 + 7));
+    transfer::Engine engine;
+    RecordingSink sink;
+    auto opened = engine.openRead(open(path.c_str(), O_RDONLY), "rehash.bin", "files.read", 2 * 1024 * 1024, "");
+    download(engine, sink, opened["transfer_num"], 3 * 1024 * 1024 + 7, 2 * 1024 * 1024);
+    unsigned polls = 0;
+    try { engine.finish(opened["transfer"], [&] { return ++polls > 1; }); assert(false); }
+    catch (const transfer::Failure &e) { assert(std::string(e.what()) == "access_ended"); }
+    assert(polls == 2);   // stopped at the second 1 MiB boundary, not after 3 MiB
+    // The transfer stays; an uncancelled finish completes it.
+    assert(engine.finish(opened["transfer"], [] { return false; })["size"] == 3 * 1024 * 1024 + 7);
+    std::cout << "finish: a resumed download's rehash stops promptly when cancelled\n";
+}
+
+// The lease check precedes loosening the temporary file's permissions.
+void testCommitChecksBeforeEffect() {
+    const std::string directory = sandbox + "/commit-order";
+    mkdir(directory.c_str(), 0700);
+    transfer::Engine engine;
+    transfer::UploadTarget target;
+    target.directory = open(directory.c_str(), O_RDONLY | O_DIRECTORY);
+    target.name = "object";
+    target.path = directory + "/object";
+    auto opened = engine.openWrite(target, 3, "files.write");
+    RecordingSink sink;
+    const auto data = transfer::encode(transfer::FlagEof, opened["transfer_num"], 0, "abc", 3);
+    engine.receive(reinterpret_cast<const uint8_t *>(data.data()), data.size(), sink);
+    struct Retired {};
+    try { engine.commit(opened["transfer"], sha256("abc"), [] { throw Retired(); }); assert(false); } catch (const Retired &) {}
+    std::unique_ptr<DIR, decltype(&closedir)> dir(opendir(directory.c_str()), closedir);
+    unsigned checked = 0;
+    while (auto *entry = readdir(dir.get())) {
+        if (strncmp(entry->d_name, ".rctl-upload-", 13)) continue;
+        struct stat st {};
+        assert(stat((directory + "/" + entry->d_name).c_str(), &st) == 0 && (st.st_mode & 07777) == 0600);
+        ++checked;
+    }
+    assert(checked == 1 && !exists(directory + "/object"));
+    assert(engine.closeAll() && temporaries(directory) == 0);
+    std::cout << "commit: a retired lease leaves the private temporary file untouched\n";
+}
+
+// A file name that is not UTF-8 is skipped instead of failing the listing.
+void testNonUTF8Listing() {
+    const std::string directory = sandbox + "/names";
+    mkdir(directory.c_str(), 0700);
+    writeFile(directory + "/plain.txt", "x");
+    namespace files = rctl::files;
+    assert(files::validUTF8("plain") && files::validUTF8("caf\xc3\xa9") && files::validUTF8("\xf0\x9f\x93\x84"));
+    for (const char *bad : {"\xff", "\xc3", "\xc0\xaf", "\xe0\x80\xaf", "\xed\xa0\x80", "\xf4\x90\x80\x80", "a\x80" "b"})
+        assert(!files::validUTF8(bad));
+    const std::string bad = directory + "/bad-\xff\xfe.txt";
+    int fd = open(bad.c_str(), O_WRONLY | O_CREAT, 0600);
+    if (fd < 0) {   // the host filesystem refuses such names: nothing to list
+        std::cout << "non-UTF-8 names: validator passed; the host filesystem refuses such names, listing skip not exercised\n";
+        return;
+    }
+    close(fd);
+    json result;
+    assert(rctl::files::list(directory, 0, result) == nullptr);
+    assert(result["items"].size() == 1 && result["items"][0]["name"] == "plain.txt");
+    assert(!result.dump().empty());   // strict serialization succeeds
+    std::cout << "non-UTF-8 names are skipped in listings\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -748,6 +950,12 @@ int main(int argc, char **argv) {
     testDownloads();
     testUploads();
     testFilePolicy();
+    testWriteArea();
+    testTweakDirectory();
+    testControlFrameBound();
+    testFinishCancellation();
+    testCommitChecksBeforeEffect();
+    testNonUTF8Listing();
     testTerminal();
     std::string command = "rm -rf '" + sandbox + "'";
     (void)system(command.c_str());

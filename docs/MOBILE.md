@@ -488,12 +488,12 @@ Invariants:
 - `RemoteToolServiceFactory` picks each tool's implementation for the
   session (LAN HTTP, relay operations, or the demo). Tools check
   capabilities, never the access path.
-- Operations use the current peer's channel, whatever it shows. Devices that
-  advertise `controller.operations_camera_v1` also open it on the camera
-  peer. On older devices it exists only on the screen peer: while a relay
-  session shows the camera, operation-backed capabilities report "Screen view
-  only", so switching or recording the camera over the relay needs another
-  viewer to keep the camera running.
+- Operations use the current peer's channel, whatever it shows. Devices open
+  `controller-operations` on the camera peer too (its own lease, no transfer
+  or terminal channel, and `talk.route.set` is screen-only); the channel
+  opening is the signal, no feature is advertised. Older devices open it only
+  on the screen peer: while a relay session shows the camera without that
+  channel, operation-backed capabilities report "Screen view only".
 - The operations client mirrors the contract's limits (six outstanding, 120
   per second, request and reply size) and refuses locally instead of
   queueing. A timed-out or cancelled request keeps its slot until the late

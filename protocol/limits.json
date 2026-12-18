@@ -11,6 +11,7 @@
   "features_count": 128,
   "feature_utf8_bytes": 96,
   "controller_request_bytes": 49152,
+  "controller_request_depth": 16,
   "controller_reply_bytes": 65536,
   "controller_in_flight": 6,
   "controller_requests_per_second": 120,

@@ -202,6 +202,9 @@ const char *Receiver::accept(const uint8_t *bytes, size_t length, Side from, Fra
     }
     const Side sender = state.kind == Kind::Read ? Side::Device : Side::Controller;
     if (from != sender) return "invalid_frame";
+    // An upload's eof frame was its last: anything after it, even an empty
+    // frame at the end offset, lies beyond the declared size.
+    if (state.eof) return "size_mismatch";
     if (frame.offset != state.next) return "offset_mismatch";
     if (frame.length > state.size - state.next) return "size_mismatch";
     state.next += frame.length;
@@ -284,7 +287,7 @@ void Engine::fail(const Pointer &transfer, const std::string &code) {
 }
 
 void Engine::reject(Sink &sink, uint32_t number, const char *code) {
-    if (!number) return;
+    if (!number || sink.buffered() > controlQueueLimit) return;
     uint64_t offset = 0;
     auto it = numbers.find(number);
     if (it != numbers.end()) offset = it->second->offset;
@@ -373,7 +376,7 @@ nlohmann::json Engine::status(const std::string &handle) {
     return result;
 }
 
-nlohmann::json Engine::finish(const std::string &handle) {
+nlohmann::json Engine::finish(const std::string &handle, const std::function<bool()> &cancelled) {
     Pointer transfer;
     Descriptor copy{-1};
     std::string sha;
@@ -400,6 +403,13 @@ nlohmann::json Engine::finish(const std::string &handle) {
         CC_SHA256_Init(&context);
         static thread_local uint8_t buffer[maxPayload];
         for (uint64_t offset = 0; offset < transfer->size && readable;) {
+            // Poll every 1 MiB: session end, lease loss and closeAll stop a
+            // multi-gigabyte rehash promptly.
+            if (offset % (1u << 20) == 0) {
+                bool stop = cancelled && cancelled();
+                if (!stop) { std::lock_guard<std::mutex> lock(mutex); stop = closed; }
+                if (stop) throw Failure("access_ended");
+            }
             size_t want = (size_t)std::min<uint64_t>(sizeof buffer, transfer->size - offset);
             ssize_t got;
             do { got = pread(copy.fd, buffer, want, (off_t)offset); } while (got < 0 && errno == EINTR);
@@ -452,6 +462,8 @@ nlohmann::json Engine::commit(const std::string &handle, const std::string &sha2
     const bool exists = fstatat(transfer->directory, transfer->target.c_str(), &existing, AT_SYMLINK_NOFOLLOW) == 0;
     if (exists && !transfer->overwrite) abandon("target_exists");
     if (exists && !S_ISREG(existing.st_mode)) abandon("file_unavailable");
+    // The lease is checked before the private temporary file is opened up.
+    beforeEffect();
     // A confirmed overwrite keeps the replaced file's mode and owner; a new
     // file gets the LAN upload's 0644.
     if (exists) {
@@ -460,7 +472,6 @@ nlohmann::json Engine::commit(const std::string &handle, const std::string &sha2
     } else {
         (void)fchmod(transfer->fd, 0644);
     }
-    beforeEffect();
     const char *temp = transfer->temp.c_str(), *target = transfer->target.c_str();
     // linkat refuses an existing name: a racing file cannot turn upload
     // authority into overwrite authority.
@@ -547,7 +558,7 @@ void Engine::receive(const uint8_t *bytes, size_t length, Sink &sink) {
     transfer->offset += frame.length;
     const bool eof = frame.flags & FlagEof;
     if (eof) transfer->state = State::Complete;
-    if (transfer->offset - transfer->acked >= ackBytes || eof) {
+    if ((transfer->offset - transfer->acked >= ackBytes || eof) && sink.buffered() <= controlQueueLimit) {
         const auto ack = encode(FlagAck, transfer->number, transfer->offset);
         if (sink.send(ack)) {
             receiver.accept(reinterpret_cast<const uint8_t *>(ack.data()), ack.size(), Side::Device);

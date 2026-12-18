@@ -625,7 +625,7 @@ static bool gCameraLive = false;                 // camera owns the hardware enc
 // WebRTC camera viewers; a viewer leaving must not stop a capture it does not
 // own. Only touched on gAuto.
 static bool gGuestCameraDemand = false;
-static void release_idle_playback(void);
+static void release_idle_playback(int generation);
 static int gCameraLeaseGen = 0;
 static void send_media_state(bool screen_capture, bool keep_awake) {
     uint8_t state[2] = { screen_capture ? (uint8_t)1 : (uint8_t)0,
@@ -648,7 +648,7 @@ static void apply_active(void) {
             send_media_state(false, false);
             // Clearing listeners takes the capture reservation mutex, which a
             // guest may hold while waiting on gAuto; never wait for it here.
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ release_idle_playback(); });
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ release_idle_playback(gen); });
         }
     });
 }
@@ -1466,8 +1466,9 @@ static bool rctl_safe_id(const char *s) {
 // Enable/disable a tweak by renaming its .dylib + .plist to/from a .disabled
 // suffix (Substrate only loads *.dylib, so this cleanly stops injection without
 // the "no plist -> loads globally" footgun). Takes effect on the next respring.
-// Returns NULL for a path outside a tweak dir so the caller can 400.
-static char *rctl_tweak_toggle(const char *cpath, int on) {
+// Returns NULL for a path outside a tweak dir so the caller can 400; a failed
+// rename sets *status to 500 with {"ok":false}.
+static char *rctl_tweak_toggle(const char *cpath, int on, int *status) {
     NSString *path = [NSString stringWithUTF8String:cpath] ?: @"";
     if (!([path containsString:@"/DynamicLibraries/"] || [path containsString:@"/TweakInject/"])) return NULL;
     if (!([path hasSuffix:@".dylib"] || [path hasSuffix:@".dylib.disabled"])) return NULL;
@@ -1476,15 +1477,20 @@ static char *rctl_tweak_toggle(const char *cpath, int on) {
     NSString *pl = [[dy substringToIndex:dy.length - @".dylib".length] stringByAppendingString:@".plist"];
     NSString *plD = [pl stringByAppendingString:@".disabled"];
     NSFileManager *fm = [NSFileManager defaultManager];
-    if (on) {
-        if ([fm fileExistsAtPath:dyD]) [fm moveItemAtPath:dyD toPath:dy error:nil];
-        if ([fm fileExistsAtPath:plD]) [fm moveItemAtPath:plD toPath:pl error:nil];
-    } else {
-        if ([fm fileExistsAtPath:dy]) [fm moveItemAtPath:dy toPath:dyD error:nil];
-        if ([fm fileExistsAtPath:pl]) [fm moveItemAtPath:pl toPath:plD error:nil];
+    NSString *dylibFrom = on ? dyD : dy, *dylibTo = on ? dy : dyD;
+    NSString *plistFrom = on ? plD : pl, *plistTo = on ? pl : plD;
+    // A rename that fails is reported, not answered with ok; a half-renamed
+    // pair is put back so the tweak keeps a consistent state.
+    BOOL movedDylib = NO, ok = YES;
+    if ([fm fileExistsAtPath:dylibFrom]) ok = movedDylib = [fm moveItemAtPath:dylibFrom toPath:dylibTo error:nil];
+    if (ok && [fm fileExistsAtPath:plistFrom] && ![fm moveItemAtPath:plistFrom toPath:plistTo error:nil]) {
+        ok = NO;
+        if (movedDylib) [fm moveItemAtPath:dylibTo toPath:dylibFrom error:nil];
     }
-    NSData *jd = [NSJSONSerialization dataWithJSONObject:@{ @"ok": @YES, @"enabled": @(on != 0) } options:0 error:nil];
-    return copy_nsdata_cstr(jd, "{\"ok\":true}");
+    if (!ok) *status = 500;
+    NSDictionary *reply = ok ? @{ @"ok": @YES, @"enabled": @(on != 0) } : @{ @"ok": @NO, @"error": @"tweak_change_failed" };
+    NSData *jd = [NSJSONSerialization dataWithJSONObject:reply options:0 error:nil];
+    return copy_nsdata_cstr(jd, ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"tweak_change_failed\"}");
 }
 
 // Which installed package owns a file (dpkg's .list DB). Used to turn "remove this
@@ -1980,7 +1986,7 @@ static char *rest_handler(void *ctx, const char *method, const char *content_typ
         if (!rctl_destructive_normalize_path(target.fileSystemRepresentation, normalized, sizeof(normalized))) {
             *status = 400; return rctl_json_error("invalid_tweak_path");
         }
-        char *r = rctl_tweak_toggle(normalized, enabled.boolValue ? 1 : 0);
+        char *r = rctl_tweak_toggle(normalized, enabled.boolValue ? 1 : 0, status);
         if (r) return r;
         *status = 400; return strdup("{\"error\":\"not a tweak path\"}");
     } else if (!strcmp(path, "/v1/owner")) {          // which package owns a file
@@ -2314,8 +2320,15 @@ static char *rest_handler(void *ctx, const char *method, const char *content_typ
 #include "GuestDeviceAdapter.inc"
 #include "ControllerDeviceAdapter.inc"
 
-static void release_idle_playback(void) {
+// Runs after apply_active found no viewer for `generation`. A viewer that
+// arrived since, or a guest's exclusive playback reservation, keeps the
+// capture. Checked under the reservation mutex, then on gAuto (the existing
+// lock order), so a capture started in between is never torn down.
+static void release_idle_playback(int generation) {
     std::lock_guard<std::mutex> lock(guestResourcesMutex);
+    __block bool idle = false;
+    dispatch_sync(gAuto, ^{ idle = generation == gSessionGen; });
+    if (!idle || guestResources.count("playback")) return;
     gCaptureRegistry.clear(rctl::SharedCapture::Playback);
     audio_capture_set(false, NULL, 0);
 }
@@ -2865,7 +2878,6 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         configure_memory_limit();
         dlog("rctld started");
-        rctl_relay_start();
 
         // Port 8080 may briefly still be held by the old SpringBoard-hosted server
         // during an upgrade respring — retry the bind instead of dying.
@@ -2918,6 +2930,10 @@ int main(int argc, char **argv) {
         // Publish policy-changing REST only after discovery startup, so an early
         // Relay-only request cannot be followed by a stale LAN advertisement.
         rctl_http_set_rest(gHttp, rest_handler, NULL);
+        // The relay starts last: its first session must find gAuto, the upload
+        // journal recovered and every guest/controller dispatcher installed,
+        // since the device already advertises those features.
+        rctl_relay_start();
         dispatch_main();
     }
     return 0;

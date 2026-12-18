@@ -17,6 +17,7 @@
 #include "net/ControllerTerminal.h"
 #include "net/ControllerTransfer.h"
 #include "protocol/ControllerOperations.generated.h"
+#include "security/ControllerFiles.h"
 #include <dispatch/dispatch.h>
 #include <nlohmann/json.hpp>
 #include <atomic>
@@ -44,9 +45,11 @@ constexpr uint64_t kMaxSafeInteger = 9007199254740991ULL;
 
 rctl_controller_device_action deviceAction = nullptr;
 double (*clock)() = rctl::ops::continuousSeconds;
+const char *(*writeClassifier)(const std::string &, bool &) = rctl::files::classifyWrite;
 // Features served by this device. rctl_controller_dispatcher_init enables all
 // three once the bridge channels are wired; until then transfer and terminal
-// operations answer operation_unavailable.
+// operations answer operation_unavailable. A session also needs the feature's
+// channel: the camera PeerConnection carries controller-operations only.
 unsigned featureMask = 1u << unsigned(spec::Feature::OperationsV1);
 std::atomic<unsigned> deviceInFlight{0};
 
@@ -96,6 +99,7 @@ struct TerminalSink : rctl::terminal::Sink {
 struct Session : rctl::ops::RequestGate {
     std::string owner;
     std::set<std::string> scopes;
+    bool transferChannel = false, terminalChannel = false;   // fixed when the session is created
     std::mutex state;                 // rate window and confirmation slot
     rctl::ops::RateWindow rate;
     rctl::ops::ConfirmationSlot confirmation;
@@ -105,6 +109,13 @@ struct Session : rctl::ops::RequestGate {
     std::atomic<bool> pumpQueued{false};
     std::shared_ptr<rctl::terminal::Terminal> terminal;   // only with the terminal scope
     bool has(std::string_view scope) const { return scopes.count(std::string(scope)) != 0; }
+    // The device serves the feature and this PeerConnection has its channel.
+    bool serves(spec::Feature feature) const {
+        if (!available(feature)) return false;
+        if (feature == spec::Feature::TransferV2) return transferChannel;
+        if (feature == spec::Feature::TerminalV1) return terminalChannel;
+        return true;
+    }
     ~Session() { if (pumpQueue) dispatch_release(pumpQueue); }
 };
 std::mutex sessionsMutex;
@@ -119,8 +130,11 @@ struct Envelope {
 };
 
 // The id is recorded as soon as it is valid, so later envelope errors still
-// correlate. Errors before a valid id are sent without one.
+// correlate. Errors before a valid id are sent without one, also for a body
+// nested deeper than the contract allows: it is refused before it is parsed,
+// so no request value can recurse deeply when it is compared or serialized.
 const char *parseEnvelope(const char *body, size_t length, Envelope &out) {
+    if (!rctl::ops::nestingWithin(body, length, spec::requestDepth)) return "invalid_request";
     json message = json::parse(body, body + length, nullptr, false);
     if (message.is_discarded() || !message.is_object()) return "invalid_request";
     auto id = message.find("id");
@@ -338,6 +352,28 @@ std::string_view requiredScope(const spec::Operation &operation, const json &arg
     return {};
 }
 
+// files.write is confined to the user data tree. A target outside it (after
+// symlink resolution) needs the terminal scope, which is root-equivalent
+// already, and a confirmation token bound to that target. Protected paths are
+// refused for everyone before a token can be spent on them. Returns true for
+// an authorized write outside the user area.
+bool writesFiles(std::string_view op) { return op == "files.upload.begin" || op == "files.delete"; }
+bool systemWrite(const Session &session, const json &canonical) {
+    bool outside = false;
+    if (const char *error = writeClassifier(canonical["path"].get<std::string>(), outside)) fail(error);
+    if (outside && !session.has("terminal")) fail("outside_user_area");
+    return outside;
+}
+// The text a token binds: the operation's canonical (flat, bounded) arguments,
+// marked when they write outside the user area, so a token issued for a user
+// file cannot authorize the same name after it was swapped for a system link.
+std::string confirmationText(const json &canonical, bool system) {
+    if (!system) return canonical.dump();
+    json bound = canonical;
+    bound["_area"] = "system";
+    return bound.dump();
+}
+
 // --- Execution ----------------------------------------------------------------
 
 json invokeDevice(const Session &session, const std::string &op, const json &arguments) {
@@ -388,23 +424,30 @@ json issueConfirmation(Session &session, const json &args) {
     if (it == args.end() || !it->is_object()) fail("invalid_confirmation");
     const json &targetArgs = *it;
     const auto *target = findOperation(targetName);
-    if (!target || !needsConfirmation(*target, targetArgs)) fail("invalid_confirmation");
+    if (!target || (target->confirm == spec::Confirm::Never && !writesFiles(targetName))) fail("invalid_confirmation");
     rejectReserved(targetArgs);
     if (targetArgs.contains("token")) fail("invalid_argument");
     // Issuing a token never widens access: it requires the target's scope and
-    // a device that serves the target.
+    // a device that serves the target, and validates the target's arguments.
     auto scope = requiredScope(*target, targetArgs);
     if (scope.empty() || !session.has(scope)) fail("permission_denied");
-    if (!available(target->feature)) fail("operation_unavailable");
-    (void)normalize(targetName, targetArgs);
+    if (!session.serves(target->feature)) fail("operation_unavailable");
+    const json canonical = normalize(targetName, targetArgs);
+    const bool system = writesFiles(targetName) && systemWrite(session, canonical);
+    if (!needsConfirmation(*target, targetArgs) && !system) fail("invalid_confirmation");
     std::lock_guard<std::mutex> lock(session.state);
-    auto token = session.confirmation.issue(targetName, targetArgs.dump(), clock(), spec::confirmationSeconds);
+    auto token = session.confirmation.issue(targetName, confirmationText(canonical, system), clock(), spec::confirmationSeconds);
     return {{"token", token}, {"expires_in", (int)spec::confirmationSeconds}};
 }
 
 json transferOperation(Session &session, const std::string &op, const std::string &handle) {
     if (op == "transfer.status") return session.transfers.status(handle);
-    if (op == "transfer.finish") return session.transfers.finish(handle);
+    // Rehashing a resumed download reads the whole object; it stops as soon
+    // as the session retires instead of holding up its drain.
+    if (op == "transfer.finish")
+        return session.transfers.finish(handle, [&] {
+            return session.ended.load() || !rctl_webrtc_controller_operations_current(session.owner.c_str());
+        });
     return session.transfers.cancel(handle, op == "files.upload.cancel");
 }
 
@@ -427,7 +470,7 @@ json run(const std::shared_ptr<Session> &owned, const Envelope &request) {
     if (operation->rule == spec::ScopeRule::Transfer) {
         // Handles exist only with the transfer feature; their scope is the
         // creating operation's, attached when the handle was opened.
-        if (!available(operation->feature)) fail("operation_unavailable");
+        if (!session.serves(operation->feature)) fail("operation_unavailable");
         auto it = request.args.find("transfer");
         if (it == request.args.end() || !it->is_string() || it->get<std::string>().empty() || it->get<std::string>().size() > 64)
             fail("unknown_transfer");
@@ -442,22 +485,23 @@ json run(const std::shared_ptr<Session> &owned, const Envelope &request) {
     }
     auto scope = requiredScope(*operation, request.args);
     if (!session.has(scope)) fail("permission_denied");
-    if (!available(operation->feature)) fail("operation_unavailable");
-    json arguments = request.args;
-    std::string token;
-    const bool confirm = needsConfirmation(*operation, arguments);
-    if (confirm) {
-        auto it = arguments.find("token");
-        if (it == arguments.end()) fail("confirmation_required");
+    if (!session.serves(operation->feature)) fail("operation_unavailable");
+    // Arguments before confirmation (contract order of checks). The raw
+    // arguments are never copied or serialized: the canonical ones are flat,
+    // bounded, and what a confirmation token binds.
+    json canonical = normalize(request.op, request.args);
+    const bool system = writesFiles(request.op) && systemWrite(session, canonical);
+    if (needsConfirmation(*operation, request.args) || system) {
+        auto it = request.args.find("token");
+        if (it == request.args.end()) fail("confirmation_required");
         if (!it->is_string() || it->get<std::string>().size() > 64) fail("invalid_or_expired_confirmation");
-        token = it->get<std::string>();
-        arguments.erase("token");
-    }
-    json canonical = normalize(request.op, arguments);
-    if (confirm) {
         std::lock_guard<std::mutex> lock(session.state);
-        if (!session.confirmation.consume(token, request.op, arguments.dump(), clock())) fail("invalid_or_expired_confirmation");
+        if (!session.confirmation.consume(it->get<std::string>(), request.op, confirmationText(canonical, system), clock()))
+            fail("invalid_or_expired_confirmation");
     }
+    // Only a confirmed terminal holder reaches here for a system path; the
+    // adapter checks the area again against the descriptors it opens.
+    if (system) canonical["_system_write"] = true;
     requireCurrent(session);
     json result;
     if (request.op == "files.upload.commit") {
@@ -523,7 +567,11 @@ void execute(void *raw) {
     task->reply(task->context, value.c_str());
 }
 
-std::shared_ptr<Session> sessionFor(const char *owner, const char *scopes) {
+// `transfer` and `terminal` say which channels the bridge created for this
+// session. They are queried before sessionsMutex is taken: the bridge's lock
+// is held around transport sends, whose callbacks reach liveSession().
+std::shared_ptr<Session> sessionFor(const char *owner, const char *scopes, bool transfer, bool terminal, bool &created) {
+    created = false;
     std::lock_guard<std::mutex> lock(sessionsMutex);
     auto &slot = sessions[owner];
     if (!slot) {
@@ -534,9 +582,12 @@ std::shared_ptr<Session> sessionFor(const char *owner, const char *scopes) {
         slot->owner = owner;
         for (const auto &scope : parsed)
             if (scope.is_string()) slot->scopes.insert(scope.get<std::string>());
+        slot->transferChannel = transfer;
+        slot->terminalChannel = terminal && slot->has("terminal");
         slot->transferSink = std::make_unique<TransferSink>(owner);
         slot->pumpQueue = dispatch_queue_create("com.greatlove.rctl.controller-transfer", DISPATCH_QUEUE_SERIAL);
-        if (slot->has("terminal")) slot->terminal = std::make_shared<rctl::terminal::Terminal>(std::make_shared<TerminalSink>(owner));
+        if (slot->terminalChannel) slot->terminal = std::make_shared<rctl::terminal::Terminal>(std::make_shared<TerminalSink>(owner));
+        created = true;
     }
     return slot;
 }
@@ -548,8 +599,25 @@ void request(const char *owner, const char *scopes, const char *body, size_t len
     if (const char *error = parseEnvelope(body, length, envelope)) { reply(context, errorReply(envelope.id, error).c_str()); return; }
     // Check the lease before creating state: a retired owner gets no session.
     if (!rctl_webrtc_controller_operations_current(owner)) { reply(context, errorReply(envelope.id, "access_ended").c_str()); return; }
-    auto session = sessionFor(owner, scopes);
+    bool created = false;
+    auto session = sessionFor(owner, scopes, rctl_webrtc_controller_has_channel(owner, RCTL_CONTROLLER_TRANSFER),
+                              rctl_webrtc_controller_has_channel(owner, RCTL_CONTROLLER_TERMINAL), created);
     if (!session) { reply(context, errorReply(envelope.id, "busy").c_str()); return; }
+    // The lease may have been retired, and end() may have found no session to
+    // end, between the check above and the insertion. The bridge retires the
+    // lease before it calls end(), so checking again after the insertion is
+    // enough: a stale creator withdraws its session unless a request was
+    // admitted before the session was marked ended (then end() still runs).
+    if (created && !rctl_webrtc_controller_operations_current(owner)) {
+        session->ended.store(true);
+        if (session->pending.load() == 0) {
+            std::lock_guard<std::mutex> lock(sessionsMutex);
+            auto it = sessions.find(owner);
+            if (it != sessions.end() && it->second == session) sessions.erase(it);
+        }
+        reply(context, errorReply(envelope.id, "access_ended").c_str());
+        return;
+    }
     if (session->ended.load()) {
         reply(context, errorReply(envelope.id, "access_ended").c_str());
         return;
@@ -585,7 +653,15 @@ bool end(const char *owner) {
         if (it == sessions.end()) return true;
         session = it->second;
     }
-    if (!session->ended.exchange(true)) session->drain(kDrainTimeout);
+    if (!session->ended.exchange(true)) {
+        // Work that waits on the device (a camera still) is told to stop
+        // first, so the drain does not wait for its whole timeout.
+        if (deviceAction) {
+            int status = 200;
+            free(deviceAction(owner, "session.cancel", "{}", &status));
+        }
+        session->drain(kDrainTimeout);
+    }
     if (session->pending.load() != 0) return false;
     // Transfers and the PTY first: descriptors close, temporary uploads are
     // deleted and the shell's process group is hung up and reaped.
@@ -628,7 +704,10 @@ void channelMessage(const char *owner, int channel, const uint8_t *data, size_t 
     rctl::transfer::Frame frame;
     bool headerRead = false;
     const char *error = none.accept(data, length, rctl::transfer::Side::Controller, &frame, &headerRead);
-    if (error && headerRead && frame.number) {
+    // Like the engine's own error frames, dropped rather than queued once the
+    // peer stops reading.
+    if (error && headerRead && frame.number &&
+        rctl_webrtc_controller_channel_buffered(owner, RCTL_CONTROLLER_TRANSFER) <= rctl::transfer::controlQueueLimit) {
         auto reply = rctl::transfer::encode(rctl::transfer::FlagError, frame.number, 0, error, strlen(error));
         rctl_webrtc_controller_channel_send(owner, RCTL_CONTROLLER_TRANSFER, reply.data(), reply.size(), true);
     }

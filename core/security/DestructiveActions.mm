@@ -461,10 +461,13 @@ bool rctl_destructive_read_allowed(const char *path, char *reason, size_t reason
     }
     const size_t path_len = strlen(path);
 #if defined(RCTL_ROOTLESS)
+    // Like writes: a bootstrap that cannot be resolved (empty or "/") leaves
+    // the jailbreak tree unknown, so nothing is readable.
     const char *bootstrap = nullptr;
     size_t bootstrap_len = 0;
     resolved_rootless_bootstrap(&bootstrap, &bootstrap_len);
-    if ((bootstrap_len > 1 && is_at_or_below_c(path, path_len, bootstrap, bootstrap_len)) ||
+    if (bootstrap_len == 0 || (bootstrap_len == 1 && bootstrap[0] == '/') ||
+        is_at_or_below_c(path, path_len, bootstrap, bootstrap_len) ||
         is_at_or_below_c(path, path_len, "/var/jb", 7) ||
         is_at_or_below_c(path, path_len, "/private/var/jb", 15)) {
         set_reason(reason, reason_len, "protected_jailbreak_path");

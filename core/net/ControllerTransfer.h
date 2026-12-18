@@ -31,6 +31,10 @@ inline constexpr size_t sendPayload = 16384;    // what the device sends, see th
 // control or audio message never waits behind more than one transfer frame.
 inline constexpr size_t queueLimit = 0;   // stop reading once more than this is queued
 inline constexpr size_t lowWater = 0;     // channel threshold that resumes the pump
+// Acks and error frames answer the controller's own frames. A peer that sends
+// them faster than it reads would otherwise grow the association's shared
+// send queue without bound; above this many queued bytes they are dropped.
+inline constexpr size_t controlQueueLimit = 64 * 1024;
 inline constexpr uint64_t ackBytes = 1 << 20;
 inline constexpr unsigned maxReads = 4;
 inline constexpr unsigned maxUploads = 1;
@@ -54,7 +58,8 @@ bool knownError(std::string_view code);
 // The framing rules of the contract for one association, from either side.
 // It mirrors protocol/check.mjs: a frame is valid only if it is well formed,
 // names a live transfer and continues it from the right sender at the right
-// offset. accept() returns nullptr for a valid frame or the contract error.
+// offset (an upload's eof frame is its last). accept() returns nullptr for a
+// valid frame or the contract error.
 class Receiver {
 public:
     void expect(uint32_t number, Kind kind, uint64_t size, uint64_t offset = 0);
@@ -105,7 +110,9 @@ public:
     // The opening operation's scope, or empty for a handle this session does not own.
     std::string scopeOf(const std::string &handle);
     nlohmann::json status(const std::string &handle);
-    nlohmann::json finish(const std::string &handle);
+    // `cancelled` is polled while a resumed download is rehashed; when it
+    // returns true the call ends with access_ended and the transfer stays.
+    nlohmann::json finish(const std::string &handle, const std::function<bool()> &cancelled = {});
     // `uploadOnly` refuses a read handle (files.upload.cancel).
     nlohmann::json cancel(const std::string &handle, bool uploadOnly);
     // `beforeEffect` runs immediately before the file is linked into place and
