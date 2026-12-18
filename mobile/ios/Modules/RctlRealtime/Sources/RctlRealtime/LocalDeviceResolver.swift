@@ -53,14 +53,54 @@ public final class LocalDeviceResolver {
     }
 }
 
+/// Holds `DNSServiceRef` handles across isolation boundaries so `LocalDNSQuery.deinit`
+/// can guarantee mDNS file descriptors are released even if teardown skips `finish`.
+private final class DNSRefBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var resolveRef: DNSServiceRef?
+    private var addressRef: DNSServiceRef?
+
+    func setResolveRef(_ ref: DNSServiceRef?) {
+        lock.lock(); resolveRef = ref; lock.unlock()
+    }
+
+    func setAddressRef(_ ref: DNSServiceRef?) {
+        lock.lock(); addressRef = ref; lock.unlock()
+    }
+
+    func deallocateResolveRef() {
+        lock.lock(); let ref = resolveRef; resolveRef = nil; lock.unlock()
+        if let ref { DNSServiceRefDeallocate(ref) }
+    }
+
+    func deallocateAll() {
+        lock.lock()
+        let r = resolveRef; resolveRef = nil
+        let a = addressRef; addressRef = nil
+        lock.unlock()
+        if r == nil && a == nil { return }
+        if Thread.isMainThread {
+            if let r { DNSServiceRefDeallocate(r) }
+            if let a { DNSServiceRefDeallocate(a) }
+        } else {
+            let rAddr = r.map { Int(bitPattern: $0) }
+            let aAddr = a.map { Int(bitPattern: $0) }
+            DispatchQueue.main.async {
+                if let rAddr, let ptr = DNSServiceRef(bitPattern: rAddr) { DNSServiceRefDeallocate(ptr) }
+                if let aAddr, let ptr = DNSServiceRef(bitPattern: aAddr) { DNSServiceRefDeallocate(ptr) }
+            }
+        }
+    }
+}
+
 @MainActor
 private final class LocalDNSQuery {
     let identity: LocalServiceIdentity
     let interfaceIndex: UInt32
     let timeout: TimeInterval
     let wakeOnResolve: Bool
-    var resolveRef: DNSServiceRef?
-    var addressRef: DNSServiceRef?
+    private let refs = DNSRefBox()
+    var addressStarted = false
     var continuation: CheckedContinuation<ResolvedLocalDevice, Error>?
     var deadline: Task<Void, Never>?
     var record: LocalDiscoveryRecord?
@@ -74,10 +114,15 @@ private final class LocalDNSQuery {
         self.wakeOnResolve = wakeOnResolve
     }
 
+    deinit {
+        refs.deallocateAll()
+    }
+
     func start(_ continuation: CheckedContinuation<ResolvedLocalDevice, Error>) {
         guard !finished else { continuation.resume(throwing: CancellationError()); return }
         self.continuation = continuation
         let flags = wakeOnResolve ? DNSServiceFlags(kDNSServiceFlagsWakeOnResolve) : 0
+        var resolveRef: DNSServiceRef?
         let error = DNSServiceResolve(&resolveRef, flags, interfaceIndex, identity.name, identity.type, identity.domain,
             { _, _, interface, error, _, hostname, port, length, txt, context in
                 guard let context else { return }
@@ -86,6 +131,7 @@ private final class LocalDNSQuery {
                     query.resolved(interface: interface, error: error, hostname: hostname, port: port, length: length, txt: txt)
                 }
             }, Unmanaged.passUnretained(self).toOpaque())
+        refs.setResolveRef(resolveRef)
         guard error == kDNSServiceErr_NoError, let resolveRef else { finish(.failure(LocalDiscoveryError.unavailable)); return }
         guard DNSServiceSetDispatchQueue(resolveRef, .main) == kDNSServiceErr_NoError else {
             finish(.failure(LocalDiscoveryError.unavailable)); return
@@ -98,7 +144,7 @@ private final class LocalDNSQuery {
 
     func resolved(interface: UInt32, error: DNSServiceErrorType, hostname: UnsafePointer<CChar>?,
                   port: UInt16, length: UInt16, txt: UnsafePointer<UInt8>?) {
-        guard !finished, addressRef == nil else { return }
+        guard !finished, !addressStarted else { return }
         guard error == kDNSServiceErr_NoError, let hostname, let txt,
               length > 0, length <= LocalDiscoveryRecord.maximumBytes,
               interfaceIndex == 0 || interface == interfaceIndex else {
@@ -114,7 +160,11 @@ private final class LocalDNSQuery {
             self.record = record
         } catch { finish(.failure(error)); return }
         self.port = UInt16(bigEndian: port)
+        // Release the SRV/TXT query IPC descriptor immediately once resolved.
+        refs.deallocateResolveRef()
+        addressStarted = true
         // Never use NWConnection to resolve: that would connect before target validation.
+        var addressRef: DNSServiceRef?
         let error = DNSServiceGetAddrInfo(&addressRef, 0, interface, DNSServiceProtocol(kDNSServiceProtocol_IPv4), host,
             { _, flags, interface, error, _, address, _, context in
                 guard let context else { return }
@@ -123,6 +173,7 @@ private final class LocalDNSQuery {
                     query.addressed(flags: flags, interface: interface, error: error, address: address)
                 }
             }, Unmanaged.passUnretained(self).toOpaque())
+        refs.setAddressRef(addressRef)
         guard error == kDNSServiceErr_NoError, let addressRef,
               DNSServiceSetDispatchQueue(addressRef, .main) == kDNSServiceErr_NoError else {
             finish(.failure(LocalDiscoveryError.unavailable)); return
@@ -139,10 +190,8 @@ private final class LocalDNSQuery {
         guard seenAddresses <= 8 else { finish(.failure(LocalDiscoveryError.unsupportedNetwork)); return }
         if interfaceIndex == 0 || interface == interfaceIndex,
            address.pointee.sa_family == sa_family_t(AF_INET) {
-            var value = UnsafeRawPointer(address).assumingMemoryBound(to: sockaddr_in.self).pointee.sin_addr
-            var text = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-            if inet_ntop(AF_INET, &value, &text, socklen_t(text.count)) != nil,
-               let target = try? LocalDeviceAddress("\(String(decoding: text.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self)):\(port)") {
+            let sinAddr = UnsafeRawPointer(address).assumingMemoryBound(to: sockaddr_in.self).pointee.sin_addr
+            if let target = LocalDeviceAddress(ipv4: sinAddr, port: port) {
                 candidates.removeAll { $0.address == target && $0.interfaceIndex == interface }
                 if flags & DNSServiceFlags(kDNSServiceFlagsAdd) != 0 {
                     candidates.append(.init(address: target, record: record, interfaceIndex: interface))
@@ -150,7 +199,7 @@ private final class LocalDNSQuery {
             }
         }
         if flags & DNSServiceFlags(kDNSServiceFlagsMoreComing) == 0 {
-            if let candidate = candidates.sorted(by: { $0.address.displayAddress < $1.address.displayAddress }).first {
+            if let candidate = candidates.min(by: { $0.address.displayAddress < $1.address.displayAddress }) {
                 finish(.success(candidate))
             }
         }
@@ -159,8 +208,7 @@ private final class LocalDNSQuery {
     func finish(_ result: Result<ResolvedLocalDevice, Error>) {
         guard !finished else { return }
         finished = true
-        if let resolveRef { DNSServiceRefDeallocate(resolveRef) }; resolveRef = nil
-        if let addressRef { DNSServiceRefDeallocate(addressRef) }; addressRef = nil
+        refs.deallocateAll()
         deadline?.cancel(); deadline = nil
         let completion = continuation; continuation = nil
         completion?.resume(with: result)

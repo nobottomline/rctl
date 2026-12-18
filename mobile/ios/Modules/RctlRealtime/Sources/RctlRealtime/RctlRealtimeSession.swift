@@ -14,11 +14,12 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
 
     private let factory: RctlPeerConnectionFactory
     private let urlSession: URLSession
-    private let localURLSession = LocalNetworkSession.make()
+    private var localURLSession: URLSession?
     private let eventDelivery: RealtimeEventDelivery
     private let queue = DispatchQueue(label: "com.greatlove.rctl.realtime.session")
     private let controlBuffer = RealtimeControlBuffer()
     private var controlTimer: DispatchSourceTimer?
+    private var controlTimerRevision: UInt64 = 0
     private var pressedControl = PressedControlState()
 
     private var generation: UInt64 = 0
@@ -63,8 +64,8 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
     }
 
     deinit {
-        stopResources()
-        localURLSession.invalidateAndCancel()
+        stopResources(emitChannelClosed: false)
+        localURLSession?.invalidateAndCancel()
     }
 
     public func start(with request: URLRequest, localAddress: LocalDeviceAddress? = nil) throws {
@@ -101,7 +102,7 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
             let trackID = track?.trackId
             let orientation = self.orientation
             let generation = self.generation
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 if previousView !== view {
                     previousView?.setTrack(nil)
                 }
@@ -189,10 +190,12 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
     }
 
     private func drainControlLocked(revision: UInt64) {
-        guard running, controlBuffer.isCurrent(revision) else { return }
-        controlTimer?.cancel()
-        controlTimer = nil
-        for entry in controlBuffer.takeDue(now: ProcessInfo.processInfo.systemUptime, revision: revision) {
+        guard running, controlBuffer.isCurrent(revision) else {
+            cancelControlTimerLocked()
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        for entry in controlBuffer.takeDue(now: now, revision: revision) {
             guard controlBuffer.isCurrent(entry) else { continue }
             do {
                 try transmitControlLocked(entry.message, data: entry.data)
@@ -208,12 +211,26 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
             }
         }
         if let deadline = controlBuffer.nextDeadline {
-            let timer = DispatchSource.makeTimerSource(queue: queue)
-            timer.schedule(deadline: .now() + max(0, deadline - ProcessInfo.processInfo.systemUptime))
-            timer.setEventHandler { [weak self] in self?.drainControlLocked(revision: revision) }
-            controlTimer = timer
-            timer.resume()
+            let delay = max(0, deadline - ProcessInfo.processInfo.systemUptime)
+            if let existing = controlTimer, controlTimerRevision == revision {
+                existing.schedule(deadline: .now() + delay)
+            } else {
+                cancelControlTimerLocked()
+                let timer = DispatchSource.makeTimerSource(queue: queue)
+                timer.schedule(deadline: .now() + delay)
+                timer.setEventHandler { [weak self] in self?.drainControlLocked(revision: revision) }
+                controlTimer = timer
+                controlTimerRevision = revision
+                timer.resume()
+            }
+        } else {
+            cancelControlTimerLocked()
         }
+    }
+
+    private func cancelControlTimerLocked() {
+        controlTimer?.cancel()
+        controlTimer = nil
     }
 
     private func transmitControlLocked(_ message: ControlMessage, data: Data? = nil) throws {
@@ -285,7 +302,19 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
         orientation = nil
         emit(.connection(.signaling))
 
-        let task = (local ? localURLSession : urlSession).webSocketTask(with: request)
+        let activeSession: URLSession
+        if local {
+            if let existing = localURLSession {
+                activeSession = existing
+            } else {
+                let created = LocalNetworkSession.make()
+                localURLSession = created
+                activeSession = created
+            }
+        } else {
+            activeSession = urlSession
+        }
+        let task = activeSession.webSocketTask(with: request)
         webSocket = task
         task.resume()
         receiveNext(on: task, generation: currentGeneration)
@@ -431,7 +460,7 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
                     )
                     return
                 }
-                session.peerConnection?.setLocalDescription(description) { [weak session] error in
+                session.peerConnection?.setLocalDescription(description) { [weak session = session] error in
                     guard let activeSession = session else { return }
                     activeSession.queue.async {
                         guard activeSession.running, activeSession.generation == currentGeneration else { return }
@@ -490,17 +519,19 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
         }
     }
 
-    private func stopResources() {
+    private func stopResources(emitChannelClosed: Bool = true) {
         controlBuffer.reset(open: false)
-        controlTimer?.cancel()
-        controlTimer = nil
+        cancelControlTimerLocked()
         monitorTimer?.cancel()
         monitorTimer = nil
         connectedAt = nil
         statisticsPending = false
+        orientation = nil
         releasePressedControlLocked(failOnError: false)
-        for label in channels.keys {
-            emit(.channel(label: label, state: .closed))
+        if emitChannelClosed {
+            for label in channels.keys {
+                emit(.channel(label: label, state: .closed))
+            }
         }
         channels.values.forEach {
             $0.delegate = nil
@@ -515,6 +546,7 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
 #if canImport(UIKit)
         let view = videoView
         DispatchQueue.main.async {
+            view?.setDeviceOrientation(nil)
             view?.setTrack(nil)
         }
 #endif
@@ -590,9 +622,12 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
         guard !local || servers.isEmpty else { throw RctlRealtimeError.invalidSignalingResponse }
         return try servers.map { server in
             for value in server.urls {
-                guard let scheme = URLComponents(string: value)?.scheme?.lowercased(),
-                      ["stun", "stuns", "turn", "turns"].contains(scheme) else {
+                guard let scheme = URLComponents(string: value)?.scheme?.lowercased() else {
                     throw RctlRealtimeError.invalidSignalingResponse
+                }
+                switch scheme {
+                case "stun", "stuns", "turn", "turns": break
+                default: throw RctlRealtimeError.invalidSignalingResponse
                 }
             }
             return LKRTCIceServer(
@@ -725,7 +760,7 @@ extension RctlRealtimeSession: LKRTCPeerConnectionDelegate {
         let view = videoView
         let generation = generation
         let trackID = track.trackId
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak self] in
             view?.setTrack(track) { [weak self] timestamp in
                 self?.queue.async { [weak self] in
                     self?.handleVideoFrameLocked(at: timestamp, generation: generation, trackID: trackID)
@@ -744,7 +779,7 @@ extension RctlRealtimeSession: LKRTCPeerConnectionDelegate {
             Self.logger.info("First remote video frame decoded")
             emit(.firstVideoFrame)
         }
-        updateVideoHealthLocked()
+        updateVideoHealthLocked(now: ProcessInfo.processInfo.systemUptime)
     }
 
     private func startMonitorLocked() {
@@ -757,8 +792,8 @@ extension RctlRealtimeSession: LKRTCPeerConnectionDelegate {
         timer.resume()
     }
 
-    private func updateVideoHealthLocked() {
-        let health = freshness.health(at: ProcessInfo.processInfo.systemUptime)
+    private func updateVideoHealthLocked(now: TimeInterval) {
+        let health = freshness.health(at: now)
         guard videoHealth != health else { return }
         videoHealth = health
         emit(.videoHealth(health))
@@ -767,7 +802,7 @@ extension RctlRealtimeSession: LKRTCPeerConnectionDelegate {
     private func monitorLocked() {
         guard running, let peerConnection else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        updateVideoHealthLocked()
+        updateVideoHealthLocked(now: now)
         if let lastActivity = freshness.lastFrame ?? connectedAt, now - lastActivity >= 15 {
             failLocked(.videoStalled, generation: generation)
             return
