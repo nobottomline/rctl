@@ -628,6 +628,30 @@ final class RCSegmentedControl: RCControl {
         updateAccessibilityElements()
     }
 
+    /// Changes one segment's title and spoken label in place, e.g. the count
+    /// in "Active 3". Views are reused and the thumb stays where it is;
+    /// segments share the control's width, so their frames change only if
+    /// the host resizes the control to a new natural width.
+    func setTitle(_ title: String, forSegmentAt index: Int, accessibilityLabel: String? = nil, animated: Bool = false) {
+        guard items.indices.contains(index) else { return }
+        let spoken = accessibilityLabel ?? title
+        guard items[index].title != title || items[index].accessibilityLabel != spoken else { return }
+        let widest = items.indices.map(naturalSegmentWidth(at:)).max()
+        items[index].title = title
+        items[index].accessibilityLabel = spoken
+        let label = segmentLabels[index]
+        if animated, window != nil, label.text != title {
+            let fade = CATransition()
+            fade.type = .fade
+            fade.duration = RCMotion.quickDuration
+            label.layer.add(fade, forKey: "rc.crossfade")
+        }
+        label.text = title
+        if items.indices.map(naturalSegmentWidth(at:)).max() != widest { invalidateIntrinsicContentSize() }
+        setNeedsLayout()
+        updateAccessibilityElements()
+    }
+
     func setEnabled(_ enabled: Bool, forSegmentAt index: Int) {
         if enabled { disabled.remove(index) } else { disabled.insert(index) }
         applySelectionAppearance(animated: false)
@@ -923,6 +947,11 @@ final class RCSegmentedControl: RCControl {
         if index != selectedIndex { commit(index, playHaptic: true) }
         return true
     }
+
+#if DEBUG
+    var segmentLabelsForTesting: [UILabel] { segmentLabels }
+    var thumbFrameForTesting: CGRect { thumbView.frame }
+#endif
 }
 
 @MainActor

@@ -204,7 +204,7 @@ test-rootless-paths:
 		-framework Foundation -o /tmp/rctl-update-policy-test
 	@/tmp/rctl-update-policy-test
 
-.PHONY: protocol-generate protocol-check mobile-ios-test mobile-ios-app-test mobile-ios-build mobile-test
+.PHONY: protocol-generate protocol-check mobile-ios-test mobile-ios-app-test mobile-ios-build mobile-ios-typecheck-ios13 mobile-test
 protocol-generate:
 	@node protocol/generate.mjs
 
@@ -228,7 +228,10 @@ mobile-ios-build:
 mobile-ios-app-test:
 	@bash scripts/test-mobile-ios.sh
 
-mobile-test: mobile-ios-test mobile-ios-build mobile-ios-app-test
+mobile-ios-typecheck-ios13:
+	@bash scripts/typecheck-mobile-ios13.sh
+
+mobile-test: mobile-ios-test mobile-ios-build mobile-ios-typecheck-ios13 mobile-ios-app-test
 
 .PHONY: test-update-signing-key
 test-update-signing-key:

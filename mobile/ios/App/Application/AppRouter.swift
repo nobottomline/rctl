@@ -132,11 +132,18 @@ final class AppRouter {
             .store(in: &cancellables)
     }
 
-    private func closeRelayAdministration() {
+    func closeRelayAdministration() {
+        // Package files outlive no administration screen, shown or not.
+        environment.shareFiles.removeAll()
         guard let navigationController,
               let first = navigationController.viewControllers.firstIndex(where: { ($0 as? AppRoutable)?.route.isRelayAdmin == true }),
               first > 0 else { return }
-        navigationController.presentedViewController?.dismiss(animated: false)
+        // Dismissing from the presenter removes the whole chain: a secret
+        // screen and the dialog or share sheet it presented. Dismissing the
+        // top controller would only close what the secret screen presented.
+        if navigationController.presentedViewController != nil {
+            navigationController.dismiss(animated: false)
+        }
         navigationController.popToViewController(navigationController.viewControllers[first - 1], animated: true)
         if !environment.relayAdmin.isAvailable {
             RCToast.show("Relay administration closed", message: "This phone can no longer administer that relay.",

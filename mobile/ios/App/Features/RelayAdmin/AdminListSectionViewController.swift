@@ -9,7 +9,7 @@ class AdminListSectionViewController: AdminSectionViewController {
     func addList(title: String, onSelect: @escaping (String) -> Void) -> AdminRowList {
         let list = AdminRowList(title: title)
         list.onSelect = onSelect
-        list.section.group.onHeightChange = { [weak self] _ in self?.setNeedsContentLayout(animated: UIView.inheritedAnimationDuration > 0) }
+        list.section.onHeightChange = { [weak self] _ in self?.setNeedsContentLayout(animated: UIView.inheritedAnimationDuration > 0) }
         lists.append(list)
         contentView.addSubview(list.section)
         return list

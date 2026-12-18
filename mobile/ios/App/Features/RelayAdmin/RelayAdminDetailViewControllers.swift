@@ -7,19 +7,19 @@ import UIKit
 /// Key/value rows in one group, reused across renders.
 @MainActor
 final class AdminDetailRows {
-    let section: AdminGroupSectionView
-    private var rows: [String: AdminKeyValueRowView] = [:]
+    let section: RCSection
+    private var rows: [String: RCKeyValueRow] = [:]
 
     init(title: String) {
-        section = AdminGroupSectionView(title: title)
-        section.group.separatorInset = 16
+        section = RCSection(title: title)
+        section.group.separatorInset = RCKeyValueRow.insets.left
     }
 
     func apply(_ values: [(String, String)], animated: Bool) {
         section.setRows(values.map { key, value in
-            let row = rows[key] ?? AdminKeyValueRowView()
+            let row = rows[key] ?? RCKeyValueRow(label: key)
             rows[key] = row
-            row.configure(key: key, value: value)
+            row.configure(RCKeyValueRow.Content(label: key, value: value), animated: animated)
             return RCListGroupView.Item(id: key, view: row)
         }, animated: animated)
     }
@@ -32,7 +32,7 @@ class AdminDetailViewController: AdminSectionViewController {
 
     func addGroup(_ title: String) -> AdminDetailRows {
         let group = AdminDetailRows(title: title)
-        group.section.group.onHeightChange = { [weak self] _ in self?.setNeedsContentLayout(animated: UIView.inheritedAnimationDuration > 0) }
+        group.section.onHeightChange = { [weak self] _ in self?.setNeedsContentLayout(animated: UIView.inheritedAnimationDuration > 0) }
         groups.append(group)
         contentView.addSubview(group.section)
         return group

@@ -128,6 +128,23 @@ final class RCToggleRowTests: XCTestCase {
         XCTAssertEqual(events, [true])
     }
 
+    /// Re-enabling a row that was never busy makes its switch tappable again.
+    func testReenablingRestoresSwitchInteraction() {
+        let row = host.host(RCToggleRow(title: "Automatic updates", isOn: false))
+        XCTAssertTrue(row.toggleSwitch.isUserInteractionEnabled)
+        row.isEnabled = false
+        XCTAssertFalse(row.toggleSwitch.isUserInteractionEnabled)
+        XCTAssertFalse(row.toggleSwitch.isEnabled)
+        row.isEnabled = true
+        XCTAssertTrue(row.toggleSwitch.isUserInteractionEnabled)
+        XCTAssertTrue(row.toggleSwitch.isEnabled)
+
+        row.setBusy(true, animated: false)
+        XCTAssertFalse(row.toggleSwitch.isUserInteractionEnabled)
+        row.setBusy(false, animated: false)
+        XCTAssertTrue(row.toggleSwitch.isUserInteractionEnabled)
+    }
+
     // MARK: Accessibility
 
     func testAccessibilityIsSingleButtonElementWithOnOffValue() {

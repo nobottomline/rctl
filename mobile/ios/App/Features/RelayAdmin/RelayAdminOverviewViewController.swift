@@ -76,9 +76,9 @@ struct RelayAdminOverviewState: Equatable {
 @MainActor
 final class RelayAdminOverviewViewController: AdminSectionViewController {
     private let grid = AdminTileGridView()
-    private let details = AdminGroupSectionView(title: "Relay")
+    private let details = RCSection(title: "Relay")
     private var tileViews: [String: AdminStatTileView] = [:]
-    private var detailRows: [String: AdminKeyValueRowView] = [:]
+    private var detailRows: [String: RCKeyValueRow] = [:]
     private var state: RelayAdminOverviewState?
 
     init(environment: AppEnvironment, presentation: Presentation) {
@@ -86,8 +86,8 @@ final class RelayAdminOverviewViewController: AdminSectionViewController {
                    title: RelayAdminSection.overview.title, presentation: presentation)
         contentView.addSubview(grid)
         contentView.addSubview(details)
-        details.group.separatorInset = 16
-        details.group.onHeightChange = { [weak self] _ in self?.setNeedsContentLayout(animated: UIView.inheritedAnimationDuration > 0) }
+        details.group.separatorInset = RCKeyValueRow.insets.left
+        details.onHeightChange = { [weak self] _ in self?.setNeedsContentLayout(animated: UIView.inheritedAnimationDuration > 0) }
     }
 
     override var observedStores: [any RelayAdminStoring] { [admin.overview] }
@@ -113,10 +113,9 @@ final class RelayAdminOverviewViewController: AdminSectionViewController {
             return view
         }
         let rows = next.details.map { detail -> RCListGroupView.Item in
-            let row = detailRows[detail.key] ?? AdminKeyValueRowView()
+            let row = detailRows[detail.key] ?? RCKeyValueRow(label: detail.key)
             detailRows[detail.key] = row
-            row.isMonospaced = detail.isMonospaced
-            row.configure(key: detail.key, value: detail.value)
+            row.configure(RCKeyValueRow.Content(label: detail.key, value: detail.value, valueIsMonospaced: detail.isMonospaced), animated: animated)
             return RCListGroupView.Item(id: detail.key, view: row)
         }
         details.setRows(rows, animated: animated)

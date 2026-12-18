@@ -209,6 +209,11 @@ private enum GalleryModalSpecimens {
                 }
             }
         },
+        GalleryModalSpecimen(id: "progress-cancel", label: "Progress with Cancel") { host in
+            // Stays until Cancel: a tap outside does nothing.
+            _ = RCDialog.presentProgress(title: "Building package", message: "Hall iPad · rootful", cancelTitle: "Cancel",
+                                         onCancel: { RCToast.show("Download cancelled", tone: .info, duration: 2) }, from: host)
+        },
         GalleryModalSpecimen(id: "progress-quick", label: "Progress (instant)") { host in
             let handle = RCDialog.presentProgress(title: "Saving", from: host)
             // Finishes immediately; the card still stays for its 450 ms minimum.

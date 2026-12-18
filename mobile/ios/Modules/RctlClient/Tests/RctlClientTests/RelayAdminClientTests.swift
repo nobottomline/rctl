@@ -311,6 +311,96 @@ struct RelayAdminClientTests {
         #expect(RelayAdminClient.packageFilename(contentDisposition: nil) == "rctl-device.deb")
     }
 
+    @Test("Every package failure removes the caller's file, written or not")
+    func packageFailuresRemoveTheFile() async throws {
+        let busy = AdminRelay { _ in .json(#"{"error":"device_package_busy"}"#, status: 429) }
+        let refused = temporaryFile()
+        FileManager.default.createFile(atPath: refused.path, contents: nil)
+        await #expect(throws: ControllerClientError.http(status: 429, code: "device_package_busy")) {
+            _ = try await busy.client.downloadDevicePackage(deviceName: "iPad", architecture: nil, label: nil, ttlSeconds: 1800, to: refused)
+        }
+        #expect(!FileManager.default.fileExists(atPath: refused.path), "An error status streams nothing, yet the prepared file goes")
+
+        let empty = AdminRelay { _ in .binary(Data()) }
+        let emptyFile = temporaryFile()
+        await #expect(throws: ControllerClientError.invalidResponse) {
+            _ = try await empty.client.downloadDevicePackage(deviceName: "iPad", architecture: nil, label: nil, ttlSeconds: 1800, to: emptyFile)
+        }
+        #expect(!FileManager.default.fileExists(atPath: emptyFile.path))
+
+        let payload = AdminRelay { _ in .binary(Data(repeating: 9, count: 4096)) }
+        let cancelled = temporaryFile()
+        FileManager.default.createFile(atPath: cancelled.path, contents: nil)
+        let download = Task {
+            try await payload.client.downloadDevicePackage(deviceName: "iPad", architecture: nil, label: nil, ttlSeconds: 1800, to: cancelled)
+        }
+        download.cancel()
+        await #expect(throws: CancellationError.self) { _ = try await download.value }
+        #expect(!FileManager.default.fileExists(atPath: cancelled.path), "A cancelled download never leaves a credential behind")
+    }
+
+    @Test("Cancelling a package mid-stream removes the partial file", arguments: requestDelegations)
+    func packageCancelledWhileStreaming(_ delegation: RequestDelegation) async throws {
+        let relay = AdminRelay { _ in .binary(Data(repeating: 5, count: 2048), finishes: false) }
+        let file = temporaryFile()
+        let request = URLRequest(url: URL(string: relay.origin + "/stream")!)
+        let operation = BoundedControllerRequest(session: relay.session, request: request, limit: 1 << 20,
+                                                 delegation: delegation, destination: .file(file))
+        let transfer = Task {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { operation.start($0) }
+            } onCancel: { operation.cancel() }
+        }
+        let deadline = Date().addingTimeInterval(5)
+        while (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int) != 2048, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(FileManager.default.fileExists(atPath: file.path), "The body was streaming")
+        transfer.cancel()
+        await #expect(throws: CancellationError.self) { _ = try await transfer.value }
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
+
+    // MARK: Acknowledgements and scopes
+
+    @Test("Acknowledgements accept an empty body or a JSON object, nothing else")
+    func acknowledgementBodies() async throws {
+        let empty = AdminRelay { _ in .text("", status: 200) }
+        try await empty.client.approveDevice(id: "dev-1")
+        let object = AdminRelay { _ in .json("{}") }
+        try await object.client.revokeBrowserSession(id: "ses_1")
+        let page = AdminRelay { _ in .text("<html>sign in to the proxy</html>", status: 200) }
+        await #expect(throws: ControllerClientError.invalidResponse) { try await page.client.deleteDevice(id: "dev-1") }
+        let refused = AdminRelay { _ in .json(#"{"error":"device_offline"}"#, status: 409) }
+        await #expect(throws: ControllerClientError.http(status: 409, code: "device_offline")) {
+            try await refused.client.respringDevice(id: "dev-1")
+        }
+    }
+
+    @Test("Permission edits send the complete raw scope set, unknown scopes included")
+    func permissionsKeepUnrecognizedScopes() async throws {
+        let relay = AdminRelay { _ in
+            .json(#"{"ok":true,"scopes":["screen.view","relay.admin","future.scope"],"authorization_revision":9,"changed":true}"#)
+        }
+        let result = try await relay.client.updateControllerPermissions(
+            id: "ctl_peer", scopes: ["screen.view", "relay.admin", "future.scope"], expectedRevision: 8)
+        #expect(result.unrecognizedScopes == ["future.scope"])
+        let request = try #require(relay.requests.first)
+        #expect(String(decoding: request.body, as: UTF8.self) == #"{"expected_revision":8,"scopes":["screen.view","relay.admin","future.scope"]}"#)
+    }
+
+    @Test("Pairing codes never describe their secret")
+    func pairingPayloadIsRedacted() throws {
+        let secret = String(repeating: "q", count: 40)
+        let json = #"{"v":1,"origin":"https://relay.example","pairing_id":"pair_x","secret":"\#(secret)","expires_at":1,"protocol_major":1,"relay_id":"\#(String(repeating: "r", count: 32))"}"#
+        let payload = try JSONDecoder().decode(ControllerPairingPayload.self, from: Data(json.utf8))
+        var dumped = ""
+        dump(payload, to: &dumped)
+        for text in [String(describing: payload), String(reflecting: payload), "\(payload)", dumped] {
+            #expect(!text.contains(secret), "\(text)")
+        }
+    }
+
     private func temporaryFile() -> URL {
         FileManager.default.temporaryDirectory.appendingPathComponent("rctl-test-\(UUID().uuidString).deb")
     }

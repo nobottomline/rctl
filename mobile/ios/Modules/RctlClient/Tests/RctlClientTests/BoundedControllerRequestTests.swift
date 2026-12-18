@@ -60,6 +60,34 @@ struct BoundedControllerRequestTests {
         await #expect(throws: ControllerClientError.invalidResponse) { _ = try await run(operation) }
     }
 
+    @Test func refusesToCacheResponses() {
+        let (session, operation) = makeRequest("exact", delegation: .taskDelegate)
+        defer { session.invalidateAndCancel() }
+        let url = URL(string: "https://relay.example/exact")!
+        let proposed = CachedURLResponse(response: HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                                         data: Data([1]))
+        let answer = CallbackBox<CachedURLResponse?>()
+        operation.urlSession(session, dataTask: session.dataTask(with: url), willCacheResponse: proposed) { answer.set($0) }
+        #expect(answer.wasCalled)
+        #expect(answer.value == .some(nil))
+    }
+
+    /// A response that arrives after a cancel or deadline already finished the
+    /// request must not create the destination file.
+    @Test func aResponseAfterCancellationOpensNoFile() {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("rctl-late-\(UUID().uuidString).deb")
+        let url = URL(string: "https://relay.example/exact")!
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let operation = BoundedControllerRequest(session: session, request: URLRequest(url: url), limit: 1024, destination: .file(file))
+        operation.cancel()
+        let disposition = CallbackBox<URLSession.ResponseDisposition>()
+        operation.urlSession(session, dataTask: session.dataTask(with: url),
+                             didReceive: HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!) { disposition.set($0) }
+        #expect(disposition.value == .cancel)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
+
     /// A dedicated session retains its delegate until invalidated, so a request
     /// that outlives its terminal path would leak the session and its delegate.
     @Test(arguments: TerminalPath.allCases, requestDelegations)
@@ -157,6 +185,32 @@ struct BoundedControllerRequestTests {
         let request = URLRequest(url: URL(string: "https://relay.example/\(scenario)")!)
         return (session, BoundedControllerRequest(session: session, request: request, limit: 1024,
                                                   delegation: delegation, deadline: deadline))
+    }
+}
+
+/// Captures a delegate completion handler's argument.
+final class CallbackBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Value?
+    private var called = false
+
+    func set(_ value: Value) {
+        lock.lock()
+        stored = value
+        called = true
+        lock.unlock()
+    }
+
+    var value: Value? {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+
+    var wasCalled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return called
     }
 }
 

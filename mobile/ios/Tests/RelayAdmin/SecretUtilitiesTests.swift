@@ -1,4 +1,5 @@
 import CoreImage
+import LocalAuthentication
 import UIKit
 import XCTest
 @testable import Rctl
@@ -25,10 +26,15 @@ final class SecretUtilitiesTests: XCTestCase {
         XCTAssertEqual(pasteboard.options[.expirationDate] as? Date, now.addingTimeInterval(90))
     }
 
-    func testShareFilesAreProtectedAndRemoved() throws {
+    private func makeShareRoot() -> URL {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("rctl-share-test-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        return root
+    }
+
+    func testShareFilesAreProtectedAndRemoved() throws {
+        let root = makeShareRoot()
         let files = TemporaryShareFiles(root: root)
-        defer { files.sweep() }
         var file = try files.makeFile(named: "download.part")
         XCTAssertTrue(FileManager.default.fileExists(atPath: file.url.path))
         XCTAssertEqual(file.url.deletingLastPathComponent(), file.directory)
@@ -46,9 +52,70 @@ final class SecretUtilitiesTests: XCTestCase {
         files.remove(file)
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.directory.path), "The whole private directory goes")
 
-        let leftover = try files.makeFile(named: "leftover.deb")
-        files.sweep()
-        XCTAssertFalse(FileManager.default.fileExists(atPath: leftover.url.path), "Launch sweeps files from an interrupted share")
+        let permissions = try FileManager.default.attributesOfItem(atPath: try files.makeFile(named: "owner.deb").url.path)[.posixPermissions] as? NSNumber
+        XCTAssertEqual(permissions?.int16Value, 0o600, "Files are owner read/write only")
+        let directoryPermissions = try FileManager.default.attributesOfItem(atPath: root.path)[.posixPermissions] as? NSNumber
+        XCTAssertEqual(directoryPermissions?.int16Value, 0o700)
+    }
+
+    /// The launch sweep removes what an earlier run left, never a file this
+    /// run already created (a share that started right after launch).
+    func testTheSweepRemovesOnlyAnEarlierRunsFiles() throws {
+        let root = makeShareRoot()
+        let earlierRun = TemporaryShareFiles(root: root)
+        let leftover = try earlierRun.makeFile(named: "leftover.deb")
+        Thread.sleep(forTimeInterval: 0.02)
+        let thisRun = TemporaryShareFiles(root: root)
+        let fresh = try thisRun.makeFile(named: "fresh.deb")
+        thisRun.sweep()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: leftover.directory.path), "Launch sweeps files from an interrupted share")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fresh.url.path), "A file this run made survives the sweep")
+    }
+
+    func testShareFileNamesAreOnePlainComponent() throws {
+        let files = TemporaryShareFiles(root: makeShareRoot())
+        for name in ["", ".", "..", "../escape.deb", "dir/name.deb", "back\\slash.deb", "nul\u{0}.deb", "line\nbreak.deb", "colon:name.deb"] {
+            XCTAssertThrowsError(try files.makeFile(named: name), "\(name.debugDescription) must be refused")
+        }
+        let file = try files.makeFile(named: "download.part")
+        XCTAssertThrowsError(try files.rename(file, to: "../rctl-device.deb"))
+        XCTAssertEqual(try files.rename(file, to: "rctl-device.deb").url.lastPathComponent, "rctl-device.deb")
+        XCTAssertEqual(files.outstandingCount, 1)
+    }
+
+    func testRemoveAllDeletesOutstandingFiles() throws {
+        let files = TemporaryShareFiles(root: makeShareRoot())
+        let first = try files.makeFile(named: "one.deb")
+        let second = try files.makeFile(named: "two.deb")
+        files.remove(first)
+        files.removeAll()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: second.directory.path))
+        XCTAssertEqual(files.outstandingCount, 0)
+    }
+
+    /// A share sheet torn down without calling its completion handler (its
+    /// presenter went away) still deletes the file when it is released.
+    func testAReleasedShareSheetDeletesItsFile() throws {
+        let files = TemporaryShareFiles(root: makeShareRoot())
+        let file = try files.makeFile(named: "rctl-device.deb")
+        autoreleasepool {
+            let sheet = UIViewController()
+            ShareFileReaper.attach(to: sheet) { [files] in files.remove(file) }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.directory.path))
+        XCTAssertEqual(files.outstandingCount, 0)
+    }
+
+    func testTheShareSheetLeavesOutCopyingAndContacts() throws {
+        let files = TemporaryShareFiles(root: makeShareRoot())
+        let file = try files.makeFile(named: "rctl-device.deb")
+        let sheet = files.makeShareSheet(for: file)
+        let excluded = Set(sheet.excludedActivityTypes ?? [])
+        for type in [UIActivity.ActivityType.copyToPasteboard, .assignToContact, .addToReadingList, .saveToCameraRoll] {
+            XCTAssertTrue(excluded.contains(type), type.rawValue)
+        }
+        XCTAssertTrue(ShareFileReaper.isAttached(to: sheet), "Its release deletes the file even without a callback")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.url.path), "Kept while the sheet exists")
     }
 
     func testQRCodesAreCrispWithAQuietZone() throws {
@@ -86,6 +153,55 @@ final class SecretUtilitiesTests: XCTestCase {
         XCTAssertFalse(shield.isCovering, "An invalidated shield no longer acts")
     }
 
+    /// A cover left behind (the secret screen was released while the scene
+    /// was inactive) must not block the app: releasing the shield removes it.
+    func testAReleasedShieldTakesItsCoverAway() async throws {
+        let host = PrimitiveTestHost()
+        defer { host.tearDown() }
+        let secret = UIView(frame: CGRect(x: 0, y: 0, width: 200, height: 200))
+        host.add(secret)
+        var shield: SecretSnapshotShield? = SecretSnapshotShield(protecting: secret)
+        shield?.sceneWillDeactivate(nil)
+        XCTAssertTrue(host.window.subviews.contains { $0 is SecretSnapshotCoverView })
+        shield = nil
+        _ = await waitUntil { !host.window.subviews.contains { $0 is SecretSnapshotCoverView } }
+        XCTAssertFalse(host.window.subviews.contains { $0 is SecretSnapshotCoverView })
+    }
+
+    /// The cover removes itself when the scene becomes active, whatever
+    /// happened to the shield that placed it.
+    func testTheCoverLeavesOnActivationOnItsOwn() throws {
+        let host = PrimitiveTestHost()
+        defer { host.tearDown() }
+        let cover = SecretSnapshotCoverView(frame: host.window.bounds)
+        host.window.addSubview(cover)
+        NotificationCenter.default.post(name: UIScene.didActivateNotification, object: host.window.windowScene)
+        XCTAssertNil(cover.superview)
+    }
+
+    func testTheCoverTextWrapsAtLargeSizes() throws {
+        let host = PrimitiveTestHost(category: .accessibilityExtraExtraExtraLarge)
+        defer { host.tearDown() }
+        let cover = SecretSnapshotCoverView(frame: CGRect(x: 0, y: 0, width: 220, height: 600))
+        host.add(cover)
+        cover.layoutIfNeeded()
+        XCTAssertEqual(cover.labelLineLimitForTesting, 0)
+        let oneLine = RCTypography.lineHeight(.callout, compatibleWith: cover.traitCollection)
+        XCTAssertGreaterThan(cover.labelFrameForTesting.height, oneLine * 1.5, "The message wraps instead of truncating")
+    }
+
+    /// Cancelling the task that asked dismisses the system prompt.
+    func testCancellingTheOwnerPromptDismissesIt() async throws {
+        let context = HeldAuthenticationContext()
+        let authentication = LocalDeviceOwnerAuthentication { context }
+        let prompt = Task { await authentication.authenticate(reason: "approve “Hall iPad”") }
+        _ = await waitUntil { context.isEvaluating }
+        prompt.cancel()
+        let result = await prompt.value
+        XCTAssertEqual(result, .cancelled)
+        XCTAssertTrue(context.wasInvalidated)
+    }
+
     func testOwnerPromptResults() {
         func error(_ code: LAErrorCodeValue) -> NSError { NSError(domain: "com.apple.LocalAuthentication", code: code.rawValue) }
         XCTAssertEqual(LocalDeviceOwnerAuthentication.result(for: error(.passcodeNotSet)), .authorized, "No passcode: the gate adds nothing")
@@ -97,7 +213,44 @@ final class SecretUtilitiesTests: XCTestCase {
     }
 }
 
-/// LocalAuthentication codes used above, without importing the framework into tests.
+/// A context whose evaluation waits until it is invalidated, like the
+/// system prompt waiting for the user.
+private final class HeldAuthenticationContext: LAContext, @unchecked Sendable {
+    private let lock = NSLock()
+    private var reply: ((Bool, Error?) -> Void)?
+    private var invalidated = false
+
+    var isEvaluating: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return reply != nil
+    }
+
+    var wasInvalidated: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return invalidated
+    }
+
+    override func canEvaluatePolicy(_ policy: LAPolicy, error: NSErrorPointer) -> Bool { true }
+
+    override func evaluatePolicy(_ policy: LAPolicy, localizedReason: String, reply: @escaping @Sendable (Bool, Error?) -> Void) {
+        lock.lock()
+        self.reply = reply
+        lock.unlock()
+    }
+
+    override func invalidate() {
+        lock.lock()
+        invalidated = true
+        let pending = reply
+        reply = nil
+        lock.unlock()
+        pending?(false, NSError(domain: LAError.errorDomain, code: LAError.Code.appCancel.rawValue))
+    }
+}
+
+/// LocalAuthentication error codes, spelled out so the mapping is checked against the documented values.
 private enum LAErrorCodeValue: Int {
     case authenticationFailed = -1
     case userCancel = -2

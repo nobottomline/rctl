@@ -59,6 +59,175 @@ final class RelayAdminStoreTests: XCTestCase {
         XCTAssertEqual(harness.service.count("browserSessions"), calls)
     }
 
+    /// A poll that brings nothing new (here a silent failure, which leaves
+    /// no value) waits a full interval instead of spinning on the main actor.
+    func testASilentlyFailingPollWaitsAFullInterval() async throws {
+        let harness = RelayAdminModelHarness()
+        var calls = 0
+        let store = RelayAdminResourceStore<Int>(section: .devices, service: harness.service, pollingInterval: 0.2) { _ in
+            calls += 1
+            throw CancellationError()
+        }
+        harness.model.register(store)
+        let token = store.beginPolling()
+        try await Task.sleep(seconds: 0.5)
+        token.end()
+        XCTAssertGreaterThanOrEqual(calls, 2, "Polling continued")
+        XCTAssertLessThanOrEqual(calls, 4, "One attempt per interval, not a tight loop (\(calls) calls)")
+        XCTAssertEqual(store.state, .idle)
+    }
+
+    /// Stopping polling also stops the load a poll started, so an inactive
+    /// store changes nothing when that answer arrives.
+    func testStoppingPollingCancelsThePollsLoad() async throws {
+        let harness = RelayAdminModelHarness()
+        let store = harness.model.sessions
+        harness.service.hold("browserSessions")
+        let token = store.beginPolling()
+        try await awaitCondition("poll running") { harness.service.isWaiting("browserSessions") }
+        harness.active.send(false)
+        harness.service.release("browserSessions")
+        try await Task.sleep(seconds: 0.05)
+        XCTAssertEqual(store.state, .idle, "The cancelled poll stored nothing")
+        token.end()
+    }
+
+    /// A load awaited by a screen is not the poll's to cancel.
+    func testStoppingPollingKeepsALoadAScreenAwaits() async throws {
+        let harness = RelayAdminModelHarness()
+        let store = harness.model.sessions
+        harness.service.hold("browserSessions")
+        let token = store.beginPolling()
+        try await awaitCondition("poll running") { harness.service.isWaiting("browserSessions") }
+        let waiting = Task { await store.refreshIfStale(maxAge: 60) }
+        try await Task.sleep(seconds: 0.02)
+        token.end()
+        harness.service.release("browserSessions")
+        await waiting.value
+        XCTAssertNotNil(store.value)
+    }
+
+    /// A refresh that ends silently restores exactly what was shown,
+    /// including the notice that the last refresh failed.
+    func testASilentEndKeepsTheFailureNotice() async {
+        let harness = RelayAdminModelHarness()
+        let store = harness.model.devices
+        await store.refresh()
+        harness.service.fail("devices", with: ControllerClientError.http(status: 502, code: "device_unreachable"))
+        await store.refresh()
+        let failed = store.state
+        XCTAssertEqual(failed.failure?.code, "device_unreachable")
+        harness.service.fail("devices", with: CancellationError())
+        await store.refresh()
+        XCTAssertEqual(store.state, failed, "Still stale, still failed")
+    }
+
+    func testReplacingTheValueKeepsTheFailureNotice() async throws {
+        let harness = RelayAdminModelHarness()
+        let activity = harness.model.activity
+        await activity.refresh()
+        harness.service.fail("audit", with: URLError(.timedOut))
+        await activity.refresh()
+        XCTAssertNotNil(activity.state.failure)
+        await activity.loadMore()
+        XCTAssertEqual(activity.entries.count, 196, "The older page arrived")
+        XCTAssertNotNil(activity.state.failure, "…and the stale notice stays")
+    }
+
+    /// A refresh that replaced the tail while an older page loaded would
+    /// leave a gap: that page is dropped and can be loaded again.
+    func testAnOlderPageIsDroppedWhenTheTailChanged() async throws {
+        let harness = RelayAdminModelHarness()
+        let activity = harness.model.activity
+        await activity.refresh()
+        let feed = try XCTUnwrap(activity.value)
+        harness.service.hold("audit")
+        let more = Task { await activity.loadMore() }
+        try await awaitCondition("older page requested") { harness.service.isWaiting("audit") }
+        let replaced = RelayAdminActivityFeed(entries: Array(feed.entries.prefix(50)), hasMore: true)
+        activity.replaceValue(replaced)
+        harness.service.release("audit")
+        await more.value
+        XCTAssertEqual(activity.value, replaced, "No page appended below a different tail")
+        XCTAssertFalse(activity.isLoadingMore)
+        await activity.loadMore()
+        XCTAssertGreaterThan(activity.entries.count, 50, "The user can page back again")
+    }
+
+    /// A superseded zero-delay refresh neither loads nor clears the entry of
+    /// the refresh that replaced it.
+    func testASupersededRefreshDoesNotLoad() async throws {
+        let harness = RelayAdminModelHarness()
+        await harness.model.devices.refresh()
+        let before = harness.service.count("devices")
+        harness.model.refresh([.devices])
+        harness.model.refresh([.devices])
+        try await awaitCondition("refreshed") { harness.service.count("devices") > before }
+        try await Task.sleep(seconds: 0.05)
+        XCTAssertEqual(harness.service.count("devices"), before + 1)
+    }
+
+    /// A refresh scheduled for one relay never loads an area on the next.
+    func testARefreshScheduledBeforeARelaySwitchDoesNotRun() async throws {
+        let harness = RelayAdminModelHarness()
+        await harness.model.devices.refresh()
+        let before = harness.service.count("devices")
+        harness.model.refresh([.devices])
+        harness.context.send(RelayAdminModelHarness.otherRelay)
+        try await Task.sleep(seconds: 0.05)
+        XCTAssertEqual(harness.service.count("devices"), before)
+        XCTAssertEqual(harness.model.devices.state, .idle)
+    }
+
+    /// Check and install restart polling for the state they return; the
+    /// next merge must see that state as known, not restart again.
+    func testUpdateActionsSyncTheBusyState() async throws {
+        let checking = RelayAdminModelHarness()
+        await checking.model.updates.refresh()
+        XCTAssertFalse(checking.model.updates.lastBusy)
+        let checked = try await checking.model.updates.check()
+        XCTAssertTrue(checked.phase.isBusy)
+        XCTAssertTrue(checking.model.updates.lastBusy, "The restart already followed the result")
+
+        let installing = RelayAdminModelHarness()
+        await installing.model.updates.refresh()
+        let latest = try XCTUnwrap(installing.model.updates.value?.latest)
+        let started = try await installing.model.updates.install(version: latest)
+        XCTAssertTrue(started.phase.isBusy)
+        XCTAssertTrue(installing.model.updates.lastBusy)
+    }
+
+    /// The package carries an enrollment credential: any failure deletes
+    /// the share file and its directory, also when a finished download is
+    /// discarded because the relay changed.
+    func testAFailedPackageDownloadRemovesTheShareFile() async throws {
+        let harness = RelayAdminModelHarness()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("rctl-share-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = TemporaryShareFiles(root: root)
+        let request = RelayAdminPackageRequest(deviceName: "Hall iPad", architecture: .rootful, ttlSeconds: 1800)
+
+        let refused = try files.makeFile(named: "download.part")
+        harness.service.fail("downloadDevicePackage", with: ControllerClientError.http(status: 429, code: "device_package_busy"))
+        do {
+            _ = try await harness.model.enrollment.downloadPackage(request, to: refused)
+            XCTFail("The relay refused")
+        } catch {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: refused.directory.path))
+
+        let discarded = try files.makeFile(named: "download.part")
+        harness.service.hold("downloadDevicePackage")
+        let download = Task { try await harness.model.enrollment.downloadPackage(request, to: discarded) }
+        try await awaitCondition("download running") { harness.service.isWaiting("downloadDevicePackage") }
+        harness.context.send(RelayAdminModelHarness.otherRelay)
+        harness.service.release("downloadDevicePackage")
+        do {
+            _ = try await download.value
+            XCTFail("A download for the previous relay is discarded")
+        } catch {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: discarded.directory.path))
+    }
+
     func testDroppingATokenEndsPolling() async throws {
         let harness = RelayAdminModelHarness()
         let store = harness.model.sessions
@@ -166,12 +335,27 @@ final class RelayAdminStoreTests: XCTestCase {
         let admin = try XCTUnwrap(harness.model.controllers.controller(id: "ctl_demo_this"))
         XCTAssertTrue(admin.hasRelayAdmin)
         _ = try await harness.model.controllers.updatePermissions(of: admin, deviceScopes: [.screenView, .relayAdmin, .camera])
-        XCTAssertEqual(harness.service.lastPermissionScopes, [.screenView, .camera, .relayAdmin],
+        XCTAssertEqual(harness.service.lastPermissionScopes, ["screen.view", "camera", "relay.admin"],
                        "The complete set, device scopes in order, relay.admin kept")
 
         let peer = try XCTUnwrap(harness.model.controllers.controller(id: "ctl_demo_field"))
         _ = try await harness.model.controllers.updatePermissions(of: peer, deviceScopes: [.screenView, .relayAdmin])
-        XCTAssertEqual(harness.service.lastPermissionScopes, [.screenView], "A controller never adds relay.admin")
+        XCTAssertEqual(harness.service.lastPermissionScopes, ["screen.view"], "A controller never adds relay.admin")
+    }
+
+    /// The relay replaces the whole set, so scopes only a newer relay knows
+    /// must travel back unchanged or the edit would revoke them.
+    func testPermissionEditsKeepUnrecognizedScopes() async throws {
+        let harness = RelayAdminModelHarness()
+        await harness.model.controllers.refresh()
+        var peer = try XCTUnwrap(harness.model.controllers.controller(id: "ctl_demo_field"))
+        peer.unrecognizedScopes = ["files.sync", "future.scope"]
+        peer.scopes.append(.relayAdmin)
+        let wire = RelayAdminControllersStore.wireScopes(for: peer, deviceScopes: [.camera, .screenView])
+        XCTAssertEqual(wire, ["screen.view", "camera", "relay.admin", "files.sync", "future.scope"])
+
+        let plain = try XCTUnwrap(harness.model.controllers.controller(id: "ctl_demo_family"))
+        XCTAssertEqual(RelayAdminControllersStore.wireScopes(for: plain, deviceScopes: [.screenView]), ["screen.view"])
     }
 
     func testStalePermissionEditsReportAConflict() async throws {

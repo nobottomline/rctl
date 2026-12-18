@@ -8,7 +8,7 @@ struct RelayAdminFailure: Error, Equatable, Sendable {
     let message: String
     let status: Int?
     let code: String?
-    /// Cancellation or a superseded request: nothing to tell the user.
+    /// Task cancellation or a superseded request: nothing to tell the user.
     let isSilent: Bool
 
     init(message: String, status: Int? = nil, code: String? = nil, isSilent: Bool = false) {
@@ -23,7 +23,11 @@ struct RelayAdminFailure: Error, Equatable, Sendable {
             self = failure
             return
         }
-        if error is CancellationError || (error as? URLError)?.code == .cancelled {
+        // Only task cancellation is silent. The relay transport reports task
+        // cancellation as `CancellationError`; a `URLError.cancelled` reaching
+        // here is an authentication challenge it refused (proxy sign-in,
+        // client certificate), which the user needs to hear about.
+        if error is CancellationError {
             self.init(message: "", isSilent: true)
             return
         }
@@ -97,7 +101,7 @@ struct RelayAdminFailure: Error, Equatable, Sendable {
         "device_already_current": "The device already runs the target version.",
         "device_update_not_newer": "The available release is not newer than the version on the device.",
         "update_manifest_not_configured": "Device updates are not configured on this relay.",
-        "device_confirmation_failed": "The device did not confirm the update. Try again.",
+        "device_confirmation_failed": "The device did not confirm the action. Try again.",
         "device_update_start_failed": "The device could not start the update. Try again.",
         // Enrollment and packages
         "enrollment_active": "Revoke the token before deleting it.",
@@ -149,6 +153,8 @@ struct RelayAdminFailure: Error, Equatable, Sendable {
             "Relay administration requires an HTTPS relay."
         case let error as CocoaError where error.isFileError:
             "The download could not be saved on this phone. Free some space and try again."
+        case let error as URLError where error.code == .cancelled:
+            "The relay asked for a sign-in this app does not support, such as a proxy password or a client certificate. Check how the relay is reached, then try again."
         default:
             ControllerAppModel.message(for: error)
         }

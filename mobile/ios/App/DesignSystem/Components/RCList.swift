@@ -54,8 +54,11 @@ final class RCListRow: RCControl, RCListGroupRow {
         var trailing: Trailing = .chevron
         /// Dimmed look for unavailable items; the row still sends taps.
         var appearsEnabled = true
+        /// Lines the detail may wrap onto before it truncates. Applies to a
+        /// detail without an accessory; 1 keeps the single-line row.
+        var detailLines = 1
 
-        init(title: String, detail: String? = nil, detailAccessory: String? = nil, detailIsMonospaced: Bool = false, glyph: RCIconGlyph? = nil, tileTone: RCIconTile.Tone = .accent, trailing: Trailing = .chevron, appearsEnabled: Bool = true) {
+        init(title: String, detail: String? = nil, detailAccessory: String? = nil, detailIsMonospaced: Bool = false, glyph: RCIconGlyph? = nil, tileTone: RCIconTile.Tone = .accent, trailing: Trailing = .chevron, appearsEnabled: Bool = true, detailLines: Int = 1) {
             self.title = title
             self.detail = detail
             self.detailAccessory = detailAccessory
@@ -64,6 +67,7 @@ final class RCListRow: RCControl, RCListGroupRow {
             self.tileTone = tileTone
             self.trailing = trailing
             self.appearsEnabled = appearsEnabled
+            self.detailLines = max(1, detailLines)
         }
     }
 
@@ -193,7 +197,8 @@ final class RCListRow: RCControl, RCListGroupRow {
         titleLabel.color = content.appearsEnabled ? RCColor.text : RCColor.textSecondary
         detailLabel.text = content.detail
         detailLabel.style = content.detailIsMonospaced ? .monoSmall : .footnote
-        detailLabel.lineBreakMode = content.detailIsMonospaced ? .byTruncatingMiddle : .byTruncatingTail
+        detailLabel.numberOfLines = content.detailAccessory == nil ? content.detailLines : 1
+        detailLabel.lineBreakMode = content.detailIsMonospaced && content.detailLines == 1 ? .byTruncatingMiddle : .byTruncatingTail
         detailAccessoryLabel.text = content.detailAccessory.map { Self.detailAccessorySeparator + $0 }
         detailAccessoryLabel.style = detailLabel.style
         detailAccessoryLabel.lineBreakMode = .byTruncatingTail
@@ -563,7 +568,13 @@ final class RCListRow: RCControl, RCListGroupRow {
         let textWidth = isStacked ? stackedTextWidth : inlineTextWidth
         let titleLines = min(2, ListTextMetrics.lineCount(content.title, style: .bodyStrong, width: textWidth, traits: traits))
         let titleHeight = CGFloat(titleLines) * titleLineHeight
-        let textHeight = titleHeight + (detail == nil ? 0 : detailSpacing + detailLineHeight)
+        var detailHeight = detailLineHeight
+        if let detail, accessory == nil, content.detailLines > 1 {
+            let lines = ListTextMetrics.lineCount(detail, style: detailStyle, width: textWidth, traits: traits)
+            detailHeight = CGFloat(min(content.detailLines, lines)) * RCTypography.lineHeight(detailStyle, compatibleWith: traits)
+            detailHeight = max(detailLineHeight, detailHeight)
+        }
+        let textHeight = titleHeight + (detail == nil ? 0 : detailSpacing + detailHeight)
         let columnHeight = textHeight + (isStacked ? stackedBadgeSpacing + resolvedBadgeSize.height : 0)
         let contentHeight = max(hasTile ? tileSide : 0, columnHeight, isStacked ? 0 : resolvedBadgeSize.height, trailingViewSize.height, accessorySide)
         let height = ceil(contentHeight + insets.top + insets.bottom)
@@ -579,7 +590,7 @@ final class RCListRow: RCControl, RCListGroupRow {
             titleFrame = CGRect(x: textX, y: top, width: textWidth, height: titleHeight)
             var y = titleFrame.maxY
             if detail != nil {
-                detailFrame = CGRect(x: textX, y: y + detailSpacing, width: textWidth, height: detailLineHeight)
+                detailFrame = CGRect(x: textX, y: y + detailSpacing, width: textWidth, height: detailHeight)
                 y = detailFrame.maxY
             }
             badgeFrame = CGRect(x: textX, y: y + stackedBadgeSpacing, width: min(resolvedBadgeSize.width, textWidth), height: resolvedBadgeSize.height)
@@ -588,7 +599,7 @@ final class RCListRow: RCControl, RCListGroupRow {
             let top = ((height - textHeight) / 2).rounded()
             titleFrame = CGRect(x: textX, y: top, width: textWidth, height: titleHeight)
             if detail != nil {
-                detailFrame = CGRect(x: textX, y: titleFrame.maxY + detailSpacing, width: textWidth, height: detailLineHeight)
+                detailFrame = CGRect(x: textX, y: titleFrame.maxY + detailSpacing, width: textWidth, height: detailHeight)
             }
             if hasBadge {
                 badgeFrame = CGRect(x: cursor - resolvedBadgeSize.width, y: ((height - resolvedBadgeSize.height) / 2).rounded(), width: resolvedBadgeSize.width, height: resolvedBadgeSize.height)
@@ -711,6 +722,8 @@ private extension RCListRow.Trailing {
 /// Text measurement for row layout with explicit traits (no label instances).
 @MainActor
 enum ListTextMetrics {
+    /// Width a single-line `RCLabel` needs to show `text` without truncating,
+    /// rounded up to whole points (never below the pixel-rounded ink width).
     static func naturalWidth(_ text: String, style: RCTextStyle, traits: UITraitCollection, monospacedDigits: Bool = false) -> CGFloat {
         ceil(attributed(text, style: style, traits: traits, monospacedDigits: monospacedDigits).size().width)
     }
@@ -731,9 +744,13 @@ enum ListTextMetrics {
         return CGFloat(lines) * RCTypography.lineHeight(style, compatibleWith: traits)
     }
 
+    /// Exactly the string `RCLabel` renders: uppercased overlines and no
+    /// tracking after the last character. Measuring with that negative kern
+    /// left in made widths a fraction short, and a label laid out at that
+    /// width truncated ("Stat…").
     private static func attributed(_ text: String, style: RCTextStyle, traits: UITraitCollection, lineBreakMode: NSLineBreakMode = .byWordWrapping, monospacedDigits: Bool = false) -> NSAttributedString {
-        let value = style.spec.uppercase ? text.uppercased() : text
-        return NSAttributedString(string: value, attributes: RCTypography.attributes(style, color: RCColor.text, lineBreakMode: lineBreakMode, compatibleWith: traits, monospacedDigits: monospacedDigits))
+        RCTypography.attributedString(text, style: style, color: RCColor.text, lineBreakMode: lineBreakMode,
+                                      compatibleWith: traits, monospacedDigits: monospacedDigits)
     }
 }
 

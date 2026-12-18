@@ -14,6 +14,13 @@ import UIKit
 /// Resizing never rebuilds anything: the hub's views stay, and the chosen
 /// area's screen moves between the detail column and the navigation stack
 /// (the way a split view collapses and expands), keeping its state.
+///
+/// Layout state and frames may change inside a size transition's animation,
+/// but the navigation stack is only edited once no transition (resize, push
+/// or pop) is running: UIKit drops or strands controllers edited mid-flight.
+/// Until then a collapsing area stays on screen above the hub, and an
+/// expanding hub waits for the area pushed above it instead of creating
+/// another.
 @MainActor
 final class RelayAdminViewController: RCViewController, AppRoutable, UIScrollViewDelegate {
     enum Layout: Equatable { case compact, regular }
@@ -37,8 +44,8 @@ final class RelayAdminViewController: RCViewController, AppRoutable, UIScrollVie
     private let topBar = RCTopBar()
     private let scrollView = AdminScrollView()
     private let largeTitle = RCLargeTitleView(title: "Relay", subtitle: " \n ")
-    private let attentionSection = AdminGroupSectionView(title: "Needs attention")
-    private let areasSection = AdminGroupSectionView(title: "Manage")
+    private let attentionSection = RCSection(title: "Needs attention")
+    private let areasSection = RCSection(title: "Manage")
     private let footer = RCLabel(style: .caption, color: RCColor.textTertiary, lines: 0, alignment: .center)
     private let divider = UIView()
     private let detailContainer = UIView()
@@ -56,6 +63,11 @@ final class RelayAdminViewController: RCViewController, AppRoutable, UIScrollVie
     private var pollingTokens: [RelayAdminPollingToken] = []
     private var pendingTraits: UITraitCollection?
     private var layoutSwitchScheduled = false
+    /// A size transition is animating; stack edits wait for its completion.
+    private var isResizing = false
+    /// A stack edit is owed once the running transition ends.
+    private var reconcilePending = false
+    private var reconcileScheduled = false
 
     init(environment: AppEnvironment, section: RelayAdminSection?) {
         self.environment = environment
@@ -77,14 +89,15 @@ final class RelayAdminViewController: RCViewController, AppRoutable, UIScrollVie
         scrollView.accessibilityIdentifier = "relay-admin-hub"
         view.addSubview(scrollView)
         _ = pullToRefresh
-        [largeTitle, attentionSection, areasSection, footer].forEach(scrollView.addSubview)
+        [largeTitle, areasSection, attentionSection, footer].forEach(scrollView.addSubview)
         attentionSection.alpha = 0
         attentionSection.isHidden = true
         for section in [attentionSection, areasSection] {
-            section.group.onHeightChange = { [weak self] _ in self?.contentHeightChanged() }
+            section.onHeightChange = { [weak self] _ in self?.contentHeightChanged() }
         }
         areasSection.setRows(RelayAdminSection.hubOrder.map { section in
             let row = AdminSectionRow(section: section)
+            row.reservedTrailing = Self.reservedTrailing(for: section)
             row.onTap = { [weak self] in self?.open(section) }
             areaRows[section] = row
             return RCListGroupView.Item(id: section.rawValue, view: row)
@@ -94,17 +107,19 @@ final class RelayAdminViewController: RCViewController, AppRoutable, UIScrollVie
         divider.isHidden = true
         detailContainer.isHidden = true
         view.addSubview(divider)
-        view.addSubview(detailContainer)
 
         topBar.title = "Relay"
         topBar.showsBackButton = true
         topBar.onBack = { [weak self] in self?.environment.router.pop() }
         view.addSubview(topBar)
+        // Above the top bar: while a collapse waits for a transition to end,
+        // the chosen area covers the whole hub (see `reconcileDetail`).
+        view.addSubview(detailContainer)
 
         renderer.observe(admin)
         for section in RelayAdminSection.allCases { renderer.observe(admin.store(for: section)) }
         let width = navigationController?.view.bounds.width ?? view.bounds.width
-        applyLayout(desiredLayout(width: width, traits: navigationController?.traitCollection ?? traitCollection), animated: false)
+        setLayout(desiredLayout(width: width, traits: navigationController?.traitCollection ?? traitCollection))
         updateAppearanceColors()
         renderer.renderNow()
     }
@@ -113,9 +128,11 @@ final class RelayAdminViewController: RCViewController, AppRoutable, UIScrollVie
         super.viewWillAppear(animated)
         renderer.resume()
         // The window may have changed size while another screen was on top.
+        // During a pop this runs inside the transition: the layout changes
+        // now, the stack once the pop finished.
         let desired = desiredLayout(width: navigationController?.view.bounds.width ?? view.bounds.width,
                                     traits: navigationController?.traitCollection ?? traitCollection)
-        if desired != layout { applyLayout(desired, animated: false) }
+        if desired != layout { setLayout(desired) }
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -136,6 +153,10 @@ final class RelayAdminViewController: RCViewController, AppRoutable, UIScrollVie
         pollingTokens.forEach { $0.end() }
         pollingTokens = []
         renderer.suspend()
+        // Administration closed: no package file may outlive it.
+        if navigationController?.viewControllers.contains(self) != true {
+            environment.shareFiles.removeAll()
+        }
     }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
@@ -163,20 +184,27 @@ final class RelayAdminViewController: RCViewController, AppRoutable, UIScrollVie
     override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
         super.viewWillTransition(to: size, with: coordinator)
         let desired = desiredLayout(width: size.width, traits: pendingTraits ?? traitCollection)
-        guard desired != layout else { return }
-        // Switch with the resize so frames animate together instead of snapping afterwards.
+        isResizing = true
+        // Frames switch with the resize so they animate together; the stack
+        // edit the switch needs runs once the resize finished.
         coordinator.animate(alongsideTransition: { [weak self] _ in
-            self?.applyLayout(desired, animated: false)
-            self?.view.layoutIfNeeded()
-        }, completion: nil)
+            guard let self, desired != self.layout else { return }
+            self.setLayout(desired)
+            self.view.layoutIfNeeded()
+        }, completion: { [weak self] _ in
+            guard let self else { return }
+            self.isResizing = false
+            self.reconcilePending = true
+            self.reconcileOnNextTurn()
+        })
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         let desired = desiredLayout(width: view.bounds.width, traits: traitCollection)
-        if desired != layout {
+        if desired != layout, !isResizing {
             if view.window == nil {
-                applyLayout(desired, animated: false)
+                setLayout(desired)
             } else {
                 scheduleLayoutSwitch()
             }
@@ -194,81 +222,137 @@ final class RelayAdminViewController: RCViewController, AppRoutable, UIScrollVie
                 guard let self else { return }
                 self.layoutSwitchScheduled = false
                 let desired = self.desiredLayout(width: self.view.bounds.width, traits: self.traitCollection)
-                guard desired != self.layout else { return }
-                self.applyLayout(desired, animated: false)
+                guard desired != self.layout, !self.isResizing else { return }
+                self.setLayout(desired)
                 self.view.setNeedsLayout()
             }
         }
     }
 
-    private func applyLayout(_ next: Layout, animated: Bool) {
-        let previous = layout
+    /// Switches the layout state and chrome now, then brings the detail
+    /// screen and the navigation stack in line as soon as that is safe.
+    private func setLayout(_ next: Layout) {
         layout = next
         divider.isHidden = next == .compact
-        detailContainer.isHidden = next == .compact
         topBar.contentColumnWidth = next == .compact ? RCLayout.maxContentWidth : nil
         for (section, row) in areaRows {
             row.showsSelection = next == .regular
             row.isChosen = section == selectedSection
         }
-        switch next {
-        case .regular:
-            if previous != next || detail?.parent !== self { expand() }
-        case .compact:
-            if previous != next { collapse() }
-        }
+        reconcileDetail()
         if next == .regular, view.window != nil { becomeFirstResponder() }
     }
 
     /// Called by a section pushed right above the hub when the window became
     /// wide enough for two columns while the hub was not on screen.
     func reclaimPushedSection() {
-        guard canEditStack, layout == .compact || detail?.parent !== self else { return }
-        applyLayout(.regular, animated: false)
+        guard pushedSectionAboveHub != nil else { return }
+        if layout == .regular { reconcileDetail() } else { setLayout(.regular) }
+        view.setNeedsLayout()
     }
 
-    /// The navigation stack is edited only between pushes and pops.
+    /// An area screen sitting directly above the hub on the navigation stack.
+    /// Item details pushed from an embedded area are not areas (no section).
+    private var pushedSectionAboveHub: AdminSectionViewController? {
+        guard let stack = navigationController?.viewControllers, let index = stack.firstIndex(of: self), index + 1 < stack.count,
+              let pushed = stack[index + 1] as? AdminSectionViewController, pushed.section != nil else { return nil }
+        return pushed
+    }
+
+    /// The navigation stack is edited only between transitions.
     private var canEditStack: Bool {
-        navigationController != nil && navigationController?.transitionCoordinator == nil
+        !isResizing && navigationController != nil && navigationController?.transitionCoordinator == nil
     }
 
-    /// Regular: take the area screen back from the stack if it sits right
-    /// above the hub, otherwise reuse the one kept aside or create it.
-    private func expand() {
-        if canEditStack, let navigationController, let index = navigationController.viewControllers.firstIndex(of: self),
-           index + 1 < navigationController.viewControllers.count,
-           let pushed = navigationController.viewControllers[index + 1] as? AdminSectionViewController,
-           let section = pushed.section {
+    /// Regular: show the area beside the sidebar, taking it back from the
+    /// stack when it sits above the hub. Compact: an explicitly chosen area
+    /// stays on screen by moving onto the stack above the hub; otherwise it
+    /// is kept aside, unchanged, for the next expansion. Stack edits that
+    /// cannot happen yet are retried after the running transition.
+    private func reconcileDetail() {
+        switch layout {
+        case .regular:
+            if let pushed = pushedSectionAboveHub, let section = pushed.section {
+                guard canEditStack, let navigationController, let index = navigationController.viewControllers.firstIndex(of: self) else {
+                    return deferReconcile()
+                }
+                var stack = navigationController.viewControllers
+                stack.remove(at: index + 1)
+                replaceStack(stack)
+                selectedSection = section
+                hasExplicitSelection = true
+                // The stack lets go of the screen during its layout pass; if it
+                // still holds it, show a fresh copy rather than break containment.
+                embed(pushed.parent == nil ? pushed : RelayAdminScreens.make(section, environment: environment, presentation: .embedded),
+                      animated: false)
+            } else if let detail, detail.section == selectedSection {
+                if detail.parent !== self { embed(detail, animated: false) }
+            } else {
+                embed(RelayAdminScreens.make(selectedSection, environment: environment, presentation: .embedded), animated: false)
+            }
+            updateSelection()
+        case .compact:
+            guard let detail, detail.parent === self else { break }
+            guard hasExplicitSelection, navigationController != nil else {
+                detach(detail)
+                break
+            }
+            // Until the stack can take it, the area stays embedded and covers the hub.
+            guard canEditStack, let navigationController, let index = navigationController.viewControllers.firstIndex(of: self) else {
+                deferReconcile()
+                break
+            }
+            detach(detail)
+            detail.setPresentation(.pushed)
             var stack = navigationController.viewControllers
-            stack.remove(at: index + 1)
+            stack.insert(detail, at: index + 1)
+            self.detail = nil
             replaceStack(stack)
-            selectedSection = section
-            hasExplicitSelection = true
-            // The stack lets go of the screen during its layout pass; if it
-            // still holds it, show a fresh copy rather than break containment.
-            embed(pushed.parent == nil ? pushed : RelayAdminScreens.make(section, environment: environment, presentation: .embedded),
-                  animated: false)
-        } else if let detail, detail.section == selectedSection {
-            if detail.parent !== self { embed(detail, animated: false) }
-        } else {
-            embed(RelayAdminScreens.make(selectedSection, environment: environment, presentation: .embedded), animated: false)
         }
-        updateSelection()
+        updateDetailVisibility()
     }
 
-    /// Compact: an explicitly chosen area stays on screen by moving onto the
-    /// stack right above the hub; otherwise it is kept aside, unchanged, for
-    /// the next expansion.
-    private func collapse() {
-        guard let detail, detail.parent === self else { return }
-        detach(detail)
-        guard hasExplicitSelection, canEditStack, let navigationController,
-              let index = navigationController.viewControllers.firstIndex(of: self) else { return }
-        detail.setPresentation(.pushed)
-        var stack = navigationController.viewControllers
-        stack.insert(detail, at: index + 1)
-        self.detail = nil
-        replaceStack(stack)
+    /// The area is embedded while the layout is compact: a collapse waiting
+    /// for a transition to end.
+    private var isHandingOverDetail: Bool {
+        layout == .compact && detail?.parent === self
+    }
+
+    private func updateDetailVisibility() {
+        detailContainer.isHidden = layout == .compact && !isHandingOverDetail
+        view.setNeedsLayout()
+    }
+
+    /// Retries `reconcileDetail` once the running transition is over: after a
+    /// resize its completion does it; after a push or pop, the coordinator's.
+    private func deferReconcile() {
+        reconcilePending = true
+        guard !isResizing, !reconcileScheduled else { return }
+        reconcileScheduled = true
+        if let coordinator = navigationController?.transitionCoordinator,
+           coordinator.animate(alongsideTransition: nil, completion: { [weak self] _ in self?.reconcileOnNextTurn() }) {
+            return
+        }
+        reconcileOnNextTurn()
+    }
+
+    /// Transition completions run before UIKit forgets the transition, so the
+    /// retry waits one more turn.
+    private func reconcileOnNextTurn() {
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.reconcileScheduled = false
+                guard self.reconcilePending else { return }
+                self.reconcilePending = false
+                let desired = self.desiredLayout(width: self.view.bounds.width, traits: self.traitCollection)
+                if self.view.window != nil, desired != self.layout {
+                    self.setLayout(desired)
+                } else {
+                    self.reconcileDetail()
+                }
+            }
+        }
     }
 
     /// Applies a stack edit now, without a transition, so containment is
@@ -394,8 +478,9 @@ final class RelayAdminViewController: RCViewController, AppRoutable, UIScrollVie
 
     private func applyAttention(_ state: RelayAdminHubState, animated: Bool) {
         let items = state.attention.map { item -> RCListGroupView.Item in
+            // Two detail lines: "Protocol no longer supported" fits a sidebar row instead of truncating.
             let content = RCListRow.Content(title: item.title, detail: item.detail, glyph: item.glyph,
-                                            tileTone: Self.tileTone(item.tone), trailing: .chevron)
+                                            tileTone: Self.tileTone(item.tone), trailing: .chevron, detailLines: 2)
             let row: RCListRow
             if let existing = attentionRows[item.id] {
                 row = existing
@@ -425,6 +510,18 @@ final class RelayAdminViewController: RCViewController, AppRoutable, UIScrollVie
         } else {
             attentionSection.alpha = visible ? 1 : 0
             attentionSection.isHidden = !visible
+        }
+    }
+
+    /// The widest trailing content each area shows, reserved up front so a
+    /// badge replacing a count never changes the row.
+    static func reservedTrailing(for section: RelayAdminSection) -> AdminSectionRow.Trailing {
+        switch section {
+        case .overview: .value("00.00.00")
+        case .devices: .badge("000 pending", .attention)
+        case .enrollment, .controllers, .guests, .sessions: .value("000")
+        case .activity: .none
+        case .updates: .badge("Available", .attention)
         }
     }
 
@@ -481,6 +578,8 @@ final class RelayAdminViewController: RCViewController, AppRoutable, UIScrollVie
             let hairline = RCLayout.hairline
             divider.frame = CGRect(x: columnWidth, y: 0, width: hairline, height: bounds.height)
             detailContainer.frame = CGRect(x: columnWidth + hairline, y: 0, width: max(0, bounds.width - columnWidth - hairline), height: bounds.height)
+        } else if isHandingOverDetail {
+            detailContainer.frame = bounds
         }
 
         let inset: (left: CGFloat, right: CGFloat) = layout == .regular
@@ -491,16 +590,23 @@ final class RelayAdminViewController: RCViewController, AppRoutable, UIScrollVie
         var y = barHeight + RCSpace.xs
         largeTitle.frame = CGRect(x: inset.left, y: y, width: width, height: largeTitle.sizeThatFits(fit).height)
         y = largeTitle.frame.maxY + RCSpace.xxl
-        if showsAttention {
-            attentionSection.frame = CGRect(x: inset.left, y: y, width: width, height: attentionSection.sizeThatFits(fit).height)
-            attentionSection.layoutIfNeeded()
-            y = attentionSection.frame.maxY + RCSpace.xxl
-        } else {
-            attentionSection.frame.origin = CGPoint(x: inset.left, y: y)
-        }
+        // "Manage" comes first and never moves: attention items are known only
+        // after three reads settle, and a section arriving above the list would
+        // push the rows away from a finger already on its way to one. The
+        // signals that matter most are on the rows themselves (pending count
+        // on Devices, Available on Updates), so placing the details below
+        // hides nothing. The same order holds in the iPad sidebar.
         areasSection.frame = CGRect(x: inset.left, y: y, width: width, height: areasSection.sizeThatFits(fit).height)
         areasSection.layoutIfNeeded()
-        y = areasSection.frame.maxY + RCSpace.lg
+        y = areasSection.frame.maxY
+        if showsAttention {
+            attentionSection.frame = CGRect(x: inset.left, y: y + RCSpace.xxl, width: width, height: attentionSection.sizeThatFits(fit).height)
+            attentionSection.layoutIfNeeded()
+            y = attentionSection.frame.maxY
+        } else {
+            attentionSection.frame.origin = CGPoint(x: inset.left, y: y + RCSpace.xxl)
+        }
+        y += RCSpace.lg
         let footerHeight = ceil(footer.sizeThatFits(fit).height)
         footer.frame = CGRect(x: inset.left, y: y, width: width, height: footerHeight)
         let contentHeight = ceil(footer.frame.maxY + safe.bottom + RCSpace.xxxl)

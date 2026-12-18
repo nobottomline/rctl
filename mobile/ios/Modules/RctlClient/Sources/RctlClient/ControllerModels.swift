@@ -59,7 +59,11 @@ struct ControllerScopeList: Equatable, Sendable {
     static let maximumCount = 64
 }
 
-public struct ControllerPairingPayload: Codable, Equatable, Sendable {
+/// A one-time pairing code. `secret` claims a controller identity, so the
+/// value describes itself without it: logs, `print`, `dump` and debugger
+/// summaries show only that it is redacted.
+public struct ControllerPairingPayload: Codable, Equatable, Sendable, CustomStringConvertible,
+    CustomDebugStringConvertible, CustomReflectable {
     public let version: Int
     public let origin: String
     public let pairingID: String
@@ -77,6 +81,10 @@ public struct ControllerPairingPayload: Codable, Equatable, Sendable {
         case protocolMajor = "protocol_major"
         case relayID = "relay_id"
     }
+
+    public var description: String { "ControllerPairingPayload(redacted)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [], displayStyle: .struct) }
 
     public func validated(now: Date = Date(), allowInsecureLoopback: Bool = false) throws -> Self {
         guard version == 1 else { throw ControllerClientError.unsupportedPairingVersion(version) }

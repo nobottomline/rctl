@@ -70,8 +70,18 @@ From the repository root:
 make mobile-ios-test       # protocol fixtures and the three package test suites
 make mobile-ios-build      # Debug simulator + Release device builds, no signing
 make mobile-ios-app-test   # unit, lifecycle and UI tests on a disposable simulator
+make mobile-ios-typecheck-ios13  # API availability against the iOS 13 target
 make mobile-test           # all of the above
 ```
+
+Current Xcode refuses an iOS 13 deployment target, so the builds above run at
+iOS 15 and would accept an API introduced in iOS 14 or 15 without complaint.
+`scripts/typecheck-mobile-ios13.sh` closes that gap: it builds the three
+packages for `arm64-apple-ios13.0-simulator` with `swiftc` and type-checks all
+of `App/` in Debug and Release with warnings as errors, using the WebRTC
+framework resolved in `.derivedData`. It proves that every API used without an
+`#available` check exists on iOS 13; it does not link, run SIL diagnostics, or
+show that the app behaves correctly on an iOS 13 device.
 
 `scripts/test-mobile-ios.sh` creates its own simulator, runs the shared
 scheme with ad-hoc signing (needed by Keychain; no Apple account), and deletes
@@ -226,8 +236,10 @@ screens close at once.
   fields, enum values and scope strings never fail a response or a saved
   profile, and one malformed row never hides a list.
 - `ControllerAppModel.authorizedRequest` is the only way admin requests run:
-  shared token refresh, one retry after 401, results discarded after a relay
-  switch.
+  shared token refresh, one retry after 401 (refreshing only if no other
+  request already replaced the rejected token, because the relay revokes every
+  access token on refresh), results and errors discarded after a relay switch,
+  and confirmed actions bound to the relay they were confirmed for.
 - `RelayAdminModel` (owned by `AppEnvironment`) has one store per area. Stores
   keep stale values with a notice, poll only while a screen holding a token is
   visible and the scene is active, and reset when the relay identity changes or

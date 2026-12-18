@@ -368,23 +368,27 @@ final class DemoRelayAdminService: RelayAdminService {
         return name
     }
 
-    func updateControllerPermissions(id: String, scopes: [ControllerScope], expectedRevision: Int64) async throws -> RelayAdminControllerPermissions {
+    func updateControllerPermissions(id: String, scopes: [String], expectedRevision: Int64) async throws -> RelayAdminControllerPermissions {
         try await pause()
         let index = try controllerIndex(id)
         var controller = controllerList[index]
         guard controller.isActive else { throw http(409, "controller_revoked") }
         guard controller.authorizationRevision == expectedRevision else { throw http(409, "controller_permissions_changed") }
-        guard scopes.contains(.relayAdmin) == controller.hasRelayAdmin else { throw http(403, "relay_admin_requires_browser") }
-        let changed = Set(scopes) != Set(controller.scopes)
+        let known = scopes.compactMap(ControllerScope.init(rawValue:))
+        guard known.contains(.relayAdmin) == controller.hasRelayAdmin else { throw http(403, "relay_admin_requires_browser") }
+        let changed = Set(scopes) != Set(controller.scopes.map(\.rawValue) + controller.unrecognizedScopes)
         if changed {
-            controller.scopes = ControllerScope.deviceScopes.filter(scopes.contains) + (scopes.contains(.relayAdmin) ? [.relayAdmin] : [])
+            controller.scopes = ControllerScope.deviceScopes.filter(known.contains) + (known.contains(.relayAdmin) ? [.relayAdmin] : [])
+            controller.unrecognizedScopes = scopes.filter { ControllerScope(rawValue: $0) == nil }
             controller.authorizationRevision = expectedRevision + 1
             controller.openSessions = 0
             controllerList[index] = controller
             record("controller_permissions_changed", detail: ["controller_id": id, "scopes": String(scopes.count)])
         }
-        return RelayAdminControllerPermissions(scopes: controller.scopes, authorizationRevision: controller.authorizationRevision ?? expectedRevision,
-                                               changed: changed)
+        var result = RelayAdminControllerPermissions(scopes: controller.scopes, authorizationRevision: controller.authorizationRevision ?? expectedRevision,
+                                                     changed: changed)
+        result.unrecognizedScopes = controller.unrecognizedScopes
+        return result
     }
 
     func revokeController(id: String) async throws {
@@ -781,7 +785,7 @@ private extension DemoRelayAdminService {
             ("device_enrollment_claimed", .device, ["enrollment_id": "enr_demo_kitchen"]),
             ("guest_grant_created", .admin, ["grant_id": "gst_demo_support", "label": "Support visit"]),
             ("guest_access_revoked", .controller, ["grant_id": "gst_demo_contractor"]),
-            ("history_retention_applied", .system, ["controllers": "1", "tokens": "2"]),
+            ("history_retention_applied", .system, ["controllers": "1", "enrollments": "2"]),
             ("admin_device_package_created", .admin, ["architecture": "iphoneos-arm"]),
             ("device_auth_failed", .device, ["device_id": "dev-legacy"]),
             ("controller_revoked", .admin, ["controller_id": "ctl_demo_lost", "controller_name": "Lost iPhone"]),

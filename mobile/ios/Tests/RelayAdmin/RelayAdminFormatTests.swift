@@ -152,7 +152,8 @@ final class RelayAdminFormatTests: XCTestCase {
 
     func testDetailSummaries() {
         var retention = RelayAdminAuditEntry(id: 1, event: "history_retention_applied")
-        retention.detail = #"{"controllers":1,"tokens":3,"retention_seconds":2592000}"#
+        // The relay's own field names (relay/internal/relay/retention.go).
+        retention.detail = #"{"controllers":1,"enrollments":3,"retention_seconds":2592000}"#
         XCTAssertEqual(RelayAdminActivityFormat.summary(for: retention), "1 controller · 3 tokens")
 
         var rename = RelayAdminAuditEntry(id: 2, event: "controller_renamed")

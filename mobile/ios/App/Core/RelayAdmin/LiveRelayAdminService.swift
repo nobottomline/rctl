@@ -15,7 +15,7 @@ final class LiveRelayAdminService: RelayAdminService {
     var currentControllerID: String? { appModel.profile?.controller.id }
 
     private func call<Value: Sendable>(_ operation: @escaping @Sendable (RelayAdminClient) async throws -> Value) async throws -> Value {
-        try await appModel.withRelayAdmin(operation)
+        try await appModel.withRelayAdmin(expectedRelay: RelayAdminActionScope.confirmedRelay.get(), operation)
     }
 
     // MARK: Relay
@@ -95,7 +95,7 @@ final class LiveRelayAdminService: RelayAdminService {
         try await call { try await $0.renameController(id: id, name: name).name }
     }
 
-    func updateControllerPermissions(id: String, scopes: [ControllerScope], expectedRevision: Int64) async throws -> RelayAdminControllerPermissions {
+    func updateControllerPermissions(id: String, scopes: [String], expectedRevision: Int64) async throws -> RelayAdminControllerPermissions {
         try await call { try await $0.updateControllerPermissions(id: id, scopes: scopes, expectedRevision: expectedRevision) }
     }
 

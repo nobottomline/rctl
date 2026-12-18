@@ -69,7 +69,7 @@ public struct RelayAdminClient: Sendable {
     }
 
     public func revokeBrowserSession(id: String) async throws {
-        _ = try await post(try path("sessions", id, "revoke"), as: RelayAdminAcknowledgement.self)
+        try await acknowledge(try path("sessions", id, "revoke"))
     }
 
     /// Signs out every browser admin session. The admin secret is unchanged.
@@ -161,35 +161,39 @@ public struct RelayAdminClient: Sendable {
 
     /// Builds a personalized package and streams it to `destination`, which the
     /// caller owns (an app-private temporary file). Bounded to 256 MiB with a
-    /// 180 s deadline; cancellation or failure removes the partial file.
+    /// 180 s deadline. The package carries a one-time enrollment credential,
+    /// so every failure — cancellation, an error status, an oversized or empty
+    /// body — removes `destination`, whether or not bytes were written.
     public func downloadDevicePackage(
         deviceName: String, architecture: RelayAdminPackageArchitecture?, label: String?, ttlSeconds: Int,
         to destination: URL
     ) async throws -> RelayAdminDevicePackage {
-        let body = try Self.encoder.encode(DevicePackageRequest(
-            deviceName: Self.nonEmpty(deviceName) ?? "Device",
-            architecture: architecture?.rawValue,
-            label: label.flatMap(Self.nonEmpty),
-            ttlSeconds: ttlSeconds
-        ))
-        var request = try makeRequest("POST", "device-package", body: body)
-        request.setValue("application/vnd.debian.binary-package, application/octet-stream, application/json", forHTTPHeaderField: "Accept")
-        request.timeoutInterval = Self.packageDeadline
-        let (errorBody, response) = try await api.perform(request, limit: Self.packageLimit, deadline: Self.packageDeadline,
-                                                          destination: .file(destination))
-        guard (200..<300).contains(response.statusCode) else {
-            throw ControllerAPIClient.httpError(status: response.statusCode, body: errorBody)
-        }
-        let size = (try? FileManager.default.attributesOfItem(atPath: destination.path)[.size] as? NSNumber)?.int64Value ?? 0
-        guard size > 0 else {
+        do {
+            let body = try Self.encoder.encode(DevicePackageRequest(
+                deviceName: Self.nonEmpty(deviceName) ?? "Device",
+                architecture: architecture?.rawValue,
+                label: label.flatMap(Self.nonEmpty),
+                ttlSeconds: ttlSeconds
+            ))
+            var request = try makeRequest("POST", "device-package", body: body)
+            request.setValue("application/vnd.debian.binary-package, application/octet-stream, application/json", forHTTPHeaderField: "Accept")
+            request.timeoutInterval = Self.packageDeadline
+            let (errorBody, response) = try await api.perform(request, limit: Self.packageLimit, deadline: Self.packageDeadline,
+                                                              destination: .file(destination))
+            guard (200..<300).contains(response.statusCode) else {
+                throw ControllerAPIClient.httpError(status: response.statusCode, body: errorBody)
+            }
+            let size = (try? FileManager.default.attributesOfItem(atPath: destination.path)[.size] as? NSNumber)?.int64Value ?? 0
+            guard size > 0 else { throw ControllerClientError.invalidResponse }
+            return RelayAdminDevicePackage(
+                fileURL: destination,
+                filename: Self.packageFilename(contentDisposition: response.value(forHTTPHeaderField: "Content-Disposition")),
+                byteCount: size
+            )
+        } catch {
             try? FileManager.default.removeItem(at: destination)
-            throw ControllerClientError.invalidResponse
+            throw error
         }
-        return RelayAdminDevicePackage(
-            fileURL: destination,
-            filename: Self.packageFilename(contentDisposition: response.value(forHTTPHeaderField: "Content-Disposition")),
-            byteCount: size
-        )
     }
 
     // MARK: Controllers
@@ -217,11 +221,17 @@ public struct RelayAdminClient: Sendable {
         try await post(try path("controllers", id, "rename"), body: ["name": name])
     }
 
-    /// Replaces device scopes. `relay.admin` membership must be kept exactly
-    /// as it is; only the browser can change it.
-    public func updateControllerPermissions(id: String, scopes: [ControllerScope], expectedRevision: Int64) async throws -> RelayAdminControllerPermissions {
+    /// Replaces the controller's scopes. The relay expects the complete set as
+    /// raw strings: `relay.admin` membership kept exactly as it is (only the
+    /// browser can change it) and scopes this app does not recognize passed
+    /// back unchanged, so an edit never strips what a newer relay granted.
+    public func updateControllerPermissions(id: String, scopes: [String], expectedRevision: Int64) async throws -> RelayAdminControllerPermissions {
         try await post(try path("controllers", id, "permissions"),
-            body: PermissionsRequest(scopes: scopes.map(\.rawValue), expectedRevision: expectedRevision))
+            body: PermissionsRequest(scopes: scopes, expectedRevision: expectedRevision))
+    }
+
+    public func updateControllerPermissions(id: String, scopes: [ControllerScope], expectedRevision: Int64) async throws -> RelayAdminControllerPermissions {
+        try await updateControllerPermissions(id: id, scopes: scopes.map(\.rawValue), expectedRevision: expectedRevision)
     }
 
     public func revokeController(id: String) async throws {
@@ -312,8 +322,23 @@ public struct RelayAdminClient: Sendable {
         try await api.send(try makeRequest("POST", suffix, body: try Self.encoder.encode(body)), as: type, limit: Self.responseLimit)
     }
 
+    /// Endpoints that answer `{"ok": true}`. An empty 2xx body also counts as
+    /// accepted; any other body must be a JSON object (see
+    /// `RelayAdminAcknowledgement`), so an HTML page from a proxy is never
+    /// taken for success.
     private func acknowledge(_ suffix: String) async throws {
-        _ = try await post(suffix, as: RelayAdminAcknowledgement.self)
+        let (data, response) = try await api.perform(try makeRequest("POST", suffix), limit: Self.responseLimit)
+        guard (200..<300).contains(response.statusCode) else {
+            throw ControllerAPIClient.httpError(status: response.statusCode, body: data)
+        }
+        guard data.contains(where: { !Self.isJSONWhitespace($0) }) else { return }
+        guard (try? JSONDecoder().decode(RelayAdminAcknowledgement.self, from: data)) != nil else {
+            throw ControllerClientError.invalidResponse
+        }
+    }
+
+    private static func isJSONWhitespace(_ byte: UInt8) -> Bool {
+        byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D
     }
 
     private static let encoder: JSONEncoder = {

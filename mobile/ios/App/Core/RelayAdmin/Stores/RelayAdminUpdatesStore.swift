@@ -6,7 +6,7 @@ import RctlClient
 /// keep the last status, so the screen rides out the restart.
 @MainActor
 final class RelayAdminUpdatesStore: RelayAdminStore<RelayAdminHostUpdates> {
-    private var lastBusy = false
+    private(set) var lastBusy = false
 
     init(service: RelayAdminService) {
         super.init(section: .updates, service: service)
@@ -47,6 +47,8 @@ final class RelayAdminUpdatesStore: RelayAdminStore<RelayAdminHostUpdates> {
     func check() async throws -> RelayAdminHostUpdates {
         let result = try await mutate("check", refreshing: [.activity]) { try await $0.checkHostUpdates() }
         replaceValue(result)
+        // This restart already follows the result; the next merge must not repeat it.
+        lastBusy = result.phase.isBusy
         pollingIntervalDidChange()
         return result
     }
@@ -54,6 +56,7 @@ final class RelayAdminUpdatesStore: RelayAdminStore<RelayAdminHostUpdates> {
     func install(version: String) async throws -> RelayAdminHostUpdates {
         let result = try await mutate("install", refreshing: [.activity, .overview]) { try await $0.installHostUpdate(version: version) }
         replaceValue(result)
+        lastBusy = result.phase.isBusy
         pollingIntervalDidChange()
         return result
     }

@@ -76,7 +76,7 @@ final class ScriptedRelayAdminService: RelayAdminService {
     func createControllerPairing(_ request: RelayAdminPairingRequest) async throws -> ControllerPairingPayload { try await enter("createControllerPairing"); return try await relay.createControllerPairing(request) }
     func revokeControllerPairing(id: String) async throws { try await enter("revokeControllerPairing"); try await relay.revokeControllerPairing(id: id) }
     func renameController(id: String, name: String) async throws -> String { try await enter("renameController"); return try await relay.renameController(id: id, name: name) }
-    func updateControllerPermissions(id: String, scopes: [ControllerScope], expectedRevision: Int64) async throws -> RelayAdminControllerPermissions {
+    func updateControllerPermissions(id: String, scopes: [String], expectedRevision: Int64) async throws -> RelayAdminControllerPermissions {
         try await enter("updateControllerPermissions")
         lastPermissionScopes = scopes
         return try await relay.updateControllerPermissions(id: id, scopes: scopes, expectedRevision: expectedRevision)
@@ -91,7 +91,8 @@ final class ScriptedRelayAdminService: RelayAdminService {
     func revokeAllGuestGrants() async throws -> RelayAdminGuestDisconnect { try await enter("revokeAllGuestGrants"); return try await relay.revokeAllGuestGrants() }
     func deleteGuestGrant(id: String) async throws { try await enter("deleteGuestGrant"); try await relay.deleteGuestGrant(id: id) }
 
-    private(set) var lastPermissionScopes: [ControllerScope]?
+    /// The raw scope set the last permission edit sent.
+    private(set) var lastPermissionScopes: [String]?
 }
 
 /// A `RelayAdminModel` over the scripted relay with test-controlled context

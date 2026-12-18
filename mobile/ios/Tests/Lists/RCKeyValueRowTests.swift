@@ -144,6 +144,77 @@ final class RCKeyValueRowTests: XCTestCase {
         XCTAssertEqual(unique.string, "ctrl_test_value")
     }
 
+    func testDisablingRemovesCopyAndItsSpace() {
+        let row = host.host(RCKeyValueRow(label: "Controller ID", value: "ctrl_0195f2c8", valueIsMonospaced: true, isCopyable: true))
+        let spy = SpyPasteboard()
+        row.pasteboard = spy
+        row.haptic = nil
+        row.frame = CGRect(x: 0, y: 0, width: width, height: 60)
+        row.layoutIfNeeded()
+        let enabled = row.layout(forWidth: width)
+        XCTAssertNotEqual(enabled.copyIconFrame, .zero)
+        row.isHighlighted = true
+        XCTAssertTrue(row.isHighlightVisibleForTesting)
+
+        row.isEnabled = false
+        XCTAssertFalse(row.isHighlightVisibleForTesting, "A press in progress is cancelled")
+        XCTAssertFalse(row.isCopyIconVisibleForTesting)
+        let disabled = row.layout(forWidth: width)
+        XCTAssertEqual(disabled.copyIconFrame, .zero)
+        XCTAssertGreaterThan(disabled.valueFrame.maxX, enabled.valueFrame.maxX, "The value takes the glyph's space")
+        XCTAssertTrue(row.accessibilityTraits.contains(.staticText))
+        XCTAssertFalse(row.accessibilityTraits.contains(.button))
+        XCTAssertNil(row.accessibilityHint)
+        XCTAssertNil(row.accessibilityCustomActions)
+        XCTAssertFalse(row.accessibilityActivate())
+        XCTAssertTrue(spy.writes.isEmpty)
+
+        row.isHighlighted = false
+        row.isEnabled = true
+        XCTAssertTrue(row.isCopyIconVisibleForTesting)
+        XCTAssertEqual(row.layout(forWidth: width), enabled)
+        XCTAssertEqual(row.accessibilityHint, "Double-tap to copy")
+        XCTAssertTrue(row.copyValue())
+    }
+
+    /// Raw user agents and long audit details wrap at every size, label
+    /// above, and stay copyable.
+    func testWrappingValuesStackAtEveryTextSize() {
+        let agent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_2) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15"
+        let row = host.host(RCKeyValueRow(content: .init(label: "Browser", value: agent, isCopyable: true, wrapsValue: true)))
+        let layout = row.layout(forWidth: width)
+        XCTAssertTrue(layout.isStacked)
+        XCTAssertGreaterThan(layout.valueFrame.minY, layout.labelFrame.maxY - 0.5)
+        XCTAssertGreaterThan(layout.valueFrame.height, RCTypography.lineHeight(.subheadline, compatibleWith: host.traits) * 2, "Several lines, nothing truncated")
+        XCTAssertNotEqual(layout.copyIconFrame, .zero)
+        XCTAssertTrue(row.canCopy)
+        let inline = RCKeyValueRow.layout(for: .init(label: "Browser", value: agent), width: width, traits: host.traits)
+        XCTAssertFalse(inline.isStacked, "The default still truncates on one line")
+    }
+
+    /// Short labels must never truncate: the measured width covers what
+    /// `RCLabel` renders, at the default and at accessibility sizes.
+    func testShortLabelsAreNeverTruncated() {
+        for category in [UIContentSizeCategory.large, .extraExtraExtraLarge, .accessibilityMedium, .accessibilityExtraExtraExtraLarge] {
+            let traitHost = ListsTraitHost(category: category)
+            defer { traitHost.tearDown() }
+            for (label, value) in [("Status", "Idle"), ("Last checked", "3 minutes ago"), ("Installed", "1.4.0")] {
+                let row = traitHost.host(RCKeyValueRow(label: label, value: value))
+                let layout = row.layout(forWidth: width)
+                let rendered = traitHost.host(RCLabel(label, style: .subheadline, color: RCColor.textSecondary, lines: layout.isStacked ? 0 : 1))
+                if layout.isStacked {
+                    let needed = rendered.sizeThatFits(CGSize(width: layout.labelFrame.width, height: .greatestFiniteMagnitude)).height
+                    XCTAssertGreaterThanOrEqual(layout.labelFrame.height + 0.5, needed, "\(label) at \(category.rawValue) is clipped")
+                } else {
+                    let needed = rendered.sizeThatFits(CGSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)).width
+                    XCTAssertGreaterThanOrEqual(layout.labelFrame.width, needed, "\(label) at \(category.rawValue) truncates")
+                }
+                rendered.removeFromSuperview()
+                row.removeFromSuperview()
+            }
+        }
+    }
+
     // MARK: Accessibility
 
     func testAccessibilityExposesFullValueAndCopyActionOnlyWhenCopyable() {

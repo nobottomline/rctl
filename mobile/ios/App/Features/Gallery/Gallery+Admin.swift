@@ -77,6 +77,21 @@ extension GalleryCatalog {
                         return group
                     }
                 },
+                GalleryItem("Key / value rows · wrapping values") { _ in
+                    let group = RCListGroupView()
+                    group.separatorInset = RCKeyValueRow.insets.left
+                    let rows = [
+                        RCKeyValueRow(content: .init(
+                            label: "Browser",
+                            value: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_2) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15",
+                            isCopyable: true,
+                            wrapsValue: true
+                        )),
+                        RCKeyValueRow(label: "Signed in", value: "12 minutes ago"),
+                    ]
+                    group.setItems(rows.enumerated().map { .init(id: "kv-wrap-\($0.offset)", view: $0.element) }, animated: false)
+                    return group
+                },
                 GalleryItem("Section wrapper (header + group + footnote)") { host in
                     AdminSectionDemo(host: host)
                 },

@@ -33,9 +33,10 @@ final class RCSystemPasteboard: RCPasteboardWriting {
 /// Label + value detail row.
 ///
 /// At standard text sizes, label and value sit on one horizontal line and the
-/// value truncates in the middle or tail. At accessibility text sizes, the
-/// label moves above a wrapping value so nothing is clipped. Empty values
-/// display "—".
+/// value truncates in the middle or tail. At accessibility text sizes, or at
+/// every size with `wrapsValue` (user agents, long audit details), the label
+/// moves above a wrapping value so nothing is clipped. Empty values display
+/// "—".
 ///
 /// When `isCopyable` is true and the value is non-empty, tapping the row (or
 /// choosing Copy from its long-press context menu / VoiceOver action) writes
@@ -66,6 +67,9 @@ final class RCKeyValueRow: RCControl, RCListGroupRow {
         var isCopyable = false
         /// Lifetime in seconds for the local-only pasteboard item.
         var copyExpirationInterval: TimeInterval = RCKeyValueRow.defaultCopyExpiration
+        /// Label above the value at every text size, the value wrapping onto
+        /// as many lines as it needs instead of truncating.
+        var wrapsValue = false
 
         init(
             label: String,
@@ -74,7 +78,8 @@ final class RCKeyValueRow: RCControl, RCListGroupRow {
             tone: Tone = .primary,
             truncation: Truncation? = nil,
             isCopyable: Bool = false,
-            copyExpirationInterval: TimeInterval = RCKeyValueRow.defaultCopyExpiration
+            copyExpirationInterval: TimeInterval = RCKeyValueRow.defaultCopyExpiration,
+            wrapsValue: Bool = false
         ) {
             self.label = label
             self.value = value
@@ -83,6 +88,7 @@ final class RCKeyValueRow: RCControl, RCListGroupRow {
             self.truncation = truncation
             self.isCopyable = isCopyable
             self.copyExpirationInterval = copyExpirationInterval
+            self.wrapsValue = wrapsValue
         }
     }
 
@@ -174,6 +180,18 @@ final class RCKeyValueRow: RCControl, RCListGroupRow {
     /// True while a non-empty value can be copied.
     var canCopy: Bool {
         isEnabled && content.isCopyable && hasValue
+    }
+
+    /// A disabled row cannot copy: the copy glyph and its reserved width go,
+    /// a press in progress is cancelled, and VoiceOver hears static text.
+    override var isEnabled: Bool {
+        didSet {
+            guard isEnabled != oldValue else { return }
+            copyIcon.isHidden = !canCopy
+            if canCopy { ensureContextMenuAttached() } else { highlight?.cancel() }
+            updateAccessibility()
+            relayout(animated: false)
+        }
     }
 
     /// True while the brief post-copy check glyph is displayed.
@@ -281,8 +299,14 @@ final class RCKeyValueRow: RCControl, RCListGroupRow {
             || old.value != content.value
             || old.valueIsMonospaced != content.valueIsMonospaced
             || old.isCopyable != content.isCopyable
+            || old.wrapsValue != content.wrapsValue
         guard layoutChanged else { return }
+        relayout(animated: animate)
+    }
 
+    /// Invalidates the cached geometry and tells the group (or superview) when
+    /// the height changed.
+    private func relayout(animated animate: Bool) {
         let oldHeight = bounds.height
         invalidateLayoutCache()
         setNeedsLayout()
@@ -310,7 +334,7 @@ final class RCKeyValueRow: RCControl, RCListGroupRow {
     }
 
     private func applyTypographyLayoutMode() {
-        let stacked = traitCollection.preferredContentSizeCategory.isAccessibilityCategory
+        let stacked = content.wrapsValue || traitCollection.preferredContentSizeCategory.isAccessibilityCategory
         labelView.numberOfLines = stacked ? 0 : 1
         labelView.lineBreakMode = stacked ? .byWordWrapping : .byTruncatingTail
         labelView.textAlignment = .natural
@@ -455,6 +479,7 @@ final class RCKeyValueRow: RCControl, RCListGroupRow {
         var width: CGFloat
         var category: UIContentSizeCategory
         var direction: UITraitEnvironmentLayoutDirection
+        var isEnabled: Bool
     }
 
     private func invalidateLayoutCache() {
@@ -465,23 +490,25 @@ final class RCKeyValueRow: RCControl, RCListGroupRow {
         let key = LayoutKey(
             width: width,
             category: traitCollection.preferredContentSizeCategory,
-            direction: traitCollection.layoutDirection
+            direction: traitCollection.layoutDirection,
+            isEnabled: isEnabled
         )
         if let hit = layoutCache.first(where: { $0.key == key }) { return hit.layout }
-        let computed = Self.layout(for: content, width: width, traits: traitCollection)
+        let computed = Self.layout(for: content, width: width, traits: traitCollection, isEnabled: isEnabled)
         if layoutCache.count >= 6 { layoutCache.removeFirst() }
         layoutCache.append((key, computed))
         return computed
     }
 
-    /// Computes row geometry without a view (deterministic, testable).
-    static func layout(for content: Content, width: CGFloat, traits: UITraitCollection) -> Layout {
+    /// Computes row geometry without a view (deterministic, testable). A
+    /// disabled row reserves no space for the copy glyph it does not show.
+    static func layout(for content: Content, width: CGFloat, traits: UITraitCollection, isEnabled: Bool = true) -> Layout {
         let width = max(0, width)
         let hasValue = content.value?.isEmpty == false
         let displayValue = hasValue ? (content.value ?? emptyPlaceholder) : emptyPlaceholder
-        let showsCopy = content.isCopyable && hasValue
+        let showsCopy = isEnabled && content.isCopyable && hasValue
         let valueStyle: RCTextStyle = (hasValue && content.valueIsMonospaced) ? .mono : .subheadline
-        let stacked = traits.preferredContentSizeCategory.isAccessibilityCategory
+        let stacked = content.wrapsValue || traits.preferredContentSizeCategory.isAccessibilityCategory
 
         let copyReservation = showsCopy ? copyIconSide + RCSpace.sm : 0
         let contentRight = max(insets.left, width - insets.right - copyReservation)
@@ -581,5 +608,7 @@ final class RCKeyValueRow: RCControl, RCListGroupRow {
 #if DEBUG
     var copyGlyphForTesting: RCIconGlyph? { copyIcon.glyph }
     var valueTextForTesting: String? { valueView.text }
+    var isCopyIconVisibleForTesting: Bool { !copyIcon.isHidden }
+    var isHighlightVisibleForTesting: Bool { highlight?.isVisible ?? false }
 #endif
 }

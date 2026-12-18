@@ -380,6 +380,13 @@ clears volatile tokens/devices and cancels old refresh work; removal deletes
 only that relay's Keychain identity. Sessions pin the full originating profile,
 so identical device IDs on different relays cannot redirect a reconnect.
 
+Saved profiles and Keychain credentials record controller scopes as strings,
+including `relay.admin` and scopes a newer relay added. Builds from before
+relay administration decode scopes into a closed enum and reject a profile
+holding any scope they do not know. Downgrading the app on a phone paired with
+`relay.admin` (or with a newer relay scope) is therefore a known limitation:
+the older build cannot read that profile and the phone must be paired again.
+
 ## Relay And Direct-LAN Modes
 
 The current iOS app implements both relay pairing and explicit direct-LAN
