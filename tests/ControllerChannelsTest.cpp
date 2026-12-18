@@ -575,31 +575,32 @@ void testFilePolicy() {
     }
     assert(total == 1202);
 
-    // Uploads and deletes refuse protected targets before touching anything.
+    // Uploads and deletes refuse protected targets before touching anything,
+    // also for a confirmed write outside the user area (allowSystem).
     files::Destination destination;
-    assert(!strcmp(files::prepareUpload("/usr/local/bin/tool", 1, false, destination), "protected_path"));
-    assert(!strcmp(files::prepareUpload(links + "/etcdir/evil", 1, false, destination), "protected_path"));
-    assert(!strcmp(files::prepareUpload("/var/mobile/Library/Preferences/com.greatlove.rctl.relay.plist", 1, true, destination), "protected_path"));
-    assert(!strcmp(files::prepareUpload(links + "/.rctl-upload-x.part", 1, true, destination), "protected_path"));
-    assert(!strcmp(files::prepareUpload(sandbox + "/absent/file", 1, false, destination), "not_found"));
-    assert(!strcmp(files::prepareUpload(links + "/plain.txt", 1, false, destination), "target_exists"));
-    assert(!strcmp(files::prepareUpload(links + "/etcdir", 1, true, destination), "file_unavailable"));   // a link, not a file
-    assert(!strcmp(files::prepareUpload(sandbox + "/many", 1, true, destination), "file_unavailable"));
-    assert(!strcmp(files::prepareUpload(links + "/new.txt", 1ULL << 60, false, destination), "insufficient_space"));
-    assert(files::prepareUpload(links + "/new.txt", 4, false, destination) == nullptr && destination.directory >= 0);
+    assert(!strcmp(files::prepareUpload("/usr/local/bin/tool", 1, false, true, destination), "protected_path"));
+    assert(!strcmp(files::prepareUpload(links + "/etcdir/evil", 1, false, true, destination), "protected_path"));
+    assert(!strcmp(files::prepareUpload("/var/mobile/Library/Preferences/com.greatlove.rctl.relay.plist", 1, true, true, destination), "protected_path"));
+    assert(!strcmp(files::prepareUpload(links + "/.rctl-upload-x.part", 1, true, true, destination), "protected_path"));
+    assert(!strcmp(files::prepareUpload(sandbox + "/absent/file", 1, false, true, destination), "not_found"));
+    assert(!strcmp(files::prepareUpload(links + "/plain.txt", 1, false, true, destination), "target_exists"));
+    assert(!strcmp(files::prepareUpload(links + "/etcdir", 1, true, true, destination), "file_unavailable"));   // a link, not a file
+    assert(!strcmp(files::prepareUpload(sandbox + "/many", 1, true, true, destination), "file_unavailable"));
+    assert(!strcmp(files::prepareUpload(links + "/new.txt", 1ULL << 60, false, true, destination), "insufficient_space"));
+    assert(files::prepareUpload(links + "/new.txt", 4, false, true, destination) == nullptr && destination.directory >= 0);
     assert(destination.name == "new.txt" && destination.path.size() > 8);
     close(destination.directory);
 
-    assert(!strcmp(files::remove("/"), "protected_path"));
-    assert(!strcmp(files::remove("/etc/hosts"), "protected_path"));
-    assert(!strcmp(files::remove(links + "/hosts"), "protected_path"));   // a link into a protected tree
-    assert(!strcmp(files::remove(links + "/missing"), "not_found"));
-    assert(!strcmp(files::remove(many), "operation_failed"));             // not empty
-    assert(files::remove(links + "/alias") == nullptr && !exists(links + "/alias") && exists(links + "/plain.txt"));
-    assert(files::remove(many + "/zdir") == nullptr && !exists(many + "/zdir"));
+    assert(!strcmp(files::remove("/", true), "protected_path"));
+    assert(!strcmp(files::remove("/etc/hosts", true), "protected_path"));
+    assert(!strcmp(files::remove(links + "/hosts", true), "protected_path"));   // a link into a protected tree
+    assert(!strcmp(files::remove(links + "/missing", true), "not_found"));
+    assert(!strcmp(files::remove(many, true), "operation_failed"));             // not empty
+    assert(files::remove(links + "/alias", true) == nullptr && !exists(links + "/alias") && exists(links + "/plain.txt"));
+    assert(files::remove(many + "/zdir", true) == nullptr && !exists(many + "/zdir"));
     writeFile(links + "/.rctl-upload-orphan.part", "x");
     assert(!strcmp(files::openRead(links + "/.rctl-upload-orphan.part", fd, name), "protected_path"));
-    assert(files::remove(links + "/.rctl-upload-orphan.part") == nullptr);
+    assert(files::remove(links + "/.rctl-upload-orphan.part", true) == nullptr);
 
     // The adapter entry points return internal descriptors only for openers.
     json opened = files::perform("files.open", {{"path", links + "/plain.txt"}});
@@ -735,6 +736,64 @@ void testTerminal() {
 
 // --- Review round 1 -------------------------------------------------------------
 
+// files.write confinement: the user area on the lexical path, after the parent
+// and a final link (also a dangling one) are resolved, and by descriptor.
+void testWriteArea() {
+    namespace files = rctl::files;
+    const std::string mobile = sandbox + "/area/mobile", root = sandbox + "/area/root";
+    for (const auto &directory : {sandbox + "/area", mobile, mobile + "/Documents", root}) mkdir(directory.c_str(), 0700);
+    files::setUserAreaRootsForTesting({mobile});
+    writeFile(mobile + "/Documents/own.txt", "own");
+    writeFile(root + "/secret.txt", "root");
+    symlink(root.c_str(), (mobile + "/Documents/rootlink").c_str());                  // directory link out
+    symlink((root + "/secret.txt").c_str(), (mobile + "/Documents/rootfile").c_str());  // file link out
+    symlink((root + "/missing/x").c_str(), (mobile + "/Documents/dangling").c_str());   // dangling link out
+    symlink((mobile + "/Documents/own.txt").c_str(), (mobile + "/Documents/inner").c_str());
+    symlink((mobile + "/Documents/rootfile").c_str(), (mobile + "/Documents/chain").c_str());   // inside, then out
+
+    auto classify = [](const std::string &path, bool &outside) { outside = false; return files::classifyWrite(path, outside); };
+    bool outside = false;
+    assert(classify(mobile + "/Documents/new.txt", outside) == nullptr && !outside);
+    assert(classify(mobile + "/Documents/inner", outside) == nullptr && !outside);
+    assert(classify(mobile + "/absent-dir/new.txt", outside) == nullptr && !outside);   // lexical answer; execution decides
+    for (const auto &path : {root + "/new.txt", mobile, mobile + "/Documents/rootlink/new.txt", mobile + "/Documents/rootlink",
+                             mobile + "/Documents/rootfile", mobile + "/Documents/dangling", mobile + "/Documents/chain",
+                             mobile + "/../root/x"})
+        assert(classify(path, outside) == nullptr && outside);
+    assert(!strcmp(classify("/usr/local/bin/tool", outside), "protected_path"));
+    assert(!strcmp(classify("/var/mobile/Library/Preferences/com.greatlove.rctl.relay.plist", outside), "protected_path"));
+    assert(!strcmp(classify("relative", outside), "invalid_argument"));
+
+    // Execution without the terminal authority refuses the same targets.
+    files::Destination destination;
+    assert(files::prepareUpload(mobile + "/Documents/new.txt", 4, false, false, destination) == nullptr);
+    close(destination.directory);
+    assert(!strcmp(files::prepareUpload(root + "/new.txt", 4, false, false, destination), "outside_user_area"));
+    assert(!strcmp(files::prepareUpload(mobile + "/Documents/rootlink/new.txt", 4, false, false, destination), "outside_user_area"));
+    assert(!strcmp(files::prepareUpload(mobile + "/../root/new.txt", 4, false, false, destination), "outside_user_area"));
+    assert(!strcmp(files::remove(mobile + "/Documents/rootfile", false), "outside_user_area") && exists(mobile + "/Documents/rootfile"));
+    assert(!strcmp(files::remove(mobile + "/Documents/dangling", false), "outside_user_area"));
+    assert(!strcmp(files::remove(mobile + "/Documents/chain", false), "outside_user_area"));
+    assert(!strcmp(files::remove(root + "/secret.txt", false), "outside_user_area") && exists(root + "/secret.txt"));
+    // Protected targets stay refused for an authorized system write too.
+    assert(!strcmp(files::prepareUpload("/usr/local/bin/tool", 4, false, true, destination), "protected_path"));
+    // A confirmed terminal holder writes outside; removing a link never touches its target.
+    assert(files::prepareUpload(mobile + "/Documents/rootlink/new.txt", 4, false, true, destination) == nullptr);
+    close(destination.directory);
+    assert(files::remove(mobile + "/Documents/rootfile", true) == nullptr && exists(root + "/secret.txt"));
+    assert(files::remove(mobile + "/Documents/inner", false) == nullptr && exists(mobile + "/Documents/own.txt"));
+    assert(files::remove(mobile + "/Documents/own.txt", false) == nullptr);
+    // The adapter entry point honors only the dispatcher's marker.
+    try { files::perform("files.upload.begin", {{"path", root + "/x"}, {"size", 1}}); assert(false); }
+    catch (const transfer::Failure &e) { assert(std::string(e.what()) == "outside_user_area"); }
+    json prepared = files::perform("files.upload.begin", {{"path", root + "/x"}, {"size", 1}, {"_system_write", true}});
+    close(prepared["_dir_fd"].get<int>());
+    files::setUserAreaRootsForTesting({"/var/mobile", "/private/var/mobile"});
+    assert(files::insideUserArea("/var/mobile/Media/a.jpg") && files::insideUserArea("/private/var/mobile/Documents") &&
+           !files::insideUserArea("/var/mobile") && !files::insideUserArea("/var/mobilex/a") && !files::insideUserArea("/var/root/a"));
+    std::cout << "files.write user area: lexical, resolved parent, final and dangling links, chains, descriptors and the terminal marker passed\n";
+}
+
 // A peer that floods frames and stops reading: acks and error frames stop at
 // the control bound instead of growing the send queue.
 void testControlFrameBound() {
@@ -834,6 +893,7 @@ int main(int argc, char **argv) {
     testDownloads();
     testUploads();
     testFilePolicy();
+    testWriteArea();
     testControlFrameBound();
     testFinishCancellation();
     testCommitChecksBeforeEffect();

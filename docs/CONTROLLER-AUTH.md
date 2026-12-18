@@ -36,6 +36,14 @@ relay.admin
 
 Device scopes are enforced by the relay and again by the device. `relay.admin`
 is relay authority only; see [Relay Administration](#relay-administration).
+
+`files.read` reads the whole filesystem except protected files and trees.
+`files.write` uploads, overwrites and deletes only inside the user data tree
+(`/var/mobile`), judged after symlinks are resolved. Writing anywhere else also
+needs `terminal`, which is root-equivalent already, and a confirmation token
+for that exact target, like opening the terminal; protected files and trees
+stay refused for everyone. `media.delete` goes through Photos and is not a path
+write.
 Unknown scopes are rejected when a pairing is created; a newer client hides
 features whose scopes or capabilities are absent, and ignores scope strings it
 does not recognize instead of rejecting its profile.

@@ -17,6 +17,7 @@
 #include "net/ControllerTerminal.h"
 #include "net/ControllerTransfer.h"
 #include "protocol/ControllerOperations.generated.h"
+#include "security/ControllerFiles.h"
 #include <dispatch/dispatch.h>
 #include <nlohmann/json.hpp>
 #include <atomic>
@@ -44,6 +45,7 @@ constexpr uint64_t kMaxSafeInteger = 9007199254740991ULL;
 
 rctl_controller_device_action deviceAction = nullptr;
 double (*clock)() = rctl::ops::continuousSeconds;
+const char *(*writeClassifier)(const std::string &, bool &) = rctl::files::classifyWrite;
 // Features served by this device. rctl_controller_dispatcher_init enables all
 // three once the bridge channels are wired; until then transfer and terminal
 // operations answer operation_unavailable.
@@ -341,6 +343,28 @@ std::string_view requiredScope(const spec::Operation &operation, const json &arg
     return {};
 }
 
+// files.write is confined to the user data tree. A target outside it (after
+// symlink resolution) needs the terminal scope, which is root-equivalent
+// already, and a confirmation token bound to that target. Protected paths are
+// refused for everyone before a token can be spent on them. Returns true for
+// an authorized write outside the user area.
+bool writesFiles(std::string_view op) { return op == "files.upload.begin" || op == "files.delete"; }
+bool systemWrite(const Session &session, const json &canonical) {
+    bool outside = false;
+    if (const char *error = writeClassifier(canonical["path"].get<std::string>(), outside)) fail(error);
+    if (outside && !session.has("terminal")) fail("outside_user_area");
+    return outside;
+}
+// The text a token binds: the operation's canonical (flat, bounded) arguments,
+// marked when they write outside the user area, so a token issued for a user
+// file cannot authorize the same name after it was swapped for a system link.
+std::string confirmationText(const json &canonical, bool system) {
+    if (!system) return canonical.dump();
+    json bound = canonical;
+    bound["_area"] = "system";
+    return bound.dump();
+}
+
 // --- Execution ----------------------------------------------------------------
 
 json invokeDevice(const Session &session, const std::string &op, const json &arguments) {
@@ -391,7 +415,7 @@ json issueConfirmation(Session &session, const json &args) {
     if (it == args.end() || !it->is_object()) fail("invalid_confirmation");
     const json &targetArgs = *it;
     const auto *target = findOperation(targetName);
-    if (!target || !needsConfirmation(*target, targetArgs)) fail("invalid_confirmation");
+    if (!target || (target->confirm == spec::Confirm::Never && !writesFiles(targetName))) fail("invalid_confirmation");
     rejectReserved(targetArgs);
     if (targetArgs.contains("token")) fail("invalid_argument");
     // Issuing a token never widens access: it requires the target's scope and
@@ -400,8 +424,10 @@ json issueConfirmation(Session &session, const json &args) {
     if (scope.empty() || !session.has(scope)) fail("permission_denied");
     if (!available(target->feature)) fail("operation_unavailable");
     const json canonical = normalize(targetName, targetArgs);
+    const bool system = writesFiles(targetName) && systemWrite(session, canonical);
+    if (!needsConfirmation(*target, targetArgs) && !system) fail("invalid_confirmation");
     std::lock_guard<std::mutex> lock(session.state);
-    auto token = session.confirmation.issue(targetName, canonical.dump(), clock(), spec::confirmationSeconds);
+    auto token = session.confirmation.issue(targetName, confirmationText(canonical, system), clock(), spec::confirmationSeconds);
     return {{"token", token}, {"expires_in", (int)spec::confirmationSeconds}};
 }
 
@@ -455,14 +481,18 @@ json run(const std::shared_ptr<Session> &owned, const Envelope &request) {
     // arguments are never copied or serialized: the canonical ones are flat,
     // bounded, and what a confirmation token binds.
     json canonical = normalize(request.op, request.args);
-    if (needsConfirmation(*operation, request.args)) {
+    const bool system = writesFiles(request.op) && systemWrite(session, canonical);
+    if (needsConfirmation(*operation, request.args) || system) {
         auto it = request.args.find("token");
         if (it == request.args.end()) fail("confirmation_required");
         if (!it->is_string() || it->get<std::string>().size() > 64) fail("invalid_or_expired_confirmation");
         std::lock_guard<std::mutex> lock(session.state);
-        if (!session.confirmation.consume(it->get<std::string>(), request.op, canonical.dump(), clock()))
+        if (!session.confirmation.consume(it->get<std::string>(), request.op, confirmationText(canonical, system), clock()))
             fail("invalid_or_expired_confirmation");
     }
+    // Only a confirmed terminal holder reaches here for a system path; the
+    // adapter checks the area again against the descriptors it opens.
+    if (system) canonical["_system_write"] = true;
     requireCurrent(session);
     json result;
     if (request.op == "files.upload.commit") {

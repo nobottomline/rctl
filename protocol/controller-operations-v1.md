@@ -91,9 +91,12 @@ are dropped, not queued, when the peer stops reading.
 6. Feature: `operation_unavailable` when the device does not serve the
    operation's feature (for example a files operation without
    `controller.transfer_v2`).
-7. Arguments: `invalid_argument` (or `unsupported_text`).
-8. Confirmation, for destructive operations: `confirmation_required`, then
-   `invalid_or_expired_confirmation`.
+7. Arguments: `invalid_argument` (or `unsupported_text`). For
+   `files.upload.begin` and `files.delete`, the write area follows:
+   `protected_path`, then `outside_user_area` for a session without
+   `terminal` (see [Files](#filesread-fileswrite-systemdestructive-terminal)).
+8. Confirmation, for destructive operations and writes outside the user area:
+   `confirmation_required`, then `invalid_or_expired_confirmation`.
 9. Execution; the lease is checked again immediately before and after the
    device effect. A reply for retired work is never sent.
 
@@ -110,10 +113,13 @@ with exactly the same arguments plus `"token"`.
   30 s, and binds the exact operation and its canonical arguments: the
   validated arguments the operation takes, with defaults applied. Unknown
   fields are not part of them, so a newer client's metadata does not change
-  what a token authorizes. A mismatching attempt does not consume it; a later
+  what a token authorizes. A write outside the user area is bound as such: a
+  token issued for a user file does not authorize the same path once a link
+  makes it a system path. A mismatching attempt does not consume it; a later
   exact use still works.
 - A session holds one outstanding token; issuing replaces the previous one.
-- `files.upload.begin` needs a token only when `overwrite` is true.
+- `files.upload.begin` needs a token when `overwrite` is true or when its
+  target is outside the user area; `files.delete` always needs one.
 - `terminal.open` binds `{cols, rows}`; the iOS app requires LocalAuthentication
   before it asks for that token.
 
@@ -268,8 +274,20 @@ handle's scope is the scope of the operation that opened it; a handle from
 another session is `unknown_transfer`. `files.list` pages like other lists and
 adds `truncated: true` for a directory beyond 20,000 entries.
 
-Files operations see the whole filesystem like the LAN browser, except
-protected paths, which answer `protected_path`. Reads refuse the relay
+Reads (`files.list`, `files.stat`, `files.open`) see the whole filesystem like
+the LAN browser, except protected paths, which answer `protected_path`.
+
+Writes (`files.upload.begin`, `files.delete`) are confined to the user data
+tree: entries strictly below `/var/mobile` (or `/private/var/mobile`). A target
+outside it is `outside_user_area` unless the session also holds `terminal`,
+which is root-equivalent already; then the write needs a confirmation token
+like `terminal.open`, and the iOS app requires LocalAuthentication before it
+asks for one. The area is checked on the lexical path, again after the parent
+directory and a final link (also a dangling one, through a chain of links) are
+resolved, and on the opened parent descriptor, so a link inside the user area
+cannot carry a write out of it; deleting such a link counts as a write outside.
+Protected paths are refused for every session, before a token can be spent on
+them. `media.delete` works through PhotoKit and is unaffected. Reads refuse the relay
 credential and device secret (with their atomic-write and upgrade copies),
 in-progress upload temporaries, and every path at or below an entry of the
 device's destructive-action protected lists (system, package-manager and rctl

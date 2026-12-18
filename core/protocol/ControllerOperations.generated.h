@@ -155,6 +155,7 @@ inline constexpr std::string_view errors[] = {
     "size_mismatch",
     "integrity_mismatch",
     "protected_path",
+    "outside_user_area",
     "not_found",
     "target_exists",
     "insufficient_space",

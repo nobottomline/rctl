@@ -106,9 +106,13 @@ struct FakeDevice {
 // The fixtures name device paths; the golden symlink case maps its documents
 // folder into the sandbox, where the link points at the real credential path.
 std::string devicePath(const std::string &path) {
-    const std::string documents = "/var/mobile/Documents/";
-    return path.rfind(documents, 0) == 0 ? sandbox + "/Documents/" + path.substr(documents.size()) : path;
+    const std::string documents = "/var/mobile/Documents/", root = "/var/root/";
+    if (path.rfind(documents, 0) == 0) return sandbox + "/Documents/" + path.substr(documents.size());
+    if (path.rfind(root, 0) == 0) return sandbox + "/root/" + path.substr(root.size());
+    return path;
 }
+// Golden "device" cases classify write targets where the adapter will act.
+const char *mappedClassify(const std::string &path, bool &outside) { return rctl::files::classifyWrite(devicePath(path), outside); }
 json policyResult(const std::string &op, json args, int *status) {
     try {
         if (op.rfind("files.", 0) == 0) {
@@ -562,10 +566,13 @@ void testGoldenCases(const char *path) {
     clock = testClock;
     unsigned executed = 0, onDevicePolicy = 0;
     mkdir((sandbox + "/Documents").c_str(), 0700);
+    mkdir((sandbox + "/root").c_str(), 0700);
     symlink("/var/mobile/Library/Preferences/com.greatlove.rctl.relay.plist", (sandbox + "/Documents/link").c_str());
+    symlink("/var/root", (sandbox + "/Documents/rootlink").c_str());
     { std::ofstream status(sandbox + "/status"); status << "Package: com.example.tool\nStatus: install ok installed\n\n"; }
     for (const auto &testCase : corpus["cases"]) {
         realPolicy = testCase["executor"] == "device";
+        writeClassifier = realPolicy ? mappedClassify : rctl::files::classifyWrite;
         onDevicePolicy += realPolicy;
         featureMask = 0;
         for (const auto &feature : testCase["features"])
@@ -613,7 +620,8 @@ void testGoldenCases(const char *path) {
     }
     clock = rctl::ops::continuousSeconds;
     realPolicy = false;
-    assert(executed >= 38 && onDevicePolicy >= 7);
+    writeClassifier = rctl::files::classifyWrite;
+    assert(executed >= 46 && onDevicePolicy >= 11);
     std::cout << "golden controller-operations cases passed: " << executed << " (" << onDevicePolicy << " through the device file and package policy)\n";
 }
 
@@ -935,6 +943,9 @@ int main(int argc, char **argv) {
     downloadPath = sandbox + "/download.bin";
     { std::ofstream out(downloadPath); out << "download"; }
     mkdir((sandbox + "/uploads").c_str(), 0700);
+    // The fixtures' /var/mobile/Documents lives in the sandbox (devicePath);
+    // it is user data there as on the device.
+    rctl::files::setUserAreaRootsForTesting({"/var/mobile", "/private/var/mobile", sandbox + "/Documents"});
     signal(SIGPIPE, SIG_IGN);
     rctl_controller_dispatcher_init(fakeDeviceAction);
     assert(installedRequest && installedEnd && installedMessage && installedWritable);
