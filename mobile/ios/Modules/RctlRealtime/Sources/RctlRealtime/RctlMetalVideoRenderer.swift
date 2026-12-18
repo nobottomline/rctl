@@ -145,6 +145,7 @@ final class RctlVideoPresenter: @unchecked Sendable {
     private var drawableSize = CGSize.zero
     private var deviceRotation: Int?
     private var presented = PresentedSource(size: .zero, rotation: 0)
+    private var lastFrame: (pixelBuffer: CVPixelBuffer, rotation: Int)?
 #if DEBUG
     private var observer: (@Sendable (RenderEvent) -> Void)?
     private var drawableProvider: (@Sendable (CAMetalLayer) -> CAMetalDrawable?)?
@@ -176,6 +177,7 @@ final class RctlVideoPresenter: @unchecked Sendable {
         _ = withLock {
             invalidated = true
             presented = PresentedSource(size: .zero, rotation: 0)
+            lastFrame = nil
             return takePending()
         }
         // Release Core Image working textures once any in-flight encode finishes,
@@ -196,6 +198,41 @@ final class RctlVideoPresenter: @unchecked Sendable {
 
     var presentedSource: PresentedSource {
         withLock { presented }
+    }
+
+    /// Renders a copy of the latest presented decoded frame, oriented upright.
+    /// Returns nil before the first frame or after `clear()` / `invalidate()`.
+    func snapshotLastFrame() async -> CGImage? {
+        // CoreVideo buffers are read-only once delivered by VideoToolbox; boxed for Sendable transfer to `renderQueue`.
+        struct BufferBox: @unchecked Sendable { let buffer: CVPixelBuffer }
+        let captured: (box: BufferBox, rotation: Int)? = withLock {
+            guard !invalidated, let lastFrame else { return nil }
+            return (BufferBox(buffer: lastFrame.pixelBuffer), lastFrame.rotation)
+        }
+        guard let captured else { return nil }
+        return await withCheckedContinuation { continuation in
+            renderQueue.async { [self] in
+                guard !self.withLock({ self.invalidated }) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let cgImage: CGImage? = autoreleasepool {
+                    var image = CIImage(cvPixelBuffer: captured.box.buffer)
+                        .oriented(forExifOrientation: Self.exifOrientation(for: captured.rotation))
+                    image = image.transformed(
+                        by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY)
+                    )
+                    guard !image.extent.isEmpty else { return nil }
+                    return self.imageContext.createCGImage(
+                        image,
+                        from: image.extent,
+                        format: .BGRA8,
+                        colorSpace: self.outputColorSpace
+                    )
+                }
+                continuation.resume(returning: cgImage)
+            }
+        }
     }
 
     func enqueue(_ frame: LKRTCVideoFrame) {
@@ -276,7 +313,10 @@ final class RctlVideoPresenter: @unchecked Sendable {
                 commandBuffer: commandBuffer
             )
         case .clear:
-            withLock { presented = PresentedSource(size: .zero, rotation: 0) }
+            withLock {
+                presented = PresentedSource(size: .zero, rotation: 0)
+                lastFrame = nil
+            }
             guard let drawable, let commandBuffer = makeClearedCommandBuffer(for: drawable) else {
 #if DEBUG
                 notify(.dropped)
@@ -324,6 +364,7 @@ final class RctlVideoPresenter: @unchecked Sendable {
                 size: CGSize(width: CGFloat(frame.width), height: CGFloat(frame.height)),
                 rotation: rotation
             )
+            lastFrame = (pixelBuffer, rotation)
             return true
         }
         guard isCurrent else { return }
