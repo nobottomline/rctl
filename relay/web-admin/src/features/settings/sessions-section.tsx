@@ -69,13 +69,12 @@ export function SessionsSection() {
                     <span className="truncate font-mono text-[11.5px]" title={s.ip}>
                       {s.ip}
                     </span>
-                    <span className="truncate">
-                      <ActiveAgo ts={s.last_seen_at} className="@[34rem]/list:hidden" />
-                      <span aria-hidden className="text-muted-foreground/60">
-                        {" · "}
+                    <span className="flex min-w-0 flex-wrap gap-x-1.5">
+                      <ActiveAgo ts={s.last_seen_at} className="whitespace-nowrap @[34rem]/list:hidden" />
+                      <span className="whitespace-nowrap">
+                        expires {fmtUntil(s.expires_at)}
+                        <span className="sr-only">, active</span>
                       </span>
-                      expires {fmtUntil(s.expires_at)}
-                      <span className="sr-only">, active</span>
                     </span>
                   </span>
                 }

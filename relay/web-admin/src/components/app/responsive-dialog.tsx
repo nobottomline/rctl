@@ -60,7 +60,10 @@ export function ResponsiveDialog({
   const [opener, setOpener] = useState(() => ({ open, el: open ? focusedElement() : null }))
   // Closing keeps it: focus goes back to it as the dialog closes.
   if (opener.open !== open) setOpener({ open, el: open ? focusedElement() : opener.el })
-  const finalFocus = () => (opener.el?.isConnected ? opener.el : false)
+  // An opener that has left the page (a menu item: the menu closed as the
+  // dialog opened) hands back to Base UI, which returns to the menu's
+  // trigger; only an opening with nothing focused leaves focus in place.
+  const finalFocus = () => (opener.el?.isConnected ? opener.el : opener.el ? true : false)
   if (mobile)
     return (
       <Suspense fallback={null}>
@@ -119,5 +122,12 @@ export function ResponsiveDialog({
 function focusedElement(): HTMLElement | null {
   if (typeof document === "undefined") return null
   const active = document.activeElement
-  return active instanceof HTMLElement && active !== document.body ? active : null
+  if (!(active instanceof HTMLElement) || active === document.body) return null
+  // A menu item goes away with its menu; the button that opened the menu is
+  // where focus belongs after the dialog.
+  if (active.closest('[role="menu"]')) {
+    const trigger = document.querySelector<HTMLElement>('[aria-haspopup][aria-expanded="true"]')
+    if (trigger) return trigger
+  }
+  return active
 }

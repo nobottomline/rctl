@@ -37,7 +37,7 @@ const TTL_OPTIONS = ["120", "300", "600"] as const
 type Ttl = (typeof TTL_OPTIONS)[number]
 const WATCH_MS = 3_000
 
-type Issued = { pairing: ControllerPairing; name: string }
+type Issued = { pairing: ControllerPairing }
 
 /**
  * The controller this code paired, if any: only the relay's own record of
@@ -61,6 +61,9 @@ function pairedBy(issued: Issued, controllers: Controller[], audit: AuditEntry[]
   return undefined
 }
 
+/** Audit rows the pairing watch fetches each time: newest first, a handful. */
+const RECENT_ROWS = 50
+
 const nowSec = () => Math.floor(Date.now() / 1000)
 
 export function PairDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
@@ -70,6 +73,9 @@ export function PairDialog({ open, onClose }: { open: boolean; onClose: () => vo
   const [ttl, setTtl] = useState<Ttl>("300")
   const [issued, setIssued] = useState<Issued | null>(null)
   const [creating, setCreating] = useState(false)
+  // The newest few audit rows, fetched while a code waits: enough to see this
+  // code's `controller_paired` without pulling the whole log every few seconds.
+  const [recent, setRecent] = useState<AuditEntry[]>([])
   const [closing, setClosing] = useState(false)
   const [confirmAdmin, setConfirmAdmin] = useState(false)
   const [showText, setShowText] = useState(false)
@@ -101,8 +107,8 @@ export function PairDialog({ open, onClose }: { open: boolean; onClose: () => vo
 
   const payload = useMemo(() => (issued ? JSON.stringify(issued.pairing) : ""), [issued])
   const claimed = useMemo(
-    () => (issued ? pairedBy(issued, controllers, audit) : undefined),
-    [issued, controllers, audit]
+    () => (issued ? pairedBy(issued, controllers, recent.length ? [...recent, ...audit] : audit) : undefined),
+    [issued, controllers, recent, audit]
   )
   const remaining = issued ? Math.max(0, issued.pairing.expires_at - Math.floor(now / 1000)) : 0
   const expired =
@@ -120,12 +126,23 @@ export function PairDialog({ open, onClose }: { open: boolean; onClose: () => vo
   // code it used, the list for the controller that record names.
   useEffect(() => {
     if (!waiting) return
+    let live = true
     const timer = window.setInterval(() => {
       void reload({ silent: true })
-      reloadAudit()
+      api
+        .audit(RECENT_ROWS)
+        .then((r) => {
+          if (live) setRecent(r.audit || [])
+        })
+        .catch((err) => {
+          if (live && err instanceof ApiError && err.status === 401) handleError(err)
+        })
     }, WATCH_MS)
-    return () => window.clearInterval(timer)
-  }, [waiting, reload, reloadAudit])
+    return () => {
+      live = false
+      window.clearInterval(timer)
+    }
+  }, [waiting, reload, handleError])
 
   /*
    * A code that can still be used is revoked however the dialog goes away:
@@ -199,7 +216,7 @@ export function PairDialog({ open, onClose }: { open: boolean; onClose: () => vo
       }
       setNow(Date.now())
       setShowText(false)
-      setIssued({ pairing: res.pairing, name: chosen })
+      setIssued({ pairing: res.pairing })
       reloadAudit()
     } catch (err) {
       handleError(err)
