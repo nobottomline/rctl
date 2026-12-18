@@ -12,11 +12,11 @@
 # the device into safe mode.
 #
 # Usage: scripts/deploy.sh                         (USB tunnel: iproxy 2222:22 8080:8080)
-#        RCTL_SSH=greatlove scripts/deploy.sh      (over Wi-Fi)
+#        RCTL_SSH=<device-alias> scripts/deploy.sh (over Wi-Fi)
 #        RCTL_DEB=personalized/...+relay.deb scripts/deploy.sh
 set -euo pipefail
 
-THEOS="${THEOS:-/Users/grigorij/theos}"
+THEOS="${THEOS:-$HOME/theos}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 HOST="${RCTL_SSH:-rctl-device}"        # ~/.ssh/config alias
 
@@ -33,9 +33,14 @@ if [[ -n "${RCTL_DEB:-}" ]]; then
   esac
   [[ -f "$DEB" ]] || { echo "[deploy] RCTL_DEB not found: $DEB" >&2; exit 1; }
 else
+  [[ -f "$THEOS/makefiles/common.mk" ]] || {
+    echo "[deploy] Theos not found at $THEOS; set THEOS to your Theos installation" >&2
+    exit 1
+  }
   make -C "$ROOT" THEOS="$THEOS" package
   # sed -n 1p (not head -1) drains ls fully -- head closes the pipe early and,
   # once packages/ holds many .debs, that SIGPIPEs ls and pipefail aborts the deploy.
+  # shellcheck disable=SC2012 # Theos names packages; newest-by-mtime is the point
   DEB="$(ls -t "$ROOT"/packages/*.deb | sed -n '1p')"
 fi
 if [[ "$(dpkg-deb -f "$DEB" Architecture)" != "iphoneos-arm" ]]; then

@@ -12,7 +12,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-HOST="${RCTL_SSH:-greatlove}"
+HOST="${RCTL_SSH:-rctl-device}"        # ~/.ssh/config alias
 REMOTE_DIR="/Library/MobileSubstrate/DynamicLibraries"
 DYLIB="$REMOTE_DIR/rctlaudio.dylib"
 PLIST="$REMOTE_DIR/rctlaudio.plist"
