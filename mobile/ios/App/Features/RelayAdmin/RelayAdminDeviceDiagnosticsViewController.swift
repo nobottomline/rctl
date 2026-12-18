@@ -9,7 +9,7 @@ import UIKit
 /// of its own; it carries the device's route so administration closing
 /// (relay switched, access removed) takes it down with the detail.
 @MainActor
-final class RelayAdminDeviceDiagnosticsViewController: RelayAdminDeviceColumnsViewController {
+final class RelayAdminDeviceDiagnosticsViewController: AdminColumnsSectionViewController {
     let deviceID: String
     private let detail: RelayAdminDeviceDetail
 
@@ -18,7 +18,7 @@ final class RelayAdminDeviceDiagnosticsViewController: RelayAdminDeviceColumnsVi
     private let identity = RelayAdminDeviceFactRows(title: "Identity", identifierPrefix: "admin-diagnostics-identity")
     /// Shown while categories load or when they could not be read.
     private let categoriesStatus = RelayAdminDeviceFactRows(title: "Diagnostics", identifierPrefix: "admin-diagnostics-status")
-    private let categoriesNotice = RelayAdminDeviceNoticeRow()
+    private let categoriesNotice = AdminNoticeRow()
     private var categories: [String: RelayAdminDeviceFactRows] = [:]
     private var categoryOrder: [String] = []
     private var info: RelayAdminDeviceDiagnosticsState?
@@ -129,8 +129,7 @@ final class RelayAdminDeviceDiagnosticsViewController: RelayAdminDeviceColumnsVi
             categoriesStatusShown = true
             guard failure != renderedCategoriesFailure else { return }
             renderedCategoriesFailure = failure
-            let name = admin.devices.device(id: deviceID)?.name ?? "the device"
-            categoriesNotice.configure(text: "Couldn’t read diagnostics. \(RelayAdminDeviceCopy.failureMessage(failure, name: name))",
+            categoriesNotice.configure(text: "Couldn’t read diagnostics. \(failure.message)",
                                        tone: .danger, hint: failure.accessibilityHint)
             categoriesStatus.applyNotice(categoriesNotice, animated: animated)
         } else {
@@ -150,11 +149,11 @@ final class RelayAdminDeviceDiagnosticsViewController: RelayAdminDeviceColumnsVi
 
     // MARK: Layout
 
-    override func columnSections() -> [(view: UIView, column: Column)] {
+    override func columnItems() -> [ColumnItem] {
         var sections: [UIView] = [hardware.section, system.section]
         if showsIdentity { sections.append(identity.section) }
         sections += categoryOrder.compactMap { categories[$0]?.section }
         if categoriesStatusShown { sections.append(categoriesStatus.section) }
-        return sections.map { (view: $0, column: .balanced) }
+        return sections.map { ColumnItem(view: $0, column: .balanced) }
     }
 }

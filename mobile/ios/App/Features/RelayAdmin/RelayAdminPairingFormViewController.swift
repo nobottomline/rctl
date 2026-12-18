@@ -5,7 +5,7 @@ import UIKit
 /// and code lifetime. Creating the code asks for the device owner, then this
 /// screen is replaced by the pairing code, so Back returns to Controllers.
 @MainActor
-final class RelayAdminPairingFormViewController: RelayAdminControllerPageViewController {
+final class RelayAdminPairingFormViewController: AdminPageViewController {
     private var draft = RelayAdminPairingDraft()
     private var isCreating = false
     private var failure: RelayAdminFailure?

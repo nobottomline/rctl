@@ -43,7 +43,7 @@ final class RelayAdminEnrollmentPairViewController: RCViewController, UIScrollVi
     private var operationGeneration: UInt64 = 0
     private var operationTask: Task<Void, Never>?
     private var pendingShareFile: TemporaryShareFile?
-    private weak var progressSheet: EnrollmentDownloadProgressViewController?
+    private var progress: RCProgressHandle?
     private var errorMessage: String?
     private var errorHint: String?
     private var keyboardOverlap: CGFloat = 0
@@ -488,40 +488,43 @@ final class RelayAdminEnrollmentPairViewController: RCViewController, UIScrollVi
             } else {
                 progressMessage = "Downloading a personalized package from the relay…"
             }
-            let sheet = EnrollmentDownloadProgressViewController(
-                title: "Building package",
-                message: progressMessage,
-                onCancel: { [weak self] in self?.cancelDownload() }
-            )
-            self.progressSheet = sheet
-            RCSheet.present(sheet, from: self, detents: [.fitting], isDismissible: false)
+            self.progress = RCDialog.presentProgress(title: "Building package", message: progressMessage, cancelTitle: "Cancel",
+                                                     onCancel: { [weak self] in self?.cancelDownload() }, from: self)
 
             let request = RelayAdminEnrollmentPairState.packageRequest(
                 deviceName: deviceName,
                 architecture: architecture,
                 ttlSeconds: ttl
             )
+            let package: RelayAdminDevicePackage
             do {
-                let package = try await self.admin.enrollment.downloadPackage(request, to: tempFile.url)
-                guard self.operationGeneration == generation else {
-                    self.environment.shareFiles.remove(tempFile)
-                    return
-                }
-                try Task.checkCancellation()
-                let finalFile = try self.environment.shareFiles.rename(tempFile, to: package.filename)
-                guard self.operationGeneration == generation else {
-                    self.environment.shareFiles.remove(finalFile)
-                    return
-                }
-                try Task.checkCancellation()
-                self.pendingShareFile = finalFile
-                self.finishPackageDownloadSuccess(file: finalFile, filename: package.filename, sheet: sheet, generation: generation)
+                // On any failure, cancellation included, the store has
+                // already deleted the file and its directory.
+                package = try await self.admin.enrollment.downloadPackage(request, to: tempFile)
             } catch {
-                self.finishPackageDownloadFailure(error: error, fallbackFile: tempFile, sheet: sheet, generation: generation)
+                self.finishPackageDownload(failure: RelayAdminFailure(error), generation: generation)
+                return
+            }
+            // From here the finished package is this screen's to delete.
+            let shareFiles = self.environment.shareFiles
+            guard self.operationGeneration == generation, !Task.isCancelled else {
+                shareFiles.remove(tempFile)
+                return
+            }
+            do {
+                let finalFile = try shareFiles.rename(tempFile, to: package.filename)
+                self.pendingShareFile = finalFile
+                self.finishPackageDownloadSuccess(file: finalFile, filename: package.filename, generation: generation)
+            } catch {
+                shareFiles.remove(tempFile)
+                self.finishPackageDownload(failure: RelayAdminFailure(error), generation: generation)
             }
         }
     }
 
+    /// Cancel on the progress card. The download task stops and its partial
+    /// file goes now; a download that still finishes is discarded by the
+    /// generation check.
     func cancelDownload() {
         operationGeneration &+= 1
         operationTask?.cancel()
@@ -533,34 +536,20 @@ final class RelayAdminEnrollmentPairViewController: RCViewController, UIScrollVi
         activeOperation = nil
         isAuthenticating = false
         renderBusyState()
-        if let sheet = progressSheet {
-            progressSheet = nil
-            RCSheet.dismiss(sheet)
-        }
+        progress?.dismiss()
+        progress = nil
     }
 
-    private func finishPackageDownloadSuccess(
-        file: TemporaryShareFile,
-        filename: String,
-        sheet: EnrollmentDownloadProgressViewController,
-        generation: UInt64
-    ) {
-        guard operationGeneration == generation else {
-            environment.shareFiles.remove(file)
-            return
-        }
+    private func finishPackageDownloadSuccess(file: TemporaryShareFile, filename: String, generation: UInt64) {
         activeOperation = nil
         operationTask = nil
         renderBusyState()
         let shareFiles = environment.shareFiles
-        progressSheet = nil
-        RCSheet.dismiss(sheet) { [weak self] in
-            guard let self, self.operationGeneration == generation else {
-                shareFiles.remove(file)
-                return
-            }
-            // Cancelled or popped while the sheet was leaving: remove the file immediately.
-            guard self.pendingShareFile == file else {
+        let card = progress
+        progress = nil
+        let present: @MainActor () -> Void = { [weak self] in
+            // Cancelled or popped while the card was leaving: delete at once.
+            guard let self, self.operationGeneration == generation, self.pendingShareFile == file else {
                 shareFiles.remove(file)
                 return
             }
@@ -574,35 +563,22 @@ final class RelayAdminEnrollmentPairViewController: RCViewController, UIScrollVi
             )
             self.presentDownloadedPackage(file)
         }
+        if let card { card.dismiss(completion: present) } else { present() }
     }
 
-    private func finishPackageDownloadFailure(
-        error: Error,
-        fallbackFile: TemporaryShareFile,
-        sheet: EnrollmentDownloadProgressViewController,
-        generation: UInt64
-    ) {
-        environment.shareFiles.remove(fallbackFile)
+    private func finishPackageDownload(failure: RelayAdminFailure, generation: UInt64) {
         guard operationGeneration == generation else { return }
-        if let file = pendingShareFile {
-            environment.shareFiles.remove(file)
-            pendingShareFile = nil
-        }
+        pendingShareFile = nil
         activeOperation = nil
         operationTask = nil
         renderBusyState()
-        let failure = RelayAdminFailure(error)
-        let dismissSheet = progressSheet === sheet
-        if dismissSheet { progressSheet = nil }
+        let card = progress
+        progress = nil
         let presentError: @MainActor () -> Void = { [weak self] in
             guard let self, !failure.isSilent else { return }
             self.showFailure(failure)
         }
-        if dismissSheet {
-            RCSheet.dismiss(sheet, completion: presentError)
-        } else {
-            presentError()
-        }
+        if let card { card.dismiss(completion: presentError) } else { presentError() }
     }
 
     private func presentDownloadedPackage(_ file: TemporaryShareFile) {
@@ -697,10 +673,8 @@ final class RelayAdminEnrollmentPairViewController: RCViewController, UIScrollVi
             environment.shareFiles.remove(file)
             pendingShareFile = nil
         }
-        if let sheet = progressSheet {
-            progressSheet = nil
-            RCSheet.dismiss(sheet, animated: false)
-        }
+        progress?.dismiss(animated: false)
+        progress = nil
         activeOperation = nil
         isAuthenticating = false
     }

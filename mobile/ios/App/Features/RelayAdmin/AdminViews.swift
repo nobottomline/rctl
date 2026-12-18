@@ -399,3 +399,121 @@ final class AdminSectionRow: RCControl, RCListGroupRow {
     var valueFrameForTesting: CGRect { valueLabel.frame }
 #endif
 }
+
+/// Status badges under an item's name ("Approved", "Online", "This phone"),
+/// wrapping onto more lines when they do not fit. VoiceOver reads them as one
+/// sentence. Shared by the device and controller details.
+@MainActor
+final class AdminBadgeStripView: RCView {
+    struct Badge: Equatable {
+        var text: String
+        var tone: RCStatusBadge.Tone
+    }
+
+    private var badges: [RCStatusBadge] = []
+    private var values: [Badge] = []
+
+    private static let spacing: CGFloat = RCSpace.sm
+
+    override func setUp() {
+        isAccessibilityElement = true
+        accessibilityTraits = .staticText
+    }
+
+    func configure(_ next: [Badge], animated: Bool) {
+        guard next != values else { return }
+        values = next
+        while badges.count < next.count {
+            let badge = RCStatusBadge()
+            badge.isAccessibilityElement = false
+            badges.append(badge)
+            addSubview(badge)
+        }
+        for (index, badge) in badges.enumerated() {
+            badge.isHidden = index >= next.count
+            guard index < next.count else { continue }
+            badge.configure(text: next[index].text, tone: next[index].tone, animated: animated && window != nil)
+        }
+        accessibilityLabel = next.map(\.text).joined(separator: ", ")
+        setNeedsLayout()
+    }
+
+    private func frames(width: CGFloat) -> [CGRect] {
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var lineHeight: CGFloat = 0
+        var frames: [CGRect] = []
+        for badge in badges where !badge.isHidden {
+            var size = badge.sizeThatFits(.zero)
+            size.width = min(size.width, width)
+            if x > 0, x + size.width > width {
+                x = 0
+                y += lineHeight + Self.spacing
+                lineHeight = 0
+            }
+            frames.append(CGRect(origin: CGPoint(x: x, y: y), size: size))
+            x += size.width + Self.spacing
+            lineHeight = max(lineHeight, size.height)
+        }
+        return frames
+    }
+
+    override func sizeThatFits(_ size: CGSize) -> CGSize {
+        CGSize(width: size.width, height: frames(width: size.width).map(\.maxY).max() ?? 0)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let rtl = effectiveUserInterfaceLayoutDirection == .rightToLeft
+        for (badge, frame) in zip(badges.filter { !$0.isHidden }, frames(width: bounds.width)) {
+            badge.frame = rtl ? CGRect(x: bounds.width - frame.maxX, y: frame.minY, width: frame.width, height: frame.height) : frame
+        }
+    }
+}
+
+/// One sentence in a list card where rows would be: an empty segment, why
+/// live info is missing, or that a read failed.
+@MainActor
+final class AdminNoticeRow: RCView, RCListGroupRow {
+    enum Tone: Equatable { case neutral, danger }
+
+    private let label = RCLabel(style: .subheadline, color: RCColor.textSecondary, lines: 0)
+    var groupHighlightHandler: ((UIView, Bool) -> Void)?
+    var groupSizeHandler: ((UIView, Bool) -> Void)?
+
+    private static let insets = UIEdgeInsets(top: 12, left: 16, bottom: 12, right: 16)
+
+    var text: String? { label.text }
+
+    override func setUp() {
+        isAccessibilityElement = true
+        accessibilityTraits = .staticText
+        label.isAccessibilityElement = false
+        addSubview(label)
+    }
+
+    func configure(text: String, tone: Tone = .neutral, hint: String? = nil) {
+        let changed = label.text != text
+        label.text = text
+        label.color = tone == .danger ? RCColor.dangerText : RCColor.textSecondary
+        accessibilityLabel = text
+        accessibilityHint = hint
+        guard changed, bounds.width > 0 else { return }
+        if let groupSizeHandler {
+            groupSizeHandler(self, window != nil)
+        } else {
+            superview?.setNeedsLayout()
+        }
+    }
+
+    override func sizeThatFits(_ size: CGSize) -> CGSize {
+        let width = max(0, size.width - Self.insets.left - Self.insets.right)
+        let height = label.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+        return CGSize(width: size.width, height: max(RCLayout.minimumHitTarget, ceil(height + Self.insets.top + Self.insets.bottom)))
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        label.frame = bounds.inset(by: Self.insets)
+    }
+}

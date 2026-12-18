@@ -15,9 +15,9 @@ struct RelayAdminDeviceActions {
     @discardableResult
     func approve(_ device: RelayAdminDevice) async -> Bool {
         let name = device.name
-        return await run(device, confirmation: RelayAdminDeviceCopy.approveConfirmation(name: name),
-                         ownerReason: RelayAdminDeviceCopy.approveReason(name: name),
-                         success: { _ in RelayAdminDeviceCopy.approvedToast(name: name) }) { [devices] in
+        return await host.perform(confirmation: RelayAdminDeviceCopy.approveConfirmation(name: name),
+                                  ownerReason: RelayAdminDeviceCopy.approveReason(name: name),
+                                  success: { _ in RelayAdminDeviceCopy.approvedToast(name: name) }) { [devices] in
             try await devices.approve(id: device.id)
         } != nil
     }
@@ -26,8 +26,8 @@ struct RelayAdminDeviceActions {
     @discardableResult
     func revoke(_ device: RelayAdminDevice) async -> Bool {
         let name = device.name
-        return await run(device, confirmation: RelayAdminDeviceCopy.revokeConfirmation(name: name),
-                         success: { _ in RelayAdminDeviceCopy.revokedToast(name: name) }) { [devices] in
+        return await host.perform(confirmation: RelayAdminDeviceCopy.revokeConfirmation(name: name),
+                                  success: { _ in RelayAdminDeviceCopy.revokedToast(name: name) }) { [devices] in
             try await devices.revoke(id: device.id)
         } != nil
     }
@@ -35,17 +35,17 @@ struct RelayAdminDeviceActions {
     @discardableResult
     func delete(_ device: RelayAdminDevice) async -> Bool {
         let name = device.name
-        return await run(device, confirmation: RelayAdminDeviceCopy.deleteConfirmation(name: name),
-                         success: { _ in RelayAdminDeviceCopy.deletedToast(name: name) }) { [devices] in
+        return await host.perform(confirmation: RelayAdminDeviceCopy.deleteConfirmation(name: name),
+                                  success: { _ in RelayAdminDeviceCopy.deletedToast(name: name) }) { [devices] in
             try await devices.delete(id: device.id)
         } != nil
     }
 
     func update(_ device: RelayAdminDevice) async -> RelayAdminDeviceUpdateJob? {
         let name = device.name
-        return await run(device, confirmation: RelayAdminDeviceCopy.updateConfirmation(name: name),
-                         ownerReason: RelayAdminDeviceCopy.updateReason(name: name),
-                         success: { _ in RelayAdminDeviceCopy.updateStartedToast(name: name) }) { [devices] in
+        return await host.perform(confirmation: RelayAdminDeviceCopy.updateConfirmation(name: name),
+                                  ownerReason: RelayAdminDeviceCopy.updateReason(name: name),
+                                  success: { _ in RelayAdminDeviceCopy.updateStartedToast(name: name) }) { [devices] in
             try await devices.startUpdate(id: device.id)
         }
     }
@@ -53,9 +53,9 @@ struct RelayAdminDeviceActions {
     @discardableResult
     func respring(_ device: RelayAdminDevice) async -> Bool {
         let name = device.name
-        return await run(device, confirmation: RelayAdminDeviceCopy.respringConfirmation(name: name),
-                         ownerReason: RelayAdminDeviceCopy.respringReason(name: name),
-                         success: { _ in RelayAdminDeviceCopy.respringToast(name: name) }) { [devices] in
+        return await host.perform(confirmation: RelayAdminDeviceCopy.respringConfirmation(name: name),
+                                  ownerReason: RelayAdminDeviceCopy.respringReason(name: name),
+                                  success: { _ in RelayAdminDeviceCopy.respringToast(name: name) }) { [devices] in
             try await devices.respring(id: device.id)
         } != nil
     }
@@ -79,27 +79,6 @@ struct RelayAdminDeviceActions {
         )
         sheet.prepareFittingSize(width: min(host.view.bounds.width, 540))
         RCSheet.present(sheet, from: host, detents: [.fitting], isDismissible: false)
-    }
-
-    /// `perform` with the device codes worded for this device.
-    private func run<Output: Sendable>(
-        _ device: RelayAdminDevice,
-        confirmation: AdminConfirmation,
-        ownerReason: String? = nil,
-        success: @escaping (Output) -> AdminToast?,
-        _ operation: @escaping @MainActor () async throws -> Output
-    ) async -> Output? {
-        let name = device.name
-        return await host.perform(confirmation: confirmation, ownerReason: ownerReason, success: success) {
-            do {
-                return try await operation()
-            } catch {
-                let failure = RelayAdminFailure(error)
-                guard !failure.isSilent else { throw failure }
-                throw RelayAdminFailure(message: RelayAdminDeviceCopy.failureMessage(failure, name: name),
-                                        status: failure.status, code: failure.code)
-            }
-        }
     }
 
     // MARK: Menus

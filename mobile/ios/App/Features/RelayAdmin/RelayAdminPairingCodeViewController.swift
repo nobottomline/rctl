@@ -8,7 +8,7 @@ import UIKit
 /// awake while visible, and switches to a calm confirmation when the new
 /// controller appears.
 @MainActor
-final class RelayAdminPairingCodeViewController: RelayAdminControllerPageViewController {
+final class RelayAdminPairingCodeViewController: AdminPageViewController {
     private let pairing: ControllerPairingPayload
     private let payload: Data?
     private let scopes: [ControllerScope]

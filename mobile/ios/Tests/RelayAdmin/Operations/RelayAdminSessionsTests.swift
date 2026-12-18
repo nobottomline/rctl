@@ -229,9 +229,12 @@ final class RelayAdminSessionsTests: XCTestCase {
         XCTAssertFalse(disabledSignOut.isEnabled)
 
         // Wide iPad width switches cleanly without overlapping columns.
-        RelayAdminOperationsTestSupport.host(recentScreen, size: CGSize(width: 1024, height: 768))
+        let wide = RelayAdminOperationsTestSupport.host(recentScreen, size: CGSize(width: 1024, height: 768), horizontalSizeClass: .regular)
+        defer { _ = wide }
         let ipRow = try XCTUnwrap(RelayAdminOperationsTestSupport.visibleView(identifier: "admin-session-fact-ip", in: recentScreen.view))
         XCTAssertLessThan(ipRow.convert(ipRow.bounds, to: recentScreen.view).maxX, 560, "Facts sit in the left column on wide iPad")
+        let title = recentScreen.largeTitle.convert(recentScreen.largeTitle.bounds, to: recentScreen.view)
+        XCTAssertEqual(title.minX, ipRow.convert(ipRow.bounds, to: recentScreen.view).minX, accuracy: 0.5, "The title shares the wide column's edge")
 
         // Older session enables Sign out session and transitions to Session ended once revoked.
         let olderScreen = RelayAdminSessionDetailViewController(environment: environment, sessionID: "sess_demo_laptop")

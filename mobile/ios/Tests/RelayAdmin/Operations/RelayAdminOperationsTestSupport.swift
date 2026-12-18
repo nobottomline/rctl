@@ -30,6 +30,20 @@ enum RelayAdminOperationsTestSupport {
         controller.view.layoutIfNeeded()
     }
 
+    /// Hosts `controller` under a parent that gives it a horizontal size
+    /// class (wide layouts need a regular one). Keep the returned parent.
+    static func host(_ controller: UIViewController, size: CGSize, horizontalSizeClass: UIUserInterfaceSizeClass) -> UIViewController {
+        let parent = UIViewController()
+        parent.view.frame = CGRect(origin: .zero, size: size)
+        parent.addChild(controller)
+        parent.view.addSubview(controller.view)
+        controller.didMove(toParent: parent)
+        parent.setOverrideTraitCollection(UITraitCollection(horizontalSizeClass: horizontalSizeClass), forChild: controller)
+        controller.view.frame = parent.view.bounds
+        controller.view.layoutIfNeeded()
+        return parent
+    }
+
     static func visibleView(identifier: String, in root: UIView) -> UIView? {
         if root.accessibilityIdentifier == identifier, !hasHiddenAncestor(root) {
             return root

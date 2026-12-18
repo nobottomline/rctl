@@ -9,18 +9,18 @@ import UIKit
 /// The screen re-reads its device from the list store on every poll, so it
 /// stays live; it closes itself after the device is deleted.
 @MainActor
-final class RelayAdminDeviceDetailViewController: RelayAdminDeviceColumnsViewController {
+final class RelayAdminDeviceDetailViewController: AdminColumnsSectionViewController {
     let deviceID: String
     let detail: RelayAdminDeviceDetail
 
-    private let badges = RelayAdminDeviceBadgesView()
+    private let badges = AdminBadgeStripView()
     private let live = RelayAdminDeviceFactRows(title: "Live", identifierPrefix: "admin-device-live")
     private let lastUpdate = RelayAdminDeviceFactRows(title: "Last update", identifierPrefix: "admin-device-update")
     private let record = RelayAdminDeviceFactRows(title: "Relay record", identifierPrefix: "admin-device-record")
     private let compatibility = RelayAdminDeviceFactRows(title: "Compatibility", identifierPrefix: "admin-device-compatibility")
     private let actionsSection = RCSection(title: "Actions")
     private let dangerSection = RCSection(title: "Danger zone")
-    private let liveNotice = RelayAdminDeviceNoticeRow()
+    private let liveNotice = AdminNoticeRow()
     private let refreshButton = RCIconButton(icon: .refreshCw, variant: .plain, diameter: 32, iconSize: 16, accessibilityLabel: "Refresh live info")
     private let diagnosticsRow = RCListRow(content: RCListRow.Content(title: "Diagnostics", detail: "Hardware and identity",
                                                                       glyph: .gauge, tileTone: .neutral, trailing: .chevron))
@@ -70,6 +70,7 @@ final class RelayAdminDeviceDetailViewController: RelayAdminDeviceColumnsViewCon
         diagnosticsRow.accessibilityIdentifier = "admin-device-diagnostics"
         diagnosticsRow.onTap = { [weak self] in self?.openDiagnostics() }
         liveNotice.accessibilityIdentifier = "admin-device-live-notice"
+        badges.accessibilityIdentifier = "admin-device-badges"
         // Reading order on narrow screens; wide screens split facts and actions.
         [badges, live.section, actionsSection, lastUpdate.section, record.section, compatibility.section, dangerSection]
             .forEach(contentView.addSubview)
@@ -150,7 +151,7 @@ final class RelayAdminDeviceDetailViewController: RelayAdminDeviceColumnsViewCon
         state = next
         renderedPending = pending
         renderedLocalAccess = localAccess
-        badges.configure(next.badges, animated: animated)
+        badges.configure(next.badges.map { AdminBadgeStripView.Badge(text: $0.text, tone: $0.tone.badgeTone) }, animated: animated)
         renderLive(next, animated: animated)
         record.apply(next.record, animated: animated)
         compatibility.apply(next.compatibility, animated: animated)
@@ -176,7 +177,7 @@ final class RelayAdminDeviceDetailViewController: RelayAdminDeviceColumnsViewCon
                 "Showing info from \(RelayAdminFormat.relative(Int64($0.timeIntervalSince1970), now: Date())). The device did not answer the latest refresh."
             }
         case .notApproved, .revoked, .offline, .failed:
-            let tone: RelayAdminDeviceTone = if case .failed = state.live { .danger } else { .neutral }
+            let tone: AdminNoticeRow.Tone = if case .failed = state.live { .danger } else { .neutral }
             let hint: String? = if case let .failed(_, hint) = state.live { hint } else { nil }
             liveNotice.configure(text: state.live.message ?? "", tone: tone, hint: hint)
             live.applyNotice(liveNotice, animated: animated)
@@ -332,11 +333,12 @@ final class RelayAdminDeviceDetailViewController: RelayAdminDeviceColumnsViewCon
 
     // MARK: Layout
 
-    override func columnSections() -> [(view: UIView, column: Column)] {
-        var sections: [(UIView, Column)] = [(badges, .leading), (live.section, .leading)]
-        if !actionsSection.isHidden { sections.append((actionsSection, .trailing)) }
-        if state?.lastUpdate != nil { sections.append((lastUpdate.section, .leading)) }
-        sections += [(record.section, .leading), (compatibility.section, .leading), (dangerSection, .trailing)]
-        return sections.map { (view: $0.0, column: $0.1) }
+    override func columnItems() -> [ColumnItem] {
+        var items = [ColumnItem(view: badges, column: .leading), ColumnItem(view: live.section, column: .leading)]
+        if !actionsSection.isHidden { items.append(ColumnItem(view: actionsSection, column: .trailing)) }
+        if state?.lastUpdate != nil { items.append(ColumnItem(view: lastUpdate.section, column: .leading)) }
+        items += [ColumnItem(view: record.section, column: .leading), ColumnItem(view: compatibility.section, column: .leading),
+                  ColumnItem(view: dangerSection, column: .trailing)]
+        return items
     }
 }

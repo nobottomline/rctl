@@ -150,7 +150,9 @@ class AdminSectionViewController: RCViewController, AppRoutable, UIScrollViewDel
     func topBarActions() -> [UIView] { [] }
 
     /// Widest the content column grows on a wide window. Two-column detail
-    /// screens raise it; it is capped at `maximumWideContentWidth`.
+    /// screens raise it; it is capped at `maximumWideContentWidth`. Read on
+    /// every layout pass, so it may depend on the current width. The title,
+    /// stale notice, placeholders and top bar follow the same column.
     var maximumContentWidth: CGFloat { RCLayout.maxContentWidth }
 
     static let maximumWideContentWidth: CGFloat = 960
@@ -158,6 +160,13 @@ class AdminSectionViewController: RCViewController, AppRoutable, UIScrollViewDel
     /// `maximumContentWidth` within the supported range.
     final var contentColumnWidth: CGFloat {
         min(Self.maximumWideContentWidth, max(RCLayout.maxFormWidth, maximumContentWidth))
+    }
+
+    /// The width between the gutters and safe areas, before any column cap.
+    final var availableContentWidth: CGFloat {
+        guard isViewLoaded else { return 0 }
+        let safe = view.safeAreaInsets
+        return max(0, view.bounds.width - safe.left - safe.right - 2 * RCLayout.gutter)
     }
 
     /// Pull to refresh and Retry.
@@ -361,7 +370,9 @@ class AdminSectionViewController: RCViewController, AppRoutable, UIScrollViewDel
     private func layoutPage() {
         let bounds = view.bounds
         let safe = view.safeAreaInsets
-        let inset = RCLayout.columnInset(width: bounds.width, safeArea: safe, maxWidth: contentColumnWidth)
+        let column = contentColumnWidth
+        if topBar.contentColumnWidth != column { topBar.contentColumnWidth = column }
+        let inset = RCLayout.columnInset(width: bounds.width, safeArea: safe, maxWidth: column)
         let width = max(0, bounds.width - inset.left - inset.right)
         let fit = CGSize(width: width, height: .greatestFiniteMagnitude)
         var y = topBar.preferredHeight(safeAreaTop: safe.top) + RCSpace.xs

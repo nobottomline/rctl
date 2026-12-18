@@ -435,19 +435,6 @@ enum RelayAdminDeviceCopy {
     }
 
     static let copiedIDToast = AdminToast(title: "Device ID copied")
-
-    /// Failure text for device actions: the central copy, plus the codes
-    /// only device screens meet.
-    static func failureMessage(_ failure: RelayAdminFailure, name: String) -> String {
-        switch failure.code {
-        case "protocol_major_mismatch":
-            "“\(name)” uses a protocol this relay does not support. Update it with a package instead."
-        case "approved_relay_required":
-            RelayAdminLocalAccessCopy.approvedRelayRequired(name: name)
-        default:
-            failure.message
-        }
-    }
 }
 
 private extension String {

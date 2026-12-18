@@ -34,15 +34,15 @@ final class RelayAdminGuestEditViewController: RelayAdminGuestFormViewController
 
     override func viewDidLoad() {
         factsSection.group.separatorInset = RCListRow.insets.left
-        factsSection.onHeightChange = { [weak self] _ in self?.setNeedsFormLayout(animated: UIView.inheritedAnimationDuration > 0) }
+        factsSection.onHeightChange = { [weak self] _ in self?.setNeedsContentLayout(animated: UIView.inheritedAnimationDuration > 0) }
         conflictCallout.accessibilityIdentifier = "guest-conflict"
         conflictCallout.isHidden = true
         conflictCallout.setAction(title: "Reload") { [weak self] in self?.reload() }
         picker.onChange = { [weak self] next in
             self?.selection = next
-            self?.renderer.setNeedsRender()
+            self?.setNeedsRender()
         }
-        picker.onHeightChange = { [weak self] in self?.setNeedsFormLayout(animated: UIView.inheritedAnimationDuration > 0) }
+        picker.onHeightChange = { [weak self] in self?.setNeedsContentLayout(animated: UIView.inheritedAnimationDuration > 0) }
         [factsSection, connectionNote, conflictCallout, picker].forEach(contentView.addSubview)
         super.viewDidLoad()
     }
@@ -66,7 +66,7 @@ final class RelayAdminGuestEditViewController: RelayAdminGuestFormViewController
             : .init(message: "Device details are unavailable. Retrying…")
     }
 
-    override func renderForm(animated: Bool) {
+    override func renderContent(animated: Bool) {
         let next = RelayAdminGuestEditState(baseline: baseline, list: admin.guests.value, selection: selection,
                                             relayConflict: relayConflict, now: Date())
         state = next
@@ -99,7 +99,8 @@ final class RelayAdminGuestEditViewController: RelayAdminGuestFormViewController
 
     // MARK: Layout
 
-    override func layoutForm(width: CGFloat, wide: Bool) -> CGFloat {
+    override func layoutContent(width: CGFloat) -> CGFloat {
+        let wide = isWide
         let leftWidth = wide ? min(360, floor(width * 0.36)) : width
         let rightX = wide ? leftWidth + RCSpace.xxxl : 0
         let rightWidth = wide ? width - rightX : width
@@ -129,7 +130,7 @@ final class RelayAdminGuestEditViewController: RelayAdminGuestFormViewController
     func reload() {
         guard !isBusy, !isReloading else { return }
         isReloading = true
-        renderer.setNeedsRender()
+        setNeedsRender()
         Task { @MainActor [weak self] in
             guard let self else { return }
             await self.admin.guests.refresh()
@@ -142,16 +143,16 @@ final class RelayAdminGuestEditViewController: RelayAdminGuestFormViewController
                                       deviceName: fresh.deviceName, animated: false)
                 self.picker.resetPosition()
             } else if let failure = self.admin.guests.state.failure {
-                self.showToast("Could not reload", message: failure.message, tone: .error)
+                self.showToast(AdminToast(title: "Could not reload", message: failure.message, tone: .error))
             }
-            self.renderer.setNeedsRender()
+            self.setNeedsRender()
         }
     }
 
 #if DEBUG
     fileprivate func relayConflictForDebug() {
         relayConflict = true
-        renderer.setNeedsRender()
+        setNeedsRender()
     }
 #endif
 
@@ -173,8 +174,8 @@ final class RelayAdminGuestEditViewController: RelayAdminGuestFormViewController
                 self.isBusy = false
                 let feedback = RelayAdminGuestFeedback.permissionsSaved(result)
                 RCHaptics.play(feedback.tone == .warning ? .warning : .success)
-                self.showToast(feedback.title, message: feedback.message, tone: feedback.tone.toastTone)
-                self.goBack()
+                self.showToast(AdminToast(title: feedback.title, message: feedback.message, tone: feedback.tone.toastTone))
+                self.handleBack()
             } catch {
                 self.isBusy = false
                 let failure = RelayAdminFailure(error)
@@ -182,9 +183,9 @@ final class RelayAdminGuestEditViewController: RelayAdminGuestFormViewController
                 RCHaptics.play(.error)
                 if failure.isConflict {
                     self.relayConflict = true
-                    self.renderer.setNeedsRender()
+                    self.setNeedsRender()
                 } else {
-                    self.showToast("Could not save permissions", message: failure.message, tone: .error)
+                    self.showToast(AdminToast(title: "Could not save permissions", message: failure.message, tone: .error))
                 }
             }
         }

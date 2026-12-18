@@ -7,7 +7,7 @@ import UIKit
 /// the record's revision; a change made elsewhere turns the screen stale until
 /// it is reloaded, so a save never overwrites what someone else just set.
 @MainActor
-final class RelayAdminControllerPermissionsViewController: RelayAdminControllerPageViewController {
+final class RelayAdminControllerPermissionsViewController: AdminPageViewController {
     let controllerID: String
     private var snapshot: RelayAdminController
     private var selection: Set<ControllerScope>
@@ -16,7 +16,7 @@ final class RelayAdminControllerPermissionsViewController: RelayAdminControllerP
     private var isSaving = false
     private var saveError: (message: String, hint: String?)?
 
-    private let notice = RelayAdminControllerNoticeView()
+    private let notice = RCEmptyStateView(icon: .shieldAlert, title: "Permissions unavailable", message: "")
     private let staleCallout = RCCallout(text: RelayAdminPermissionsEditorState.staleMessage, icon: .history, tone: .danger)
     private let errorCallout = RCCallout(text: "", icon: .circleAlert, tone: .danger)
     private let validationCallout = RCCallout(text: RelayAdminPermissionsEditorState.emptyMessage, icon: .info, tone: .neutral)
@@ -83,7 +83,7 @@ final class RelayAdminControllerPermissionsViewController: RelayAdminControllerP
         let unavailable: String? = if case let .unavailable(message) = next.availability { message } else { nil }
         notice.isHidden = unavailable == nil
         if let unavailable {
-            notice.configure(glyph: .shieldAlert, title: "Permissions unavailable", message: unavailable)
+            notice.update(title: "Permissions unavailable", message: unavailable)
         }
         let editing = unavailable == nil
         staleCallout.isHidden = !editing || next.availability != .stale

@@ -210,7 +210,7 @@ final class RelayAdminDeviceLocalAccessViewController: UIViewController, RCSheet
                     return
                 }
                 RCHaptics.play(.error)
-                self.failureText = RelayAdminDeviceCopy.failureMessage(failure, name: self.device.name)
+                self.failureText = failure.message
                 self.failure.accessibilityHint = failure.accessibilityHint
                 self.render()
                 UIAccessibility.post(notification: .announcement, argument: self.failureText)

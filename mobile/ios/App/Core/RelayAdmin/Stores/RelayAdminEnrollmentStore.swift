@@ -35,23 +35,10 @@ final class RelayAdminEnrollmentStore: RelayAdminStore<[RelayAdminEnrollment]> {
     /// before, during or after streaming, including a relay switch that
     /// discards a finished download — deletes the file and its directory.
     func downloadPackage(_ request: RelayAdminPackageRequest, to file: TemporaryShareFile) async throws -> RelayAdminDevicePackage {
-        try await download(request, to: file.url, discard: file.remove)
-    }
-
-    /// Streams a personalized package to `destination` (an app-private
-    /// temporary file); any failure deletes it. Prefer the
-    /// `TemporaryShareFile` overload, which also removes the directory.
-    func downloadPackage(_ request: RelayAdminPackageRequest, to destination: URL) async throws -> RelayAdminDevicePackage {
-        try await download(request, to: destination) { try? FileManager.default.removeItem(at: destination) }
-    }
-
-    /// The one place a failed download is cleaned up.
-    private func download(_ request: RelayAdminPackageRequest, to destination: URL,
-                          discard: () -> Void) async throws -> RelayAdminDevicePackage {
         do {
-            return try await mutate("download-package") { try await $0.downloadDevicePackage(request, to: destination) }
+            return try await mutate("download-package") { try await $0.downloadDevicePackage(request, to: file.url) }
         } catch {
-            discard()
+            file.remove()
             throw error
         }
     }

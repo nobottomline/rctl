@@ -24,7 +24,7 @@ final class RelayAdminEnrollmentTokenViewController: RCViewController, UIScrollV
     private let largeTitle = RCLargeTitleView(title: "Token created")
     private let envBlock = EnrollmentEnvBlockView()
     private let copyButton = RCButton(title: "Copy", icon: .copy, variant: .secondary, size: .medium)
-    private let shareButton = RCButton(title: "Share", icon: .externalLink, variant: .secondary, size: .medium)
+    private let shareButton = RCButton(title: "Share", icon: .share, variant: .secondary, size: .medium)
     private let noteCallout = RCCallout(text: "", icon: .shieldAlert, tone: .accent)
     private let doneButton = RCButton(title: "Done", variant: .primary, size: .large)
 

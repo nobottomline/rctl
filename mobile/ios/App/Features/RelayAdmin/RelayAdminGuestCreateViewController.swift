@@ -59,11 +59,11 @@ final class RelayAdminGuestCreateViewController: RelayAdminGuestFormViewControll
         directGroup.setItems([RCListGroupView.Item(id: "direct", view: directRow)], animated: false)
         picker.onChange = { [weak self] next in
             self?.selection = next
-            self?.renderer.setNeedsRender()
+            self?.setNeedsRender()
         }
-        picker.onHeightChange = { [weak self] in self?.setNeedsFormLayout(animated: UIView.inheritedAnimationDuration > 0) }
+        picker.onHeightChange = { [weak self] in self?.setNeedsContentLayout(animated: UIView.inheritedAnimationDuration > 0) }
         for group in [accessGroup, directGroup] {
-            group.onHeightChange = { [weak self] _ in self?.setNeedsFormLayout(animated: UIView.inheritedAnimationDuration > 0) }
+            group.onHeightChange = { [weak self] _ in self?.setNeedsContentLayout(animated: UIView.inheritedAnimationDuration > 0) }
         }
         [labelField, accessGroup, directGroup, shieldNote, picker].forEach(contentView.addSubview)
         super.viewDidLoad()
@@ -82,7 +82,7 @@ final class RelayAdminGuestCreateViewController: RelayAdminGuestFormViewControll
         chosenDevice.map { $0.supports(RelayAdminDevice.guestOperationsFeature) } ?? true
     }
 
-    override func renderForm(animated: Bool) {
+    override func renderContent(animated: Bool) {
         let eligible = eligibleDevices
         // Preselect once a device exists; a later loss of the chosen device is
         // explained instead of silently retargeting the link.
@@ -114,7 +114,8 @@ final class RelayAdminGuestCreateViewController: RelayAdminGuestFormViewControll
 
     // MARK: Layout
 
-    override func layoutForm(width: CGFloat, wide: Bool) -> CGFloat {
+    override func layoutContent(width: CGFloat) -> CGFloat {
+        let wide = isWide
         let leftWidth = wide ? min(360, floor(width * 0.36)) : width
         let gap: CGFloat = wide ? RCSpace.xxxl : 0
         let rightX = wide ? leftWidth + gap : 0
@@ -147,7 +148,7 @@ final class RelayAdminGuestCreateViewController: RelayAdminGuestFormViewControll
             RCMenuItem(device.name, subtitle: RelayAdminGuestCreateRules.deviceDetail(device), icon: .tablet,
                        isChecked: device.id == deviceID) { [weak self] in
                 self?.deviceID = device.id
-                self?.renderer.setNeedsRender()
+                self?.setNeedsRender()
             }
         }
         RCMenu.present([RCMenuSection(title: "Device", items: items)], from: deviceRow, direction: .automatic, alignment: .leading)
@@ -159,7 +160,7 @@ final class RelayAdminGuestCreateViewController: RelayAdminGuestFormViewControll
             RCMenuItem(option.title, isChecked: option.seconds == lifetime) { [weak self] in
                 self?.lifetime = option.seconds
                 Self.sessionLifetime = option.seconds
-                self?.renderer.setNeedsRender()
+                self?.setNeedsRender()
             }
         }
         RCMenu.present([RCMenuSection(title: "Access lifetime", items: items)], from: lifetimeRow, direction: .automatic, alignment: .leading)
@@ -190,7 +191,7 @@ final class RelayAdminGuestCreateViewController: RelayAdminGuestFormViewControll
                 let failure = RelayAdminFailure(error)
                 guard !failure.isSilent else { return }
                 RCHaptics.play(.error)
-                self.showToast("Could not create the link", message: failure.message, tone: .error)
+                self.showToast(AdminToast(title: "Could not create the link", message: failure.message, tone: .error))
             }
         }
     }

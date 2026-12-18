@@ -96,7 +96,10 @@ struct RelayAdminFailure: Error, Equatable, Sendable {
         "invalid_local_access_request": "The relay did not accept the local network setting. Update the app and try again.",
         "invalid_respring_request": "The relay did not accept the restart request. Update the app and try again.",
         "device_local_access_not_supported": "This device's rctl version cannot change local network access. Update the device first.",
-        "approved_relay_required": "Relay-only mode needs an approved relay connection on the device first.",
+        // The device refuses Relay only until its own connection to an
+        // approved relay works, so turning off LAN cannot lock the owner out.
+        "approved_relay_required": "The device keeps LAN access on until its own connection to an approved relay is working, so turning it off cannot lock you out. Check the device’s relay connection, then try again.",
+        "protocol_major_mismatch": "The device uses a protocol this relay does not support. Update it with a package instead.",
         "device_updater_not_supported": "This device cannot install updates remotely. Update it with a package instead.",
         "device_already_current": "The device already runs the target version.",
         "device_update_not_newer": "The available release is not newer than the version on the device.",

@@ -22,7 +22,7 @@ final class RelayAdminGuestInvitationViewController: RCViewController, UIScrollV
     private let guestDetail = RCLabel(style: .footnote, color: RCColor.textTertiary, lines: 0)
     private let linkBlock = RelayAdminGuestLinkBlock()
     // Placeholder glyph until the design system ships a share glyph.
-    private let shareButton = RCButton(title: "Share link", icon: .externalLink, variant: .accent, size: .large)
+    private let shareButton = RCButton(title: "Share link", icon: .share, variant: .accent, size: .large)
     private let copyButton = RCButton(title: "Copy link", icon: .copy, variant: .secondary, size: .medium)
     private let qrButton = RCButton(title: "Show QR code", icon: .qrCode, variant: .secondary, size: .medium)
     private let claimNote = RelayAdminGuestNoteView(icon: .history)
