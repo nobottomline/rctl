@@ -195,9 +195,25 @@ public struct DeviceApp: Equatable, Hashable, Sendable, Identifiable {
     }
 }
 
-private struct WireDeviceApp: Decodable {
+struct WireDeviceApp: Decodable {
     let id: String?
     let name: String?
+}
+
+extension DeviceApp {
+    /// Bounded, de-duplicated apps from untrusted device JSON.
+    static func validated(_ raw: [WireDeviceApp]) -> [DeviceApp] {
+        var seen = Set<String>()
+        var result: [DeviceApp] = []
+        result.reserveCapacity(min(raw.count, DeviceConsoleValidation.maxApps))
+        for item in raw.prefix(DeviceConsoleValidation.maxApps) {
+            guard let id = DeviceInfo.boundedText(item.id, limit: DeviceConsoleValidation.maxBundleLength),
+                  let name = DeviceInfo.boundedText(item.name, limit: 256),
+                  seen.insert(id).inserted else { continue }
+            result.append(DeviceApp(id: id, name: name))
+        }
+        return result
+    }
 }
 
 // MARK: - Console Input Validation
@@ -208,6 +224,9 @@ public enum DeviceConsoleInputError: LocalizedError, Equatable, Sendable {
     case invalidURL(String)
     case invalidColor
     case invalidScript(String)
+    /// Text with a character `input.text` cannot type (relay sessions).
+    case unsupportedText
+    case invalidValue(String)
 
     public var errorDescription: String? {
         switch self {
@@ -216,6 +235,8 @@ public enum DeviceConsoleInputError: LocalizedError, Equatable, Sendable {
         case let .invalidURL(reason): return reason
         case .invalidColor: return "Flash color must be a 6-digit hex value."
         case let .invalidScript(reason): return reason
+        case .unsupportedText: return "Over the relay, only characters on a US keyboard can be typed."
+        case let .invalidValue(reason): return reason
         }
     }
 }
@@ -237,11 +258,11 @@ public enum DeviceConsoleValidation {
     /// Accepts `http`/`https` URLs with a non-empty host and standard app
     /// schemes (e.g. `prefs:`, `mailto:`, `tel:`), rejecting control
     /// characters, empty/blocked schemes, and overlong values.
-    public static func validateOpenURL(_ raw: String) throws -> String {
+    public static func validateOpenURL(_ raw: String, maximumBytes: Int = maxURLLength) throws -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw DeviceConsoleInputError.emptyInput("URL") }
-        guard trimmed.utf8.count <= maxURLLength else {
-            throw DeviceConsoleInputError.inputTooLong("URL", limit: maxURLLength)
+        guard trimmed.utf8.count <= maximumBytes else {
+            throw DeviceConsoleInputError.inputTooLong("URL", limit: maximumBytes)
         }
         guard !trimmed.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f }) else {
             throw DeviceConsoleInputError.invalidURL("URL cannot contain control characters.")
@@ -367,16 +388,7 @@ extension LocalDeviceHTTP {
 
     public func apps() async throws -> [DeviceApp] {
         let raw = try await json([WireDeviceApp].self, LocalDeviceRequest(.get, "/v1/apps", responseLimit: 1 << 20))
-        var seen = Set<String>()
-        var result: [DeviceApp] = []
-        result.reserveCapacity(min(raw.count, DeviceConsoleValidation.maxApps))
-        for item in raw.prefix(DeviceConsoleValidation.maxApps) {
-            guard let id = DeviceInfo.boundedText(item.id, limit: DeviceConsoleValidation.maxBundleLength),
-                  let name = DeviceInfo.boundedText(item.name, limit: 256),
-                  seen.insert(id).inserted else { continue }
-            result.append(DeviceApp(id: id, name: name))
-        }
-        return result
+        return DeviceApp.validated(raw)
     }
 
     public func launchApp(bundleID: String) async throws {

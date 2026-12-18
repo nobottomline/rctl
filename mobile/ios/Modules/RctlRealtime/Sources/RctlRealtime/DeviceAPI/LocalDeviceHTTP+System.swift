@@ -291,7 +291,7 @@ public enum DeviceSystemValidation {
 
 // MARK: - Wire Decoders
 
-private struct WirePackagesResponse: Decodable {
+struct WirePackagesResponse: Decodable {
     struct Item: Decodable {
         let id: String?
         let name: String?
@@ -309,7 +309,7 @@ private struct WirePackagesResponse: Decodable {
     let packages: [Item]?
 }
 
-private struct WireTweaksResponse: Decodable {
+struct WireTweaksResponse: Decodable {
     struct Item: Decodable {
         let name: String?
         let path: String?
@@ -322,7 +322,7 @@ private struct WireTweaksResponse: Decodable {
     let tweaks: [Item]?
 }
 
-private struct WireDylibsResponse: Decodable {
+struct WireDylibsResponse: Decodable {
     struct Item: Decodable {
         let name: String?
         let path: String?
@@ -333,25 +333,19 @@ private struct WireDylibsResponse: Decodable {
     let dylibs: [Item]?
 }
 
-private struct WirePackageFilesResponse: Decodable {
+struct WirePackageFilesResponse: Decodable {
     let files: [String]?
 }
 
-private struct WireOwnerResponse: Decodable {
+struct WireOwnerResponse: Decodable {
     let package: String?
 }
 
-// MARK: - LocalDeviceHTTP System Endpoints
-
-extension LocalDeviceHTTP {
-    public func packages() async throws -> [DevicePackage] {
-        let reply = try await json(
-            WirePackagesResponse.self,
-            LocalDeviceRequest(.get, "/v1/packages", responseLimit: 4 << 20)
-        )
+extension DevicePackage {
+    /// Bounded, de-duplicated packages from untrusted device JSON.
+    static func validated(_ items: [WirePackagesResponse.Item]) -> [DevicePackage] {
         var seen = Set<String>()
         var result: [DevicePackage] = []
-        let items = reply.packages ?? []
         result.reserveCapacity(min(items.count, DeviceSystemValidation.maxPackages))
         for item in items.prefix(DeviceSystemValidation.maxPackages) {
             guard let id = DeviceInfo.boundedText(item.id, limit: 255),
@@ -374,43 +368,13 @@ extension LocalDeviceHTTP {
         }
         return result
     }
+}
 
-    public func packageMeta(id: String) async throws -> DevicePackageMeta {
-        let validID = try DeviceSystemValidation.validatePackageID(id)
-        return try await json(
-            DevicePackageMeta.self,
-            LocalDeviceRequest(.get, "/v1/pkg_meta", query: [("id", validID)], responseLimit: 128 * 1024)
-        )
-    }
-
-    public func packageFiles(id: String) async throws -> [String] {
-        let validID = try DeviceSystemValidation.validatePackageID(id)
-        let reply = try await json(
-            WirePackageFilesResponse.self,
-            LocalDeviceRequest(.get, "/v1/pkg_files", query: [("id", validID)], responseLimit: 2 << 20)
-        )
-        return (reply.files ?? [])
-            .prefix(DeviceSystemValidation.maxPackageFiles)
-            .compactMap { DeviceInfo.boundedText($0, limit: 1024) }
-    }
-
-    public func packageOwner(path: String) async throws -> String? {
-        let validPath = try DeviceSystemValidation.validateDevicePath(path)
-        let reply = try await json(
-            WireOwnerResponse.self,
-            LocalDeviceRequest(.get, "/v1/owner", query: [("path", validPath)], responseLimit: 16 * 1024)
-        )
-        return DeviceInfo.boundedText(reply.package, limit: 255)
-    }
-
-    public func tweaks() async throws -> [DeviceTweak] {
-        let reply = try await json(
-            WireTweaksResponse.self,
-            LocalDeviceRequest(.get, "/v1/tweaks", responseLimit: 2 << 20)
-        )
+extension DeviceTweak {
+    /// Bounded, de-duplicated tweaks from untrusted device JSON.
+    static func validated(_ items: [WireTweaksResponse.Item]) -> [DeviceTweak] {
         var seen = Set<String>()
         var result: [DeviceTweak] = []
-        let items = reply.tweaks ?? []
         result.reserveCapacity(min(items.count, DeviceSystemValidation.maxTweaks))
         for item in items.prefix(DeviceSystemValidation.maxTweaks) {
             guard let path = DeviceInfo.boundedText(item.path, limit: 1024),
@@ -432,15 +396,13 @@ extension LocalDeviceHTTP {
         }
         return result
     }
+}
 
-    public func dylibs() async throws -> DeviceDylibList {
-        let reply = try await json(
-            WireDylibsResponse.self,
-            LocalDeviceRequest(.get, "/v1/dylibs", responseLimit: 2 << 20)
-        )
+extension DeviceDylib {
+    /// Bounded, de-duplicated libraries from untrusted device JSON.
+    static func validated(_ items: [WireDylibsResponse.Item]) -> [DeviceDylib] {
         var seen = Set<String>()
         var result: [DeviceDylib] = []
-        let items = reply.dylibs ?? []
         result.reserveCapacity(min(items.count, DeviceSystemValidation.maxDylibs))
         for item in items.prefix(DeviceSystemValidation.maxDylibs) {
             guard let path = DeviceInfo.boundedText(item.path, limit: 1024),
@@ -453,6 +415,68 @@ extension LocalDeviceHTTP {
                 injected: item.injected ?? false
             ))
         }
+        return result
+    }
+}
+
+extension DeviceSystemValidation {
+    /// Bounded package file paths from untrusted device JSON.
+    static func packageFiles(_ files: [String]) -> [String] {
+        files.prefix(maxPackageFiles).compactMap { DeviceInfo.boundedText($0, limit: 1024) }
+    }
+}
+
+// MARK: - LocalDeviceHTTP System Endpoints
+
+extension LocalDeviceHTTP {
+    public func packages() async throws -> [DevicePackage] {
+        let reply = try await json(
+            WirePackagesResponse.self,
+            LocalDeviceRequest(.get, "/v1/packages", responseLimit: 4 << 20)
+        )
+        return DevicePackage.validated(reply.packages ?? [])
+    }
+
+    public func packageMeta(id: String) async throws -> DevicePackageMeta {
+        let validID = try DeviceSystemValidation.validatePackageID(id)
+        return try await json(
+            DevicePackageMeta.self,
+            LocalDeviceRequest(.get, "/v1/pkg_meta", query: [("id", validID)], responseLimit: 128 * 1024)
+        )
+    }
+
+    public func packageFiles(id: String) async throws -> [String] {
+        let validID = try DeviceSystemValidation.validatePackageID(id)
+        let reply = try await json(
+            WirePackageFilesResponse.self,
+            LocalDeviceRequest(.get, "/v1/pkg_files", query: [("id", validID)], responseLimit: 2 << 20)
+        )
+        return DeviceSystemValidation.packageFiles(reply.files ?? [])
+    }
+
+    public func packageOwner(path: String) async throws -> String? {
+        let validPath = try DeviceSystemValidation.validateDevicePath(path)
+        let reply = try await json(
+            WireOwnerResponse.self,
+            LocalDeviceRequest(.get, "/v1/owner", query: [("path", validPath)], responseLimit: 16 * 1024)
+        )
+        return DeviceInfo.boundedText(reply.package, limit: 255)
+    }
+
+    public func tweaks() async throws -> [DeviceTweak] {
+        let reply = try await json(
+            WireTweaksResponse.self,
+            LocalDeviceRequest(.get, "/v1/tweaks", responseLimit: 2 << 20)
+        )
+        return DeviceTweak.validated(reply.tweaks ?? [])
+    }
+
+    public func dylibs() async throws -> DeviceDylibList {
+        let reply = try await json(
+            WireDylibsResponse.self,
+            LocalDeviceRequest(.get, "/v1/dylibs", responseLimit: 2 << 20)
+        )
+        let result = DeviceDylib.validated(reply.dylibs ?? [])
         let process = DeviceInfo.boundedText(reply.process, limit: 128) ?? "rctld"
         return DeviceDylibList(process: process, dylibs: result)
     }

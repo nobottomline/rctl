@@ -19,6 +19,11 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.greatlove.rctl.realtime.session")
     private let controlBuffer = RealtimeControlBuffer()
     private let auxiliary = RealtimeAuxiliaryChannels()
+    /// RPC over the current peer's `controller-operations` channel. It
+    /// exists only for scoped relay controllers, never on LAN or camera
+    /// peers; requests fail with `channelClosed` until the device opens it,
+    /// and every pending request fails when the peer stops or is replaced.
+    public let controllerOperations: ControllerOperationsClient
     private var controlTimer: DispatchSourceTimer?
     private var controlTimerRevision: UInt64 = 0
     private var pressedControl = PressedControlState()
@@ -61,7 +66,9 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
         self.factory = factory
         self.urlSession = urlSession
         self.eventDelivery = RealtimeEventDelivery(handler: eventHandler)
+        controllerOperations = ControllerOperationsClient(transport: auxiliary)
         super.init()
+        auxiliary.setOperationsClient(controllerOperations)
     }
 
     deinit {
@@ -83,8 +90,9 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
 
     public func stop(notify: Bool = true) {
         controlBuffer.reset(open: false)
-        // Media lanes stop synchronously: no packet is delivered or sent for
-        // this peer after stop returns, even before the queue tears it down.
+        // Media lanes and operations stop synchronously: no packet is
+        // delivered or sent for this peer after stop returns, even before the
+        // queue tears it down, and pending operations have already failed.
         auxiliary.reset()
         eventDelivery.advance { revision in
             queue.async { [weak self] in

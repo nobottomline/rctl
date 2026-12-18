@@ -228,7 +228,7 @@ public extension LocalDeviceHTTP {
     }
 }
 
-private struct WireCameraStatus: Decodable {
+struct WireCameraStatus: Decodable {
     let enabled: Bool
     let state: String
     let position: String
