@@ -34,9 +34,11 @@ func (s *server) audit(r *http.Request, event string, args ...any) {
 // principal before the request context does (pairing claim) use it directly.
 func (s *server) auditAs(r *http.Request, actor auditActor, event string, args ...any) {
 	ip := s.clientIP(r)
-	sessionID, _, _ := parseSessionCookie(r) // empty for device/system events (no admin cookie)
-	if actor.Kind == "guest" {
-		sessionID = ""
+	// Only a session withAdmin verified is recorded; an attached cookie proves
+	// nothing on routes that authenticate some other principal.
+	sessionID := ""
+	if verified, ok := adminSessionFromContext(r.Context()); ok && actor.Kind == "admin" && actor.ID == verified {
+		sessionID = verified
 	}
 	if s.log != nil {
 		fields := []any{
@@ -54,14 +56,16 @@ func (s *server) auditAs(r *http.Request, actor auditActor, event string, args .
 	s.persistAudit(event, ip, sessionID, r.Method, r.URL.Path, actor, args...)
 }
 
-// actorFor resolves the acting principal: an admin session cookie wins, then an
-// authenticated controller, then explicit ids in the event fields (a controller
-// finishing a pairing claim, a device on its own socket).
+// actorFor resolves the acting principal: a principal the route middleware
+// verified (guest, admin session, controller) wins, then explicit ids in the
+// event fields (a controller finishing a pairing claim, a device on its own
+// socket). Event fields never override a verified principal: a controller that
+// revokes an admin session names that session in its fields.
 func (s *server) actorFor(r *http.Request, args []any) auditActor {
 	if p, ok := guestFromContext(r.Context()); ok {
 		return auditActor{Kind: "guest", ID: p.SessionID, Label: p.Label}
 	}
-	if sessionID, _, ok := parseSessionCookie(r); ok {
+	if sessionID, ok := adminSessionFromContext(r.Context()); ok {
 		return adminActor(r, sessionID)
 	}
 	if principal, ok := controllerFromContext(r.Context()); ok {

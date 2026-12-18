@@ -120,7 +120,8 @@ func TestControllerPairingRejectsBadInputsWithoutConsumption(t *testing.T) {
 	expiredBody := signedClaimBody(t, expired, newControllerKey(t), "Late phone", "ios")
 	claimPairing(t, ts, expired.PairingID, expiredBody, http.StatusUnauthorized)
 
-	reqBody := bytes.NewBufferString(`{"name":"bad","scopes":["relay.admin"],"ttl_seconds":300}`)
+	// relay.admin is a known scope now; an unrecognized one is still refused.
+	reqBody := bytes.NewBufferString(`{"name":"bad","scopes":["relay.owner"],"ttl_seconds":300}`)
 	resp := controllerRequest(t, ts, admin.cookie, http.MethodPost, "/api/admin/controller-pairings", reqBody)
 	if resp.StatusCode != http.StatusBadRequest {
 		resp.Body.Close()

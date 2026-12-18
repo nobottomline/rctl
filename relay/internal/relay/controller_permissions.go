@@ -48,9 +48,28 @@ func (s *server) handleUpdateControllerPermissions(w http.ResponseWriter, r *htt
 	}
 	encoded, _ := json.Marshal(scopes)
 	var oldScopes []string
-	_ = json.Unmarshal([]byte(previous), &oldScopes)
-	normalizedOld, _ := normalizeControllerScopes(oldScopes)
+	if err := json.Unmarshal([]byte(previous), &oldScopes); err != nil {
+		// Without a readable grant a controller cannot prove it keeps
+		// relay.admin membership; the browser may still overwrite the record.
+		if _, browser := adminSessionFromContext(r.Context()); !browser {
+			writeErr(w, http.StatusInternalServerError, "controller_scopes_unreadable")
+			return
+		}
+		oldScopes = nil
+	}
+	normalizedOld, err := normalizeControllerScopes(oldScopes)
+	if err != nil {
+		// Keep the stored list in the audit trail rather than recording null.
+		normalizedOld = oldScopes
+	}
 	oldJSON, _ := json.Marshal(normalizedOld)
+	// Checked after the revision so a stale editor reloads instead of being
+	// told it touched a membership it never saw change. Membership comes from
+	// the stored list itself: normalization drops a list holding a scope this
+	// build does not know, which must not read as "not an administrator".
+	if containsRelayAdmin(oldScopes) != containsRelayAdmin(scopes) && !requireBrowserForRelayAdmin(w, r) {
+		return
+	}
 	changed := string(oldJSON) != string(encoded)
 	if changed {
 		res, err := s.db.ExecContext(r.Context(), `UPDATE controllers SET scopes_json=?,authorization_revision=authorization_revision+1 WHERE id=? AND status='active' AND authorization_revision=?`, string(encoded), id, revision)

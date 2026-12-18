@@ -51,6 +51,7 @@ type config struct {
 	DeviceLimit                 rateLimitConfig
 	TunnelLimit                 rateLimitConfig
 	ControllerLimit             rateLimitConfig
+	ControllerAdminLimit        rateLimitConfig
 }
 
 func loadConfig() (config, error) {
@@ -96,6 +97,9 @@ func loadConfig() (config, error) {
 		DeviceLimit:      loadRateLimit("RCTL_RELAY_DEVICE", 20, time.Minute),
 		TunnelLimit:      loadRateLimit("RCTL_RELAY_TUNNEL", 240, time.Minute),
 		ControllerLimit:  loadRateLimit("RCTL_RELAY_CONTROLLER", 20, time.Minute),
+		// Pre-authentication ingress for native relay administration; the
+		// per-controller budgets after authentication do the real limiting.
+		ControllerAdminLimit: loadRateLimit("RCTL_RELAY_CONTROLLER_ADMIN", 600, time.Minute),
 	}
 	if err := validatePublicURL(cfg.PublicURL); err != nil {
 		return cfg, err

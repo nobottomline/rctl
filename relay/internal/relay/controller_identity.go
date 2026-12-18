@@ -38,6 +38,39 @@ var controllerScopes = map[string]struct{}{
 	"terminal":           {},
 	"system.destructive": {},
 	"device.update":      {},
+	relayAdminScope:      {},
+}
+
+// relayAdminScope is relay authority, not device authority: it is never part of
+// a preset, never forwarded to a device, and only a browser admin session may
+// grant or remove it (see protocol/controller-admin-v1.md).
+const relayAdminScope = "relay.admin"
+
+// isControllerDeviceScope reports whether a device enforces the scope. Every
+// other stored scope stays inside the relay.
+func isControllerDeviceScope(scope string) bool {
+	_, known := controllerScopes[scope]
+	return known && scope != relayAdminScope
+}
+
+func containsRelayAdmin(scopes []string) bool {
+	for _, scope := range scopes {
+		if scope == relayAdminScope {
+			return true
+		}
+	}
+	return false
+}
+
+// requireBrowserForRelayAdmin rejects a relay.admin grant or removal unless a
+// password-authenticated browser session made the request. It fails closed:
+// any principal other than a verified admin session is refused.
+func requireBrowserForRelayAdmin(w http.ResponseWriter, r *http.Request) bool {
+	if _, browser := adminSessionFromContext(r.Context()); browser {
+		return true
+	}
+	writeErr(w, http.StatusForbidden, "relay_admin_requires_browser")
+	return false
 }
 
 type controllerPairingRequest struct {
@@ -126,6 +159,9 @@ func (s *server) handleCreateControllerPairing(w http.ResponseWriter, r *http.Re
 	scopes, err := normalizeControllerScopes(req.Scopes)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_scopes")
+		return
+	}
+	if containsRelayAdmin(scopes) && !requireBrowserForRelayAdmin(w, r) {
 		return
 	}
 	ttl := controllerPairingDefaultTTL
