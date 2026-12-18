@@ -580,6 +580,26 @@ function buildAudit(now: number, s: Omit<FixtureState, 'audit' | 'hostUpdates' |
         actor_label: s.devices[5].name,
       })
   }
+  // A phone with relay.admin managed another controller: its events name
+  // the phone as the actor ("by Ilsa's iPhone" on Tomas's iPad).
+  const adminPhone = activeControllers.find((c) => c.scopes.includes('relay.admin'))
+  const managed = activeControllers.find((c) => c !== adminPhone)
+  if (adminPhone && managed)
+    for (const [ago, event, extra] of [
+      [3 * HOUR, 'controller_permissions_changed', { authorization_revision: managed.authorization_revision }],
+      [26 * HOUR, 'controller_renamed', { name: managed.name }],
+    ] as const)
+      out.push({
+        ts: now - ago,
+        event,
+        ip: adminPhone.last_ip || pick(ips),
+        method: 'POST',
+        path: '/api/controller/admin',
+        detail: JSON.stringify({ controller_id: managed.id, ...extra }),
+        actor_kind: 'controller',
+        actor_id: adminPhone.id,
+        actor_label: adminPhone.name,
+      })
   out.sort((a, b) => b.ts - a.ts)
   return out.map((e, i) => ({ ...e, id: out.length - i }))
 }

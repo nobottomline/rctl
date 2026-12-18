@@ -27,6 +27,10 @@ of `vite build`; it is not evidence of relay or device behavior.
 Fixture scenarios: `ADMIN_FIXTURE_SCENARIO=empty` starts a relay with no
 devices (the first run), and `curl 'http://localhost:<port>/__fixture/outage?on=1'`
 makes every API call answer 503 until `?on=0` (the relay-unreachable state).
+For controllers: `/__fixture/claim` makes a phone scan the newest pairing
+code, `/__fixture/drift?on=1` makes the next permission save lose a race
+(409, as if a phone with relay administration saved first), and
+`/__fixture/fail-next?status=500` fails the next change of any kind.
 
 ## UI structure
 
