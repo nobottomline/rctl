@@ -98,6 +98,7 @@ final class RemoteSessionModel: ObservableObject {
     @Published private(set) var channelStates: [String: RctlRealtimeChannelState] = [:]
     @Published private(set) var errorMessage: String?
     @Published var media: ControllerMediaRole = .screen
+    @Published private(set) var deviceOrientation: Int = 1
     @Published private(set) var interactionMode: RemoteInteractionMode = .view
     /// Features the device advertised (LAN capabilities or the relay device
     /// list). Nil until known; tools treat unknown features as unconfirmed.
@@ -240,6 +241,7 @@ final class RemoteSessionModel: ObservableObject {
         setDiagnostics(RctlRealtimeDiagnostics())
         retryableFailure = true
         channelStates = [:]
+        deviceOrientation = 1
         interactionMode = .view
         errorMessage = nil
         let selectedMedia = media
@@ -299,6 +301,7 @@ final class RemoteSessionModel: ObservableObject {
         preparationTask = nil
         connectionAttempt &+= 1
         suspended = false
+        deviceOrientation = 1
         interactionMode = .view
         cancelKeyboardInput()
         session.stop()
@@ -314,6 +317,7 @@ final class RemoteSessionModel: ObservableObject {
         connectionAttempt &+= 1
         suspended = true
         videoAvailable = false
+        deviceOrientation = 1
         interactionMode = .view
         cancelKeyboardInput()
         session.stop()
@@ -513,8 +517,8 @@ final class RemoteSessionModel: ObservableObject {
             if !available { endControl() }
         case let .diagnostics(value):
             setDiagnostics(value)
-        case .orientation:
-            break
+        case let .orientation(value):
+            if deviceOrientation != value { deviceOrientation = value }
         case let .channel(label, value):
             if channelStates[label] != value { channelStates[label] = value }
             if label == "control", value != .open {
