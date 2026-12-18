@@ -121,6 +121,9 @@ export default function GuestControl() {
       control.stop()
       setEnded(true)
       setKeyboard(false)
+      // Nothing stays open over the ended screen (the rail and panels unmount with their own popups).
+      setThemeOpen(false)
+      setDetailsOpen(false)
       const endedAt = Date.now()
       setNow(endedAt)
       setStatus(endedAt >= access.expires_at * 1000 ? 'Access expired' : kind ?? 'Session disconnected')
@@ -339,7 +342,7 @@ export default function GuestControl() {
       collapsedTab={<LinkDot health={health} />}
       rail={!ended && <Rail side={side} coarse={layout.coarse} label="Guest controls" actions={actions} menu={menu} identity={identity} identityRef={identityRef} compact={compact} link={{ health, details, onOpenChange: setDetailsOpen }} onCollapse={compact ? undefined : () => setCollapsed(true)} />}
     />
-    <ThemePicker open={themeOpen} onOpenChange={setThemeOpen} anchor={identityRef} side={side === 'right' ? 'left' : 'top'} align="start" />
+    <ThemePicker open={themeOpen && !ended} onOpenChange={setThemeOpen} anchor={identityRef} side={side === 'right' ? 'left' : 'top'} align="start" />
     <Toaster />
     {ended && <section className="guest-ended" aria-labelledby="guest-ended-title"><ShieldCheck size={28} /><p className="guest-eyebrow">Temporary access</p><h1 id="guest-ended-title">{seconds === 0 ? 'Access expired' : status === 'Access ended' ? 'Access ended' : status === 'Permissions changed' ? 'Permissions changed' : 'Connection closed'}</h1><p>{seconds === 0 || status === 'Access ended' ? 'Ask the owner for a new invitation to connect again.' : status === 'Permissions changed' ? 'The owner changed your permissions. Reconnect to continue with the updated access.' : 'Your screen and device tools have been disconnected. You can reconnect if the owner still allows access.'}</p>{error && seconds > 0 && <p className="guest-error" role="alert">{error}</p>}<div className="guest-ended-actions">{seconds > 0 && status !== 'Access ended' && <button className="guest-primary" onClick={() => window.location.reload()}>Reconnect</button>}{seconds > 0 && status !== 'Access ended' && <button disabled={leaving} onClick={() => void leave()}>{leaving ? 'Ending access…' : 'End my access'}</button>}</div></section>}
   </main></TooltipProvider>
