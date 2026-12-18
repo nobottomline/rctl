@@ -430,7 +430,7 @@ private final class TokenOnlyStatusService: RelayAdminService {
     func createControllerPairing(_ request: RelayAdminPairingRequest) async throws -> ControllerPairingPayload { try await base.createControllerPairing(request) }
     func revokeControllerPairing(id: String) async throws { try await base.revokeControllerPairing(id: id) }
     func renameController(id: String, name: String) async throws -> String { try await base.renameController(id: id, name: name) }
-    func updateControllerPermissions(id: String, scopes: [ControllerScope], expectedRevision: Int64) async throws -> RelayAdminControllerPermissions { try await base.updateControllerPermissions(id: id, scopes: scopes, expectedRevision: expectedRevision) }
+    func updateControllerPermissions(id: String, scopes: [String], expectedRevision: Int64) async throws -> RelayAdminControllerPermissions { try await base.updateControllerPermissions(id: id, scopes: scopes, expectedRevision: expectedRevision) }
     func revokeController(id: String) async throws { try await base.revokeController(id: id) }
     func deleteController(id: String) async throws { try await base.deleteController(id: id) }
     func clearControllerHistory() async throws -> Int { try await base.clearControllerHistory() }

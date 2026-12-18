@@ -176,8 +176,8 @@ final class RelayAdminControllersScreenTests: XCTestCase {
         tap(save)
         try await awaitCondition("saved and closed") { [navigation] in navigation?.topViewController !== editor }
         XCTAssertEqual(auth.reasons, ["change permissions for “Demo iPhone”"])
-        XCTAssertEqual(harness.service.lastPermissionScopes?.contains(.relayAdmin), true)
-        XCTAssertEqual(harness.service.lastPermissionScopes?.contains(.terminal), false)
+        XCTAssertEqual(harness.service.lastPermissionScopes?.contains(ControllerScope.relayAdmin.rawValue), true)
+        XCTAssertEqual(harness.service.lastPermissionScopes?.contains(ControllerScope.terminal.rawValue), false)
     }
 
     func testCancelledOwnerPromptSavesNothing() async throws {
