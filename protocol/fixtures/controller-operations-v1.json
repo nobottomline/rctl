@@ -86,6 +86,21 @@
     {"name": "protected-package", "scopes": ["screen.view", "system.destructive"], "features": ["controller.operations_v1", "controller.transfer_v2"], "executor": "device",
      "steps": [
        {"request": {"id": 41, "op": "confirmation.issue", "args": {"operation": "system.package_remove", "args": {"id": "com.greatlove.rctl"}}}, "expect": {"id": 41, "result": true}, "capture_token": true},
-       {"request": {"id": 42, "op": "system.package_remove", "args": {"id": "com.greatlove.rctl", "token": "$token"}}, "expect": {"id": 42, "error": "protected_package"}}]}
+       {"request": {"id": 42, "op": "system.package_remove", "args": {"id": "com.greatlove.rctl", "token": "$token"}}, "expect": {"id": 42, "error": "protected_package"}}]},
+    {"name": "protected-tree-read", "scopes": ["screen.view", "files.read"], "features": ["controller.operations_v1", "controller.transfer_v2"], "executor": "device",
+     "steps": [
+       {"request": {"id": 43, "op": "files.open", "args": {"path": "/etc/master.passwd"}}, "expect": {"id": 43, "error": "protected_path"}},
+       {"request": {"id": 44, "op": "files.list", "args": {"path": "/var/mobile/rctl"}}, "expect": {"id": 44, "error": "protected_path"}},
+       {"request": {"id": 45, "op": "files.list", "args": {"path": "/"}}, "expect": {"id": 45, "result": true}}]},
+    {"name": "upload-into-protected-tree", "scopes": ["screen.view", "files.write"], "features": ["controller.operations_v1", "controller.transfer_v2"], "executor": "device",
+     "steps": [{"request": {"id": 46, "op": "files.upload.begin", "args": {"path": "/usr/local/bin/tool", "size": 4}}, "expect": {"id": 46, "error": "protected_path"}}]},
+    {"name": "delete-relay-credential", "scopes": ["screen.view", "files.write"], "features": ["controller.operations_v1", "controller.transfer_v2"], "executor": "device",
+     "steps": [
+       {"request": {"id": 47, "op": "confirmation.issue", "args": {"operation": "files.delete", "args": {"path": "/var/mobile/Library/Preferences/com.greatlove.rctl.relay.plist"}}}, "expect": {"id": 47, "result": true}, "capture_token": true},
+       {"request": {"id": 48, "op": "files.delete", "args": {"path": "/var/mobile/Library/Preferences/com.greatlove.rctl.relay.plist", "token": "$token"}}, "expect": {"id": 48, "error": "protected_path"}}]},
+    {"name": "protected-tweak", "scopes": ["screen.view", "system.destructive"], "features": ["controller.operations_v1", "controller.transfer_v2"], "executor": "device",
+     "steps": [
+       {"request": {"id": 49, "op": "confirmation.issue", "args": {"operation": "system.tweak_toggle", "args": {"name": "rctlsbcap", "enabled": false}}}, "expect": {"id": 49, "result": true}, "capture_token": true},
+       {"request": {"id": 50, "op": "system.tweak_toggle", "args": {"name": "rctlsbcap", "enabled": false, "token": "$token"}}, "expect": {"id": 50, "error": "protected_package"}}]}
   ]
 }

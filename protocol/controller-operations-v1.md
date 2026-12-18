@@ -229,8 +229,7 @@ refuses control.
 
 ### `files.read`, `files.write`, `system.destructive`, `terminal`
 
-These operations are defined now so later stages do not change the table; they
-answer `operation_unavailable` until the device advertises their feature.
+A device that does not advertise their feature answers `operation_unavailable`.
 
 | Operation | Scope | Arguments | Result |
 | --- | --- | --- | --- |
@@ -249,7 +248,7 @@ answer `operation_unavailable` until the device advertises their feature.
 | `transfer.finish` | handle's | `transfer` | `{size, sha256}` |
 | `transfer.cancel` | handle's | `transfer` | `{ok}` |
 | `system.tweak_toggle` | `system.destructive` | `name`, `enabled`, `token` | `{ok}` |
-| `system.package_remove` | `system.destructive` | `id`, `token` | `{output}` |
+| `system.package_remove` | `system.destructive` | `id`, `token` | `{ok, output, truncated}` |
 | `system.respring` | `system.destructive` | `token` | `{ok}` |
 | `terminal.open` | `terminal` | `cols` 20–500, `rows` 5–200, `token` | `{ok}` |
 | `terminal.resize` | `terminal` | `cols`, `rows` | `{ok}` |
@@ -260,12 +259,28 @@ answer `operation_unavailable` until the device advertises their feature.
 
 A transfer-opening result is `{transfer, transfer_num, size, name, etag}`. The
 handle's scope is the scope of the operation that opened it; a handle from
-another session is `unknown_transfer`. Files operations see the whole
-filesystem like the LAN browser, except protected paths: the relay credential
-and device secret, and every path in the device's destructive-action protected
-lists, after resolving symlinks, answer `protected_path` for reads and writes.
-Protected packages always answer `protected_package`. A package removal that has
-started finishes instead of being interrupted by revocation.
+another session is `unknown_transfer`. `files.list` pages like other lists and
+adds `truncated: true` for a directory beyond 20,000 entries.
+
+Files operations see the whole filesystem like the LAN browser, except
+protected paths, which answer `protected_path`. Reads refuse the relay
+credential and device secret (with their atomic-write and upgrade copies),
+in-progress upload temporaries, and every path at or below an entry of the
+device's destructive-action protected lists (system, package-manager and rctl
+trees). The check runs on the lexical path, again after every symlink is
+resolved (also a dangling one), and on the opened descriptor, so a link, a hard
+link or a swapped path cannot reach a protected file. The filesystem root and
+the ancestors of protected paths stay listable; listings omit the credential
+files. Writes additionally refuse the filesystem root and, on rootless, the
+bootstrap and its ancestors, like the LAN delete. `files.delete` removes the
+named entry itself (a symlink, not its target, or an empty directory) and
+refuses a link into a protected path.
+
+`system.tweak_toggle` refuses rctl's own tweaks, and `system.package_remove`
+refuses rctl, the package manager, firmware, the tweak loaders, OpenSSH and
+essential or required packages, both with `protected_package`. A package removal
+that has started finishes instead of being interrupted by revocation; a dpkg
+failure is a result with `ok: false` and dpkg's output.
 
 ## Lifecycle
 
