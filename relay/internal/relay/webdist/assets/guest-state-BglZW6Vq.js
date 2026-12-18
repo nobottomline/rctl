@@ -1,0 +1,1 @@
+var e=e=>e.status===`active`||e.status===`invited`;function t(e){return e.status===`active`&&e.connections>0?{label:`Connected`,tone:`positive`}:e.status===`active`?{label:`Claimed`,tone:`brand`}:e.status===`invited`?{label:`Not opened`,tone:`brand`}:e.status===`revoked`?{label:`Revoked`,tone:`muted`}:{label:`Ended`,tone:`muted`}}export{e as n,t};
