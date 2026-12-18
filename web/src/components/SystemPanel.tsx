@@ -110,8 +110,11 @@ function hostOf(url?: string): string {
     return ''
   }
 }
+// "Name <mail@example>" → "Name": the name is what precedes the address.
 function cleanAuthor(s?: string): string {
-  return (s || '').replace(/\s*<[^>]*>/g, '').trim()
+  const text = s || ''
+  const at = text.indexOf('<')
+  return (at >= 0 ? text.slice(0, at) : text).trim()
 }
 function fmtDate(unix: number): string {
   if (!unix) return ''

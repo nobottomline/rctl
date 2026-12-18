@@ -721,9 +721,12 @@ export function fixtureApi(options: { latency?: number } = {}): Plugin {
   const failures: { match: string; status: number; error: string; left: number }[] = []
   // Round-trip time of every API answer; /__fixture/latency?ms= changes it
   // (a slow relay, to race a poll against a sign-out or an action).
-  // Bounded: the dev server must not hold requests open for arbitrary times.
-  const MAX_LATENCY = 10_000
-  const clampLatency = (ms: number) => Math.min(MAX_LATENCY, Math.max(0, Number.isFinite(ms) ? ms : 160))
+  // A fixed set of delays: the dev server never holds a request open for a
+  // time taken from the request itself; a requested value snaps to the
+  // nearest step at or above it (the longest step past that).
+  const LATENCY_STEPS = [0, 160, 500, 1000, 1500, 2500, 4000, 6000, 10_000] as const
+  const clampLatency = (ms: number) =>
+    LATENCY_STEPS.find((step) => step >= ms) ?? LATENCY_STEPS[LATENCY_STEPS.length - 1]
   let latency = clampLatency(Number(process.env.ADMIN_FIXTURE_LATENCY) || options.latency || 160)
   return {
     name: 'rctl-admin-fixture-api',
