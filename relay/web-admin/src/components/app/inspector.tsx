@@ -1,6 +1,7 @@
 import {
   createContext,
   lazy,
+  useCallback,
   Suspense,
   useContext,
   useEffect,
@@ -91,13 +92,29 @@ export function useDockedSpace(): boolean {
 
 // ── Content pieces ──────────────────────────────────────────────────────────
 
-type FrameContext = { mode: InspectorMode; titleId: string; onClose: () => void }
+type FrameContext = {
+  mode: InspectorMode
+  titleId: string
+  onClose: () => void
+  /** True once after a record opens from nothing: the title then takes focus. */
+  consumeFocus: () => boolean
+}
 const Frame = createContext<FrameContext | null>(null)
 
 function useFrame(): FrameContext {
   const ctx = useContext(Frame)
   if (!ctx) throw new Error("Inspector pieces render inside the InspectorHost")
   return ctx
+}
+
+/** The title's ref: takes focus when the inspector asked for it. */
+function useTitleFocus() {
+  const { consumeFocus } = useFrame()
+  const ref = useRef<HTMLHeadingElement>(null)
+  useEffect(() => {
+    if (ref.current && consumeFocus()) ref.current.focus({ preventScroll: true })
+  })
+  return ref
 }
 
 /**
@@ -118,6 +135,7 @@ export function InspectorHeader({
   actions?: ReactNode
 }) {
   const { titleId, onClose } = useFrame()
+  const titleRef = useTitleFocus()
   const titleClass =
     "truncate text-[19px] leading-tight font-semibold tracking-[-0.02em] outline-none"
   return (
@@ -125,7 +143,7 @@ export function InspectorHeader({
       <div className="flex min-w-0 items-center gap-3.5 pr-10">
         {leading}
         <div className="min-w-0 flex-1">
-          <h2 id={titleId} tabIndex={-1} data-inspector-title className={titleClass}>
+          <h2 ref={titleRef} id={titleId} tabIndex={-1} data-inspector-title className={titleClass}>
             {title}
           </h2>
           {subtitle && (
@@ -171,10 +189,11 @@ export function InspectorMissing({
   description?: string
 }) {
   const { titleId, onClose } = useFrame()
+  const titleRef = useTitleFocus()
   const titleClass = "text-[15px] font-medium outline-none"
   return (
     <div className="flex flex-col items-start gap-1.5 px-5 pt-6 pb-8 md:px-6">
-      <h2 id={titleId} tabIndex={-1} data-inspector-title className={titleClass}>
+      <h2 ref={titleRef} id={titleId} tabIndex={-1} data-inspector-title className={titleClass}>
         {title}
       </h2>
       <p className="text-[13px] text-muted-foreground">{description}</p>
@@ -241,6 +260,7 @@ export function InspectorHost({
   const [present, setPresent] = useState(!!id)
   const [entered, setEntered] = useState(false)
   const lastRow = useRef<string | null>(null)
+  const focusRequest = useRef(false)
   const panel = useRef<HTMLDivElement>(null)
 
   if (id && (shown?.id !== id || shown.page !== route.page)) setShown({ id, page: route.page })
@@ -268,9 +288,9 @@ export function InspectorHost({
   useEffect(() => {
     const open = !!id
     if (open && !wasOpen.current) {
-      requestAnimationFrame(() =>
-        document.querySelector<HTMLElement>("[data-inspector-title]")?.focus({ preventScroll: true })
-      )
+      // The content may still be loading; its title focuses itself.
+      focusRequest.current = true
+      document.querySelector<HTMLElement>("[data-inspector-title]")?.focus({ preventScroll: true })
     }
     if (!open && wasOpen.current && lastRow.current) {
       const inside = panel.current?.contains(document.activeElement) || document.activeElement === document.body
@@ -301,7 +321,12 @@ export function InspectorHost({
         <ShownContent key={`${shown.page}:${shown.id}`} id={shown.id} onClose={closeRecord} />
       </Suspense>
     ) : null
-  const frame: FrameContext = { mode, titleId, onClose: closeRecord }
+  const consumeFocus = useCallback(() => {
+    const wanted = focusRequest.current
+    focusRequest.current = false
+    return wanted
+  }, [])
+  const frame: FrameContext = { mode, titleId, onClose: closeRecord, consumeFocus }
 
   if (mode === "drawer")
     return (
