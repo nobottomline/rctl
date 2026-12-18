@@ -2,6 +2,7 @@
 #import "net/GuestDispatcher.h"
 #include "net/OperationDispatch.h"
 #import "net/WebRTCBridge.h"
+#include "net/RootShell.h"
 #import "platform/Paths.h"
 #include "security/GuestFiles.h"
 #include <streambuf>
@@ -69,6 +70,7 @@ struct Context : rctl::ops::RequestGate {
             kill(-child,SIGHUP); kill(-child,SIGKILL); kill(child,SIGKILL);
             int status; while(waitpid(child,&status,0)<0 && errno==EINTR) {}
             child=-1;
+            rctl_root_shell_release();
         }
     }
     ~Context() { abortUpload(); closeTerminal(); }
@@ -394,6 +396,8 @@ json run(Context &context,const std::string &op,const json &args) {
                 for(int i=3;i<maxFD;i++)close(i);
                 chdir("/var/root");execve(shell,arguments,childEnv);_exit(127);
             }
+            // Counts toward the device-wide shell total; never refused by it.
+            rctl_root_shell_reserve(false);
             context.child=pid;context.pty=std::make_shared<FD>(fd);fcntl(fd,F_SETFL,O_NONBLOCK);fcntl(fd,F_SETFD,FD_CLOEXEC);
             return {{"ok",true}};
         }
