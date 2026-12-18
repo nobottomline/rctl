@@ -51,8 +51,11 @@ into the menu by priority (`lib/railFit`). Labels show on hover, or on a long
 press with touch; flyouts open from the rail. While any flyout, menu or
 popover is open, in the rail or in a panel, the stage is guarded: a press on
 it, by mouse or touch, closes them all and no part of it reaches the device
-(`lib/overlays`). The rail can collapse to a tab that keeps
-the connection dot.
+(`lib/overlays`). The guard outlasts that press only while it can see the
+press end (an uncaptured pointer is not waited for; a lost end, the next
+press with nothing open, or the window losing focus drops it), so the stage
+never stays blocked. The rail can collapse to a tab that keeps the
+connection dot.
 
 Panels open per window shape (`lib/panelLayout`, `components/StageLayout`):
 

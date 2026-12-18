@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode, type Ref } from 'react'
 import { cn } from '../lib/cn'
 import { clampSplit, detentSlot, panelMode, railSide, isPhone, settleDetent, SPLIT_DEFAULT, SPLITTER, type Detent, type PanelMode, type RailSide } from '../lib/panelLayout'
-import { closeOverlays } from '../lib/overlays'
+import { closeOverlays, SwallowedPresses } from '../lib/overlays'
 import { useOverlayOpen } from '../hooks/useOverlay'
 
 // The Rail layout. The live screen never has chrome on it: the control rail
@@ -160,24 +160,38 @@ export function StageLayout({
   // (lib/overlays), and for the rest of the press that closed them, so no
   // part of that press (a touch's move or lift, a mouse up) reaches the device.
   const overlayOpen = useOverlayOpen()
-  const swallowed = useRef(new Set<number>())
   const [swallowing, setSwallowing] = useState(false)
+  const [swallowed] = useState(() => new SwallowedPresses(setSwallowing))
   const guard = overlayOpen || swallowing
   const guardPress = (event: PointerEvent<HTMLDivElement>) => {
     event.preventDefault()
+    let captured = false
     try {
       event.currentTarget.setPointerCapture(event.pointerId)
+      captured = true
     } catch {
-      /* the pointer already ended */
+      /* the pointer already ended: there is nothing left of it to swallow */
     }
-    swallowed.current.add(event.pointerId)
-    setSwallowing(true)
+    swallowed.press(event.pointerId, captured, overlayOpen)
     closeOverlays(true)
   }
-  const guardRelease = (event: PointerEvent<HTMLDivElement>) => {
-    swallowed.current.delete(event.pointerId)
-    if (!swallowed.current.size) setSwallowing(false)
-  }
+  const guardRelease = (event: PointerEvent<HTMLDivElement>) => swallowed.end(event.pointerId)
+  // The end of a swallowed press is seen even when it misses the guard (the
+  // guard re-mounted, the capture was lost), and leaving the window drops
+  // them all: the stage must never stay guarded.
+  useEffect(() => {
+    if (!swallowing) return
+    const end = (event: globalThis.PointerEvent) => swallowed.end(event.pointerId)
+    const clear = () => swallowed.clear()
+    window.addEventListener('pointerup', end, true)
+    window.addEventListener('pointercancel', end, true)
+    window.addEventListener('blur', clear)
+    return () => {
+      window.removeEventListener('pointerup', end, true)
+      window.removeEventListener('pointercancel', end, true)
+      window.removeEventListener('blur', clear)
+    }
+  }, [swallowing, swallowed])
 
   // Each panel opens at peek.
   useEffect(() => {
