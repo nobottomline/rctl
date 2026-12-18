@@ -37,40 +37,28 @@ const TTL_OPTIONS = ["120", "300", "600"] as const
 type Ttl = (typeof TTL_OPTIONS)[number]
 const WATCH_MS = 3_000
 
-type Issued = { pairing: ControllerPairing; name: string; known: Set<string> }
+type Issued = { pairing: ControllerPairing; name: string }
 
 /**
- * The controller this code paired, if any. The relay's own record of the
- * code's use names it exactly (`controller_paired` with the pairing id);
- * until the audit poll brings that, an active controller that was not in
- * the list when the code was issued may be it, but only when nothing else
- * could be: the one new controller, or the one new controller with the
- * chosen name (the phone sends its own name, so it may differ). Someone
- * pairing another phone at the same time makes that ambiguous; then the
- * dialog keeps waiting for the audit. Controllers the audit gives to
- * another code are never this one.
+ * The controller this code paired, if any: only the relay's own record of
+ * the code's use (`controller_paired` with this pairing id) names it. A new
+ * controller in the list is not enough: someone may be pairing another
+ * phone at the same moment, and taking theirs for ours would stop the
+ * dialog from revoking our still-unused code.
  * No clock is compared: the browser's and the relay's may disagree.
  */
 function pairedBy(issued: Issued, controllers: Controller[], audit: AuditEntry[]): Controller | undefined {
-  const others = new Set<unknown>()
   for (const e of audit) {
     if (e.event !== "controller_paired" || !e.detail) continue
     try {
       const d = JSON.parse(e.detail) as { pairing_id?: unknown; controller_id?: unknown }
-      if (d.pairing_id !== issued.pairing.pairing_id) {
-        others.add(d.controller_id)
-        continue
-      }
-      const c = controllers.find((x) => x.id === d.controller_id)
-      if (c) return c
+      if (d.pairing_id !== issued.pairing.pairing_id) continue
+      return controllers.find((x) => x.id === d.controller_id)
     } catch {
       /* not this one */
     }
   }
-  const fresh = controllers.filter((c) => c.status === "active" && !issued.known.has(c.id) && !others.has(c.id))
-  const named = fresh.filter((c) => c.name === issued.name)
-  if (named.length === 1) return named[0]
-  return fresh.length === 1 ? fresh[0] : undefined
+  return undefined
 }
 
 const nowSec = () => Math.floor(Date.now() / 1000)
@@ -128,8 +116,8 @@ export function PairDialog({ open, onClose }: { open: boolean; onClose: () => vo
     return () => window.clearInterval(timer)
   }, [waiting])
 
-  // Watch for the phone to pair: the list for a new controller, the audit
-  // for the relay's record of which code it used.
+  // Watch for the phone to pair: the audit for the relay's record of which
+  // code it used, the list for the controller that record names.
   useEffect(() => {
     if (!waiting) return
     const timer = window.setInterval(() => {
@@ -196,7 +184,6 @@ export function PairDialog({ open, onClose }: { open: boolean; onClose: () => vo
     setConfirmAdmin(false)
     setCreating(true)
     try {
-      const known = new Set(controllers.map((c) => c.id))
       const chosen = name.trim() || "My phone"
       const res = await api.createControllerPairing({
         name: chosen,
@@ -212,7 +199,7 @@ export function PairDialog({ open, onClose }: { open: boolean; onClose: () => vo
       }
       setNow(Date.now())
       setShowText(false)
-      setIssued({ pairing: res.pairing, name: chosen, known })
+      setIssued({ pairing: res.pairing, name: chosen })
       reloadAudit()
     } catch (err) {
       handleError(err)
