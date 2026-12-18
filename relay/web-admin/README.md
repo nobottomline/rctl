@@ -26,11 +26,15 @@ of `vite build`; it is not evidence of relay or device behavior.
 
 Fixture scenarios: `ADMIN_FIXTURE_SCENARIO=empty` starts a relay with no
 devices (the first run), and `curl 'http://localhost:<port>/__fixture/outage?on=1'`
-makes every API call answer 503 until `?on=0` (the relay-unreachable state). For the
-activity log: `ADMIN_FIXTURE_AUDIT=12000` pads the history past what the
-console polls (so "Load older" pages), and `/__fixture/audit?paging=0`,
-`?fail=1` or `?clear=1` make the audit ignore `before_id` (an older relay),
-answer 500, or come back empty.
+makes every API call answer 503 until `?on=0` (the relay-unreachable state), and
+`/__fixture/latency?ms=4000` (or `ADMIN_FIXTURE_LATENCY`) slows every answer,
+to race a poll against a sign-out or an action. For the activity log:
+`ADMIN_FIXTURE_AUDIT=12000` pads the history past what the console polls (so
+"Load older" and links to older entries reach past it). The audit ignores
+`before_id`, as the relay on `main` does, so the console falls back to one
+request for everything the relay keeps; `ADMIN_FIXTURE_AUDIT_PAGING=1` or
+`/__fixture/audit?paging=1` makes it page instead. `?fail=1` or `?clear=1`
+make the audit answer 500 or come back empty.
 For controllers: `/__fixture/claim` makes a phone scan the newest pairing
 code, `/__fixture/drift?on=1` makes the next permission save lose a race
 (409, as if someone else saved first), and

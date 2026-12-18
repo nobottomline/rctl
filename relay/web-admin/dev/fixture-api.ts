@@ -173,14 +173,15 @@ route('POST', '/api/admin/updates/install', ({ state, body }) => {
   return state.hostUpdates
 })
 
-// Switches for the activity page (see fixtureApi): a relay that ignores
-// before_id, as relays from before paging do, and one whose audit fails.
-const auditSwitch = { paging: true, fail: false }
+// Switches for the activity page (see fixtureApi). The relay on main
+// ignores before_id, so paging is off unless ADMIN_FIXTURE_AUDIT_PAGING=1 or
+// /__fixture/audit?paging=1 turns it on; `fail` makes the audit answer 500.
+const auditSwitch = { paging: process.env.ADMIN_FIXTURE_AUDIT_PAGING === '1', fail: false }
 
 route('GET', '/api/admin/audit', ({ state, query }) => {
   if (auditSwitch.fail) throw new HttpError(500, 'audit_list_failed')
   const limit = Math.max(1, Math.min(Number(query.get('limit')) || 100, 20000))
-  // Optional paging: rows older than before_id (newer relays only).
+  // Optional paging: rows older than before_id (only with the switch on).
   const raw = query.get('before_id')
   if (raw && auditSwitch.paging) {
     const before = Number(raw)
@@ -669,7 +670,9 @@ const CONTROL_PAGE = `<!doctype html><meta charset="utf-8"><meta name="viewport"
  *                                  sets it at start
  *   ADMIN_FIXTURE_AUDIT=12000      a history that long (past what the
  *                                  console polls, so "Load older" shows)
- *   /__fixture/audit?paging=0      the audit ignores before_id (older relays)
+ *   ADMIN_FIXTURE_AUDIT_PAGING=1   the audit pages with before_id (a relay
+ *                                  that supports it; main ignores it)
+ *   /__fixture/audit?paging=1|0    turns that on or off while running
  *   /__fixture/audit?fail=1        the audit answers 500
  *   /__fixture/audit?clear=1       the audit has no rows (until a restart)
  *   /__fixture/claim               a phone scans the newest pairing code
