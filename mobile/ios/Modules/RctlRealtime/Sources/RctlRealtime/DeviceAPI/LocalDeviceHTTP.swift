@@ -1,3 +1,4 @@
+import Darwin
 @preconcurrency import Foundation
 
 /// One request to the trusted-LAN device API (`rctld` on `:8080`).
@@ -187,35 +188,92 @@ public final class LocalDeviceHTTP: @unchecked Sendable {
 
     // MARK: Internals
 
-    /// RFC 3986 unreserved characters only, matching `encodeURIComponent`
-    /// (`+`, `&`, `=` and `/` in a value are always escaped).
-    static let queryValueAllowed: CharacterSet = {
-        var set = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
-        set.insert(charactersIn: "-._~")
-        return set
-    }()
+    @inline(__always)
+    private static func isQueryUnreserved(_ byte: UInt8) -> Bool {
+        (byte >= 0x41 && byte <= 0x5A) // A-Z
+            || (byte >= 0x61 && byte <= 0x7A) // a-z
+            || (byte >= 0x30 && byte <= 0x39) // 0-9
+            || byte == 0x2D || byte == 0x2E || byte == 0x5F || byte == 0x7E // -._~
+    }
+
+    @inline(__always)
+    private static func hexDigit(_ nibble: UInt8) -> UInt8 {
+        nibble < 10 ? (0x30 &+ nibble) : (0x41 &+ (nibble &- 10))
+    }
+
+    private static func appendPercentEncoded(_ text: String, into out: inout [UInt8]) {
+        for byte in text.utf8 {
+            if isQueryUnreserved(byte) {
+                out.append(byte)
+            } else {
+                out.append(0x25) // '%'
+                out.append(hexDigit(byte >> 4))
+                out.append(hexDigit(byte & 0x0F))
+            }
+        }
+    }
 
     static func encodeQuery(_ items: [(String, String)]) -> String {
-        items.map { key, value in
-            let k = key.addingPercentEncoding(withAllowedCharacters: queryValueAllowed) ?? ""
-            let v = value.addingPercentEncoding(withAllowedCharacters: queryValueAllowed) ?? ""
-            return "\(k)=\(v)"
-        }.joined(separator: "&")
+        guard !items.isEmpty else { return "" }
+        var out: [UInt8] = []
+        var estimated = items.count * 2
+        for (k, v) in items { estimated += k.utf8.count + v.utf8.count }
+        out.reserveCapacity(estimated + 16)
+        for (index, pair) in items.enumerated() {
+            if index > 0 { out.append(0x26) } // '&'
+            appendPercentEncoded(pair.0, into: &out)
+            out.append(0x3D) // '='
+            appendPercentEncoded(pair.1, into: &out)
+        }
+        return String(decoding: out, as: UTF8.self)
     }
 
     private func url(scheme: String, path: String, query: [(String, String)]) throws -> URL {
-        guard path.hasPrefix("/"), !path.contains("?"), !path.contains("#"), !path.contains(".."),
-              path.unicodeScalars.allSatisfy({ $0.isASCII && $0.value > 0x20 && $0.value < 0x7f }) else {
-            throw LocalDeviceAPIError.pathNotAllowed
+        // Single-pass UTF-8 validation: starts with '/', printable ASCII > 0x20,
+        // no '?', '#', or '..'.
+        var prevDot = false
+        var first = true
+        for byte in path.utf8 {
+            if first {
+                guard byte == 0x2F else { throw LocalDeviceAPIError.pathNotAllowed } // '/'
+                first = false
+                continue
+            }
+            guard byte > 0x20, byte < 0x7F, byte != 0x3F, byte != 0x23 else { // '?', '#'
+                throw LocalDeviceAPIError.pathNotAllowed
+            }
+            if byte == 0x2E { // '.'
+                if prevDot { throw LocalDeviceAPIError.pathNotAllowed }
+                prevDot = true
+            } else {
+                prevDot = false
+            }
         }
+        if first { throw LocalDeviceAPIError.pathNotAllowed }
         if scheme == "http" {
             guard Self.allowedPathPrefixes.contains(where: { path.hasPrefix($0) }) else {
                 throw LocalDeviceAPIError.pathNotAllowed
             }
         }
-        var text = "\(scheme)://\(address.displayAddress)\(path)"
-        if !query.isEmpty { text += "?" + Self.encodeQuery(query) }
-        guard let url = URL(string: text) else { throw LocalDeviceAPIError.pathNotAllowed }
+        let host = address.displayAddress
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(scheme.utf8.count + 3 + host.utf8.count + path.utf8.count + (query.isEmpty ? 0 : 64))
+        bytes.append(contentsOf: scheme.utf8)
+        bytes.append(contentsOf: [0x3A, 0x2F, 0x2F]) // "://"
+        bytes.append(contentsOf: host.utf8)
+        bytes.append(contentsOf: path.utf8)
+        if !query.isEmpty {
+            bytes.append(0x3F) // '?'
+            for (index, pair) in query.enumerated() {
+                if index > 0 { bytes.append(0x26) } // '&'
+                Self.appendPercentEncoded(pair.0, into: &bytes)
+                bytes.append(0x3D) // '='
+                Self.appendPercentEncoded(pair.1, into: &bytes)
+            }
+        }
+        guard let url = URL(string: String(decoding: bytes, as: UTF8.self)) else {
+            throw LocalDeviceAPIError.pathNotAllowed
+        }
         return url
     }
 
@@ -276,7 +334,14 @@ enum TaskSink: Sendable {
 }
 
 final class TaskOperation: @unchecked Sendable {
+    private static let writeBufferCapacity = 256 * 1_024
+    private static let progressInterval: TimeInterval = 0.05
+
     private let lock = NSLock()
+    /// Guards `fd` and `writeBuffer` separately from `lock` so disk I/O never
+    /// blocks state checks, cancellation, or deadline inspection.
+    /// Lock ordering invariant: never acquire `lock` while holding `ioLock`.
+    private let ioLock = NSLock()
     private let sink: TaskSink
     private let expectedURL: URL?
     private let isUpload: Bool
@@ -289,14 +354,31 @@ final class TaskOperation: @unchecked Sendable {
     private var expected: Int64?
     private var data = Data()
     private var bytes: Int64 = 0
-    private var handle: FileHandle?
     private var errorBody = Data()
+    private var lastProgressAt: TimeInterval = 0
+    private var lastReportedBytes: Int64 = -1
+
+    // Guarded by `ioLock`.
+    private var fd: Int32 = -1
+    private var writeBuffer: [UInt8] = []
 
     init(sink: TaskSink, expectedURL: URL?, isUpload: Bool, uploadProgress: (@Sendable (Int64, Int64?) -> Void)?) {
         self.sink = sink
         self.expectedURL = expectedURL
         self.isUpload = isUpload
         self.uploadProgress = uploadProgress
+    }
+
+    deinit {
+        if fd >= 0 {
+            Darwin.close(fd)
+            fd = -1
+        }
+    }
+
+    @inline(__always)
+    private static func monotonicSeconds() -> TimeInterval {
+        TimeInterval(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) * 1e-9
     }
 
     /// False when the operation was cancelled before it started.
@@ -320,10 +402,11 @@ final class TaskOperation: @unchecked Sendable {
     }
 
     func attach(_ task: URLSessionTask, deadline seconds: TimeInterval) {
+        let now = Self.monotonicSeconds()
         lock.lock()
         self.task = task
         idleLimit = max(1, seconds)
-        lastActivity = ProcessInfo.processInfo.systemUptime
+        lastActivity = now
         lock.unlock()
         scheduleDeadline(after: max(1, seconds))
     }
@@ -338,16 +421,12 @@ final class TaskOperation: @unchecked Sendable {
     }
 
     private func deadlineFired() {
+        let now = Self.monotonicSeconds()
         lock.lock()
-        let remaining = resetsOnProgress
-            ? idleLimit - (ProcessInfo.processInfo.systemUptime - lastActivity) : 0
+        let remaining = resetsOnProgress ? idleLimit - (now - lastActivity) : 0
         lock.unlock()
         if remaining > 0.05 { scheduleDeadline(after: remaining) }
         else { fail(URLError(.timedOut)) }
-    }
-
-    private func touchLocked() {
-        lastActivity = ProcessInfo.processInfo.systemUptime
     }
 
     func response(_ response: URLResponse) -> URLSession.ResponseDisposition {
@@ -360,12 +439,14 @@ final class TaskOperation: @unchecked Sendable {
             fail(LocalDeviceAPIError.redirect)
             return .cancel
         }
+        let now = Self.monotonicSeconds()
         lock.lock()
         guard !finished else { lock.unlock(); return .cancel }
         status = http.statusCode
         expected = response.expectedContentLength >= 0 ? response.expectedContentLength : nil
         let ok = (200..<300).contains(status)
         var failure: Error?
+        var fileURLToOpen: URL?
         var initialProgress: ((Int64, Int64?) -> Void)?
         let expectedBytes = expected
         if ok {
@@ -375,19 +456,53 @@ final class TaskOperation: @unchecked Sendable {
                 else if let expected, expected > 0 { data.reserveCapacity(Int(expected)) }
             case let .file(url, limit, progress):
                 if let expected, expected > limit { failure = LocalDeviceAPIError.responseTooLarge; break }
-                let manager = FileManager.default
-                try? manager.removeItem(at: url)
-                if manager.createFile(atPath: url.path, contents: nil,
-                                      attributes: [.posixPermissions: 0o600]),
-                   let handle = try? FileHandle(forWritingTo: url) {
-                    self.handle = handle
-                    initialProgress = progress
-                } else {
-                    failure = CocoaError(.fileWriteUnknown)
-                }
+                fileURLToOpen = url
+                initialProgress = progress
+                lastProgressAt = now
+                lastReportedBytes = 0
             }
         }
         lock.unlock()
+
+        if let url = fileURLToOpen {
+            let openedFD = openDownloadFile(at: url)
+            if openedFD >= 0 {
+                let reserveSize: Int
+                if let expectedBytes, expectedBytes > 0 {
+                    reserveSize = Int(min(expectedBytes, Int64(Self.writeBufferCapacity)))
+                } else {
+                    reserveSize = Self.writeBufferCapacity
+                }
+                var stillAlive = false
+                lock.lock()
+                stillAlive = !finished
+                lock.unlock()
+                if stillAlive {
+                    ioLock.lock()
+                    // Re-check finished isn't needed if we check whether finish already ran after unlocking,
+                    // so double-check under lock after installing or close if finished raced.
+                    fd = openedFD
+                    writeBuffer.reserveCapacity(reserveSize)
+                    ioLock.unlock()
+                    let racedFinish: Bool = {
+                        lock.lock(); defer { lock.unlock() }
+                        return finished
+                    }()
+                    if racedFinish {
+                        closeFileLocked(flush: false)
+                        try? FileManager.default.removeItem(at: url)
+                        return .cancel
+                    }
+                } else {
+                    Darwin.close(openedFD)
+                    try? FileManager.default.removeItem(at: url)
+                    return .cancel
+                }
+            } else {
+                failure = CocoaError(.fileWriteUnknown)
+            }
+        }
+
         if let failure {
             fail(failure)
             return .cancel
@@ -397,10 +512,12 @@ final class TaskOperation: @unchecked Sendable {
     }
 
     func receive(_ chunk: Data) {
+        let now = Self.monotonicSeconds()
         lock.lock()
         guard !finished else { lock.unlock(); return }
-        touchLocked()
+        lastActivity = now
         var failure: Error?
+        var shouldWriteFile = false
         var report: (@Sendable (Int64, Int64?) -> Void)?
         if !(200..<300).contains(status) {
             if errorBody.count + chunk.count <= 8 * 1_024 { errorBody.append(chunk) }
@@ -410,29 +527,51 @@ final class TaskOperation: @unchecked Sendable {
                 if chunk.count > limit - data.count { failure = LocalDeviceAPIError.responseTooLarge }
                 else { data.append(chunk) }
             case let .file(_, limit, progress):
-                if Int64(chunk.count) > limit - bytes { failure = LocalDeviceAPIError.responseTooLarge }
-                else {
-                    do {
-                        if #available(iOS 13.4, macOS 10.15.4, *) { try handle?.write(contentsOf: chunk) }
-                        else { handle?.write(chunk) }
-                        bytes += Int64(chunk.count)
+                if Int64(chunk.count) > limit - bytes {
+                    failure = LocalDeviceAPIError.responseTooLarge
+                } else {
+                    bytes += Int64(chunk.count)
+                    shouldWriteFile = true
+                    if let progress, now - lastProgressAt >= Self.progressInterval {
+                        lastProgressAt = now
+                        lastReportedBytes = bytes
                         report = progress
-                    } catch { failure = error }
+                    }
                 }
             }
         }
         let total = bytes
         let expected = expected
         lock.unlock()
-        if let failure { fail(failure) }
+
+        if let failure {
+            fail(failure)
+            return
+        }
+
+        if shouldWriteFile, !chunk.isEmpty {
+            if let ioError = writeChunkBuffered(chunk) {
+                fail(ioError)
+                return
+            }
+        }
         report?(total, expected)
     }
 
     func sent(_ total: Int64, of expected: Int64) {
+        let now = Self.monotonicSeconds()
+        let report: (@Sendable (Int64, Int64?) -> Void)?
         lock.lock()
-        touchLocked()
+        lastActivity = now
+        if let progress = uploadProgress,
+           (expected > 0 && total >= expected) || now - lastProgressAt >= Self.progressInterval {
+            lastProgressAt = now
+            report = progress
+        } else {
+            report = nil
+        }
         lock.unlock()
-        uploadProgress?(total, expected > 0 ? expected : nil)
+        report?(total, expected > 0 ? expected : nil)
     }
 
     func complete(_ error: Error?) {
@@ -445,11 +584,29 @@ final class TaskOperation: @unchecked Sendable {
         lock.lock()
         let status = status
         let errorBody = errorBody
+        let total = bytes
+        let expectedBytes = expected
+        let shouldReportFinal: (@Sendable (Int64, Int64?) -> Void)?
+        if (200..<300).contains(status),
+           case let .file(_, _, progress) = sink,
+           let progress, lastReportedBytes < total {
+            lastReportedBytes = total
+            shouldReportFinal = progress
+        } else {
+            shouldReportFinal = nil
+        }
         lock.unlock()
         guard status != 0 else { fail(LocalDeviceAPIError.invalidResponse); return }
         guard (200..<300).contains(status) else {
             fail(LocalDeviceAPIError.http(status: status, message: Self.errorMessage(errorBody)))
             return
+        }
+        if case .file = sink {
+            if let flushError = closeFileLocked(flush: true) {
+                fail(flushError)
+                return
+            }
+            shouldReportFinal?(total, expectedBytes)
         }
         finish(.success(()))
     }
@@ -468,14 +625,12 @@ final class TaskOperation: @unchecked Sendable {
         self.task = nil
         deadline?.cancel()
         deadline = nil
-        let handle = handle
-        self.handle = nil
         let payload = data
         data = Data()
         let total = bytes
         let sink = sink
         lock.unlock()
-        try? handle?.close()
+        _ = closeFileLocked(flush: false)
         var result: Result<TaskResult, Error>
         switch outcome {
         case .success:
@@ -489,6 +644,83 @@ final class TaskOperation: @unchecked Sendable {
             result = .success(TaskResult(data: payload, bytes: Int64(payload.count)))
         }
         continuation?.resume(with: result)
+    }
+
+    private func openDownloadFile(at url: URL) -> Int32 {
+        _ = Darwin.unlink(url.path)
+        let opened = Darwin.open(url.path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600)
+        guard opened >= 0 else { return -1 }
+        if Darwin.fchmod(opened, 0o600) != 0 {
+            Darwin.close(opened)
+            _ = Darwin.unlink(url.path)
+            return -1
+        }
+        return opened
+    }
+
+    private func writeChunkBuffered(_ chunk: Data) -> Error? {
+        ioLock.lock()
+        defer { ioLock.unlock() }
+        guard fd >= 0 else { return nil }
+        if chunk.count >= Self.writeBufferCapacity {
+            if !writeBuffer.isEmpty {
+                if let err = flushBufferAlreadyLocked() { return err }
+            }
+            return chunk.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return nil }
+                return Self.writeAll(fd: fd, base: base, count: raw.count)
+            }
+        }
+        if writeBuffer.count + chunk.count > Self.writeBufferCapacity {
+            if let err = flushBufferAlreadyLocked() { return err }
+        }
+        chunk.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            writeBuffer.append(contentsOf: UnsafeBufferPointer(start: base, count: raw.count))
+        }
+        return nil
+    }
+
+    @discardableResult
+    private func closeFileLocked(flush: Bool) -> Error? {
+        ioLock.lock()
+        defer { ioLock.unlock() }
+        var flushError: Error?
+        if fd >= 0 {
+            if flush, !writeBuffer.isEmpty {
+                flushError = flushBufferAlreadyLocked()
+            }
+            Darwin.close(fd)
+            fd = -1
+        }
+        writeBuffer.removeAll(keepingCapacity: false)
+        return flushError
+    }
+
+    private func flushBufferAlreadyLocked() -> Error? {
+        guard !writeBuffer.isEmpty, fd >= 0 else { return nil }
+        let error: Error? = writeBuffer.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return nil }
+            return Self.writeAll(fd: fd, base: base, count: raw.count)
+        }
+        writeBuffer.removeAll(keepingCapacity: true)
+        return error
+    }
+
+    private static func writeAll(fd: Int32, base: UnsafeRawPointer, count: Int) -> Error? {
+        var written = 0
+        while written < count {
+            let n = Darwin.write(fd, base.advanced(by: written), count - written)
+            if n > 0 {
+                written += n
+            } else if n < 0 {
+                if errno == EINTR { continue }
+                return POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            } else {
+                return CocoaError(.fileWriteUnknown)
+            }
+        }
+        return nil
     }
 
     static func errorMessage(_ body: Data) -> String? {

@@ -1,5 +1,6 @@
 @preconcurrency import AVFoundation
 import CoreMedia
+import Darwin
 import Foundation
 
 /// Summary of a completed MPEG-TS H.264 to MP4 passthrough remux.
@@ -28,7 +29,7 @@ public struct MpegTsRemuxResult: Equatable, Sendable {
 /// changes such as front/rear camera switches), and writes an MP4 with
 /// `shouldOptimizeForNetworkUse = true`.
 public enum MpegTsToMp4Remuxer {
-    private static let readChunkSize = MpegTsDemuxer.packetSize * 348 // 65,424 bytes (exact multiple of 188)
+    private static let readChunkSize = MpegTsDemuxer.packetSize * 1_024 // 192,512 bytes (exact multiple of 188)
     private static let defaultFrameDuration90k: Int64 = 9_000 // 100 ms (10 fps default camera rate)
 
     /// Remuxes `inputURL` (MPEG-TS H.264) into `outputURL` (MP4).
@@ -111,23 +112,15 @@ public enum MpegTsToMp4Remuxer {
             throw MpegTsRemuxError.writerFailed("Empty video access unit.")
         }
 
-        var avcc = Data()
-        avcc.reserveCapacity(totalSize)
-        for nal in nalUnits {
-            var lengthBE = UInt32(nal.count).bigEndian
-            withUnsafeBytes(of: &lengthBE) { avcc.append(contentsOf: $0) }
-            avcc.append(nal)
-        }
-
         var blockBuffer: CMBlockBuffer?
         var status = CMBlockBufferCreateWithMemoryBlock(
             allocator: kCFAllocatorDefault,
             memoryBlock: nil,
-            blockLength: avcc.count,
+            blockLength: totalSize,
             blockAllocator: kCFAllocatorDefault,
             customBlockSource: nil,
             offsetToData: 0,
-            dataLength: avcc.count,
+            dataLength: totalSize,
             flags: 0,
             blockBufferOut: &blockBuffer
         )
@@ -135,17 +128,44 @@ public enum MpegTsToMp4Remuxer {
             throw MpegTsRemuxError.writerFailed("Could not allocate sample buffer (\(status)).")
         }
 
-        status = avcc.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return kCMBlockBufferBadPointerParameterErr }
-            return CMBlockBufferReplaceDataBytes(
-                with: base,
-                blockBuffer: blockBuffer,
-                offsetIntoDestination: 0,
-                dataLength: avcc.count
-            )
-        }
+        status = CMBlockBufferAssureBlockMemory(blockBuffer)
         guard status == kCMBlockBufferNoErr else {
-            throw MpegTsRemuxError.writerFailed("Could not fill sample buffer (\(status)).")
+            throw MpegTsRemuxError.writerFailed("Could not back sample buffer (\(status)).")
+        }
+
+        var destLength = 0
+        var destPointer: UnsafeMutablePointer<CChar>?
+        status = CMBlockBufferGetDataPointer(
+            blockBuffer,
+            atOffset: 0,
+            lengthAtOffsetOut: nil,
+            totalLengthOut: &destLength,
+            dataPointerOut: &destPointer
+        )
+        guard status == kCMBlockBufferNoErr, let destPointer, destLength >= totalSize else {
+            throw MpegTsRemuxError.writerFailed("Could not access sample buffer memory (\(status)).")
+        }
+
+        // Write 4-byte AVCC big-endian length prefixes + NAL payloads directly
+        // into the CMBlockBuffer in one pass (avoids intermediate Data copy).
+        destPointer.withMemoryRebound(to: UInt8.self, capacity: totalSize) { dst in
+            var writeOffset = 0
+            for nal in nalUnits {
+                let count = nal.count
+                let len = UInt32(count)
+                dst[writeOffset] = UInt8((len >> 24) & 0xFF)
+                dst[writeOffset + 1] = UInt8((len >> 16) & 0xFF)
+                dst[writeOffset + 2] = UInt8((len >> 8) & 0xFF)
+                dst[writeOffset + 3] = UInt8(len & 0xFF)
+                writeOffset += 4
+                if count > 0 {
+                    nal.withUnsafeBytes { raw in
+                        guard let src = raw.baseAddress else { return }
+                        memcpy(dst + writeOffset, src, count)
+                    }
+                    writeOffset += count
+                }
+            }
         }
 
         var timing = CMSampleTimingInfo(
@@ -153,7 +173,7 @@ public enum MpegTsToMp4Remuxer {
             presentationTimeStamp: pts,
             decodeTimeStamp: dts
         )
-        var sampleSize = avcc.count
+        var sampleSize = totalSize
         var sampleBuffer: CMSampleBuffer?
         status = CMSampleBufferCreateReady(
             allocator: kCFAllocatorDefault,
@@ -200,7 +220,8 @@ public enum MpegTsToMp4Remuxer {
         private var continuation: CheckedContinuation<MpegTsRemuxResult, Error>?
 
         // Confined to `queue`.
-        private var fileHandle: FileHandle?
+        private var inputFD: Int32 = -1
+        private var readBuffer: [UInt8] = []
         private var totalBytesRead: Int64 = 0
         private var reachedEOF = false
         private var bufferedUnits: [H264AccessUnit] = []
@@ -226,11 +247,13 @@ public enum MpegTsToMp4Remuxer {
             self.outputURL = outputURL
             self.maxInputBytes = maxInputBytes
             self.demuxer = MpegTsDemuxer(maxPESBytes: maxPESBytes)
-            do {
-                self.fileHandle = try FileHandle(forReadingFrom: inputURL)
-            } catch {
-                throw MpegTsRemuxError.ioFailed(error.localizedDescription)
+            let fd = Darwin.open(inputURL.path, O_RDONLY | O_CLOEXEC)
+            guard fd >= 0 else {
+                let message = String(cString: strerror(errno))
+                throw MpegTsRemuxError.ioFailed(message)
             }
+            self.inputFD = fd
+            self.readBuffer = [UInt8](repeating: 0, count: MpegTsToMp4Remuxer.readChunkSize)
         }
 
         deinit {
@@ -523,22 +546,25 @@ public enum MpegTsToMp4Remuxer {
         }
 
         private func readNextChunk() throws {
-            guard let handle = fileHandle else {
+            guard inputFD >= 0 else {
                 reachedEOF = true
                 return
             }
-            let chunk: Data
-            if #available(iOS 13.4, macOS 10.15.4, *) {
-                do {
-                    chunk = try handle.read(upToCount: MpegTsToMp4Remuxer.readChunkSize) ?? Data()
-                } catch {
-                    throw MpegTsRemuxError.ioFailed(error.localizedDescription)
+            var bytesRead = 0
+            while true {
+                let n = readBuffer.withUnsafeMutableBytes { raw -> Int in
+                    guard let base = raw.baseAddress else { return 0 }
+                    return Darwin.read(inputFD, base, raw.count)
                 }
-            } else {
-                chunk = handle.readData(ofLength: MpegTsToMp4Remuxer.readChunkSize)
+                if n >= 0 {
+                    bytesRead = n
+                    break
+                }
+                if errno == EINTR { continue }
+                throw MpegTsRemuxError.ioFailed(String(cString: strerror(errno)))
             }
 
-            if chunk.isEmpty {
+            if bytesRead == 0 {
                 reachedEOF = true
                 try demuxer.finish { unit in
                     bufferedUnits.append(unit)
@@ -547,24 +573,25 @@ public enum MpegTsToMp4Remuxer {
                 return
             }
 
-            totalBytesRead += Int64(chunk.count)
+            totalBytesRead += Int64(bytesRead)
             if totalBytesRead > maxInputBytes {
                 throw MpegTsRemuxError.inputTooLarge(limitBytes: maxInputBytes)
             }
 
-            try demuxer.push(chunk) { unit in
-                bufferedUnits.append(unit)
+            try readBuffer.withUnsafeBytes { raw in
+                let slice = UnsafeRawBufferPointer(rebasing: raw[0..<bytesRead])
+                try demuxer.push(slice) { unit in
+                    bufferedUnits.append(unit)
+                }
             }
         }
 
         private func closeInput() {
-            guard let handle = fileHandle else { return }
-            fileHandle = nil
-            if #available(iOS 13.4, macOS 10.15.4, *) {
-                try? handle.close()
-            } else {
-                handle.closeFile()
+            if inputFD >= 0 {
+                Darwin.close(inputFD)
+                inputFD = -1
             }
+            readBuffer.removeAll(keepingCapacity: false)
         }
     }
 }

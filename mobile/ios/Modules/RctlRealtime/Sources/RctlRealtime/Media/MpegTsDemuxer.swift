@@ -72,13 +72,14 @@ public final class MpegTsDemuxer {
     private static let h264StreamType: UInt8 = 0x1B
     private static let ptsModulus: Int64 = 1 << 33
     private static let ptsHalfModulus: Int64 = 1 << 32
+    private static let pesRetainedCapacityLimit = 512 * 1024
 
     public let maxPESBytes: Int
 
-    private var remainder = Data()
+    private var remainder: [UInt8] = []
     private var pmtPID: UInt16?
     private var videoPID: UInt16?
-    private var pesBuffer = Data()
+    private var pesBuffer: [UInt8] = []
     private var hasActivePES = false
 
     private var activeSPS: Data?
@@ -95,72 +96,114 @@ public final class MpegTsDemuxer {
     public init(maxPESBytes: Int = MpegTsDemuxer.defaultMaxPESBytes) {
         self.maxPESBytes = max(1024, maxPESBytes)
         self.remainder.reserveCapacity(Self.packetSize * 2)
+        self.pesBuffer.reserveCapacity(min(self.maxPESBytes, 64 * 1024))
     }
 
     /// Feeds raw bytes from an MPEG-TS stream and invokes `emit` for each
     /// complete H.264 access unit discovered.
     public func push(_ chunk: Data, emit: (H264AccessUnit) throws -> Void) throws {
         guard !chunk.isEmpty else { return }
+        try chunk.withUnsafeBytes { raw in
+            try push(raw, emit: emit)
+        }
+    }
 
-        if remainder.isEmpty {
-            try processBuffer(chunk, emit: emit)
-        } else {
-            remainder.append(chunk)
-            let combined = remainder
-            remainder = Data()
-            try processBuffer(combined, emit: emit)
+    /// Zero-copy raw buffer entry point used by streaming file remuxing.
+    func push(_ raw: UnsafeRawBufferPointer, emit: (H264AccessUnit) throws -> Void) throws {
+        let count = raw.count
+        guard count > 0, let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+
+        var offset = 0
+        // If a previous chunk left a partial trailing packet, stitch only the
+        // straddling packet (+1 sync verification byte) instead of copying the
+        // entire incoming chunk.
+        if !remainder.isEmpty {
+            let needed = Self.packetSize + 1
+            let take = min(count, max(0, needed - remainder.count))
+            if take > 0 {
+                remainder.append(contentsOf: UnsafeBufferPointer(start: base, count: take))
+                offset = take
+            }
+            if remainder.count < Self.packetSize {
+                return
+            }
+            var remOffset = 0
+            let remCount = remainder.count
+            try remainder.withUnsafeBufferPointer { remBuf in
+                guard let remBase = remBuf.baseAddress else { return }
+                while remOffset < remCount {
+                    if remBase[remOffset] != Self.syncByte {
+                        guard let synced = findSyncOffset(base: remBase, from: remOffset, count: remCount) else {
+                            remOffset = remCount
+                            break
+                        }
+                        remOffset = synced
+                    }
+                    guard remCount - remOffset >= Self.packetSize else { break }
+                    if remOffset + Self.packetSize < remCount, remBase[remOffset + Self.packetSize] != Self.syncByte {
+                        remOffset += 1
+                        continue
+                    }
+                    try parsePacket(base: remBase + remOffset, emit: emit)
+                    remOffset += Self.packetSize
+                }
+            }
+            let leftover = remCount - remOffset
+            if leftover == 0 {
+                remainder.removeAll(keepingCapacity: true)
+            } else if leftover <= offset {
+                // Rewind into `base` so the main in-place loop handles the sync byte cleanly.
+                offset -= leftover
+                remainder.removeAll(keepingCapacity: true)
+            } else {
+                // Leftover spans past `offset` (chunk was tiny): compact remainder and wait for more.
+                if remOffset > 0 {
+                    remainder.removeFirst(remOffset)
+                }
+                if offset < count {
+                    remainder.append(contentsOf: UnsafeBufferPointer(start: base + offset, count: count - offset))
+                }
+                return
+            }
+        }
+
+        while offset < count {
+            if base[offset] != Self.syncByte {
+                guard let synced = findSyncOffset(base: base, from: offset, count: count) else {
+                    offset = count
+                    break
+                }
+                offset = synced
+            }
+
+            guard count - offset >= Self.packetSize else {
+                break
+            }
+
+            // If there is at least one more byte after this packet and it is not
+            // a sync byte, verify we didn't lock onto a false 0x47 byte in garbage.
+            if offset + Self.packetSize < count, base[offset + Self.packetSize] != Self.syncByte {
+                offset += 1
+                continue
+            }
+
+            try parsePacket(base: base + offset, emit: emit)
+            offset += Self.packetSize
+        }
+
+        if offset < count {
+            remainder.append(contentsOf: UnsafeBufferPointer(start: base + offset, count: count - offset))
         }
     }
 
     /// Flushes any trailing buffered PES packet at end of stream.
     public func finish(emit: (H264AccessUnit) throws -> Void) throws {
         if hasActivePES, !pesBuffer.isEmpty {
-            let pending = pesBuffer
-            pesBuffer.removeAll(keepingCapacity: false)
             hasActivePES = false
-            try flushPES(pending, emit: emit)
+            try flushActivePES(emit: emit)
         }
+        pesBuffer.removeAll(keepingCapacity: false)
         remainder.removeAll(keepingCapacity: false)
-    }
-
-    // MARK: - Packet framing
-
-    private func processBuffer(_ data: Data, emit: (H264AccessUnit) throws -> Void) throws {
-        let count = data.count
-        var offset = 0
-
-        try data.withUnsafeBytes { rawBuffer in
-            guard let base = rawBuffer.bindMemory(to: UInt8.self).baseAddress else { return }
-
-            while offset < count {
-                if base[offset] != Self.syncByte {
-                    guard let synced = findSyncOffset(base: base, from: offset, count: count) else {
-                        // Discard bytes without a sync byte; keep nothing if none found.
-                        offset = count
-                        break
-                    }
-                    offset = synced
-                }
-
-                guard count - offset >= Self.packetSize else {
-                    break
-                }
-
-                // If there is at least one more byte after this packet and it is not
-                // a sync byte, verify we didn't lock onto a false 0x47 byte in garbage.
-                if offset + Self.packetSize < count, base[offset + Self.packetSize] != Self.syncByte {
-                    offset += 1
-                    continue
-                }
-
-                try parsePacket(base: base + offset, emit: emit)
-                offset += Self.packetSize
-            }
-        }
-
-        if offset < count {
-            remainder = Data(data.subdata(in: offset..<count))
-        }
     }
 
     private func findSyncOffset(base: UnsafePointer<UInt8>, from start: Int, count: Int) -> Int? {
@@ -293,31 +336,33 @@ public final class MpegTsDemuxer {
     ) throws {
         if pusi {
             if hasActivePES, !pesBuffer.isEmpty {
-                let completed = pesBuffer
-                pesBuffer = Data()
-                try flushPES(completed, emit: emit)
+                try flushActivePES(emit: emit)
             }
             guard length <= maxPESBytes else {
+                pesBuffer.removeAll(keepingCapacity: false)
+                hasActivePES = false
                 throw MpegTsRemuxError.oversizedPES(limitBytes: maxPESBytes)
             }
             hasActivePES = true
-            pesBuffer.removeAll(keepingCapacity: true)
-            pesBuffer.append(ptr, count: length)
+            let keepCapacity = pesBuffer.capacity <= Self.pesRetainedCapacityLimit
+            pesBuffer.removeAll(keepingCapacity: keepCapacity)
+            pesBuffer.append(contentsOf: UnsafeBufferPointer(start: ptr, count: length))
         } else if hasActivePES {
             guard pesBuffer.count + length <= maxPESBytes else {
                 pesBuffer.removeAll(keepingCapacity: false)
                 hasActivePES = false
                 throw MpegTsRemuxError.oversizedPES(limitBytes: maxPESBytes)
             }
-            pesBuffer.append(ptr, count: length)
+            pesBuffer.append(contentsOf: UnsafeBufferPointer(start: ptr, count: length))
         }
     }
 
-    private func flushPES(_ pes: Data, emit: (H264AccessUnit) throws -> Void) throws {
-        guard pes.count >= 9 else { return }
+    private func flushActivePES(emit: (H264AccessUnit) throws -> Void) throws {
+        let count = pesBuffer.count
+        guard count >= 9 else { return }
 
-        let parsed: (pts: Int64, dts: Int64, payloadRange: Range<Int>)? = pes.withUnsafeBytes { raw in
-            guard let bytes = raw.bindMemory(to: UInt8.self).baseAddress else { return nil }
+        let unit: H264AccessUnit? = pesBuffer.withUnsafeBufferPointer { buf -> H264AccessUnit? in
+            guard let bytes = buf.baseAddress else { return nil }
             // PES start code prefix: 0x00 0x00 0x01
             guard bytes[0] == 0x00, bytes[1] == 0x00, bytes[2] == 0x01 else { return nil }
             // Video stream_id: 0xE0..0xEF
@@ -326,10 +371,10 @@ public final class MpegTsDemuxer {
 
             let declaredLength = (Int(bytes[4]) << 8) | Int(bytes[5])
             let pesEnd: Int
-            if declaredLength > 0, 6 + declaredLength <= pes.count {
+            if declaredLength > 0, 6 + declaredLength <= count {
                 pesEnd = 6 + declaredLength
             } else {
-                pesEnd = pes.count
+                pesEnd = count
             }
 
             // Optional PES header marker bits: '10'
@@ -337,11 +382,10 @@ public final class MpegTsDemuxer {
             let ptsDtsFlags = (bytes[7] >> 6) & 0x03
             let headerDataLength = Int(bytes[8])
             let payloadStart = 9 + headerDataLength
-            guard payloadStart <= pesEnd else { return nil }
+            guard payloadStart < pesEnd else { return nil }
 
-            var pts90k: Int64
-            var dts90k: Int64
-
+            let pts90k: Int64
+            let dts90k: Int64
             if (ptsDtsFlags == 0x02 || ptsDtsFlags == 0x03), headerDataLength >= 5,
                let rawPTS = Self.decode33BitTimestamp(bytes + 9) {
                 pts90k = unwrapPTS(rawPTS)
@@ -357,57 +401,64 @@ public final class MpegTsDemuxer {
                 fallbackPTS90k += 9_000
             }
 
-            return (pts90k, dts90k, payloadStart..<pesEnd)
-        }
+            var frameNALs: [Data] = []
+            frameNALs.reserveCapacity(4)
+            var isKeyframe = false
+            var hasVCL = false
 
-        guard let parsed, !parsed.payloadRange.isEmpty else { return }
-
-        let nalUnits = Self.extractAnnexBNALUnits(from: pes, in: parsed.payloadRange, maxCount: Self.maxNALUnitsPerAccessUnit)
-        guard !nalUnits.isEmpty else { return }
-
-        var frameNALs: [Data] = []
-        frameNALs.reserveCapacity(nalUnits.count)
-        var isKeyframe = false
-        var hasVCL = false
-
-        for nal in nalUnits {
-            guard let firstByte = nal.first else { continue }
-            let nalType = firstByte & 0x1F
-            switch nalType {
-            case 7: // SPS
-                if nal.count <= Self.maxParameterSetBytes {
-                    activeSPS = nal
+            Self.scanAnnexBNALRanges(base: bytes, start: payloadStart, end: pesEnd, maxCount: Self.maxNALUnitsPerAccessUnit) { nalStart, nalLength in
+                let nalPtr = bytes + nalStart
+                let nalType = nalPtr[0] & 0x1F
+                switch nalType {
+                case 7: // SPS — skip allocation when unchanged
+                    if nalLength <= Self.maxParameterSetBytes {
+                        if !Self.dataEquals(activeSPS, ptr: nalPtr, count: nalLength) {
+                            activeSPS = Data(bytes: nalPtr, count: nalLength)
+                        }
+                    }
+                case 8: // PPS — skip allocation when unchanged
+                    if nalLength <= Self.maxParameterSetBytes {
+                        if !Self.dataEquals(activePPS, ptr: nalPtr, count: nalLength) {
+                            activePPS = Data(bytes: nalPtr, count: nalLength)
+                        }
+                    }
+                case 9: // Access Unit Delimiter — skip without allocating
+                    return
+                case 5: // IDR slice
+                    isKeyframe = true
+                    hasVCL = true
+                    frameNALs.append(Data(bytes: nalPtr, count: nalLength))
+                case 1...4: // Non-IDR VCL slices
+                    hasVCL = true
+                    frameNALs.append(Data(bytes: nalPtr, count: nalLength))
+                default:
+                    frameNALs.append(Data(bytes: nalPtr, count: nalLength))
                 }
-            case 8: // PPS
-                if nal.count <= Self.maxParameterSetBytes {
-                    activePPS = nal
-                }
-            case 9: // Access Unit Delimiter — not needed in AVCC MP4 samples
-                continue
-            case 5: // IDR slice
-                isKeyframe = true
-                hasVCL = true
-                frameNALs.append(nal)
-            case 1...4: // Non-IDR VCL slices
-                hasVCL = true
-                frameNALs.append(nal)
-            default:
-                // Keep SEI (6) and other auxiliary NALs if paired with VCL slices.
-                frameNALs.append(nal)
             }
+
+            guard hasVCL, let sps = activeSPS, let pps = activePPS else { return nil }
+            return H264AccessUnit(
+                pts90k: pts90k,
+                dts90k: dts90k,
+                isKeyframe: isKeyframe,
+                sps: sps,
+                pps: pps,
+                nalUnits: frameNALs
+            )
         }
 
-        guard hasVCL, let sps = activeSPS, let pps = activePPS else { return }
+        if let unit {
+            try emit(unit)
+        }
+    }
 
-        let unit = H264AccessUnit(
-            pts90k: parsed.pts,
-            dts90k: parsed.dts,
-            isKeyframe: isKeyframe,
-            sps: sps,
-            pps: pps,
-            nalUnits: frameNALs
-        )
-        try emit(unit)
+    @inline(__always)
+    private static func dataEquals(_ existing: Data?, ptr: UnsafePointer<UInt8>, count: Int) -> Bool {
+        guard let existing, existing.count == count else { return false }
+        return existing.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return count == 0 }
+            return memcmp(base, ptr, count) == 0
+        }
     }
 
     // MARK: - Timestamp decoding & unwrapping
@@ -471,40 +522,59 @@ public final class MpegTsDemuxer {
 
         return data.withUnsafeBytes { raw -> [Data] in
             guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return [] }
-            let end = bounds.upperBound
             var results: [Data] = []
-            var nalStart: Int?
-            var i = bounds.lowerBound
-
-            while i < end {
-                var startCodeLen = 0
-                if i + 3 <= end, base[i] == 0x00, base[i + 1] == 0x00 {
-                    if base[i + 2] == 0x01 {
-                        startCodeLen = 3
-                    } else if i + 4 <= end, base[i + 2] == 0x00, base[i + 3] == 0x01 {
-                        startCodeLen = 4
-                    }
-                }
-
-                if startCodeLen > 0 {
-                    if let currentStart = nalStart, currentStart < i {
-                        results.append(Data(bytes: base + currentStart, count: i - currentStart))
-                        if results.count >= maxCount {
-                            return results
-                        }
-                    }
-                    i += startCodeLen
-                    nalStart = i
-                } else {
-                    i += 1
-                }
+            scanAnnexBNALRanges(base: base, start: bounds.lowerBound, end: bounds.upperBound, maxCount: maxCount) { nalStart, nalLength in
+                results.append(Data(bytes: base + nalStart, count: nalLength))
             }
-
-            if let currentStart = nalStart, currentStart < end, results.count < maxCount {
-                results.append(Data(bytes: base + currentStart, count: end - currentStart))
-            }
-
             return results
+        }
+    }
+
+    /// Boyer-Moore-style 3-byte-skip Annex-B start-code scanner. Because both
+    /// `00 00 01` and `00 00 00 01` consist exclusively of bytes `<= 1`, any
+    /// byte `> 1` at `i + 2` rules out a start code beginning at `i`, `i + 1`,
+    /// or `i + 2`.
+    private static func scanAnnexBNALRanges(
+        base: UnsafePointer<UInt8>,
+        start: Int,
+        end: Int,
+        maxCount: Int,
+        visit: (Int, Int) -> Void
+    ) {
+        guard maxCount > 0, end - start >= 4 else { return }
+        var emitted = 0
+        var nalStart = -1
+        var i = start
+
+        while i + 2 < end {
+            let b2 = base[i + 2]
+            if b2 > 1 {
+                i += 3
+                continue
+            }
+            var startCodeLen = 0
+            if base[i] == 0x00 && base[i + 1] == 0x00 {
+                if b2 == 0x01 {
+                    startCodeLen = 3
+                } else if b2 == 0x00 && i + 3 < end && base[i + 3] == 0x01 {
+                    startCodeLen = 4
+                }
+            }
+            if startCodeLen > 0 {
+                if nalStart >= 0 && nalStart < i {
+                    visit(nalStart, i - nalStart)
+                    emitted += 1
+                    if emitted >= maxCount { return }
+                }
+                i += startCodeLen
+                nalStart = i
+            } else {
+                i += 1
+            }
+        }
+
+        if nalStart >= 0 && nalStart < end && emitted < maxCount {
+            visit(nalStart, end - nalStart)
         }
     }
 }

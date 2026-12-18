@@ -346,4 +346,157 @@ struct RctlRealtimeOptimizationRegressionTests {
         }
         #expect(!capture.isRunning)
     }
+
+    @Test("LocalDeviceHTTP buffered file writer preserves exact bytes, 0600 mode, and throttles progress")
+    func localDeviceHTTPBufferedWriteAndThrottledProgress() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rctl-http-reg-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dest = dir.appendingPathComponent("streamed.bin")
+        let addr = try LocalDeviceAddress("10.0.88.1:8080")
+        let client = LocalDeviceHTTP(address: addr)
+        defer { client.invalidate() }
+        let url = try client.url(for: LocalDeviceRequest(.get, "/v1/pull"))
+
+        let chunkCount = 512
+        let chunkSize = 8_192
+        let totalBytes = Int64(chunkCount * chunkSize)
+        let response = HTTPURLResponse(
+            url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Length": "\(totalBytes)"]
+        )!
+
+        final class ProgressLog: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [(Int64, Int64?)] = []
+            func append(_ pair: (Int64, Int64?)) { lock.lock(); items.append(pair); lock.unlock() }
+            var snapshot: [(Int64, Int64?)] { lock.lock(); defer { lock.unlock() }; return items }
+        }
+        let log = ProgressLog()
+        let op = TaskOperation(
+            sink: .file(dest, limit: totalBytes + 1024, progress: { r, e in log.append((r, e)) }),
+            expectedURL: url,
+            isUpload: false,
+            uploadProgress: nil
+        )
+        let result = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<TaskResult, Error>) in
+            _ = op.install(cont)
+            _ = op.response(response)
+            for idx in 0..<chunkCount {
+                let byte = UInt8(idx & 0xFF)
+                op.receive(Data(repeating: byte, count: chunkSize))
+            }
+            op.complete(nil)
+        }
+        #expect(result.bytes == totalBytes)
+        let recorded = log.snapshot
+        #expect(recorded.first?.0 == 0)
+        #expect(recorded.last?.0 == totalBytes)
+        #expect(recorded.last?.1 == totalBytes)
+        #expect(recorded.count <= 25, "Progress callbacks must be throttled, got \(recorded.count)")
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: dest.path)
+        let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(mode == 0o600)
+
+        let written = try Data(contentsOf: dest)
+        #expect(written.count == Int(totalBytes))
+        // Spot-check first, middle, and final chunk bytes across buffer flush boundaries.
+        for idx in [0, 1, 31, 32, 33, 255, 256, 511] {
+            let offset = idx * chunkSize
+            let expectedByte = UInt8(idx & 0xFF)
+            #expect(written[offset] == expectedByte)
+            #expect(written[offset + chunkSize - 1] == expectedByte)
+        }
+    }
+
+    @Test("MpegTsDemuxer Annex-B 3-byte skip scanner and arbitrary chunk-split boundaries match reference")
+    func mpegTsDemuxerEdgeCasesAndChunkBoundaries() throws {
+        // 1. Annex-B start-code edge cases: 3-byte, 4-byte, extra leading zero, false 0x00 0x00 0x02, trailing zeros
+        let annexB = Data([
+            0x00, 0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x00, 0x02, 0xAA, // 4-byte start code after extra 00 + non-start 00 00 02
+            0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, // 3-byte start code
+            0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00, 0x00, // trailing 00 00
+        ])
+        let nals = MpegTsDemuxer.extractAnnexBNALUnits(from: annexB)
+        #expect(nals.count == 3)
+        #expect(nals[0] == Data([0x67, 0x42, 0x00, 0x00, 0x02, 0xAA]))
+        #expect(nals[1] == Data([0x68, 0xCE, 0x3C]))
+        #expect(nals[2] == Data([0x65, 0x88, 0x84, 0x00, 0x00]))
+
+        // 2. Arbitrary chunk sizes (including 1, 7, 187, 188, 189, 377) must demux identically
+        var ts = Data()
+        // PAT (PID 0 -> PMT 0x0100)
+        var pat = [UInt8](repeating: 0xFF, count: 188)
+        pat[0] = 0x47; pat[1] = 0x40; pat[2] = 0x00; pat[3] = 0x10; pat[4] = 0x00
+        let patSec: [UInt8] = [0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xE1, 0x00, 0, 0, 0, 0]
+        for (i, b) in patSec.enumerated() { pat[5 + i] = b }
+        ts.append(contentsOf: pat)
+
+        // PMT (PID 0x0100 -> H.264 video PID 0x0101)
+        var pmt = [UInt8](repeating: 0xFF, count: 188)
+        pmt[0] = 0x47; pmt[1] = 0x41; pmt[2] = 0x00; pmt[3] = 0x10; pmt[4] = 0x00
+        let pmtSec: [UInt8] = [0x02, 0xB0, 0x12, 0x00, 0x01, 0xC1, 0x00, 0x00, 0xE1, 0x01, 0xF0, 0x00, 0x1B, 0xE1, 0x01, 0xF0, 0x00, 0, 0, 0, 0]
+        for (i, b) in pmtSec.enumerated() { pmt[5 + i] = b }
+        ts.append(contentsOf: pmt)
+
+        // Two video PES packets (keyframe + delta) with AUD + SPS/PPS + VCL
+        let payloads: [Data] = [
+            Data([0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x80, 0x05, 0x21, 0x00, 0x01, 0x00, 0x01,
+                  0x00, 0x00, 0x00, 0x01, 0x09, 0xF0,
+                  0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E,
+                  0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80,
+                  0x00, 0x00, 0x00, 0x01, 0x65]) + Data(repeating: 0x55, count: 300),
+            Data([0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x80, 0x05, 0x21, 0x00, 0x01, 0x46, 0x51,
+                  0x00, 0x00, 0x00, 0x01, 0x09, 0xF0,
+                  0x00, 0x00, 0x00, 0x01, 0x41]) + Data(repeating: 0x77, count: 250),
+        ]
+        var cc: UInt8 = 0
+        for pes in payloads {
+            var off = 0
+            var first = true
+            while off < pes.count {
+                let rem = pes.count - off
+                var pkt = [UInt8](repeating: 0xFF, count: 188)
+                pkt[0] = 0x47; pkt[1] = (first ? 0x40 : 0x00) | 0x01; pkt[2] = 0x01
+                if rem >= 184 {
+                    pkt[3] = 0x10 | (cc & 0x0F); cc &+= 1
+                    pes.copyBytes(to: &pkt[4], from: off..<(off + 184))
+                    off += 184
+                } else {
+                    let afTotal = 184 - rem
+                    pkt[3] = 0x30 | (cc & 0x0F); cc &+= 1
+                    pkt[4] = UInt8(afTotal - 1)
+                    if afTotal > 1 { pkt[5] = 0x00 }
+                    pes.copyBytes(to: &pkt[4 + afTotal], from: off..<(off + rem))
+                    off += rem
+                }
+                first = false
+                ts.append(contentsOf: pkt)
+            }
+        }
+
+        let refDemuxer = MpegTsDemuxer()
+        var refUnits: [H264AccessUnit] = []
+        try refDemuxer.push(ts) { refUnits.append($0) }
+        try refDemuxer.finish { refUnits.append($0) }
+        #expect(refUnits.count == 2)
+        #expect(refUnits[0].isKeyframe)
+        #expect(!refUnits[1].isKeyframe)
+
+        for splitSize in [1, 7, 13, 187, 188, 189, 377] {
+            let demuxer = MpegTsDemuxer()
+            var units: [H264AccessUnit] = []
+            var pos = 0
+            while pos < ts.count {
+                let end = min(pos + splitSize, ts.count)
+                try demuxer.push(ts.subdata(in: pos..<end)) { units.append($0) }
+                pos = end
+            }
+            try demuxer.finish { units.append($0) }
+            #expect(units == refUnits, "Chunk split size \(splitSize) must match whole-buffer demux")
+        }
+    }
 }
