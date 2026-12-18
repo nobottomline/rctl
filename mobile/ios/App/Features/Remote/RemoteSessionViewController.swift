@@ -45,6 +45,8 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
     private let statusOverlay = RemoteStatusOverlayView()
     private var keyboardPanel: RemoteKeyboardPanelView?
     private weak var toolsController: RemoteToolsViewController?
+    /// Created when the Audio tool first opens (`RemoteAudioStageHosting`).
+    private var audioIndicator: RemoteAudioStageIndicator?
     private lazy var toolCoordinator: RemoteToolCoordinator? = makeToolCoordinator()
 
     private func makeToolCoordinator() -> RemoteToolCoordinator? {
@@ -491,7 +493,7 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
         }
         view.insertSubview(panel, belowSubview: header ?? dock)
         keyboardPanel = panel
-        view.accessibilityElements = [header, statusOverlay, viewport, panel, dock].compactMap { $0 }
+        view.accessibilityElements = [header, statusOverlay, audioIndicator, viewport, panel, dock].compactMap { $0 }
         return panel
     }
 
@@ -689,6 +691,7 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
         place(dock, resting.dock)
         place(viewport, active.viewport)
         place(statusOverlay, active.viewport)
+        layoutAudioIndicator(in: active.viewport)
         viewport.inputExclusion = active.viewportOcclusion.isNull
             ? .null
             : active.viewportOcclusion.offsetBy(dx: -active.viewport.minX, dy: -active.viewport.minY)
@@ -774,5 +777,31 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
         topBar.frame = CGRect(x: 0, y: 0, width: bounds.width, height: barHeight)
         // Centered below the bar, like the scanner's camera states.
         empty.frame = CGRect(x: safe.minX + RCSpace.xl, y: barHeight, width: max(0, safe.width - 2 * RCSpace.xl), height: max(0, safe.maxY - barHeight - RCSpace.lg))
+    }
+}
+
+// MARK: - Audio indicator
+
+extension RemoteSessionViewController: RemoteAudioStageHosting {
+    func attachAudioIndicator(_ controller: RemoteAudioController) {
+        guard !tornDown, let header else { return }
+        if audioIndicator == nil {
+            let indicator = RemoteAudioStageIndicator()
+            indicator.onOpen = { [weak self] in self?.toolCoordinator?.open(.audio) }
+            view.insertSubview(indicator, belowSubview: keyboardPanel ?? header)
+            audioIndicator = indicator
+            view.accessibilityElements = [header, statusOverlay, indicator, viewport, keyboardPanel, dock].compactMap { $0 }
+            view.setNeedsLayout()
+        }
+        audioIndicator?.bind(controller)
+    }
+
+    /// Top trailing corner of the video, clear of the header and dock.
+    private func layoutAudioIndicator(in viewport: CGRect) {
+        guard let indicator = audioIndicator else { return }
+        let size = indicator.sizeThatFits(.zero)
+        let inset: CGFloat = 10
+        place(indicator, CGRect(x: viewport.maxX - inset - size.width, y: viewport.minY + inset,
+                                width: size.width, height: size.height))
     }
 }
