@@ -2,6 +2,9 @@
 // No capture/input callbacks are installed; no device or relay is contacted.
 #include "../core/net/WebRTCBridge.cpp"
 #include <cassert>
+#include <condition_variable>
+#include <set>
+#include <tuple>
 
 extern "C" bool rctl_audio_session_activate(void) { return true; }
 extern "C" void rctl_audio_boost_begin(void) {}
@@ -338,8 +341,194 @@ static void testControllerOperations() {
     puts("Controller operations channel, per-session Talk, audio lease fence and confirmed retirement passed");
 }
 
+// A real in-process controller peer: the device offers, this PeerConnection
+// answers over the session's signaling route, and the controller channels open
+// over host candidates. Nothing leaves the machine.
+struct LoopbackController {
+    std::shared_ptr<rtc::PeerConnection> pc;
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::map<std::string, std::shared_ptr<rtc::DataChannel>> channels;
+    std::set<std::string> open;
+    std::vector<std::string> transferBytes;
+    std::string id, nonce;
+};
+static LoopbackController *loopback = nullptr;
+static std::mutex channelEventsMutex;
+static std::vector<std::tuple<std::string, int, std::string, bool>> channelMessages;
+static std::map<std::pair<std::string, int>, unsigned> channelWritable;
+static void recordChannelMessage(const char *owner, int channel, const uint8_t *data, size_t length, bool binary) {
+    std::lock_guard<std::mutex> lock(channelEventsMutex);
+    channelMessages.emplace_back(owner, channel, std::string(reinterpret_cast<const char *>(data), length), binary);
+}
+static void recordChannelWritable(const char *owner, int channel) {
+    std::lock_guard<std::mutex> lock(channelEventsMutex);
+    ++channelWritable[{owner, channel}];
+}
+static void loopbackSignal(void *, const char *raw) {
+    auto message = json::parse(raw);
+    const auto kind = message.value("kind", std::string());
+    auto &peer = *loopback;
+    if (kind == "authorization_challenge") {
+        std::lock_guard<std::mutex> lock(peer.mutex);
+        peer.nonce = message["payload"]["nonce"].get<std::string>();
+        peer.changed.notify_all();
+    } else if (kind == "offer") {
+        peer.pc->setRemoteDescription(rtc::Description(message["payload"]["sdp"].get<std::string>(), "offer"));
+    } else if (kind == "candidate") {
+        peer.pc->addRemoteCandidate(rtc::Candidate(message["payload"]["candidate"].get<std::string>(), message["payload"]["mid"].get<std::string>()));
+    }
+}
+template <typename Predicate> static bool waitLoopback(Predicate predicate, int seconds = 10) {
+    std::unique_lock<std::mutex> lock(loopback->mutex);
+    return loopback->changed.wait_for(lock, std::chrono::seconds(seconds), predicate);
+}
+static void testControllerChannels() {
+    int owner;
+    rctl_webrtc_set_controller_operations(controllerRequest, controllerEnd);
+    // A device whose dispatcher does not serve the channels creates none.
+    auto plain = openController("channels-off", &owner, R"(["screen.view","terminal"])");
+    assert(plain->controllerOperations && !plain->controllerTransfer && !plain->controllerTerminal);
+    rctl_webrtc_set_controller_channels(recordChannelMessage, recordChannelWritable, 0);
+    auto viewer = openController("channels-viewer", &owner, R"(["files.read","screen.view"])");
+    assert(viewer->controllerTransfer && !viewer->controllerTerminal && viewer->controllerTransfer->label() == "controller-transfer");
+    // Not open (no peer): nothing is sent and the pump sees no room.
+    assert(!rctl_webrtc_controller_channel_send("channels-viewer", RCTL_CONTROLLER_TRANSFER, "x", 1, true));
+    assert(rctl_webrtc_controller_channel_buffered("channels-viewer", RCTL_CONTROLLER_TRANSFER) == SIZE_MAX);
+    assert(rctl_webrtc_controller_channel_buffered("channels-viewer", RCTL_CONTROLLER_TERMINAL) == SIZE_MAX);
+    assert(rctl_webrtc_controller_channel_buffered("nobody", RCTL_CONTROLLER_TRANSFER) == SIZE_MAX);
+    // Camera, lease-less scoped and LAN sessions never get them.
+    auto camera = openController("channels-camera", &owner, R"(["camera","screen.view","terminal"])", true);
+    assert(!camera->controllerTransfer && !camera->controllerTerminal);
+    rctl_webrtc_route_session("channels-legacy", discard, &owner);
+    rctl_webrtc_handle_signal(R"({"id":"channels-legacy","kind":"open","payload":{"role":"screen","scopes":["screen.view","terminal"],"ice":[]}})");
+    assert(!g_sessions.at("channels-legacy")->controllerTransfer && !g_sessions.at("channels-legacy")->controllerTerminal);
+    rctl_webrtc_route_session("channels-lan", discard, &owner);
+    start_session("channels-lan", json::array(), false, rctl::legacyWebRTCPermissions());
+    assert(!g_sessions.at("channels-lan")->controllerTransfer);
+    rctl_webrtc_close_owner(&owner);
+
+    // End to end with a real controller peer.
+    LoopbackController peer;
+    loopback = &peer;
+    peer.id = "channels-loopback";
+    peer.pc = std::make_shared<rtc::PeerConnection>(rtc::Configuration());
+    peer.pc->onLocalDescription([&](rtc::Description description) {
+        rctl_webrtc_handle_signal(json{{"id", peer.id}, {"kind", "answer"}, {"payload", {{"sdp", std::string(description)}}}}.dump().c_str());
+    });
+    peer.pc->onLocalCandidate([&](rtc::Candidate candidate) {
+        rctl_webrtc_handle_signal(json{{"id", peer.id}, {"kind", "candidate"}, {"payload", {{"candidate", std::string(candidate)}, {"mid", candidate.mid()}}}}.dump().c_str());
+    });
+    peer.pc->onDataChannel([&](std::shared_ptr<rtc::DataChannel> channel) {
+        const auto label = channel->label();
+        std::weak_ptr<rtc::DataChannel> weak = channel;
+        channel->onOpen([&, label] { std::lock_guard<std::mutex> lock(peer.mutex); peer.open.insert(label); peer.changed.notify_all(); });
+        channel->onMessage([&, label](rtc::message_variant message) {
+            if (label != "controller-transfer" && label != "controller-terminal") return;
+            std::lock_guard<std::mutex> lock(peer.mutex);
+            if (auto *bytes = std::get_if<rtc::binary>(&message)) peer.transferBytes.emplace_back(reinterpret_cast<const char *>(bytes->data()), bytes->size());
+            else peer.transferBytes.push_back(std::get<std::string>(message));
+            peer.changed.notify_all();
+        });
+        std::lock_guard<std::mutex> lock(peer.mutex);
+        peer.channels[label] = channel;
+        if (channel->isOpen()) peer.open.insert(label);   // an incoming channel can already be open
+        peer.changed.notify_all();
+    });
+    rctl_webrtc_route_session(peer.id.c_str(), loopbackSignal, &owner);
+    rctl_webrtc_handle_signal(json{{"id", peer.id}, {"kind", "open"}, {"payload", {{"role", "screen"},
+        {"scopes", {"files.read", "screen.view", "terminal"}}, {"authorization_revision", 4}, {"ice", json::array()}}}}.dump().c_str());
+    assert(waitLoopback([&] { return !peer.nonce.empty(); }));
+    rctl_webrtc_handle_signal(json{{"id", peer.id}, {"kind", "authorization_renew"}, {"payload", {{"nonce", peer.nonce}, {"authorization_revision", 4}}}}.dump().c_str());
+    assert(waitLoopback([&] { return peer.open.count("controller-transfer") && peer.open.count("controller-terminal") && peer.open.count("controller-operations"); }, 20));
+    const char *id = peer.id.c_str();
+    // onOpen counts as writable, so a transfer queued before open starts at once.
+    bool openedWritable = false;
+    for (int i = 0; i < 500 && !openedWritable; ++i) {
+        {
+            std::lock_guard<std::mutex> lock(channelEventsMutex);
+            openedWritable = channelWritable[{peer.id, RCTL_CONTROLLER_TRANSFER}] > 0 && channelWritable[{peer.id, RCTL_CONTROLLER_TERMINAL}] > 0;
+        }
+        if (!openedWritable) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(openedWritable);
+    assert(rctl_webrtc_controller_channel_buffered(id, RCTL_CONTROLLER_TRANSFER) == 0);
+
+    // Device to controller, binary and text, on the right channel.
+    const std::string frame = std::string("\x02", 1) + "frame", exit = "{\"v\":1,\"exit\":0}";
+    assert(rctl_webrtc_controller_channel_send(id, RCTL_CONTROLLER_TRANSFER, frame.data(), frame.size(), true));
+    assert(rctl_webrtc_controller_channel_send(id, RCTL_CONTROLLER_TERMINAL, exit.data(), exit.size(), false));
+    assert(waitLoopback([&] { return peer.transferBytes.size() == 2; }));
+    // Separate channels are separate streams: compare without ordering.
+    assert(std::set<std::string>(peer.transferBytes.begin(), peer.transferBytes.end()) == std::set<std::string>({frame, exit}));
+    // Controller to device reaches the dispatcher with the session id and kind.
+    {
+        std::shared_ptr<rtc::DataChannel> transfer, terminal;
+        { std::lock_guard<std::mutex> lock(peer.mutex); transfer = peer.channels["controller-transfer"]; terminal = peer.channels["controller-terminal"]; }
+        const std::byte bytes[3] = {std::byte{1}, std::byte{2}, std::byte{3}};
+        transfer->send(bytes, 3);
+        terminal->send(std::string("text"));
+    }
+    for (int i = 0; i < 500; ++i) {
+        { std::lock_guard<std::mutex> lock(channelEventsMutex); if (channelMessages.size() >= 2) break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    {
+        std::lock_guard<std::mutex> lock(channelEventsMutex);
+        assert(channelMessages.size() == 2);
+        assert(std::get<0>(channelMessages[0]) == peer.id && std::get<1>(channelMessages[0]) == RCTL_CONTROLLER_TRANSFER &&
+               std::get<2>(channelMessages[0]) == std::string("\x01\x02\x03", 3) && std::get<3>(channelMessages[0]));
+        assert(std::get<1>(channelMessages[1]) == RCTL_CONTROLLER_TERMINAL && std::get<2>(channelMessages[1]) == "text" && !std::get<3>(channelMessages[1]));
+    }
+    // Backpressure: a burst beyond the transport's own send buffer queues
+    // bytes above it, and the low-water callback fires once they drain.
+    unsigned writableBefore;
+    { std::lock_guard<std::mutex> lock(channelEventsMutex); writableBefore = channelWritable[{peer.id, RCTL_CONTROLLER_TRANSFER}]; }
+    const std::string chunk(16 * 1024 + 16, 'x');
+    size_t peak = 0;
+    for (int i = 0; i < 512; ++i) {
+        assert(rctl_webrtc_controller_channel_send(id, RCTL_CONTROLLER_TRANSFER, chunk.data(), chunk.size(), true));
+        peak = std::max(peak, rctl_webrtc_controller_channel_buffered(id, RCTL_CONTROLLER_TRANSFER));
+    }
+    assert(peak > 0);
+    assert(waitLoopback([&] { return peer.transferBytes.size() == 514; }, 30));
+    for (int i = 0; i < 500; ++i) {
+        { std::lock_guard<std::mutex> lock(channelEventsMutex); if (channelWritable[{peer.id, RCTL_CONTROLLER_TRANSFER}] > writableBefore) break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    { std::lock_guard<std::mutex> lock(channelEventsMutex); assert((channelWritable[{peer.id, RCTL_CONTROLLER_TRANSFER}] > writableBefore)); }
+
+    // An expired lease fences both directions before any teardown runs.
+    auto session = g_sessions.at(peer.id);
+    double expiry;
+    { std::lock_guard<std::mutex> lk(g_mtx); expiry = session->lease->expiresAt; session->lease->expiresAt = authorization_now() - 1; }
+    assert(!rctl_webrtc_controller_channel_send(id, RCTL_CONTROLLER_TRANSFER, "late", 4, true));
+    assert(rctl_webrtc_controller_channel_buffered(id, RCTL_CONTROLLER_TERMINAL) == SIZE_MAX);
+    {
+        std::shared_ptr<rtc::DataChannel> transfer;
+        { std::lock_guard<std::mutex> lock(peer.mutex); transfer = peer.channels["controller-transfer"]; }
+        transfer->send(std::string("ignored"));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    { std::lock_guard<std::mutex> lock(channelEventsMutex); assert(channelMessages.size() == 2); }
+    { std::lock_guard<std::mutex> lk(g_mtx); session->lease->expiresAt = expiry; }
+    // Close: callbacks are detached before the dispatcher's end runs.
+    const unsigned endsBefore = controllerEnds;
+    controllerDrained = true;
+    rctl_webrtc_handle_signal(json{{"id", peer.id}, {"kind", "close"}}.dump().c_str());
+    assert(controllerEnds > endsBefore && !g_sessions.count(peer.id));
+    assert(!rctl_webrtc_controller_channel_send(id, RCTL_CONTROLLER_TRANSFER, "x", 1, true));
+    rctl_webrtc_unroute_session(id);
+    peer.pc->close();
+    loopback = nullptr;
+    rctl_webrtc_set_controller_channels(nullptr, nullptr, 64 * 1024);
+    rctl_webrtc_set_controller_operations(nullptr, nullptr);
+    puts("Controller transfer/terminal channels: scoped creation, real open, both directions, low-water callback and lease fence passed");
+}
+
 int main() {
     testControllerOperations();
+    testControllerChannels();
     testGuestOperationsRetirement();
     testVideoPacketBudget();
     testLeaseClock();

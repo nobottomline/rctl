@@ -5,6 +5,11 @@
 // the LAN owner through gCaptureRegistry, and never take a guest's
 // reservation. Each effect re-checks the session lease immediately before it
 // touches the device. Never a generic HTTP proxy.
+//
+// Transfer openers (files.open, media.*, screen.snapshot, camera.snapshot,
+// capture.download, files.upload.begin) return a private descriptor as
+// "_fd"/"_dir_fd"; the dispatcher's transfer engine owns it from then on and
+// closes it when the transfer or the session ends.
 namespace {
 using CtlJSON = nlohmann::json;
 
@@ -285,10 +290,176 @@ static char *ctl_output(const char *owner, const CtlJSON &args) {
     return ctl_reply(result);
 }
 
+static char *ctl_descriptor(int fd, const char *name) {
+    std::string reply = CtlJSON{{"_fd", fd}, {"name", name}}.dump();
+    char *out = strdup(reply.c_str());
+    if (!out) { close(fd); ctl_fail("operation_failed"); }
+    return out;
+}
+
+// Owner-class media library access: the same opaque ids and no-follow
+// descriptor walk as guests, without the guest metadata reduction.
+static char *ctl_media(const std::string &op, const CtlJSON &args) {
+    if (op == "media.browse") {
+        const auto query = "type=" + args["type"].get<std::string>() + "&limit=100&cursor=" + std::to_string(args["cursor"].get<int64_t>());
+        int status = 200, length = 0;
+        const char *type = nullptr;
+        CtlJSON page = ctl_take_json(rctl_media_handle("/v1/media", query.c_str(), nullptr, 0, &status, &length, &type), "operation_failed");
+        if (status >= 400 || !page.is_object()) ctl_fail("operation_failed");
+        // Trim to the reply budget; the cursor continues after the last item kept.
+        const auto items = page.value("items", CtlJSON::array());
+        CtlJSON kept = CtlJSON::array();
+        size_t budget = 0;
+        for (const auto &item : items) {
+            const size_t size = item.dump(-1, ' ', false, CtlJSON::error_handler_t::replace).size() + 1;
+            if (!kept.empty() && budget + size > 48 * 1024) break;
+            budget += size;
+            kept.push_back(item);
+        }
+        CtlJSON next = page.value("next", CtlJSON(nullptr));
+        if (kept.size() < items.size()) next = args["cursor"].get<int64_t>() + (int64_t)kept.size();
+        return ctl_reply({{"items", kept}, {"total", page.value("total", 0)}, {"next", next}});
+    }
+    const auto id = args["id"].get<std::string>();
+    if (op == "media.preview" || op == "media.original") {
+        const std::string rendition = op == "media.original" ? "original" : args["rendition"].get<std::string>();
+        int fd = rctl_media_guest_open(id.c_str(), rendition.c_str());
+        if (fd < 0) ctl_fail("not_found");
+        std::unique_ptr<char, decltype(&free)> original(op == "media.original" ? rctl_media_guest_name(id.c_str()) : nullptr, free);
+        return ctl_descriptor(fd, op == "media.preview" ? "preview.jpg" : original ? original.get() : "original");
+    }
+    // media.delete: the confirmed id resolves to its Photos asset through the
+    // current index, then the SpringBoard PhotoKit owner deletes it.
+    std::unique_ptr<char, decltype(&free)> uuid(rctl_media_guest_uuid(id.c_str()), free);
+    if (!uuid) ctl_fail("not_found");
+    CtlJSON result = ctl_take_json(delete_media_asset(uuid.get()), "device_timeout");
+    rctl_media_guest_invalidate();
+    if (!result.is_object() || !result.value("ok", false)) ctl_fail("operation_failed");
+    return ctl_reply({{"ok", true}});
+}
+
+// Full-resolution PNG from SpringBoard. The shared pathname is serialized and
+// unlinked once opened, so the bytes live only in this session's descriptor.
+static char *ctl_screen_snapshot(const char *owner) {
+    std::lock_guard<std::mutex> lock(screenSnapshotMutex);
+    ctl_current(owner);
+    const char *shot = "/tmp/rctl-shot.png";
+    unlink(shot);
+    std::unique_ptr<char, decltype(&free)> reply(sb_query(RCTL_Q_SCREENSHOT, NULL, 0, 5.0), free);
+    if (!reply || reply.get()[0] != 'o') ctl_fail("capture_failed");
+    int fd = open(shot, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    unlink(shot);
+    struct stat st = {};
+    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > (64 << 20)) {
+        if (fd >= 0) close(fd);
+        ctl_fail("capture_failed");
+    }
+    return ctl_descriptor(fd, "screenshot.png");
+}
+
+// A still through the foreground app's private ticket, written to an unlinked
+// temporary file: no other session can open it by path.
+static char *ctl_camera_snapshot(const char *owner, const CtlJSON &args) {
+    const std::string principal = ctl_principal(owner);
+    std::lock_guard<std::mutex> captureLock(stillCaptureMutex);
+    ctl_current(owner);
+    {
+        std::lock_guard<std::mutex> lock(guestResourcesMutex);
+        if (guestResources.count("camera") || guestResources.count("camera-record")) ctl_fail("resource_in_use");
+    }
+    {
+        std::lock_guard<std::mutex> lock(guestStillMutex);
+        if (guestStill && guestStill->handed && !guestStill->stopped) ctl_fail("resource_in_use");
+    }
+    // The live camera owns the foreground capture; a still would interrupt it.
+    if (rctl_camera_is_enabled()) ctl_fail("resource_in_use");
+    NSData *jpeg = capture_private_still(principal, args["position"].get<std::string>() == "front" ? 2 : 1, guest_clock() + 4.0);
+    if (!jpeg.length) ctl_fail("capture_failed");
+    ctl_current(owner);
+    char path[] = "/tmp/rctl-controller-still.XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) ctl_fail("capture_failed");
+    unlink(path);
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    const uint8_t *bytes = (const uint8_t *)jpeg.bytes;
+    size_t left = jpeg.length;
+    while (left) {
+        ssize_t written = write(fd, bytes, left);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) { close(fd); ctl_fail("capture_failed"); }
+        bytes += written;
+        left -= (size_t)written;
+    }
+    return ctl_descriptor(fd, "camera.jpg");
+}
+
+// The session's own recording artifact, stopped (finalized) first.
+static char *ctl_capture_download(const char *owner, const CtlJSON &args) {
+    const std::string principal = ctl_principal(owner);
+    const bool microphone = args["kind"].get<std::string>() == "microphone";
+    std::lock_guard<std::mutex> lock(guestResourcesMutex);
+    ctl_current(owner);
+    if (!gCaptureRegistry.holds(microphone ? rctl::ExclusiveCapture::MicRecord : rctl::ExclusiveCapture::CameraRecord, principal)) ctl_fail("not_owned");
+    if (microphone) rctl_mic_set_record(false, false); else rctl_camera_record_stop();
+    int fd = open(microphone ? RCTL_MIC_REC_PATH : RCTL_CAMERA_RECORD_PATH, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) ctl_fail("not_found");
+    struct stat st = {};
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode)) { close(fd); ctl_fail("file_unavailable"); }
+    return ctl_descriptor(fd, microphone ? "microphone.m4a" : "camera.ts");
+}
+
+// system.destructive. The dispatcher has consumed the session's token; these
+// serialize with LAN and guest package changes. A dpkg run that has started
+// finishes: revocation waits for it instead of killing it.
+static char *ctl_system(const char *owner, const std::string &op, const CtlJSON &args) {
+    if (op == "system.respring") {
+        ctl_current(owner);
+        respring_device();
+        return ctl_reply({{"ok", true}});
+    }
+    std::lock_guard<std::mutex> lock(guestSystemMutex);
+    ctl_current(owner);
+    if (op == "system.tweak_toggle") {
+        const auto name = args["name"].get<std::string>();
+        if (const char *refusal = rctl::files::tweakToggleRefusal(name)) ctl_fail(refusal);
+        try {
+            toggle_tweak_pair(name, args["enabled"].get<bool>());
+        } catch (const std::runtime_error &error) {
+            ctl_fail(!strcmp(error.what(), "tweak_unavailable") ? "not_found" : "operation_failed");
+        }
+        return ctl_reply({{"ok", true}});
+    }
+    const auto id = args["id"].get<std::string>();
+    if (const char *refusal = rctl::files::packageRemovalRefusal(id)) ctl_fail(refusal);
+    CtlJSON result = ctl_take_json(rctl_pkg_remove(id.c_str()), "operation_failed");
+    const auto output = ctl_bounded_text(result.value("output", std::string()), 40 * 1024);
+    return ctl_reply({{"ok", result.value("ok", false)}, {"output", output["text"]}, {"truncated", output["truncated"]}});
+}
+
 // Release everything this session owns. Confirmed only when every step ran;
 // none of these local calls can leave work pending.
 static char *ctl_session_end(const char *owner) {
     const std::string principal = ctl_principal(owner);
+    // A still the app has not finished handing back keeps retirement pending.
+    std::shared_ptr<GuestStill> still;
+    {
+        std::lock_guard<std::mutex> lock(guestStillMutex);
+        if (guestStill && guestStill->owner == principal) {
+            still = guestStill;
+            still->ended = true;
+            still->jpeg = nil;
+            guestStillCond.notify_all();
+        }
+    }
+    if (still) {
+        notify_post("com.greatlove.rctl.cam.guest.cancel");
+        std::unique_lock<std::mutex> lock(guestStillMutex);
+        if (!guestStillCond.wait_until(lock, std::chrono::steady_clock::now() + std::chrono::milliseconds(700),
+                                       [&] { return still->stopped || !still->handed; })) {
+            ctl_fail("operation_failed");   // status >= 400: retirement stays pending
+        }
+        if (guestStill == still) guestStill.reset();
+    }
     {
         std::lock_guard<std::mutex> lock(guestResourcesMutex);
         auto retired = gCaptureRegistry.retire(principal, audio_capture_desired(), rctl_mic_listen_wanted());
@@ -405,9 +576,18 @@ static char *controller_device_action(const char *owner, const char *operation, 
             const char *mode = effective == RCTL_TALK_VIRTUAL_MIC ? "mic" : effective == RCTL_TALK_BOTH ? "both" : "speaker";
             return ctl_reply({{"mode", mode}, {"session", selected >= 0}});
         }
+        if (op == "camera.snapshot") return ctl_camera_snapshot(owner, args);
         if (op.rfind("camera.", 0) == 0) return ctl_camera(owner, op, args);
+        if (op.rfind("files.", 0) == 0) return ctl_reply(rctl::files::perform(op, args));
+        if (op.rfind("media.", 0) == 0) return ctl_media(op, args);
+        if (op == "screen.snapshot") return ctl_screen_snapshot(owner);
+        if (op == "capture.download") return ctl_capture_download(owner, args);
+        if (op.rfind("system.", 0) == 0) return ctl_system(owner, op, args);
         ctl_fail("operation_unavailable");
     } catch (const ControllerError &error) {
+        *status = 400;
+        return strdup(CtlJSON{{"error", error.what()}}.dump().c_str());
+    } catch (const rctl::transfer::Failure &error) {
         *status = 400;
         return strdup(CtlJSON{{"error", error.what()}}.dump().c_str());
     } catch (const std::exception &) {

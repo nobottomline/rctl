@@ -1,0 +1,56 @@
+#pragma once
+// Whole-filesystem file access for native controllers (files.read and
+// files.write in protocol/controller-operations-v1.md), with the protected
+// paths of DestructiveActions enforced on the lexical path, again after every
+// symlink is resolved, and on the opened descriptor itself. Results are
+// contract error codes (nullptr on success); descriptors handed out belong to
+// the caller.
+#include <streambuf>
+#include <nlohmann/json.hpp>
+#include <cstdint>
+#include <string>
+
+namespace rctl::files {
+
+// Absolute path with "", "." and ".." components removed; empty when `path`
+// is relative, contains NUL or does not fit PATH_MAX.
+std::string lexical(const std::string &path);
+bool readAllowed(const std::string &normalized);
+bool writeAllowed(const std::string &normalized);
+
+// Resolves symlinks (also a dangling final link, by hand) and refuses a
+// protected path before and after resolution.
+const char *resolveRead(const std::string &path, std::string &resolved);
+
+// {items:[{name, directory, size, mtime}], next}: directories first, then by
+// name; pages stay below the reply budget.
+const char *list(const std::string &path, int64_t cursor, nlohmann::json &result);
+// {name, directory, size, mtime, etag}
+const char *stat(const std::string &path, nlohmann::json &result);
+// A read-only descriptor of a regular file and its display name.
+const char *openRead(const std::string &path, int &fd, std::string &name);
+
+// The open parent directory of an upload target (the caller owns it) and the
+// entry name inside it.
+struct Destination {
+    int directory = -1;
+    std::string name, path;
+};
+const char *prepareUpload(const std::string &path, uint64_t size, bool overwrite, Destination &out);
+// Removes the named entry itself (a symlink, not its target; an empty
+// directory). Refuses a protected entry or a link into a protected path.
+const char *remove(const std::string &path);
+
+// The device adapter's files.* operations with canonical dispatcher
+// arguments. Transfer openers return internal descriptors: files.open gives
+// {"_fd", "name"}, files.upload.begin {"_dir_fd", "name", "path"}. Throws
+// rctl::transfer::Failure with a contract code.
+nlohmann::json perform(const std::string &operation, const nlohmann::json &arguments);
+
+// system.package_remove policy for native controllers: nullptr when dpkg may
+// run, else "protected_package", "not_found" or "operation_failed".
+const char *packageRemovalRefusal(const std::string &id, const char *statusDatabase = nullptr);
+// system.tweak_toggle: rctl's own tweaks belong to the protected rctl package.
+const char *tweakToggleRefusal(const std::string &name);
+
+} // namespace rctl::files

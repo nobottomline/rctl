@@ -38,6 +38,51 @@ static char *guest_sb(const char *owner,double deadline,const char *operation,co
     char *result=sb_query(RCTL_Q_GUEST_COMMAND,value.data(),value.size(),3.0);
     if(!result){*status=504;return strdup("{\"error\":\"device_timeout\"}");}return result;
 }
+// One JPEG from the foreground app through a private ticket (never the owner's
+// shared /tmp upload path). Used by guests and native controllers; the caller
+// holds stillCaptureMutex and has refused a live camera or pending cleanup.
+static NSData *capture_private_still(const std::string &owner,int position,double deadline) {
+    auto state=std::make_shared<GuestStill>();state->owner=owner;state->deadline=deadline;state->position=position;
+    unsigned char bytes[32];arc4random_buf(bytes,sizeof bytes);char token[65];for(unsigned i=0;i<32;i++)snprintf(token+2*i,3,"%02x",bytes[i]);state->token=token;
+    {std::lock_guard<std::mutex> lock(guestStillMutex);guestStill=state;}
+    send_media_state(false,true);
+    notify_post(position==2?"com.greatlove.rctl.cam.guest.front":"com.greatlove.rctl.cam.guest.back");
+    double remSec=std::max(0.0,state->deadline-guest_clock());
+    auto until=std::chrono::steady_clock::now()+std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(remSec));
+    NSData *jpeg=nil;
+    {
+        std::unique_lock<std::mutex> lock(guestStillMutex);
+        guestStillCond.wait_until(lock,until,[&]{return state->jpeg!=nil||state->ended;});
+        jpeg=state->jpeg;
+        state->ended=true;
+        state->jpeg=nil;
+    }
+    notify_post("com.greatlove.rctl.cam.guest.cancel");
+    dispatch_async(gAuto,^{apply_active();});
+    return jpeg;
+}
+// Enables or disables <name>.dylib and <name>.plist by renaming the pair to or
+// from .disabled inside the tweak directory, never through a link. Throws the
+// guest reasons tweak_unavailable, tweak_state_conflict, tweak_change_failed
+// and tweak_recovery_required. Callers hold guestSystemMutex.
+static void toggle_tweak_pair(const std::string &name,bool enabled) {
+    NSString *root=RCTL_ROOT_PATH_NS(@"/Library/MobileSubstrate/DynamicLibraries");
+    int dir=open(root.fileSystemRepresentation,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if(dir<0)throw std::runtime_error("tweak_unavailable");
+    std::unique_ptr<int,std::function<void(int*)>> directory(&dir,[](int *fd){close(*fd);});
+    auto dylib=name+".dylib",plist=name+".plist";
+    const std::string suffix=enabled?".disabled":"",targetSuffix=enabled?"":".disabled";
+    struct stat st={};
+    auto regular=[&](const std::string &file){return !fstatat(dir,file.c_str(),&st,AT_SYMLINK_NOFOLLOW)&&S_ISREG(st.st_mode)&&st.st_nlink==1;};
+    if(regular(dylib+targetSuffix)&&regular(plist+targetSuffix))return;
+    if(!regular(dylib+suffix)||!regular(plist+suffix)||!fstatat(dir,(dylib+targetSuffix).c_str(),&st,AT_SYMLINK_NOFOLLOW)||!fstatat(dir,(plist+targetSuffix).c_str(),&st,AT_SYMLINK_NOFOLLOW))throw std::runtime_error("tweak_state_conflict");
+    if(renameat(dir,(dylib+suffix).c_str(),dir,(dylib+targetSuffix).c_str()))throw std::runtime_error("tweak_change_failed");
+    if(renameat(dir,(plist+suffix).c_str(),dir,(plist+targetSuffix).c_str())) {
+        if(renameat(dir,(dylib+targetSuffix).c_str(),dir,(dylib+suffix).c_str()))throw std::runtime_error("tweak_recovery_required");
+        throw std::runtime_error("tweak_change_failed");
+    }
+    fsync(dir);
+}
 static char *guest_device_action(const char *owner,double deadline,const char *operation,const char *arguments,int *status,int *length,const char **contentType) {
     try {
         const auto args=GuestJSON::parse(arguments);const std::string op(operation);
@@ -152,22 +197,8 @@ static char *guest_device_action(const char *owner,double deadline,const char *o
             if(name.empty()||name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.")!=std::string::npos||name.find("..")!=std::string::npos||name.rfind("rctl",0)==0)throw std::runtime_error("invalid_tweak");
             NSString *root=RCTL_ROOT_PATH_NS(@"/Library/MobileSubstrate/DynamicLibraries");
             if(op=="system.tweak_toggle") {
-                const bool enabled=guest_bool(args,"enabled");
-                int dir=open(root.fileSystemRepresentation,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
-                if(dir<0)throw std::runtime_error("tweak_unavailable");
-                std::unique_ptr<int,std::function<void(int*)>> directory(&dir,[](int *fd){close(*fd);});
-                auto dylib=name+".dylib",plist=name+".plist";
-                const std::string suffix=enabled?".disabled":"",targetSuffix=enabled?"":".disabled";
-                struct stat st={};
-                auto regular=[&](const std::string &file){return !fstatat(dir,file.c_str(),&st,AT_SYMLINK_NOFOLLOW)&&S_ISREG(st.st_mode)&&st.st_nlink==1;};
-                if(regular(dylib+targetSuffix)&&regular(plist+targetSuffix))return strdup("{\"ok\":true}");
-                if(!regular(dylib+suffix)||!regular(plist+suffix)||!fstatat(dir,(dylib+targetSuffix).c_str(),&st,AT_SYMLINK_NOFOLLOW)||!fstatat(dir,(plist+targetSuffix).c_str(),&st,AT_SYMLINK_NOFOLLOW))throw std::runtime_error("tweak_state_conflict");
-                if(renameat(dir,(dylib+suffix).c_str(),dir,(dylib+targetSuffix).c_str()))throw std::runtime_error("tweak_change_failed");
-                if(renameat(dir,(plist+suffix).c_str(),dir,(plist+targetSuffix).c_str())) {
-                    if(renameat(dir,(dylib+targetSuffix).c_str(),dir,(dylib+suffix).c_str()))throw std::runtime_error("tweak_recovery_required");
-                    throw std::runtime_error("tweak_change_failed");
-                }
-                fsync(dir);return strdup("{\"ok\":true}");
+                toggle_tweak_pair(name,guest_bool(args,"enabled"));
+                return strdup("{\"ok\":true}");
             }
             GuestScopedFD dir(open(root.fileSystemRepresentation,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC));
             GuestScopedFD fd(dir.fd<0?-1:openat(dir.fd,(name+".dylib").c_str(),O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC));
@@ -180,7 +211,7 @@ static char *guest_device_action(const char *owner,double deadline,const char *o
             std::lock_guard<std::mutex> lock(guestSystemMutex);
             guest_current(owner,deadline);
             auto id=guest_text(args,"id",160);
-            if(!rctl_safe_id(id.c_str())||id=="com.greatlove.rctl"||id=="dpkg"||id=="apt"||id=="firmware"||id=="ellekit"||id=="mobilesubstrate"||id=="openssh")throw std::runtime_error("protected_package");
+            if(!rctl_safe_id(id.c_str())||rctl_package_name_protected(id.c_str()))throw std::runtime_error("protected_package");
             NSString *raw=[NSString stringWithContentsOfFile:RCTL_ROOT_PATH_NS(@"/var/lib/dpkg/status") encoding:NSUTF8StringEncoding error:nil];
             bool installed=false;
             for(NSString *stanza in [raw componentsSeparatedByString:@"\n\n"]) {
@@ -280,23 +311,7 @@ static char *guest_device_action(const char *owner,double deadline,const char *o
             {std::lock_guard<std::mutex> lock(guestStillMutex);if(guestStill && guestStill->handed && !guestStill->stopped)throw std::runtime_error("camera_cleanup_pending");}
             if(rctl_camera_is_enabled())throw std::runtime_error("stop_live_camera_first");
             auto position=guest_text(args,"position",8);if(position!="back"&&position!="front")throw std::runtime_error("invalid_camera_position");
-            auto state=std::make_shared<GuestStill>();state->owner=owner;state->deadline=std::min(deadline,guest_clock()+4.0);state->position=position=="front"?2:1;
-            unsigned char bytes[32];arc4random_buf(bytes,sizeof bytes);char token[65];for(unsigned i=0;i<32;i++)snprintf(token+2*i,3,"%02x",bytes[i]);state->token=token;
-            {std::lock_guard<std::mutex> lock(guestStillMutex);guestStill=state;}
-            send_media_state(false,true);
-            notify_post(position=="front"?"com.greatlove.rctl.cam.guest.front":"com.greatlove.rctl.cam.guest.back");
-            double remSec=std::max(0.0,state->deadline-guest_clock());
-            auto until=std::chrono::steady_clock::now()+std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(remSec));
-            NSData *jpeg=nil;
-            {
-                std::unique_lock<std::mutex> lock(guestStillMutex);
-                guestStillCond.wait_until(lock,until,[&]{return state->jpeg!=nil||state->ended;});
-                jpeg=state->jpeg;
-                state->ended=true;
-                state->jpeg=nil;
-            }
-            notify_post("com.greatlove.rctl.cam.guest.cancel");
-            dispatch_async(gAuto,^{apply_active();});
+            NSData *jpeg=capture_private_still(owner,position=="front"?2:1,std::min(deadline,guest_clock()+4.0));
             if(!jpeg.length)throw std::runtime_error("foreground_camera_unavailable");
             char *output=(char*)malloc(jpeg.length);
             if(!output)throw std::runtime_error("out_of_memory");

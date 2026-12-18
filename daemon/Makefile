@@ -46,7 +46,10 @@ rctld_FILES = main.mm \
               ../core/net/WebRTCBridge.cpp \
               ../core/net/GuestDispatcher.mm \
               ../core/net/ControllerDispatcher.cpp \
+              ../core/net/ControllerTransfer.cpp \
+              ../core/net/ControllerTerminal.cpp \
               ../core/net/RootShell.cpp \
+              ../core/security/ControllerFiles.cpp \
               ../core/net/WebRTCPermissions.cpp \
               ../core/net/CameraIngest.mm \
               ../core/net/MpegTsRecorder.cpp \

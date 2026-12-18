@@ -457,11 +457,11 @@ the screen, decides what a tool may do:
 Relay controllers have no generic device tunnel (see
 [CONTROLLER-AUTH.md](CONTROLLER-AUTH.md#relay-administration)); `/proxy`,
 `/stream` and `/term` stay browser-only. A relay row marked "no" is shown as
-unavailable with the reason instead of being routed another way. Lighting it
-up requires a session-owned, scope-checked native operation channel on the
-device (the guest `guest-operations` dispatcher is the closest existing
-design) — a device and protocol change with its own qualification, not an
-app change.
+unavailable with the reason instead of being routed another way. The device
+side of lighting these rows up exists: scoped
+[controller operations](../protocol/controller-operations-v1.md) with the
+`controller-transfer` and `controller-terminal` channels. A row changes only
+once the app uses them and that device path is physically qualified.
 
 Invariants:
 

@@ -174,10 +174,14 @@ confirmation token. `device.update` and `relay.admin` grant nothing on these
 channels. Scoped native sessions never receive the legacy `files` DataChannel:
 its replies are routed to the requesting channel, but v1 keeps one
 process-global upload slot and has no transfer ids. Native files use the
-session-owned `controller-transfer` v2 contract instead. Until a device
-advertises `controller.transfer_v2`, files and `system.destructive` operations
-answer `operation_unavailable`; terminal operations wait for
-`controller.terminal_v1`. A scoped open without `authorization_revision` (a
+session-owned `controller-transfer` v2 channel instead (device feature
+`controller.transfer_v2`): descriptors and temporary uploads belong to the
+session, and protected paths are refused after symlinks are resolved. The root
+terminal uses `controller-terminal` v1 (`controller.terminal_v1`), a channel
+the device creates only for a session holding `terminal`; no shell exists
+until `terminal.open` succeeds with its confirmation token. A device that does
+not advertise one of these features answers `operation_unavailable` for its
+operations. A scoped open without `authorization_revision` (a
 relay without leases) gets no operations channel. Missing, malformed, unknown,
 or self-asserted scopes grant nothing. Admin-browser and local-LAN sessions omit
 the scopes field and preserve their existing full-access behavior.
@@ -306,9 +310,11 @@ If relay delivery of a signaling `close` fails, the server closes that exact
 device WebSocket so the daemon fails closed instead of leaving P2P running.
 
 The device answers `close` for a controller session with `closed` only after
-its operations have drained and the session's capture listeners, recordings,
-camera control and speaker mute are released; until then it answers `close` and
-retries. A terminal PeerConnection state retires the controller's lease at once
+its operations have drained, its transfers are closed (descriptors closed,
+temporary uploads deleted), its terminal shell is hung up and reaped, and the
+session's capture listeners, recordings, camera control and speaker mute are
+released; until then it answers `close` and retries. A package removal already
+running is waited for, not killed. A terminal PeerConnection state retires the controller's lease at once
 instead of waiting for expiry. The relay does not yet wait for that `closed` for
 controllers the way it does for guests, so a permissions change reports no
 disconnect confirmation for a controller; the lease still bounds access.

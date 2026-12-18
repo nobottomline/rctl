@@ -132,11 +132,17 @@ test-webrtc-permissions:
 .PHONY: test
 test: test-guest-dispatcher test-controller-dispatcher test-retained-state test-release-scripts
 .PHONY: test-controller-dispatcher
+RCTL_CONTROLLER_SOURCES = core/net/ControllerTransfer.cpp core/net/ControllerTerminal.cpp core/net/RootShell.cpp \
+	core/security/ControllerFiles.cpp core/security/DestructiveActions.mm
 test-controller-dispatcher:
-	@xcrun --sdk macosx clang++ -std=c++17 -Icore \
+	@xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -Icore \
 		-Ithird_party/webrtc/.lib/libdatachannel/deps/json/single_include \
-		tests/ControllerDispatcherTest.cpp -o /tmp/rctl-controller-dispatcher-test
+		tests/ControllerDispatcherTest.cpp $(RCTL_CONTROLLER_SOURCES) -framework Foundation -o /tmp/rctl-controller-dispatcher-test
 	@/tmp/rctl-controller-dispatcher-test protocol/fixtures/controller-operations-v1.json
+	@xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -Icore \
+		-Ithird_party/webrtc/.lib/libdatachannel/deps/json/single_include \
+		tests/ControllerChannelsTest.cpp $(RCTL_CONTROLLER_SOURCES) -framework Foundation -o /tmp/rctl-controller-channels-test
+	@/tmp/rctl-controller-channels-test protocol/fixtures
 	@xcrun --sdk macosx clang++ -std=c++17 -Icore tests/CaptureResourcesTest.cpp -o /tmp/rctl-capture-resources-test
 	@/tmp/rctl-capture-resources-test
 .PHONY: test-retained-state
