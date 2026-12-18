@@ -80,6 +80,9 @@ enum RemoteKeyboardKey: String, CaseIterable, Identifiable {
 enum RemoteTextInputResult: Equatable {
     case sent(characterCount: Int)
     case rejected(message: String)
+    /// Accepted and still on its way (non-ASCII text pasted through the
+    /// device pasteboard); the final result arrives separately.
+    case pending
 }
 
 @MainActor
@@ -103,6 +106,14 @@ final class RemoteSessionModel: ObservableObject {
     /// Features the device advertised (LAN capabilities or the relay device
     /// list). Nil until known; tools treat unknown features as unconfirmed.
     @Published private(set) var deviceFeatures: Set<String>?
+    /// The device's protocol level (LAN capabilities or the relay device
+    /// list). Nil until known. A different major never connects.
+    @Published private(set) var deviceProtocol: WireProtocolVersion?
+    /// Every touch and key actually sent in Control, for macro recording.
+    var onInputSent: ((RemoteMacroInput) -> Void)?
+    /// Fires whenever Control ends (mode change, connection change, stall,
+    /// suspension, rejected input). Input tools stop and release with it.
+    let controlEnded = PassthroughSubject<Void, Never>()
 
     let session: RctlRealtimeSession
     /// Device access for the remote tools; ends with `endSession()`.
@@ -151,15 +162,19 @@ final class RemoteSessionModel: ObservableObject {
         }
         let http: LocalDeviceHTTP?
         let relayFeatures: Set<String>?
+        var relayProtocol: WireProtocolVersion?
         switch target {
         case let .local(address):
             http = LocalDeviceHTTP(address: address)
             relayFeatures = nil
         case let .relay(deviceID):
             http = nil
-            relayFeatures = appModel.devices.first { $0.id == deviceID }.map { Set($0.features) }
+            let device = appModel.devices.first { $0.id == deviceID }
+            relayFeatures = device.map { Set($0.features) }
+            relayProtocol = RemoteCompatibilityNotice.version(major: device?.protocolMajor, minor: device?.protocolMinor)
         }
         deviceFeatures = relayFeatures
+        deviceProtocol = relayProtocol
         let scopes: Set<String>? = http == nil ? Set((appModel.profile?.controller.scopes ?? []).map(\.rawValue)) : nil
         services = RemoteDeviceServices(
             http: http, realtime: session, deviceName: deviceName,
@@ -253,8 +268,10 @@ final class RemoteSessionModel: ObservableObject {
             case let .local(address):
                 let capabilities = try await localClient.capabilities(at: address, camera: selectedMedia == .camera)
                 let features = Set(capabilities.features)
+                let version = capabilities.protocolVersion
                 await MainActor.run { [weak self] in
                     if self?.deviceFeatures != features { self?.deviceFeatures = features }
+                    if self?.deviceProtocol != version { self?.deviceProtocol = version }
                 }
                 return address.signalingRequest(camera: selectedMedia == .camera)
             }
@@ -354,15 +371,57 @@ final class RemoteSessionModel: ObservableObject {
         // UI cancellation can arrive after the mode changed to View.
         if phase == 2 {
             guard activeTouches.remove(finger) != nil else { return }
-            if !session.enqueueControl(.touch(phase: phase, finger: finger, x: x, y: y)) { inputRejected() }
+            if session.enqueueControl(.touch(phase: phase, finger: finger, x: x, y: y)) {
+                onInputSent?(.touch(phase: phase, finger: finger, x: x, y: y))
+            } else { inputRejected() }
             return
         }
         guard interactionMode == .control, canControl else { return }
         guard phase == 0 || (phase == 1 && activeTouches.contains(finger)) else { return }
         if session.enqueueControl(.touch(phase: phase, finger: finger, x: x, y: y)) {
             activeTouches.insert(finger)
+            onInputSent?(.touch(phase: phase, finger: finger, x: x, y: y))
         } else { inputRejected() }
     }
+
+    /// One keyboard-page key from a physical keyboard or a macro: `down` 1
+    /// presses, 0 releases, 2 taps. Presses need Control; a release is always
+    /// allowed so a key held before Control ended can still come up.
+    @discardableResult
+    func sendKey(usage: Int, down: Int) -> Bool {
+        guard (0...2).contains(down), (0...0xffff).contains(usage) else { return false }
+        if down != 0 { guard interactionMode == .control, canControl else { return false } }
+        let message: ControlMessage = down == 2
+            ? .keyTap(page: HIDKeyboard.page, usage: usage)
+            : .key(page: HIDKeyboard.page, usage: usage, down: down == 1)
+        guard session.enqueueControl(message) else {
+            inputRejected()
+            return false
+        }
+        onInputSent?(.key(usage: usage, down: down))
+        return true
+    }
+
+    /// Command-V on the device, after the text was placed on its pasteboard
+    /// (non-ASCII text on a LAN session). Queued behind pending typing.
+    func sendPasteShortcut() -> Bool {
+        guard interactionMode == .control, canControl,
+              let delay = reserveKeyboardWindow(duration: Self.textKeyInterval * 2) else { return false }
+        let command = 0xe3
+        let messages = [
+            ScheduledControlMessage(.key(page: HIDKeyboard.page, usage: command, down: true), after: delay),
+            ScheduledControlMessage(.keyTap(page: HIDKeyboard.page, usage: 0x19), after: delay + 0.012),
+            ScheduledControlMessage(.key(page: HIDKeyboard.page, usage: command, down: false), after: delay + 0.036),
+        ]
+        guard session.enqueueKeyboardControls(messages) else {
+            inputRejected()
+            return false
+        }
+        return true
+    }
+
+    /// Text input can reach the device now (Control on a live screen).
+    var acceptsInput: Bool { interactionMode == .control && canControl }
 
     func sendHardware(_ action: RemoteHardwareAction) {
         guard interactionMode == .control, canControl else { return }
@@ -402,7 +461,9 @@ final class RemoteSessionModel: ObservableObject {
             case let .tooLong(maximumCharacters):
                 return .rejected(message: "Text is limited to \(maximumCharacters) characters per send.")
             case let .unsupportedCharacter(character):
-                return .rejected(message: "The character '\(character)' needs clipboard support, which is not available yet.")
+                return .rejected(message: accessPath.label == "LAN"
+                    ? "The character '\(character)' cannot be typed as a key press."
+                    : "The character '\(character)' can only be sent over a local network connection.")
             }
         } catch {
             return .rejected(message: "The text could not be converted to keyboard input.")
@@ -460,6 +521,7 @@ final class RemoteSessionModel: ObservableObject {
         activeTouches.removeAll()
         keyboardAvailableAt = 0
         session.releaseAllControl()
+        controlEnded.send()
     }
 
     private func inputRejected() {

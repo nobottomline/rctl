@@ -374,6 +374,27 @@ struct RemoteToolsPresentation: Equatable {
     let actionsEnabled: Bool
     /// Every remote tool with its current availability, in display order.
     var tools: [RemoteToolEntryPresentation] = []
+    /// Link status line ("Connected · Local network · 12 ms"); nil while unknown.
+    var link: RemoteLinkHealth?
+}
+
+extension RemoteLinkHealth {
+    /// The status line for Session Controls: the quality, then the round
+    /// trip. The route has its own row there, so it is left out.
+    var statusText: String {
+        let quality = summary.components(separatedBy: " · ").first ?? summary
+        guard let latency, level != .connecting, level != .down else { return quality }
+        return "\(quality) · \(latency)"
+    }
+
+    var tone: RemoteTone {
+        switch level {
+        case .good: .success
+        case .fair: .accent
+        case .poor, .down: .danger
+        case .connecting: .secondary
+        }
+    }
 }
 
 struct RemoteToolEntryPresentation: Equatable {
