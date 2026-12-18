@@ -34,11 +34,14 @@ import { SessionsSection } from "./sessions-section"
  * never resizes it; a long tab scrolls inside.
  */
 
-const TABS: { id: SettingsSection; label: string; icon: LucideIcon }[] = [
-  { id: "appearance", label: "Appearance", icon: PaletteIcon },
-  { id: "relay", label: "Relay", icon: ServerIcon },
-  { id: "updates", label: "Server updates", icon: DownloadIcon },
-  { id: "sessions", label: "Admin sessions", icon: UsersIcon },
+// On a phone the four tabs share the width evenly, without icons and with
+// short names, so all four show down to 320 px instead of one scrolling
+// out of sight.
+const TABS: { id: SettingsSection; label: string; short: string; icon: LucideIcon }[] = [
+  { id: "appearance", label: "Appearance", short: "Theme", icon: PaletteIcon },
+  { id: "relay", label: "Relay", short: "Relay", icon: ServerIcon },
+  { id: "updates", label: "Server updates", short: "Updates", icon: DownloadIcon },
+  { id: "sessions", label: "Admin sessions", short: "Sessions", icon: UsersIcon },
 ]
 
 export function SettingsDialog({
@@ -67,9 +70,10 @@ export function SettingsDialog({
   const tabs = (
     <TabsList className="h-9! w-full justify-start overflow-x-auto overflow-y-hidden no-scrollbar sm:w-auto">
       {TABS.map((t) => (
-        <TabsTrigger key={t.id} value={t.id} className="flex-none px-3 text-[13px]">
-          <t.icon className="size-3.5" />
-          {t.label}
+        <TabsTrigger key={t.id} value={t.id} className="min-w-0 flex-1 px-2 text-[13px] sm:flex-none sm:px-3">
+          <t.icon className="size-3.5 max-sm:hidden" />
+          <span className="sm:hidden">{t.short}</span>
+          <span className="max-sm:hidden">{t.label}</span>
         </TabsTrigger>
       ))}
     </TabsList>
