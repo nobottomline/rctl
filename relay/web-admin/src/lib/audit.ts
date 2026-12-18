@@ -19,7 +19,9 @@ import {
   ShieldCheck,
   Smartphone,
   Trash2,
+  UserCheck,
   Wifi,
+  WifiOff,
   type LucideProps,
 } from 'lucide-react'
 import { humanizeEvent } from './format'
@@ -40,7 +42,7 @@ export const AUDIT_META: Record<string, { label: string; tone: Tone; icon: Compo
   admin_device_deleted: { label: 'Device deleted', tone: 'danger', icon: Trash2 },
   admin_device_update_started: { label: 'Device update started', tone: 'signal', icon: Download },
   admin_device_local_access_changed: { label: 'Local network access changed', tone: 'signal', icon: Wifi },
-  admin_device_respring_requested: { label: 'Device restart requested', tone: 'muted', icon: RefreshCw },
+  admin_device_respring_requested: { label: 'SpringBoard restart requested', tone: 'muted', icon: RefreshCw },
   admin_host_update_request: { label: 'Relay update requested', tone: 'signal', icon: Download },
   admin_device_package_created: { label: 'Device package created', tone: 'signal', icon: Package },
   admin_device_package_failed: { label: 'Device package failed', tone: 'danger', icon: AlertTriangle },
@@ -74,12 +76,35 @@ export const AUDIT_META: Record<string, { label: string; tone: Tone; icon: Compo
   guest_permissions_changed: { label: 'Guest permissions changed', tone: 'signal', icon: ShieldCheck },
   guest_access_revoked: { label: 'Guest access revoked', tone: 'danger', icon: Ban },
   guest_grant_deleted: { label: 'Guest link deleted', tone: 'danger', icon: Trash2 },
+  guest_invitation_claimed: { label: 'Guest joined', tone: 'online', icon: UserCheck },
+  guest_session_ended: { label: 'Guest left', tone: 'muted', icon: LogOut },
+  guest_history_retention_applied: { label: 'Old guest links auto-cleared', tone: 'muted', icon: History },
   history_retention_applied: { label: 'Old history auto-cleared', tone: 'muted', icon: History },
 }
 
 // Human label for an audit event, reused by the session/controller detail lists.
 export function auditLabel(event: string): string {
   return AUDIT_META[event]?.label ?? humanizeEvent(event)
+}
+
+/**
+ * The label of one entry, where its detail makes it more exact than the
+ * event's own ("Local access set to relay only" rather than "changed").
+ */
+export function auditEntryMeta(e: { event: string; detail?: string }): { label: string; tone: Tone; icon: ComponentType<LucideProps> } {
+  const meta = auditMeta(e.event)
+  if (e.event === 'admin_device_local_access_changed' && e.detail) {
+    if (e.detail.includes('"relay-only"')) return { ...meta, label: 'Device set to relay only', icon: WifiOff }
+    if (e.detail.includes('"lan"')) return { ...meta, label: 'Local network access allowed' }
+  }
+  if (e.event === 'admin_host_update_request' && e.detail) {
+    // The relay records the updater path ("/check"); accept it without the slash too.
+    const action = /"action":\s*"\/?(\w+)"/.exec(e.detail)?.[1]
+    if (action === 'check') return { ...meta, label: 'Checked for a relay update', tone: 'muted' }
+    if (action === 'install') return { ...meta, label: 'Relay update started' }
+    if (action === 'policy') return { ...meta, label: 'Relay update policy changed', tone: 'muted', icon: Pencil }
+  }
+  return meta
 }
 
 /** The tone and glyph of an event; unknown events read as quiet. */

@@ -41,9 +41,11 @@ const AUDIT_POLL_MS = 30_000
 const RETRY_MS = 3_000
 // The response is bounded by the real row count and the list is
 // virtualized, so a long history is cheap to hold.
-const AUDIT_LIMIT = 10_000
+export const AUDIT_LIMIT = 10_000
 
 export type AuthState = "checking" | "reconnecting" | "signed-in" | "signed-out"
+
+export type AuditStatus = "loading" | "ready" | "error"
 
 /** Whether the last poll reached the relay. */
 export type Connection = "live" | "unreachable"
@@ -56,6 +58,11 @@ export type AdminData = {
   controllers: Controller[]
   grants: GuestGrant[]
   audit: AuditEntry[]
+  /**
+   * Whether the audit log has loaded: "loading" until the first answer,
+   * "error" when the last request failed (`audit` keeps what it had).
+   */
+  auditStatus: AuditStatus
   status: RelayStatus | null
   /** Device totals by the one definition of online (lib/online). */
   counts: DeviceCounts
@@ -123,6 +130,7 @@ export function AdminDataProvider({ children }: { children: ReactNode }) {
   const [live, setLive] = useState<Live>(EMPTY)
   const [grants, setGrants] = useState<GuestGrant[]>([])
   const [audit, setAudit] = useState<AuditEntry[]>([])
+  const [auditStatus, setAuditStatus] = useState<AuditStatus>("loading")
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [connection, setConnection] = useState<Connection>("live")
@@ -161,8 +169,14 @@ export function AdminDataProvider({ children }: { children: ReactNode }) {
   const reloadAudit = useCallback(() => {
     api
       .audit(AUDIT_LIMIT)
-      .then((r) => setAudit(r.audit || []))
-      .catch(() => {})
+      .then((r) => {
+        setAudit(r.audit || [])
+        setAuditStatus("ready")
+      })
+      .catch((err) => {
+        if (err instanceof ApiError && err.status === 401) return
+        setAuditStatus("error")
+      })
   }, [])
 
   // The first load. A restart is not a logout: keep the cookie and retry a
@@ -215,6 +229,7 @@ export function AdminDataProvider({ children }: { children: ReactNode }) {
     setLive(EMPTY)
     setGrants([])
     setAudit([])
+    setAuditStatus("loading")
     setConnection("live")
     setLoadedAt(null)
   }, [])
@@ -290,6 +305,7 @@ export function AdminDataProvider({ children }: { children: ReactNode }) {
       loadedAt,
       grants,
       audit,
+      auditStatus,
       loading,
       refreshing,
       reload,
@@ -310,6 +326,7 @@ export function AdminDataProvider({ children }: { children: ReactNode }) {
       loadedAt,
       grants,
       audit,
+      auditStatus,
       loading,
       refreshing,
       reload,

@@ -155,6 +155,9 @@ export const api = {
 
   status: () => request<RelayStatus>('/api/admin/status'),
   audit: (limit = 100) => request<AuditResponse>(`/api/admin/audit?limit=${limit}`),
+  /** Rows older than `beforeId`; a relay without paging ignores it and answers the newest. */
+  auditBefore: (beforeId: number, limit: number) =>
+    request<AuditResponse>(`/api/admin/audit?before_id=${beforeId}&limit=${limit}`),
 
   enrollments: () => request<EnrollmentsResponse>('/api/admin/enrollments'),
   createEnrollment: (opts: CreateEnrollmentOptions = {}) =>
