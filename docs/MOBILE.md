@@ -466,7 +466,8 @@ the screen, decides what a tool may do:
 Relay controllers have no generic device tunnel (see
 [CONTROLLER-AUTH.md](CONTROLLER-AUTH.md#relay-administration)); `/proxy`,
 `/stream` and `/term` stay browser-only. The relay rows above travel on the
-screen peer's `controller-operations` channel
+current peer's `controller-operations` channel (the screen, or the camera on
+current devices)
 ([controller operations v1](../protocol/controller-operations-v1.md)). A relay
 capability is offered only when the relay device list advertises
 `controller.operations_v1`, the channel is open on the current peer and the

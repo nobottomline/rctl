@@ -40,6 +40,8 @@ final class SystemRemotePhotoLibrarySaver: RemotePhotoLibrarySaving {
 
     func savePhotoData(_ data: Data) async throws {
         guard #available(iOS 14, *) else {
+            // The UIKit path decodes the whole image first; refuse huge canvases.
+            try RemoteImageLimits.validate(data, maxSide: RemoteImageLimits.maxLibraryPixelsPerSide)
             guard let image = UIImage(data: data) else {
                 throw RemotePhotoLibraryError.saveFailed("Could not read this image.")
             }
@@ -57,7 +59,9 @@ final class SystemRemotePhotoLibrarySaver: RemotePhotoLibrarySaving {
             if kind == .video {
                 try await LegacyPhotoAlbumWriter.saveVideo(at: url)
             } else {
-                guard let image = UIImage(contentsOfFile: url.path) else {
+                let data = try Data(contentsOf: url, options: .mappedIfSafe)
+                try RemoteImageLimits.validate(data, maxSide: RemoteImageLimits.maxLibraryPixelsPerSide)
+                guard let image = UIImage(data: data) else {
                     throw RemotePhotoLibraryError.saveFailed("Could not read this image.")
                 }
                 try await LegacyPhotoAlbumWriter.saveImage(image)
@@ -116,8 +120,8 @@ extension RemotePhotoLibraryError {
         let nsError = error as NSError
         let denied: Set<Int>
         switch nsError.domain {
-        case "PHPhotosErrorDomain": denied = [3310, 3311]
-        case "ALAssetsLibraryErrorDomain": denied = [-3310, -3311]
+        case "PHPhotosErrorDomain": denied = [3310, 3311, 3312]
+        case "ALAssetsLibraryErrorDomain": denied = [-3310, -3311, -3312]
         default: denied = []
         }
         self = denied.contains(nsError.code) ? .accessDenied : .saveFailed(nsError.localizedDescription)

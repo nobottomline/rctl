@@ -214,6 +214,10 @@ final class RemotePhotoThumbnailCache {
               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
               let height = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+              // ImageIO decodes each GIF frame at its full canvas before
+              // downsampling, so the canvas itself must be bounded.
+              width > 0, height > 0,
+              width <= RemoteImageLimits.maxPixelsPerSide, height <= RemoteImageLimits.maxPixelsPerSide,
               let plan = animationDecodePlan(frameCount: CGImageSourceGetCount(source),
                                              pixelWidth: width, pixelHeight: height,
                                              maxPixelSize: maxPixelSize, maxFrames: maxFrames,

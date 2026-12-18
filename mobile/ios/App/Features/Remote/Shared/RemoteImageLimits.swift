@@ -9,6 +9,9 @@ enum RemoteImageLimits {
     /// Longest side accepted. The largest iPad screen (2732 px) and iPad
     /// camera stills (4032 px) fit well under it.
     static let maxPixelsPerSide = 8_192
+    /// Library originals (panoramas included) saved through the iOS 13 UIKit
+    /// path, which decodes the full bitmap before writing it.
+    static let maxLibraryPixelsPerSide = 16_384
 
     enum Failure: LocalizedError, Equatable {
         case unreadable
