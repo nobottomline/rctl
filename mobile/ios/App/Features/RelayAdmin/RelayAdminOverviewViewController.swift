@@ -27,7 +27,7 @@ struct RelayAdminOverviewState: Equatable {
                  caption: offline > 0 ? "\(offline) offline" : "All connected"),
             Tile(id: "pending", title: "Awaiting approval", value: String(status.devicesPending),
                  caption: status.devicesPending > 0 ? "Review in Devices" : "Nothing to review"),
-            Tile(id: "sessions", title: "Browser sessions", value: String(status.sessions), caption: "Signed in to browser admin"),
+            Tile(id: "sessions", title: "Browser sessions", value: String(status.sessions), caption: "In browser admin"),
             Tile(id: "version", title: "Relay version", value: status.version, caption: "Up \(RelayAdminFormat.uptime(status.uptimeSeconds))"),
             Tile(id: "protocol", title: "Protocol", value: "\(status.protocolMajor).\(status.protocolMinor)", caption: nil),
             Self.targetTile(id: "rootful", title: "Rootful device target", configured: status.updateConfigured, version: status.updateTargetVersion),
@@ -35,7 +35,7 @@ struct RelayAdminOverviewState: Equatable {
                             version: status.rootlessUpdateTargetVersion),
             Tile(id: "retention", title: "History retention",
                  value: status.historyRetentionSeconds > 0 ? RelayAdminFormat.durationWords(status.historyRetentionSeconds) : "Kept",
-                 caption: status.historyRetentionSeconds > 0 ? "Revoked and used items" : "Until cleared by hand"),
+                 caption: status.historyRetentionSeconds > 0 ? "For ended items" : "Until cleared"),
         ]
         var details: [Detail] = []
         if let started = status.startedAt {

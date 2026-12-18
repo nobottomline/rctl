@@ -265,8 +265,9 @@ final class AdminSectionRow: RCControl {
     private let selectionLayer = CALayer()
     private let pressLayer = CALayer()
     private var trailing: Trailing = .none
-    private static let insets = UIEdgeInsets(top: 10, left: 12, bottom: 10, right: 14)
-    private static let tileSide: CGFloat = 36
+    /// Same geometry as `RCListRow`, so tiles and separators line up with neighboring groups.
+    private static let insets = RCListRow.insets
+    private static let tileSide = RCListRow.tileSide
 
     init(section: RelayAdminSection) {
         tile = RCIconTile(glyph: section.glyph, tone: .neutral, side: Self.tileSide)

@@ -79,14 +79,14 @@ struct RelayAdminHubState: Equatable {
         let pending = devices.map { $0.filter { $0.status == .pending }.count } ?? status?.devicesPending ?? 0
         if pending > 0 {
             items.append(Attention(id: "pending", title: "\(RelayAdminFormat.plural(pending, "device")) awaiting approval",
-                                   detail: "Approve the ones you recognize. Delete the rest.",
+                                   detail: "Review them in Devices",
                                    glyph: .shieldAlert, tone: .signal, section: .devices))
         }
         if let devices, let status {
             let updatable = devices.filter { RelayAdminDeviceRules.canUpdate($0, status: status) }
             if !updatable.isEmpty {
                 let targets = Set(updatable.compactMap { RelayAdminDeviceRules.updateTarget(for: $0, status: status).version })
-                let detail = targets.count == 1 ? "Version \(targets.first!) is ready to install." : "Newer versions are ready to install."
+                let detail = targets.count == 1 ? "Version \(targets.first!) is ready" : "Newer versions are ready"
                 items.append(Attention(id: "device-updates", title: "\(RelayAdminFormat.plural(updatable.count, "device")) can be updated",
                                        detail: detail, glyph: .download, tone: .signal, section: .devices))
             }
@@ -95,7 +95,7 @@ struct RelayAdminHubState: Equatable {
             let incompatible = devices.filter { !$0.compatible && $0.status != .revoked }.count
             if incompatible > 0 {
                 items.append(Attention(id: "incompatible", title: "\(RelayAdminFormat.plural(incompatible, "device")) cannot connect",
-                                       detail: "Their protocol is no longer supported. Update rctl on them.",
+                                       detail: "Protocol no longer supported",
                                        glyph: .triangleAlert, tone: .danger, section: .devices))
             }
         }
@@ -105,7 +105,7 @@ struct RelayAdminHubState: Equatable {
                                        detail: RelayAdminFormat.hostUpdatePhase(updates.phase), glyph: .download, tone: .signal, section: .updates))
             } else if updates.available, let latest = updates.latest {
                 items.append(Attention(id: "relay-update", title: "Relay update available",
-                                       detail: "Version \(latest) · installed \(updates.installed)", glyph: .download, tone: .signal, section: .updates))
+                                       detail: "\(latest) · installed \(updates.installed)", glyph: .download, tone: .signal, section: .updates))
             }
         }
         return items
