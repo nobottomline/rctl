@@ -1,25 +1,31 @@
 import { useRef, useState } from 'react'
 import { cn } from '../lib/cn'
+import { Tap } from '../lib/tap'
 
-// The keys a touch keyboard lacks, in a row under the terminal: esc, tab, a
-// sticky ctrl, ^C, the arrows, then the rest. Each sends the bytes a real
-// terminal would. Keys act on pointerdown and prevent the default, so focus
-// never leaves the terminal and the soft keyboard stays up.
-const KEYS: { label: string; seq: string; name?: string }[] = [
+// The keys a touch keyboard lacks, under the terminal: esc, tab, a sticky
+// ctrl, the arrows and a few symbols, with ^C, ^D and ^Z last, away from the
+// keys a thumb reaches for most. Each sends the bytes a real terminal would.
+// A key acts on a tap (lib/tap), never on the press, so a finger sliding
+// across the row sends nothing; the press is prevented so focus never leaves
+// the terminal and the soft keyboard stays up. The row wraps instead of
+// scrolling: two rows on a phone, one where there is room.
+type TermKey = { label: string; seq: string; name?: string }
+const KEYS: TermKey[] = [
   { label: 'esc', seq: '\x1b', name: 'Escape' },
   { label: 'tab', seq: '\t', name: 'Tab' },
-  { label: '^C', seq: '\x03', name: 'Control C' },
+  { label: 'ctrl', seq: '', name: 'Control' },
   { label: '←', seq: '\x1b[D', name: 'Left' },
   { label: '↑', seq: '\x1b[A', name: 'Up' },
   { label: '↓', seq: '\x1b[B', name: 'Down' },
   { label: '→', seq: '\x1b[C', name: 'Right' },
-  { label: '^D', seq: '\x04', name: 'Control D' },
-  { label: '^Z', seq: '\x1a', name: 'Control Z' },
-  { label: '^L', seq: '\x0c', name: 'Control L' },
   { label: '|', seq: '|' },
   { label: '~', seq: '~' },
   { label: '/', seq: '/' },
   { label: '-', seq: '-' },
+  { label: '^L', seq: '\x0c', name: 'Control L' },
+  { label: '^C', seq: '\x03', name: 'Control C' },
+  { label: '^D', seq: '\x04', name: 'Control D' },
+  { label: '^Z', seq: '\x1a', name: 'Control Z' },
 ]
 
 /** Ctrl applied to one typed character: letters and @[\]^_ map to C0 controls. */
@@ -51,33 +57,39 @@ export function useCtrlLatch() {
   }
 }
 
-const KEY = 'grid h-9 min-w-10 shrink-0 place-items-center rounded-lg px-2.5 font-figure text-[13px] text-foreground outline-none transition-colors duration-100'
+const KEY = 'grid h-9 min-w-0 place-items-center rounded-lg font-figure text-[13px] text-foreground outline-none transition-colors duration-100'
 
 export function TerminalKeys({ send, ctrl }: { send: (seq: string) => void; ctrl: ReturnType<typeof useCtrlLatch> }) {
-  const press = (seq: string) => (event: React.PointerEvent) => {
-    event.preventDefault()
-    send(seq)
-  }
+  const tap = useRef(new Tap<string>())
+  const lastPointer = useRef(-Infinity)
+  const act = (key: TermKey) => (key.label === 'ctrl' ? ctrl.toggle() : send(key.seq))
   return (
-    <div role="toolbar" aria-label="Terminal keys" className="glass-bar no-scrollbar flex shrink-0 gap-1 overflow-x-auto border-t border-border px-2 py-1.5">
-      {KEYS.slice(0, 2).map((key) => (
-        <button key={key.label} type="button" tabIndex={-1} aria-label={key.name} onPointerDown={press(key.seq)} className={cn(KEY, 'bg-wash active:bg-wash-strong')}>{key.label}</button>
-      ))}
-      <button
-        type="button"
-        tabIndex={-1}
-        aria-label="Control"
-        aria-pressed={ctrl.armed}
-        onPointerDown={(event) => {
-          event.preventDefault()
-          ctrl.toggle()
-        }}
-        className={cn(KEY, ctrl.armed ? 'bg-primary text-primary-foreground' : 'bg-wash active:bg-wash-strong')}
-      >
-        ctrl
-      </button>
-      {KEYS.slice(2).map((key) => (
-        <button key={key.label} type="button" tabIndex={-1} aria-label={key.name} onPointerDown={press(key.seq)} className={cn(KEY, 'bg-wash active:bg-wash-strong')}>{key.label}</button>
+    <div role="toolbar" aria-label="Terminal keys" className="glass-bar grid shrink-0 grid-cols-[repeat(auto-fill,minmax(2.5rem,1fr))] gap-1 border-t border-border px-2 py-1.5">
+      {KEYS.map((key) => (
+        <button
+          key={key.label}
+          type="button"
+          tabIndex={-1}
+          aria-label={key.name}
+          aria-pressed={key.label === 'ctrl' ? ctrl.armed : undefined}
+          onPointerDown={(event) => {
+            event.preventDefault()
+            lastPointer.current = performance.now()
+            tap.current.down(key.label, event.pointerId, event.clientX, event.clientY)
+          }}
+          onPointerMove={(event) => tap.current.move(event.pointerId, event.clientX, event.clientY)}
+          onPointerUp={(event) => {
+            if (tap.current.up(key.label, event.pointerId, event.clientX, event.clientY)) act(key)
+          }}
+          onPointerCancel={() => tap.current.cancel()}
+          // Activation without a pointer (assistive technology) is a click alone.
+          onClick={() => {
+            if (performance.now() - lastPointer.current > 1000) act(key)
+          }}
+          className={cn(KEY, key.label === 'ctrl' && ctrl.armed ? 'bg-primary text-primary-foreground' : 'bg-wash active:bg-wash-strong')}
+        >
+          {key.label}
+        </button>
       ))}
     </div>
   )
