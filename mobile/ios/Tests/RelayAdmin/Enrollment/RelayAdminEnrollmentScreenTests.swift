@@ -11,9 +11,9 @@ import XCTest
 final class RelayAdminEnrollmentScreenTests: XCTestCase {
     private var retainedHarnesses: [RelayAdminModelHarness] = []
 
-    override func tearDown() {
+    override func tearDown() async throws {
         retainedHarnesses.removeAll()
-        super.tearDown()
+        try await super.tearDown()
     }
 
     // MARK: - Section
