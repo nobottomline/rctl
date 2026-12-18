@@ -50,14 +50,17 @@ export function ResponsiveDialog({
    * Where focus goes back on close. Base UI records the element focused
    * when the popup mounts, but a form's autoFocus field has taken focus by
    * then, so it would return to a field that no longer exists. The opener
-   * is read as `open` turns on, before anything inside commits.
+   * is read afresh each time `open` turns on (or on a first render that is
+   * already open), before anything inside commits. Nothing focused (a
+   * keyboard shortcut, or a click in Safari, which does not focus buttons)
+   * reads as no opener, and focus is left where the user was. Base UI's
+   * own fallback is the last element it saw focused, however long ago,
+   * which can be an unrelated control from an earlier opening.
    */
-  const [opener, setOpener] = useState<{ open: boolean; el: HTMLElement | null }>({ open, el: null })
-  if (opener.open !== open) {
-    const active = open && typeof document !== "undefined" ? document.activeElement : null
-    setOpener({ open, el: active instanceof HTMLElement && active !== document.body ? active : opener.el })
-  }
-  const finalFocus = () => (opener.el?.isConnected ? opener.el : true)
+  const [opener, setOpener] = useState(() => ({ open, el: open ? focusedElement() : null }))
+  // Closing keeps it: focus goes back to it as the dialog closes.
+  if (opener.open !== open) setOpener({ open, el: open ? focusedElement() : opener.el })
+  const finalFocus = () => (opener.el?.isConnected ? opener.el : false)
   if (mobile)
     return (
       <Suspense fallback={null}>
@@ -111,4 +114,10 @@ export function ResponsiveDialog({
       </DialogContent>
     </Dialog>
   )
+}
+
+function focusedElement(): HTMLElement | null {
+  if (typeof document === "undefined") return null
+  const active = document.activeElement
+  return active instanceof HTMLElement && active !== document.body ? active : null
 }
