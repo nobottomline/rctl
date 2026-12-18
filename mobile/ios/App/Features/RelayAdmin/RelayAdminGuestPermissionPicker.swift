@@ -109,13 +109,18 @@ final class RelayAdminGuestPermissionPicker: RCView {
         self.deviceName = deviceName
         if !hasPlacedInitialPosition {
             hasPlacedInitialPosition = true
-            resetPosition()
+            placeAtSelection()
         }
         render(animated: animated)
     }
 
     /// Back to browsing with the selected categories open, e.g. after a reload.
     func resetPosition() {
+        placeAtSelection()
+        render(animated: false)
+    }
+
+    private func placeAtSelection() {
         query = ""
         searchField.text = ""
         reviewing = false

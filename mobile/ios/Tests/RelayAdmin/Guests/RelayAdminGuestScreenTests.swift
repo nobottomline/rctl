@@ -285,6 +285,8 @@ final class RelayAdminGuestScreenTests: XCTestCase {
         form.reload()
         try await awaitCondition("reload finishes") { conflict.isHidden }
         XCTAssertEqual(form.selection, Set(grant.permissions), "Reload resets the selection to the current grant")
+        XCTAssertEqual(form.picker.state.summary, "3 of 46 selected", "The picker shows the reloaded selection")
+        XCTAssertTrue(try XCTUnwrap(find("guest-permission-input.touch", in: form.view, as: RCCheckRow.self)).isChecked, "Touch is checked again")
     }
 
     func testSavingSendsTheLoadedRevisionAndReportsTheDisconnect() async throws {
