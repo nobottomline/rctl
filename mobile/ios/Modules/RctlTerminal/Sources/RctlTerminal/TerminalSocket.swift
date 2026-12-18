@@ -57,7 +57,9 @@ public final class TerminalSocket {
     private var transport: TerminalTransport?
     private var generation = 0
     private var inbound: [Data] = []
+    private var inboundHead = 0
     private var outbound: [Outgoing] = []
+    private var outboundHead = 0
     private var sending = false
     private var receiving = false
     private var size: TerminalGridSize?
@@ -116,11 +118,12 @@ public final class TerminalSocket {
         size = next
         guard state == .open, changed else { return }
         // A resize that has not gone out yet reads `size` when it is sent.
-        let waiting = outbound.enumerated().contains { index, item in
-            guard case .resize = item else { return false }
-            return !(sending && index == 0)
+        let searchStart = sending ? outboundHead + 1 : outboundHead
+        if searchStart < outbound.count {
+            for index in searchStart..<outbound.count {
+                if case .resize = outbound[index] { return }
+            }
         }
-        guard !waiting else { return }
         outbound.append(.resize)
         pump()
     }
@@ -128,13 +131,22 @@ public final class TerminalSocket {
     /// Takes received chunks, oldest first, up to about `maxBytes` (always at
     /// least one chunk when any is waiting).
     public func drainInbound(maxBytes: Int) -> [Data] {
-        guard !inbound.isEmpty else { return [] }
+        guard inboundHead < inbound.count else { return [] }
         var taken: [Data] = []
         var count = 0
-        while let first = inbound.first, taken.isEmpty || count + first.count <= maxBytes {
+        while inboundHead < inbound.count {
+            let first = inbound[inboundHead]
+            if !taken.isEmpty && count + first.count > maxBytes { break }
             taken.append(first)
             count += first.count
-            inbound.removeFirst()
+            inboundHead += 1
+        }
+        if inboundHead == inbound.count {
+            inbound.removeAll(keepingCapacity: true)
+            inboundHead = 0
+        } else if inboundHead >= 64 && inboundHead * 2 >= inbound.count {
+            inbound.removeFirst(inboundHead)
+            inboundHead = 0
         }
         inboundBytes -= count
         receiveNext()
@@ -160,14 +172,29 @@ public final class TerminalSocket {
         }
     }
 
+    private func popOutbound() -> Outgoing? {
+        guard outboundHead < outbound.count else { return nil }
+        let item = outbound[outboundHead]
+        outboundHead += 1
+        if outboundHead == outbound.count {
+            outbound.removeAll(keepingCapacity: true)
+            outboundHead = 0
+        } else if outboundHead >= 64 && outboundHead * 2 >= outbound.count {
+            outbound.removeFirst(outboundHead)
+            outboundHead = 0
+        }
+        return item
+    }
+
     private func pump() {
-        guard state == .open, !sending, let transport, let next = outbound.first else { return }
+        guard state == .open, !sending, let transport, outboundHead < outbound.count else { return }
+        let next = outbound[outboundHead]
         let data: Data
         switch next {
         case let .input(frame): data = frame
         case .resize:
             guard let size else {
-                outbound.removeFirst()
+                _ = popOutbound()
                 pump()
                 return
             }
@@ -178,7 +205,7 @@ public final class TerminalSocket {
         transport.send(data) { [weak self] ok in
             guard let self, self.generation == generation else { return }
             self.sending = false
-            if case let .input(frame) = self.outbound.removeFirst() { self.outboundBytes -= frame.count }
+            if case let .input(frame) = self.popOutbound() { self.outboundBytes -= frame.count }
             guard ok else {
                 self.fail(.connectionLost)
                 return
@@ -203,7 +230,7 @@ public final class TerminalSocket {
                 return
             }
             if !message.isEmpty {
-                let wasEmpty = self.inbound.isEmpty
+                let wasEmpty = self.inboundHead == self.inbound.count
                 self.inbound.append(message)
                 self.inboundBytes += message.count
                 if wasEmpty { self.onInbound?() }
@@ -224,6 +251,7 @@ public final class TerminalSocket {
         transport?.cancel()
         transport = nil
         outbound.removeAll()
+        outboundHead = 0
         outboundBytes = 0
         sending = false
         receiving = false

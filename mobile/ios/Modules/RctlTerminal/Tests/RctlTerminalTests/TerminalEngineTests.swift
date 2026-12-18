@@ -309,6 +309,28 @@ final class TerminalEngineTests: XCTestCase {
         XCTAssertEqual(engine.scrollbackRows, 0)
         XCTAssertEqual(engine.frame()?.rows[4]?.text, "$ ")
     }
+
+    func testPackedCellLayoutDecodesStyledEmptyWideAndGraphemeCells() throws {
+        XCTAssertNotNil(GhosttyCellLayout.shared, "ghostty_type_json() must provide packed GhosttyCell layout")
+        let engine = try makeEngine(columns: 40, rows: 6)
+        // Exercise: default ASCII, SGR fg/bg/bold/inverse, bg-only spaces, wide CJK, combining grapheme, trailing empty cells.
+        engine.feed("plain \u{1b}[1;31;44mboldred\u{1b}[0m \u{1b}[42m   \u{1b}[0m 日本 e\u{0301} \u{1b}[7minv\u{1b}[0m\r\n")
+        engine.feed("\u{1b}[48;2;10;20;30m\u{1b}[K") // BCE background-only RGB fill across entire row
+        let frame = try XCTUnwrap(engine.frame())
+        let row0 = try XCTUnwrap(frame.rows[0])
+        XCTAssertTrue(row0.runs.contains { $0.text == "plain " })
+        XCTAssertTrue(row0.runs.contains { $0.text == "boldred" && $0.style.bold && $0.style.background == TerminalTheme.console.ansi[4] })
+        XCTAssertTrue(row0.runs.contains { $0.text == "   " && $0.style.background == TerminalTheme.console.ansi[2] })
+        XCTAssertTrue(row0.runs.contains { $0.text == "日" && $0.width == 2 })
+        XCTAssertTrue(row0.runs.contains { $0.text == "本" && $0.width == 2 })
+        XCTAssertTrue(row0.runs.contains { $0.text == "e\u{0301}" && $0.width == 1 })
+        XCTAssertTrue(row0.runs.contains { $0.text == "inv" && $0.style.background == TerminalTheme.console.foreground })
+
+        let row1 = try XCTUnwrap(frame.rows[1])
+        XCTAssertEqual(row1.runs.count, 1, "Contiguous RGB background fill should coalesce into one run")
+        XCTAssertEqual(row1.runs[0].width, 40)
+        XCTAssertEqual(row1.runs[0].style.background, TerminalRGB(red: 10, green: 20, blue: 30))
+    }
 }
 
 /// Deterministic generator for the fuzz test.

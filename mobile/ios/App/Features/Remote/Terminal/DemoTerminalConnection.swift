@@ -17,6 +17,7 @@ final class DemoTerminalConnection: TerminalConnection {
     var openDelay: TimeInterval = 0.25
     private(set) var size = TerminalGridSize(columns: 80, rows: 24)
     private var output: [Data] = []
+    var hasPendingOutput: Bool { !output.isEmpty }
     private var line: [UInt8] = []
     private var escape: EscapeState = .none
     private var generation = 0

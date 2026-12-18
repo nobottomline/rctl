@@ -17,6 +17,12 @@ protocol TerminalConnection: AnyObject {
     @discardableResult func send(_ bytes: [UInt8]) -> Bool
     func resize(_ size: TerminalGridSize)
     func drainOutput(maxBytes: Int) -> [Data]
+    /// True when more buffered bytes remain after a drain.
+    var hasPendingOutput: Bool { get }
+}
+
+extension TerminalConnection {
+    var hasPendingOutput: Bool { false }
 }
 
 /// The device's root PTY over `/ws/term` on the trusted LAN. Relay sessions
@@ -62,6 +68,7 @@ final class LiveTerminalConnection: TerminalConnection {
     func send(_ bytes: [UInt8]) -> Bool { socket.send(input: bytes) }
     func resize(_ size: TerminalGridSize) { socket.resize(size) }
     func drainOutput(maxBytes: Int) -> [Data] { socket.drainInbound(maxBytes: maxBytes) }
+    var hasPendingOutput: Bool { socket.inboundBytes > 0 }
 }
 
 extension TerminalSocket.State {

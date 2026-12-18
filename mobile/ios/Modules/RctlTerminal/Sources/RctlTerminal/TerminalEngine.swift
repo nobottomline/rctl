@@ -153,6 +153,7 @@ public final class TerminalEngine {
         var rows: [Int: TerminalRowContent] = [:]
         let full = dirty == GHOSTTY_RENDER_STATE_DIRTY_FULL
         if dirty != GHOSTTY_RENDER_STATE_DIRTY_FALSE {
+            rows.reserveCapacity(full ? size.rows : 4)
             var iterator: GhosttyRenderStateRowIterator? = handles.rowIterator
             ghostty_render_state_get(state, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &iterator)
             if full {
@@ -474,6 +475,187 @@ public final class TerminalEngine {
             row.selection = Int(rowSelection.start_x)...Int(rowSelection.end_x)
         }
 
+        // Fast bulk read of the row's raw packed cells decoded using the
+        // authoritative `ghostty_type_json()` manifest (no hardcoded bit offsets).
+        var rawView = GhosttyCellsView(ptr: nil, len: 0)
+        guard let layout = GhosttyCellLayout.shared,
+              ghostty_render_state_row_get(iterator, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS_RAW, &rawView) == GHOSTTY_SUCCESS,
+              let rawPtr = rawView.ptr, rawView.len > 0 else {
+            return readRowFallback(iterator, handles: handles, foreground: foreground, background: background, row: row)
+        }
+
+        let defaultStyle = TerminalTextStyle(foreground: foreground, background: nil)
+        var cells: GhosttyRenderStateRowCells? = handles.rowCells
+        var cellsLoaded = false
+        var cachedStyleID: UInt16 = 0
+        var cachedStyle = defaultStyle
+
+        let count = rawView.len
+        withUnsafeTemporaryAllocation(of: UInt8.self, capacity: count) { runBuf in
+            guard let runBase = runBuf.baseAddress else { return }
+            var runStart = -1
+            var runLen = 0
+            var runStyle = defaultStyle
+
+            @inline(__always)
+            func flushRun() {
+                guard runLen > 0 else { return }
+                let text = String(decoding: UnsafeBufferPointer(start: runBase, count: runLen), as: UTF8.self)
+                row.runs.append(TerminalRun(column: runStart, width: runLen, text: text, style: runStyle))
+                runLen = 0
+                runStart = -1
+            }
+
+            @inline(__always)
+            func appendASCII(_ byte: UInt8, column: Int, style: TerminalTextStyle) {
+                if runLen > 0, runStyle == style, runStart + runLen == column {
+                    runBase[runLen] = byte
+                    runLen += 1
+                } else {
+                    if runLen > 0 { flushRun() }
+                    runStart = column
+                    runStyle = style
+                    runBase[0] = byte
+                    runLen = 1
+                }
+            }
+
+            @inline(__always)
+            func ensureCellsLoaded() -> Bool {
+                if cellsLoaded { return true }
+                if ghostty_render_state_row_get(iterator, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &cells) == GHOSTTY_SUCCESS {
+                    cellsLoaded = true
+                    return true
+                }
+                return false
+            }
+
+            @inline(__always)
+            func resolveSelectedStyle(column: Int) -> TerminalTextStyle {
+                guard ensureCellsLoaded(),
+                      ghostty_render_state_row_cells_select(cells, UInt16(column)) == GHOSTTY_SUCCESS else {
+                    return defaultStyle
+                }
+                var style = GhosttyStyle()
+                ghostty_render_state_row_cells_get(cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, &style)
+                var fg = GhosttyColorRgb()
+                let fgResult = ghostty_render_state_row_cells_get(cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR, &fg)
+                var bg = GhosttyColorRgb()
+                let bgResult = ghostty_render_state_row_cells_get(cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR, &bg)
+                return TerminalTextStyle(
+                    style: style,
+                    foreground: fgResult == GHOSTTY_SUCCESS ? TerminalRGB(fg) : foreground,
+                    background: bgResult == GHOSTTY_SUCCESS ? TerminalRGB(bg) : nil,
+                    defaultBackground: background
+                )
+            }
+
+            @inline(__always)
+            func styleForID(_ styleID: UInt16, column: Int) -> TerminalTextStyle {
+                if styleID == 0 { return defaultStyle }
+                if styleID == cachedStyleID { return cachedStyle }
+                let resolved = resolveSelectedStyle(column: column)
+                cachedStyleID = styleID
+                cachedStyle = resolved
+                return resolved
+            }
+
+            let tagCodepoint = UInt32(GHOSTTY_CELL_CONTENT_CODEPOINT.rawValue)
+            let tagBgPalette = UInt32(GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE.rawValue)
+            let tagBgRGB = UInt32(GHOSTTY_CELL_CONTENT_BG_COLOR_RGB.rawValue)
+            let wideNarrow = UInt32(GHOSTTY_CELL_WIDE_NARROW.rawValue)
+            let wideWide = UInt32(GHOSTTY_CELL_WIDE_WIDE.rawValue)
+
+            for column in 0..<count {
+                let raw = rawPtr[column]
+                let contentTag = layout.contentTag(raw)
+                let wide = layout.wide(raw)
+
+                // Fast path for spacer cells
+                if wide != wideNarrow && wide != wideWide {
+                    if runLen > 0 { flushRun() }
+                    continue
+                }
+
+                let styleID = layout.styleID(raw)
+                if contentTag == tagCodepoint {
+                    let codepoint = layout.codepoint(raw)
+                    if styleID == 0 {
+                        if codepoint == 0 {
+                            if runLen > 0 { flushRun() }
+                            continue
+                        }
+                        if wide == wideNarrow && codepoint >= 0x20 && codepoint <= 0x7E {
+                            appendASCII(UInt8(codepoint), column: column, style: defaultStyle)
+                            continue
+                        }
+                        if runLen > 0 { flushRun() }
+                        let width = wide == wideWide ? 2 : 1
+                        let glyph = Unicode.Scalar(codepoint).map(String.init) ?? "\u{FFFD}"
+                        row.runs.append(TerminalRun(column: column, width: width, text: glyph, style: defaultStyle))
+                        continue
+                    }
+
+                    let resolved = styleForID(styleID, column: column)
+                    if codepoint == 0 {
+                        if resolved.background == nil {
+                            if runLen > 0 { flushRun() }
+                        } else if wide == wideNarrow {
+                            appendASCII(0x20, column: column, style: resolved)
+                        } else {
+                            if runLen > 0 { flushRun() }
+                            row.runs.append(TerminalRun(column: column, width: 2, text: " ", style: resolved))
+                        }
+                    } else if wide == wideNarrow && codepoint >= 0x20 && codepoint <= 0x7E {
+                        appendASCII(UInt8(codepoint), column: column, style: resolved)
+                    } else {
+                        if runLen > 0 { flushRun() }
+                        let width = wide == wideWide ? 2 : 1
+                        let glyph = Unicode.Scalar(codepoint).map(String.init) ?? "\u{FFFD}"
+                        row.runs.append(TerminalRun(column: column, width: width, text: glyph, style: resolved))
+                    }
+                } else if contentTag == tagBgPalette || contentTag == tagBgRGB {
+                    let resolved = resolveSelectedStyle(column: column)
+                    if resolved.background == nil {
+                        if runLen > 0 { flushRun() }
+                    } else if wide == wideNarrow {
+                        appendASCII(0x20, column: column, style: resolved)
+                    } else {
+                        if runLen > 0 { flushRun() }
+                        row.runs.append(TerminalRun(column: column, width: 2, text: " ", style: resolved))
+                    }
+                } else {
+                    // Multi-codepoint grapheme cluster
+                    let resolved = styleForID(styleID, column: column)
+                    let text: String
+                    if ensureCellsLoaded(), ghostty_render_state_row_cells_select(cells, UInt16(column)) == GHOSTTY_SUCCESS {
+                        text = cellText(cells)
+                    } else {
+                        text = ""
+                    }
+                    if text.isEmpty, resolved.background == nil {
+                        if runLen > 0 { flushRun() }
+                        continue
+                    }
+                    let glyph = text.isEmpty ? " " : text
+                    let width = wide == wideWide ? 2 : 1
+                    if width == 1 && glyph.utf8.count == 1, let byte = glyph.utf8.first, byte >= 0x20 && byte <= 0x7E {
+                        appendASCII(byte, column: column, style: resolved)
+                    } else {
+                        if runLen > 0 { flushRun() }
+                        row.runs.append(TerminalRun(column: column, width: width, text: glyph, style: resolved))
+                    }
+                }
+            }
+            if runLen > 0 { flushRun() }
+        }
+        return row
+    }
+
+    private func readRowFallback(_ iterator: GhosttyRenderStateRowIterator?, handles: GhosttyHandles,
+                                 foreground: TerminalRGB, background: TerminalRGB,
+                                 row initialRow: TerminalRowContent) -> TerminalRowContent {
+        var row = initialRow
         var cells: GhosttyRenderStateRowCells? = handles.rowCells
         guard ghostty_render_state_row_get(iterator, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &cells) == GHOSTTY_SUCCESS else {
             return row
@@ -491,7 +673,6 @@ public final class TerminalEngine {
                 continue
             }
             let width = wide == GHOSTTY_CELL_WIDE_WIDE ? 2 : 1
-
             var style = GhosttyStyle()
             ghostty_render_state_row_cells_get(cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, &style)
             var fg = GhosttyColorRgb()
@@ -504,7 +685,6 @@ public final class TerminalEngine {
                 background: bgResult == GHOSTTY_SUCCESS ? TerminalRGB(bg) : nil,
                 defaultBackground: background
             )
-
             let text = cellText(cells)
             if text.isEmpty, resolved.background == nil {
                 groupable = false
@@ -645,6 +825,7 @@ private final class TerminalCallbacks {
     func ring() { bell = true }
 
     func takeReplies() -> [UInt8] {
+        guard !replies.isEmpty else { return [] }
         defer { replies.removeAll(keepingCapacity: true) }
         return replies
     }
@@ -751,3 +932,80 @@ private let GHOSTTY_STYLE_FLAG_FAINT_RAW: Int32 = 1 << 2
 private let GHOSTTY_STYLE_FLAG_INVERSE_RAW: Int32 = 1 << 4
 private let GHOSTTY_STYLE_FLAG_INVISIBLE_RAW: Int32 = 1 << 5
 private let GHOSTTY_STYLE_FLAG_STRIKETHROUGH_RAW: Int32 = 1 << 6
+
+/// Bit layout for `GhosttyCell` discovered dynamically once from the linked
+/// library's authoritative `ghostty_type_json()` manifest (no hardcoded shifts).
+/// Falls back to `ghostty_cell_get()` if the manifest layout ever changes.
+struct GhosttyCellLayout: Sendable {
+    let contentTagShift: UInt64
+    let contentTagMask: UInt64
+    let codepointShift: UInt64
+    let codepointMask: UInt64
+    let styleIDShift: UInt64
+    let styleIDMask: UInt64
+    let wideShift: UInt64
+    let wideMask: UInt64
+
+    static let shared: GhosttyCellLayout? = parseFromTypeJSON()
+
+    @inline(__always)
+    func contentTag(_ raw: GhosttyCell) -> UInt32 {
+        UInt32((raw >> contentTagShift) & contentTagMask)
+    }
+
+    @inline(__always)
+    func codepoint(_ raw: GhosttyCell) -> UInt32 {
+        UInt32((raw >> codepointShift) & codepointMask)
+    }
+
+    @inline(__always)
+    func styleID(_ raw: GhosttyCell) -> UInt16 {
+        UInt16((raw >> styleIDShift) & styleIDMask)
+    }
+
+    @inline(__always)
+    func wide(_ raw: GhosttyCell) -> UInt32 {
+        UInt32((raw >> wideShift) & wideMask)
+    }
+
+    private static func parseFromTypeJSON() -> GhosttyCellLayout? {
+        guard let cStr = ghostty_type_json() else { return nil }
+        let data = Data(bytes: cStr, count: strlen(cStr))
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let types = root["types"] as? [String: Any],
+              let cell = types["GhosttyCell"] as? [String: Any],
+              cell["kind"] as? String == "packed",
+              (cell["size"] as? Int) == 8,
+              cell["underlying"] as? String == "u64",
+              let bits = cell["bits"] as? [String: Any],
+              let tag = bits["content_tag"] as? [String: Any],
+              let tagLSB = tag["lsb"] as? Int, let tagWidth = tag["width"] as? Int,
+              let content = bits["content"] as? [String: Any],
+              let contentLSB = content["lsb"] as? Int,
+              let arms = content["arms"] as? [String: Any],
+              let cpArm = arms["CODEPOINT"] as? [String: Any],
+              let cpBits = cpArm["bits"] as? [String: Any],
+              let cp = cpBits["codepoint"] as? [String: Any],
+              let cpRelLSB = cp["lsb"] as? Int, let cpWidth = cp["width"] as? Int,
+              let style = bits["style_id"] as? [String: Any],
+              let styleLSB = style["lsb"] as? Int, let styleWidth = style["width"] as? Int,
+              let wide = bits["wide"] as? [String: Any],
+              let wideLSB = wide["lsb"] as? Int, let wideWidth = wide["width"] as? Int,
+              tagWidth > 0, tagWidth <= 32, cpWidth > 0, cpWidth <= 32,
+              styleWidth > 0, styleWidth <= 16, wideWidth > 0, wideWidth <= 32,
+              tagLSB + tagWidth <= 64, contentLSB + cpRelLSB + cpWidth <= 64,
+              styleLSB + styleWidth <= 64, wideLSB + wideWidth <= 64 else {
+            return nil
+        }
+        return GhosttyCellLayout(
+            contentTagShift: UInt64(tagLSB),
+            contentTagMask: (1 << UInt64(tagWidth)) - 1,
+            codepointShift: UInt64(contentLSB + cpRelLSB),
+            codepointMask: (1 << UInt64(cpWidth)) - 1,
+            styleIDShift: UInt64(styleLSB),
+            styleIDMask: (1 << UInt64(styleWidth)) - 1,
+            wideShift: UInt64(wideLSB),
+            wideMask: (1 << UInt64(wideWidth)) - 1
+        )
+    }
+}

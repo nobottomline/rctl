@@ -39,7 +39,13 @@ final class TerminalView: UIView, UIKeyInput {
     private let selectionColor: CGColor
     private var colorCache: [TerminalRGB: CGColor] = [:]
     private var fadedColorCache: [TerminalRGB: CGColor] = [:]
+    private var attrCache: [RunAttrKey: CFDictionary] = [:]
     var accessoryView: UIView?
+
+    private struct RunAttrKey: Hashable {
+        let color: TerminalRGB
+        let flags: UInt8 // bit 0: bold, bit 1: italic, bit 2: faint
+    }
 
     init(metrics: TerminalFontMetrics, theme: TerminalTheme = .console) {
         self.metrics = metrics
@@ -74,6 +80,7 @@ final class TerminalView: UIView, UIKeyInput {
     func setMetrics(_ next: TerminalFontMetrics) {
         guard next != metrics else { return }
         metrics = next
+        attrCache.removeAll(keepingCapacity: true)
         prepared = rows.map(prepare)
         setNeedsDisplay()
     }
@@ -98,37 +105,58 @@ final class TerminalView: UIView, UIKeyInput {
     // MARK: Frames
 
     func apply(_ frame: TerminalFrame) {
+        var needsFullDisplay = false
         if frame.size != gridSize || rows.count != frame.size.rows {
             gridSize = frame.size
             rows = Array(repeating: .empty, count: frame.size.rows)
             prepared = Array(repeating: [], count: frame.size.rows)
-            setNeedsDisplay()
+            needsFullDisplay = true
         }
         if frame.background != background {
             background = frame.background
             backgroundColor = uiColor(background)
-            setNeedsDisplay()
+            needsFullDisplay = true
         }
         if frame.foreground != foreground {
             foreground = frame.foreground
         }
         cursorColor = frame.cursorColor
+        if frame.isFull {
+            needsFullDisplay = true
+        }
         for (index, content) in frame.rows where index >= 0 && index < rows.count {
-            guard content != rows[index] || frame.isFull else { continue }
+            guard content != rows[index] else { continue }
             rows[index] = content
             prepared[index] = prepare(content)
-            setNeedsDisplay(rect(forRow: index))
+            if !needsFullDisplay {
+                setNeedsDisplay(rect(forRow: index))
+            }
         }
         if frame.cursor != cursor {
-            if let old = cursor, old.row < rows.count { setNeedsDisplay(rect(forRow: old.row)) }
+            if !needsFullDisplay, let old = cursor, old.row < rows.count { setNeedsDisplay(rect(forRow: old.row)) }
             cursor = frame.cursor
-            if let new = cursor, new.row < rows.count { setNeedsDisplay(rect(forRow: new.row)) }
+            if !needsFullDisplay, let new = cursor, new.row < rows.count { setNeedsDisplay(rect(forRow: new.row)) }
+        }
+        if needsFullDisplay {
+            setNeedsDisplay()
         }
     }
 
     /// Visible text, for VoiceOver and tests.
     var screenText: String {
-        var lines = rows.map { $0.text.replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression) }
+        var lines = rows.map { row -> String in
+            let text = row.text
+            var end = text.endIndex
+            while end > text.startIndex {
+                let prev = text.index(before: end)
+                if text[prev].isWhitespace {
+                    end = prev
+                } else {
+                    break
+                }
+            }
+            return end == text.endIndex ? text : String(text[..<end])
+        }
         while lines.last?.isEmpty == true { lines.removeLast() }
         return lines.joined(separator: "\n")
     }
@@ -154,26 +182,63 @@ final class TerminalView: UIView, UIKeyInput {
         var strikethrough: Bool
     }
 
+    @inline(__always)
+    private static func hasVisibleGlyph(_ text: String) -> Bool {
+        var sawNonASCII = false
+        for byte in text.utf8 {
+            if byte >= 0x80 {
+                sawNonASCII = true
+                break
+            }
+            if byte > 0x20 && byte < 0x7F {
+                return true
+            }
+        }
+        if !sawNonASCII { return false }
+        return text.contains(where: { !$0.isWhitespace })
+    }
+
+    private func cachedAttributes(bold: Bool, italic: Bool, faint: Bool, foreground: TerminalRGB, color: CGColor) -> CFDictionary {
+        let flags: UInt8 = (bold ? 1 : 0) | (italic ? 2 : 0) | (faint ? 4 : 0)
+        let key = RunAttrKey(color: foreground, flags: flags)
+        if let cached = attrCache[key] { return cached }
+        if attrCache.count >= 256 { attrCache.removeAll(keepingCapacity: true) }
+        let dict: NSDictionary = [
+            kCTFontAttributeName as String: metrics.font(bold: bold, italic: italic),
+            kCTForegroundColorAttributeName as String: color,
+        ]
+        let cfDict = dict as CFDictionary
+        attrCache[key] = cfDict
+        return cfDict
+    }
+
     private func prepare(_ row: TerminalRowContent) -> [PreparedRun] {
-        row.runs.map { run in
+        let padLeft = padding.left
+        let cellWidth = metrics.cell.width
+        var out: [PreparedRun] = []
+        out.reserveCapacity(row.runs.count)
+        for run in row.runs {
             let style = run.style
             let color = style.faint ? fadedColor(style.foreground) : cgColor(style.foreground)
             var line: CTLine?
-            if !style.invisible, run.text.contains(where: { !$0.isWhitespace }) {
-                let attributes: [NSAttributedString.Key: Any] = [
-                    NSAttributedString.Key(kCTFontAttributeName as String): metrics.font(bold: style.bold, italic: style.italic),
-                    NSAttributedString.Key(kCTForegroundColorAttributeName as String): color,
-                ]
-                line = CTLineCreateWithAttributedString(NSAttributedString(string: run.text, attributes: attributes))
+            if !style.invisible, Self.hasVisibleGlyph(run.text) {
+                let attrs = cachedAttributes(
+                    bold: style.bold, italic: style.italic, faint: style.faint,
+                    foreground: style.foreground, color: color
+                )
+                if let attrStr = CFAttributedStringCreate(nil, run.text as CFString, attrs) {
+                    line = CTLineCreateWithAttributedString(attrStr)
+                }
             }
-            return PreparedRun(
-                x: padding.left + CGFloat(run.column) * metrics.cell.width,
-                width: CGFloat(run.width) * metrics.cell.width,
+            out.append(PreparedRun(
+                x: padLeft + CGFloat(run.column) * cellWidth,
+                width: CGFloat(run.width) * cellWidth,
                 background: style.background.map(cgColor),
                 line: line, foreground: color,
                 underline: style.underline, strikethrough: style.strikethrough
-            )
+            ))
         }
+        return out
     }
 
     override func draw(_ rect: CGRect) {
@@ -239,13 +304,15 @@ final class TerminalView: UIView, UIKeyInput {
             context.setFillColor(color)
             context.fill(box)
             if let glyph = character(atColumn: cursor.column, row: cursor.row) {
-                let attributes: [NSAttributedString.Key: Any] = [
-                    NSAttributedString.Key(kCTFontAttributeName as String): metrics.font(bold: glyph.style.bold, italic: glyph.style.italic),
-                    NSAttributedString.Key(kCTForegroundColorAttributeName as String): cgColor(background),
-                ]
-                let line = CTLineCreateWithAttributedString(NSAttributedString(string: glyph.text, attributes: attributes))
-                context.textPosition = CGPoint(x: x, y: top + metrics.baseline)
-                CTLineDraw(line, context)
+                let attrs = cachedAttributes(
+                    bold: glyph.style.bold, italic: glyph.style.italic, faint: false,
+                    foreground: background, color: cgColor(background)
+                )
+                if let attrStr = CFAttributedStringCreate(nil, glyph.text as CFString, attrs) {
+                    let line = CTLineCreateWithAttributedString(attrStr)
+                    context.textPosition = CGPoint(x: x, y: top + metrics.baseline)
+                    CTLineDraw(line, context)
+                }
             }
         case .bar:
             context.setFillColor(color)
@@ -263,10 +330,19 @@ final class TerminalView: UIView, UIKeyInput {
     private func character(atColumn column: Int, row: Int) -> (text: String, style: TerminalTextStyle)? {
         guard row < rows.count else { return nil }
         for run in rows[row].runs where column >= run.column && column < run.column + run.width {
-            // Grouped runs are ASCII, one character per cell; others are one grapheme.
-            let characters = Array(run.text)
-            if characters.count == run.width { return (String(characters[column - run.column]), run.style) }
-            return (run.text, run.style)
+            // Grouped runs are ASCII (1 UTF-8 byte per cell); avoid Array(run.text) allocation.
+            let offset = column - run.column
+            let utf8 = run.text.utf8
+            if utf8.count == run.width {
+                let idx = utf8.index(utf8.startIndex, offsetBy: offset)
+                let byte = utf8[idx]
+                return (String(UnicodeScalar(byte)), run.style)
+            }
+            if run.width == 1 || run.text.count != run.width {
+                return (run.text, run.style)
+            }
+            let idx = run.text.index(run.text.startIndex, offsetBy: offset)
+            return (String(run.text[idx]), run.style)
         }
         return nil
     }
