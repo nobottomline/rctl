@@ -171,10 +171,11 @@ final class RemoteScreenshotCapturer {
             do {
                 let rawPNG = try await screenshotService.captureFullResolutionPNG()
                 try Task.checkCancellation()
-                let oriented = try RemoteScreenshotOrientation.orientPNGData(
-                    rawPNG,
-                    deviceOrientation: deviceOrientation()
-                )
+                let orientation = deviceOrientation()
+                let oriented = try await Task.detached(priority: .userInitiated) {
+                    try RemoteScreenshotOrientation.orientPNGData(rawPNG, deviceOrientation: orientation)
+                }.value
+                try Task.checkCancellation()
                 let payload = CapturedImagePayload(
                     title: "Screenshot",
                     subtitle: "Full resolution",
@@ -212,7 +213,10 @@ final class RemoteScreenshotCapturer {
     private func captureStreamFrame(fellBackFromFullRes: Bool) async throws -> RemoteScreenshotOutcome? {
         guard let frameImage = await captureDecodedFrame() else { return nil }
         try Task.checkCancellation()
-        guard let pngData = frameImage.pngData() else { return nil }
+        guard let pngData = await Task.detached(priority: .userInitiated, operation: {
+            frameImage.pngData()
+        }).value else { return nil }
+        try Task.checkCancellation()
         let width = frameImage.cgImage?.width ?? Int(frameImage.size.width * frameImage.scale)
         let height = frameImage.cgImage?.height ?? Int(frameImage.size.height * frameImage.scale)
         let notice = fellBackFromFullRes

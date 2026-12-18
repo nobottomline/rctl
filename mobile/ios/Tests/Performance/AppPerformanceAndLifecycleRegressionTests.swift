@@ -1168,6 +1168,123 @@ final class AppPerformanceAndLifecycleRegressionTests: XCTestCase {
         }
         XCTAssertEqual(vc.contentLayoutPassCountForTesting, baselineLayouts, "1 Hz diagnostics/latency ticks must not trigger full Tools sheet layout passes at standard text sizes")
     }
+
+    func testScreenshotPreviewControllerDeallocatesAfterDismissalWithoutRetryCycle() async throws {
+        weak var weakPreview: CapturedImagePreviewViewController?
+        weak var weakShareFiles: TemporaryShareFiles?
+        do {
+            let context = RemoteFeatureContext(
+                isLocal: true, scopes: nil, deviceFeatures: ["screen.webrtc"],
+                channels: ["control": .open], connected: true
+            )
+            let services = RemoteDeviceServices(
+                http: nil, realtime: RctlRealtimeSession { _ in },
+                deviceName: "Screenshot iPad", featureContext: context, isDemo: true
+            )
+            defer { services.invalidate() }
+            let host = UIViewController()
+            let window = makeSceneWindow()
+            window.rootViewController = host
+            window.isHidden = false
+            defer {
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+            window.layoutIfNeeded()
+
+            let shareFiles = TemporaryShareFiles(
+                root: FileManager.default.temporaryDirectory.appendingPathComponent("rctl-screenshot-leak-\(UUID().uuidString)", isDirectory: true)
+            )
+            weakShareFiles = shareFiles
+            let preview = CapturedImagePreviewViewController(
+                initialState: .loading(title: "Screenshot", message: "Capturing…"),
+                photoSaver: DemoRemotePhotoLibrarySaver(),
+                shareFiles: shareFiles
+            )
+            weakPreview = preview
+            var activeTask: Task<Void, Never>?
+            let runCapture: @MainActor () -> Void = { [weak preview] in
+                guard let preview else { return }
+                activeTask?.cancel()
+                preview.update(state: .loading(title: "Screenshot", message: "Retrying…"))
+                activeTask = Task { @MainActor [weak preview] in
+                    preview?.update(state: .failed(title: "Screenshot", message: "Done"))
+                }
+            }
+            preview.onRetry = runCapture
+            preview.onDismissCleanup = {
+                activeTask?.cancel()
+                activeTask = nil
+                shareFiles.removeAll()
+            }
+            _ = preview.view
+            runCapture()
+            try await Task.sleep(seconds: 0.02)
+            preview.finishDismissal()
+            XCTAssertNil(preview.onRetry, "finishDismissal must break retry closure references")
+        }
+        try await awaitCondition("screenshot preview and shareFiles deallocate") {
+            weakPreview == nil && weakShareFiles == nil
+        }
+    }
+
+    func testRemoteSystemModelBoundsPackageMetaCacheAndFormatParity() async throws {
+        // Verify DevicePackage.isUserPackage case-insensitive role matching without allocation.
+        XCTAssertFalse(DevicePackage(id: "a", name: "A", role: "cydia").isUserPackage)
+        XCTAssertFalse(DevicePackage(id: "b", name: "B", role: "DEVELOPER").isUserPackage)
+        XCTAssertFalse(DevicePackage(id: "c", name: "C", role: "Hacker").isUserPackage)
+        XCTAssertTrue(DevicePackage(id: "d", name: "D", role: "enduser").isUserPackage)
+        XCTAssertTrue(DevicePackage(id: "e", name: "E", role: "").isUserPackage)
+
+        // Verify formatBytes exact parity with String(format: "%.1f MB").
+        for bytes: Int64 in [0, 512, 1024, 524_288, 1_048_576, 1_572_864, 12_345_678, 104_857_600] {
+            let expected: String
+            if bytes <= 0 { expected = "" }
+            else if bytes < 1024 { expected = "\(bytes) B" }
+            else if bytes < 1_048_576 { expected = "\(Int((Double(bytes) / 1024.0).rounded())) KB" }
+            else { expected = String(format: "%.1f MB", locale: Locale(identifier: "en_US_POSIX"), Double(bytes) / 1_048_576.0) }
+            XCTAssertEqual(RemoteSystemPresentation.formatBytes(bytes), expected, "Mismatch for \(bytes)")
+        }
+
+        // Verify packageMetaCache is bounded at maxPackageMetaCacheEntries.
+        let context = RemoteFeatureContext(
+            isLocal: true, scopes: nil, deviceFeatures: ["destructive.confirmation"],
+            channels: ["control": .open], connected: true
+        )
+        let services = RemoteDeviceServices(
+            http: nil, realtime: RctlRealtimeSession { _ in },
+            deviceName: "Sys iPad", featureContext: context, isDemo: true
+        )
+        defer { services.invalidate() }
+        let model = RemoteSystemModel(services: services, service: RegSystemService())
+        let total = RemoteSystemModel.maxPackageMetaCacheEntries + 25
+        for i in 0..<total {
+            _ = await model.loadPackageMeta(id: "com.example.pkg.\(i)")
+        }
+        XCTAssertLessThanOrEqual(
+            model.packageMetaCache.count,
+            RemoteSystemModel.maxPackageMetaCacheEntries,
+            "packageMetaCache must remain bounded"
+        )
+    }
+}
+
+private final class RegSystemService: RemoteSystemServicing, @unchecked Sendable {
+    func packages() async throws -> [DevicePackage] { [] }
+    func packageMeta(id: String) async throws -> DevicePackageMeta {
+        DevicePackageMeta(description: "Meta for \(id)")
+    }
+    func packageFiles(id: String) async throws -> [String] { [] }
+    func packageOwner(path: String) async throws -> String? { nil }
+    func removePackage(id: String) async throws -> DevicePackageRemoveResult {
+        DevicePackageRemoveResult(ok: true, output: "")
+    }
+    func tweaks() async throws -> [DeviceTweak] { [] }
+    func toggleTweak(path: String, enabled: Bool) async throws -> DeviceTweakToggleResult {
+        DeviceTweakToggleResult(ok: true, enabled: enabled)
+    }
+    func dylibs() async throws -> DeviceDylibList { DeviceDylibList(process: "SpringBoard", dylibs: []) }
+    func respring() async throws {}
 }
 
 @MainActor

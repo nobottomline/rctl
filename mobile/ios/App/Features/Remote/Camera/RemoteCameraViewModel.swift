@@ -375,15 +375,16 @@ final class RemoteCameraViewModel: ObservableObject {
                     remotePath: remotePath,
                     to: tsFile.url
                 ) { [weak self] received, expected in
+                    let nextText: String
+                    if let expected, expected > 0 {
+                        let pct = min(100, Int((Double(received) / Double(expected)) * 100))
+                        nextText = "Downloading recording (\(pct)%)…"
+                    } else {
+                        nextText = "Downloading recording (\(RemoteFormatters.byteCount(received)))…"
+                    }
                     Task { @MainActor [weak self] in
-                        guard let self, self.isExportingRecording else { return }
-                        if let expected, expected > 0 {
-                            let pct = min(100, Int((Double(received) / Double(expected)) * 100))
-                            self.exportStatusText = "Downloading recording (\(pct)%)…"
-                        } else {
-                            let text = ByteCountFormatter.string(fromByteCount: received, countStyle: .file)
-                            self.exportStatusText = "Downloading recording (\(text))…"
-                        }
+                        guard let self, self.isExportingRecording, self.exportStatusText != nextText else { return }
+                        self.exportStatusText = nextText
                     }
                 }
                 guard !Task.isCancelled else {
@@ -482,8 +483,12 @@ final class RemoteCameraViewModel: ObservableObject {
            existing.sourceRecordBytes != next.recordBytes || next.recording || next.recordBytes == 0 {
             clearExportedRecording()
         }
-        status = next
-        selectedPosition = next.position
+        if status != next {
+            status = next
+        }
+        if selectedPosition != next.position {
+            selectedPosition = next.position
+        }
         updateRecordingPoll()
     }
 
@@ -495,10 +500,14 @@ final class RemoteCameraViewModel: ObservableObject {
     }
 
     private func refreshAvailability() {
-        liveAvailability = services.availability(of: .cameraLive)
-        switchAvailability = services.availability(of: .cameraSwitch)
-        recordingAvailability = services.availability(of: .cameraRecording)
-        stillAvailability = services.availability(of: .cameraStill)
+        let nextLive = services.availability(of: .cameraLive)
+        let nextSwitch = services.availability(of: .cameraSwitch)
+        let nextRecording = services.availability(of: .cameraRecording)
+        let nextStill = services.availability(of: .cameraStill)
+        if liveAvailability != nextLive { liveAvailability = nextLive }
+        if switchAvailability != nextSwitch { switchAvailability = nextSwitch }
+        if recordingAvailability != nextRecording { recordingAvailability = nextRecording }
+        if stillAvailability != nextStill { stillAvailability = nextStill }
         if !recordingAvailability.isAvailable {
             stopRecordingPoll()
         }

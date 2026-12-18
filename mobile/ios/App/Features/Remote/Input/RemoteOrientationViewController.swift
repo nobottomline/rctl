@@ -14,11 +14,16 @@ final class RemoteOrientationViewController: RemoteInputSheetController {
     private var current: RemoteOrientationChoice?
     private var pending: RemoteOrientationChoice?
     private var supported = true
-    private var task: Task<Void, Never>?
+    // Only mutated on @MainActor; cancelled on deinit when no other references exist.
+    nonisolated(unsafe) private var task: Task<Void, Never>?
 
     init(api: any RemoteInputDeviceAPI) {
         self.api = api
         super.init(title: "Orientation", subtitle: "Lock the screen to one orientation, or let it follow how the device is held.")
+    }
+
+    deinit {
+        task?.cancel()
     }
 
     override func viewDidLoad() {

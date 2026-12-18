@@ -42,7 +42,10 @@ final class RemoteClipboardViewModel: ObservableObject {
         contextObservation = services.$featureContext.sink { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                self.availability = self.services.availability(of: RemoteCapability.clipboard)
+                let next = self.services.availability(of: RemoteCapability.clipboard)
+                if next != self.availability {
+                    self.availability = next
+                }
             }
         }
         services.onInvalidate { [weak self] in

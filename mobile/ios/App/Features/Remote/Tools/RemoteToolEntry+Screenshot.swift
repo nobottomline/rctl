@@ -37,8 +37,8 @@ extension RemoteToolCoordinator {
         let shareFiles = TemporaryShareFiles(
             root: FileManager.default.temporaryDirectory.appendingPathComponent("rctl-screenshot-share", isDirectory: true)
         )
-        services.onInvalidate {
-            shareFiles.removeAll()
+        services.onInvalidate { [weak shareFiles] in
+            shareFiles?.removeAll()
         }
 
         let preview = CapturedImagePreviewViewController(
@@ -48,7 +48,8 @@ extension RemoteToolCoordinator {
         )
 
         var activeTask: Task<Void, Never>?
-        func runCapture() {
+        let runCapture: @MainActor () -> Void = { [weak preview] in
+            guard let preview else { return }
             activeTask?.cancel()
             preview.update(state: .loading(title: "Screenshot", message: "Capturing screen…"))
             activeTask = Task { @MainActor [weak preview] in
@@ -73,7 +74,7 @@ extension RemoteToolCoordinator {
             }
         }
 
-        preview.onRetry = { runCapture() }
+        preview.onRetry = runCapture
         preview.onDismissCleanup = {
             activeTask?.cancel()
             activeTask = nil
