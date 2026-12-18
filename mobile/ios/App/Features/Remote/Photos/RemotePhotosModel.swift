@@ -53,7 +53,7 @@ final class RemotePhotosModel: ObservableObject {
         service: (any RemotePhotosService)? = nil,
         thumbnailCache: RemotePhotoThumbnailCache = RemotePhotoThumbnailCache(),
         fileStore: RemoteTransferFileStore = RemoteTransferFileStore(),
-        photoSaver: any RemotePhotoLibrarySaving = SystemPhotoLibrarySaver()
+        photoSaver: any RemotePhotoLibrarySaving = SystemRemotePhotoLibrarySaver.shared
     ) {
         self.services = services
         if let service {
@@ -213,7 +213,7 @@ final class RemotePhotosModel: ObservableObject {
                     progress: onProgress
                 )
                 try Task.checkCancellation()
-                try await saver.save(fileURL: tempFile.url, kind: asset.kind)
+                try await saver.saveFile(at: tempFile.url, kind: asset.kind)
                 guard !Task.isCancelled, let self, !self.isEnded else { return }
                 self.clearTransferIfCurrent(tempFile)
                 onComplete(.success(()))

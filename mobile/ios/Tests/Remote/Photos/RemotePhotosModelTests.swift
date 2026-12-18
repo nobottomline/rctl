@@ -198,7 +198,11 @@ private final class RecordingPhotoSaver: RemotePhotoLibrarySaving, @unchecked Se
     private var _savedCount = 0
     var savedCount: Int { lock.withLock { _savedCount } }
 
-    func save(fileURL: URL, kind: DeviceMediaKind) async throws {
+    func savePhotoData(_ data: Data) async throws {
+        lock.withLock { _savedCount += 1 }
+    }
+
+    func saveFile(at fileURL: URL, kind: DeviceMediaKind) async throws {
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
             throw CocoaError(.fileNoSuchFile)
         }
