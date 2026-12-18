@@ -267,14 +267,34 @@ struct DevicesViewState: Equatable {
 
     init(_ snapshot: DevicesSnapshot) {
         layout = snapshot.localDevices.isEmpty && snapshot.relay == nil ? .firstRun : .populated
-        summary = Self.summary(snapshot)
+        let nearbyAddresses: Set<LocalDeviceAddress>
+        if snapshot.discoveryEnabled {
+            var addresses = Set<LocalDeviceAddress>()
+            addresses.reserveCapacity(snapshot.nearby.count)
+            for device in snapshot.nearby {
+                if let address = device.endpointAddress { addresses.insert(address) }
+            }
+            nearbyAddresses = addresses
+        } else {
+            nearbyAddresses = []
+        }
+
+        var savedByAddress: [LocalDeviceAddress: LocalDeviceProfile] = [:]
+        if snapshot.discoveryEnabled, !snapshot.localDevices.isEmpty {
+            savedByAddress.reserveCapacity(snapshot.localDevices.count)
+            for device in snapshot.localDevices where savedByAddress[device.address] == nil {
+                savedByAddress[device.address] = device
+            }
+        }
+
+        summary = Self.summary(snapshot, nearbyAddresses: nearbyAddresses)
         showsRefresh = snapshot.relay != nil
         isBusy = snapshot.isBusy
         local = LocalSection(
             subtitle: snapshot.localDevices.isEmpty ? nil : "\(snapshot.localDevices.count) saved",
-            rows: snapshot.localDevices.map { Self.localRow($0, in: snapshot) }
+            rows: snapshot.localDevices.map { Self.localRow($0, in: snapshot, advertisedNearby: nearbyAddresses.contains($0.address)) }
         )
-        nearby = Self.nearbySection(snapshot)
+        nearby = Self.nearbySection(snapshot, savedByAddress: savedByAddress)
         relay = snapshot.relay.map { .paired(Self.pairedRelay($0, isBusy: snapshot.isBusy)) } ?? .unpaired
     }
 
@@ -297,13 +317,25 @@ struct DevicesViewState: Equatable {
     // MARK: - Summary
 
     static func summary(_ snapshot: DevicesSnapshot) -> Summary {
+        let nearbyAddresses: Set<LocalDeviceAddress> = snapshot.discoveryEnabled
+            ? Set(snapshot.nearby.compactMap(\.endpointAddress))
+            : []
+        return summary(snapshot, nearbyAddresses: nearbyAddresses)
+    }
+
+    private static func summary(_ snapshot: DevicesSnapshot, nearbyAddresses: Set<LocalDeviceAddress>) -> Summary {
         let relayDevices = snapshot.relay?.devices ?? []
         let total = snapshot.localDevices.count + relayDevices.count
         guard total > 0 else { return Summary(text: "No devices yet.", online: 0, total: 0) }
-        let online = relayDevices.filter(\.online).count + snapshot.localDevices.filter { device in
-            if case .reachable = snapshot.reachability[device.id] ?? .unknown { return true }
-            return isAdvertisedNearby(device, in: snapshot)
-        }.count
+        var online = 0
+        for device in relayDevices where device.online { online += 1 }
+        for device in snapshot.localDevices {
+            if case .reachable = snapshot.reachability[device.id] ?? .unknown {
+                online += 1
+            } else if nearbyAddresses.contains(device.address) {
+                online += 1
+            }
+        }
         let devices = total == 1 ? "1 device" : "\(total) devices"
         return Summary(text: "\(online) online · \(devices)", online: online, total: total)
     }
@@ -318,13 +350,37 @@ struct DevicesViewState: Equatable {
     }
 
     static func localRow(_ device: LocalDeviceProfile, in snapshot: DevicesSnapshot) -> DevicesRowState {
-        DevicesRowState(
+        localRow(device, in: snapshot, advertisedNearby: isAdvertisedNearby(device, in: snapshot))
+    }
+
+    private static func localRow(_ device: LocalDeviceProfile, in snapshot: DevicesSnapshot, advertisedNearby: Bool) -> DevicesRowState {
+        let reachability = snapshot.reachability[device.id] ?? .unknown
+        let status: DevicesStatusKind
+        if advertisedNearby {
+            status = .discovered
+        } else {
+            switch reachability {
+            case .unknown: status = .saved
+            case .checking: status = .checking
+            case .reachable: status = .online
+            case .unreachable: status = .offline
+            }
+        }
+        let detailAccessory: String?
+        if case let .reachable(version) = reachability, let version {
+            detailAccessory = "rctld \(version)"
+        } else if advertisedNearby {
+            detailAccessory = "advertised"
+        } else {
+            detailAccessory = nil
+        }
+        return DevicesRowState(
             kind: .local(device.id),
             title: device.name,
             detail: device.address.displayAddress,
-            detailAccessory: localDetailAccessory(for: device, in: snapshot),
+            detailAccessory: detailAccessory,
             detailIsMonospaced: true,
-            status: DevicesStatus(localStatus(for: device, in: snapshot)),
+            status: DevicesStatus(status),
             isEnabled: true
         )
     }
@@ -351,6 +407,20 @@ struct DevicesViewState: Equatable {
     // MARK: - Nearby
 
     static func nearbySection(_ snapshot: DevicesSnapshot) -> NearbySection {
+        var savedByAddress: [LocalDeviceAddress: LocalDeviceProfile] = [:]
+        if snapshot.discoveryEnabled, !snapshot.localDevices.isEmpty {
+            savedByAddress.reserveCapacity(snapshot.localDevices.count)
+            for device in snapshot.localDevices where savedByAddress[device.address] == nil {
+                savedByAddress[device.address] = device
+            }
+        }
+        return nearbySection(snapshot, savedByAddress: savedByAddress)
+    }
+
+    private static func nearbySection(
+        _ snapshot: DevicesSnapshot,
+        savedByAddress: [LocalDeviceAddress: LocalDeviceProfile]
+    ) -> NearbySection {
         let enabled = snapshot.discoveryEnabled
         return NearbySection(
             isEnabled: enabled,
@@ -360,7 +430,7 @@ struct DevicesViewState: Equatable {
             showsSpinner: enabled && snapshot.discoveryState == .searching && !snapshot.selectingNearby
                 && !snapshot.discoverySearchSettled,
             canSearchAgain: enabled && !snapshot.selectingNearby && snapshot.discoveryState != .permissionDenied,
-            rows: enabled ? snapshot.nearby.map { nearbyRow($0, in: snapshot) } : [],
+            rows: enabled ? snapshot.nearby.map { nearbyRow($0, saved: $0.endpointAddress.flatMap { savedByAddress[$0] }, in: snapshot) } : [],
             notice: enabled ? nearbyNotice(snapshot) : nil
         )
     }
@@ -371,7 +441,8 @@ struct DevicesViewState: Equatable {
         case .permissionDenied: return "Permission needed"
         case .unavailable: return "Unavailable"
         case .searching, .stopped:
-            let count = snapshot.nearby.filter(\.isPresent).count
+            var count = 0
+            for device in snapshot.nearby where device.isPresent { count += 1 }
             if count == 0, !snapshot.nearby.isEmpty { return "Recently seen" }
             if count == 0 { return snapshot.discoverySearchSettled ? "None found" : "Searching" }
             return count == 1 ? "1 found" : "\(count) found"
@@ -394,8 +465,15 @@ struct DevicesViewState: Equatable {
     }
 
     static func nearbyRow(_ device: DevicesSnapshot.NearbyDevice, in snapshot: DevicesSnapshot) -> DevicesRowState {
-        let saved = savedMatch(for: device, in: snapshot)
-        return DevicesRowState(
+        nearbyRow(device, saved: savedMatch(for: device, in: snapshot), in: snapshot)
+    }
+
+    private static func nearbyRow(
+        _ device: DevicesSnapshot.NearbyDevice,
+        saved: LocalDeviceProfile?,
+        in snapshot: DevicesSnapshot
+    ) -> DevicesRowState {
+        DevicesRowState(
             kind: .nearby(device.id),
             title: device.id.name,
             detail: nearbyDetail(for: device),

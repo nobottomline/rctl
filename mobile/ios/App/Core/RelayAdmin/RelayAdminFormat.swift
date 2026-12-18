@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import RctlClient
 
@@ -40,7 +41,7 @@ enum RelayAdminFormat {
     /// Month, day and time in the user's locale ("Dec 18, 2:22 PM").
     static func absolute(_ seconds: Int64?, locale: Locale = .current, timeZone: TimeZone = .current) -> String {
         guard let seconds, seconds > 0 else { return missing }
-        return shortDateFormatter(locale: locale, timeZone: timeZone).string(from: Date(timeIntervalSince1970: TimeInterval(seconds)))
+        return formatShortDate(seconds, locale: locale, timeZone: timeZone)
     }
 
     /// "3d 4h", "4h 12m", "12m" or "40s".
@@ -67,18 +68,24 @@ enum RelayAdminFormat {
 
     // MARK: Values
 
+    private static let byteUnits = ["B", "KB", "MB", "GB", "TB"]
+
     /// Base-1024 sizes: "512 B", "1.5 KB", "240 MB".
     static func bytes(_ count: Int64?) -> String {
         guard let count, count > 0 else { return missing }
-        let units = ["B", "KB", "MB", "GB", "TB"]
+        if count < 1024 { return "\(count) B" }
         var value = Double(count)
         var unit = 0
-        while value >= 1024, unit < units.count - 1 {
+        while value >= 1024, unit < byteUnits.count - 1 {
             value /= 1024
             unit += 1
         }
-        let digits = value >= 100 || unit == 0 ? 0 : 1
-        return String(format: "%.\(digits)f %@", locale: Locale(identifier: "en_US_POSIX"), value, units[unit])
+        let suffix = byteUnits[unit]
+        if value >= 100 {
+            return "\(Int64(value.rounded(.toNearestOrEven))) \(suffix)"
+        }
+        let tenths = Int64((value * 10).rounded(.toNearestOrEven))
+        return "\(tenths / 10).\(tenths % 10) \(suffix)"
     }
 
     /// "abcdefgh…wxyz". Short identifiers are returned unchanged.
@@ -97,21 +104,48 @@ enum RelayAdminFormat {
     /// User-Agent in desktop mode, so more than one touch point means iPad.
     static func describeUserAgent(_ userAgent: String?, touchPoints: Int? = nil) -> String {
         guard let userAgent, !userAgent.isEmpty else { return "Unknown client" }
-        func has(_ token: String) -> Bool { userAgent.contains(token) }
-        let browser: String = if has("Edg/") { "Edge" }
-            else if has("OPR/") || has("Opera") { "Opera" }
-            else if has("Firefox/") { "Firefox" }
-            else if has("Chrome/") { "Chrome" }
-            else if has("Safari/") { "Safari" }
-            else if has("curl/") { "curl" }
+        let (browser, system) = parseUserAgent(userAgent, touchPoints: touchPoints)
+        return formatUserAgent(userAgent, browser: browser, system: system)
+    }
+
+    /// Prefers the Sec-CH-UA brand (Brave, Edge and Opera send Chrome's
+    /// User-Agent) and keeps the operating system from the User-Agent.
+    static func describeClient(userAgent: String?, hints: String?, touchPoints: Int? = nil) -> String {
+        guard let brand = brand(fromHints: hints) else {
+            return describeUserAgent(userAgent, touchPoints: touchPoints)
+        }
+        guard let userAgent, !userAgent.isEmpty else { return brand }
+        let (browser, system) = parseUserAgent(userAgent, touchPoints: touchPoints)
+        if !browser.isEmpty && !system.isEmpty {
+            return "\(brand) · \(system)"
+        }
+        if browser.isEmpty && system.isEmpty {
+            let truncated = userAgent.count > 28 ? String(userAgent.prefix(28)) + "…" : userAgent
+            let parts = truncated.components(separatedBy: " · ")
+            if parts.count == 2 { return "\(brand) · \(parts[1])" }
+        }
+        return brand
+    }
+
+    private static func parseUserAgent(_ userAgent: String, touchPoints: Int?) -> (browser: String, system: String) {
+        let browser: String = if containsASCII(userAgent, "Edg/") { "Edge" }
+            else if containsASCII(userAgent, "OPR/") || containsASCII(userAgent, "Opera") { "Opera" }
+            else if containsASCII(userAgent, "Firefox/") { "Firefox" }
+            else if containsASCII(userAgent, "Chrome/") { "Chrome" }
+            else if containsASCII(userAgent, "Safari/") { "Safari" }
+            else if containsASCII(userAgent, "curl/") { "curl" }
             else { "" }
-        let system: String = if has("iPhone") { "iPhone" }
-            else if has("iPad") { "iPad" }
-            else if has("Android") { "Android" }
-            else if has("Mac OS X") || has("Macintosh") { (touchPoints ?? 0) > 1 ? "iPad" : "macOS" }
-            else if has("Windows") { "Windows" }
-            else if has("Linux") { "Linux" }
+        let system: String = if containsASCII(userAgent, "iPhone") { "iPhone" }
+            else if containsASCII(userAgent, "iPad") { "iPad" }
+            else if containsASCII(userAgent, "Android") { "Android" }
+            else if containsASCII(userAgent, "Mac OS X") || containsASCII(userAgent, "Macintosh") { (touchPoints ?? 0) > 1 ? "iPad" : "macOS" }
+            else if containsASCII(userAgent, "Windows") { "Windows" }
+            else if containsASCII(userAgent, "Linux") { "Linux" }
             else { "" }
+        return (browser, system)
+    }
+
+    private static func formatUserAgent(_ userAgent: String, browser: String, system: String) -> String {
         switch (browser.isEmpty, system.isEmpty) {
         case (false, false): return "\(browser) · \(system)"
         case (false, true): return browser
@@ -120,26 +154,163 @@ enum RelayAdminFormat {
         }
     }
 
-    /// Prefers the Sec-CH-UA brand (Brave, Edge and Opera send Chrome's
-    /// User-Agent) and keeps the operating system from the User-Agent.
-    static func describeClient(userAgent: String?, hints: String?, touchPoints: Int? = nil) -> String {
-        let full = describeUserAgent(userAgent, touchPoints: touchPoints)
-        guard let brand = brand(fromHints: hints) else { return full }
-        let parts = full.components(separatedBy: " · ")
-        return parts.count == 2 ? "\(brand) · \(parts[1])" : brand
-    }
-
+    /// Scans quoted tokens in a Sec-CH-UA header without allocating split arrays
+    /// or compiling regular expressions.
     private static func brand(fromHints hints: String?) -> String? {
         guard let hints, !hints.isEmpty else { return nil }
-        let brands = hints.components(separatedBy: "\"").enumerated().filter { $0.offset % 2 == 1 }.map(\.element)
-        func any(_ pattern: String) -> Bool {
-            brands.contains { $0.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil }
-        }
-        if any("Brave") { return "Brave" }
-        if any("Edge") { return "Edge" }
-        if any("OPR|Opera") { return "Opera" }
-        if any("Google Chrome") { return "Chrome" }
+        var hasEdge = false
+        var hasOpera = false
+        var hasChrome = false
+
+        var result: String?
+        hints.utf8.withContiguousStorageIfAvailable { buffer in
+            result = scanHintBrands(buffer, hasEdge: &hasEdge, hasOpera: &hasOpera, hasChrome: &hasChrome)
+        } ?? {
+            let bytes = Array(hints.utf8)
+            bytes.withUnsafeBufferPointer { buffer in
+                result = scanHintBrands(buffer, hasEdge: &hasEdge, hasOpera: &hasOpera, hasChrome: &hasChrome)
+            }
+        }()
+
+        if let result { return result }
+        if hasEdge { return "Edge" }
+        if hasOpera { return "Opera" }
+        if hasChrome { return "Chrome" }
         return nil
+    }
+
+    private static func scanHintBrands(
+        _ buffer: UnsafeBufferPointer<UInt8>,
+        hasEdge: inout Bool,
+        hasOpera: inout Bool,
+        hasChrome: inout Bool
+    ) -> String? {
+        guard let base = buffer.baseAddress else { return nil }
+        let rawBase = UnsafeRawPointer(base)
+        let count = buffer.count
+        var index = 0
+        while index < count {
+            guard let openPtr = memchr(base.advanced(by: index), 0x22, count - index) else { break }
+            let spanStart = rawBase.distance(to: openPtr) + 1
+            if let closePtr = memchr(base.advanced(by: spanStart), 0x22, count - spanStart) {
+                let spanEnd = rawBase.distance(to: closePtr)
+                if inspectHintSpan(buffer, start: spanStart, end: spanEnd, hasEdge: &hasEdge, hasOpera: &hasOpera, hasChrome: &hasChrome) {
+                    return "Brave"
+                }
+                index = spanEnd + 1
+            } else {
+                // Preserve `components(separatedBy: "\"")` parity for an unclosed trailing quote.
+                if inspectHintSpan(buffer, start: spanStart, end: count, hasEdge: &hasEdge, hasOpera: &hasOpera, hasChrome: &hasChrome) {
+                    return "Brave"
+                }
+                break
+            }
+        }
+        return nil
+    }
+
+    /// Returns true immediately if the highest-priority "Brave" brand matches.
+    private static func inspectHintSpan(
+        _ buffer: UnsafeBufferPointer<UInt8>,
+        start: Int,
+        end: Int,
+        hasEdge: inout Bool,
+        hasOpera: inout Bool,
+        hasChrome: inout Bool
+    ) -> Bool {
+        let len = end - start
+        guard len >= 3 else { return false }
+        if containsASCIICaseInsensitive(buffer, start: start, end: end, lowerNeedle: "brave") {
+            return true
+        }
+        if !hasEdge, containsASCIICaseInsensitive(buffer, start: start, end: end, lowerNeedle: "edge") {
+            hasEdge = true
+        }
+        if !hasOpera,
+           containsASCIICaseInsensitive(buffer, start: start, end: end, lowerNeedle: "opr")
+            || containsASCIICaseInsensitive(buffer, start: start, end: end, lowerNeedle: "opera") {
+            hasOpera = true
+        }
+        if !hasChrome, containsASCIICaseInsensitive(buffer, start: start, end: end, lowerNeedle: "google chrome") {
+            hasChrome = true
+        }
+        return false
+    }
+
+    static func containsASCII(_ haystack: String, _ needle: StaticString) -> Bool {
+        let needleCount = needle.utf8CodeUnitCount
+        guard needleCount > 0 else { return true }
+        let matched: Bool? = haystack.utf8.withContiguousStorageIfAvailable { buf in
+            containsExactBytes(buf, needle.utf8Start, needleCount)
+        }
+        if let matched { return matched }
+        let bytes = Array(haystack.utf8)
+        return bytes.withUnsafeBufferPointer { containsExactBytes($0, needle.utf8Start, needleCount) }
+    }
+
+    static func containsUTF8Substring(_ haystack: String, _ needle: String) -> Bool {
+        guard !needle.isEmpty else { return true }
+        let matched: Bool? = haystack.utf8.withContiguousStorageIfAvailable { hBuf -> Bool? in
+            needle.utf8.withContiguousStorageIfAvailable { nBuf in
+                guard let nBase = nBuf.baseAddress else { return true }
+                return containsExactBytes(hBuf, nBase, nBuf.count)
+            }
+        } ?? nil
+        if let matched { return matched }
+        return haystack.range(of: needle) != nil
+    }
+
+    private static func containsExactBytes(
+        _ haystack: UnsafeBufferPointer<UInt8>,
+        _ needle: UnsafePointer<UInt8>,
+        _ needleCount: Int
+    ) -> Bool {
+        let limit = haystack.count - needleCount
+        guard limit >= 0, let hBase = haystack.baseAddress else { return false }
+        let rawBase = UnsafeRawPointer(hBase)
+        let first = Int32(needle[0])
+        var offset = 0
+        while offset <= limit {
+            guard let found = memchr(hBase.advanced(by: offset), first, limit - offset + 1) else {
+                return false
+            }
+            let pos = rawBase.distance(to: found)
+            if needleCount == 1 || memcmp(hBase.advanced(by: pos + 1), needle.advanced(by: 1), needleCount - 1) == 0 {
+                return true
+            }
+            offset = pos + 1
+        }
+        return false
+    }
+
+    private static func containsASCIICaseInsensitive(
+        _ buffer: UnsafeBufferPointer<UInt8>,
+        start: Int,
+        end: Int,
+        lowerNeedle: StaticString
+    ) -> Bool {
+        let needleCount = lowerNeedle.utf8CodeUnitCount
+        let limit = end - needleCount
+        guard limit >= start, let base = buffer.baseAddress else { return false }
+        let needle = lowerNeedle.utf8Start
+        let first = needle[0]
+        var i = start
+        while i <= limit {
+            var b = base[i]
+            if b >= 0x41 && b <= 0x5A { b &+= 0x20 }
+            if b == first {
+                var j = 1
+                while j < needleCount {
+                    var c = base[i + j]
+                    if c >= 0x41 && c <= 0x5A { c &+= 0x20 }
+                    if c != needle[j] { break }
+                    j += 1
+                }
+                if j == needleCount { return true }
+            }
+            i += 1
+        }
+        return false
     }
 
     /// "iPhone 15 Pro · iOS 18.2" from a controller's reported profile, or
@@ -191,19 +362,35 @@ enum RelayAdminFormat {
 
     // MARK: Formatters
 
-    private static let formatterLock = NSLock()
-    nonisolated(unsafe) private static var formatters: [String: DateFormatter] = [:]
+    private struct FormatterKey: Hashable {
+        let localeID: String
+        let timeZoneID: String
+    }
 
-    private static func shortDateFormatter(locale: Locale, timeZone: TimeZone) -> DateFormatter {
-        let key = "\(locale.identifier)|\(timeZone.identifier)"
+    private static let formatterLock = NSLock()
+    private static let maxCachedFormatters = 32
+    nonisolated(unsafe) private static var formatters: [FormatterKey: DateFormatter] = [:]
+
+    /// Formats while holding `formatterLock` so shared `DateFormatter` instances
+    /// are never touched concurrently across threads.
+    private static func formatShortDate(_ seconds: Int64, locale: Locale, timeZone: TimeZone) -> String {
+        let key = FormatterKey(localeID: locale.identifier, timeZoneID: timeZone.identifier)
         formatterLock.lock()
         defer { formatterLock.unlock() }
-        if let formatter = formatters[key] { return formatter }
-        let formatter = DateFormatter()
-        formatter.locale = locale
-        formatter.timeZone = timeZone
-        formatter.setLocalizedDateFormatFromTemplate("MMMdjmm")
-        formatters[key] = formatter
-        return formatter
+        let formatter: DateFormatter
+        if let cached = formatters[key] {
+            formatter = cached
+        } else {
+            if formatters.count >= maxCachedFormatters {
+                formatters.removeAll(keepingCapacity: true)
+            }
+            let created = DateFormatter()
+            created.locale = locale
+            created.timeZone = timeZone
+            created.setLocalizedDateFormatFromTemplate("MMMdjmm")
+            formatters[key] = created
+            formatter = created
+        }
+        return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(seconds)))
     }
 }

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import RctlClient
 
@@ -41,7 +42,7 @@ enum RelayAdminActivityFormat {
     }
 
     /// Events the app knows by name, for filters.
-    static var knownEvents: [String] { labels.keys.sorted() }
+    static let knownEvents: [String] = labels.keys.sorted()
 
     private static let labels: [String: (label: String, tone: RelayAdminTone)] = [
         "admin_login_succeeded": ("Admin signed in", .positive),
@@ -149,7 +150,16 @@ enum RelayAdminActivityFormat {
     /// The event concerns this controller: it acted, or it was acted upon.
     static func concernsController(_ entry: RelayAdminAuditEntry, controllerID: String) -> Bool {
         if entry.actorKind == .controller, entry.actorID == controllerID { return true }
-        return entry.detailFields["controller_id"] == controllerID
+        guard let raw = entry.detail, !raw.isEmpty else { return false }
+        // Fast reject: without backslash escapes, both key and value must appear
+        // verbatim in the JSON text. Any escaped text falls through to full parsing.
+        if !RelayAdminFormat.containsASCII(raw, "\\") {
+            guard RelayAdminFormat.containsASCII(raw, "\"controller_id\""),
+                  RelayAdminFormat.containsUTF8Substring(raw, controllerID) else {
+                return false
+            }
+        }
+        return detailValue(forKey: "controller_id", in: entry) == controllerID
     }
 
     /// The event was performed by this browser session.
@@ -159,14 +169,64 @@ enum RelayAdminActivityFormat {
 
     // MARK: Detail
 
+    private static let hiddenSummaryKeys: Set<String> = [
+        "controller_name",
+        "session_id",
+        "current_session_id",
+        "retention_seconds",
+    ]
+
     /// One line of event details: counts for history events, otherwise the
     /// detail values with long identifiers shortened. Names already shown
     /// elsewhere and session identifiers are left out.
     static func summary(for entry: RelayAdminAuditEntry) -> String {
+        guard let raw = entry.detail, !raw.isEmpty else { return "" }
+        if let pairs = parseFlatJSONObject(raw) {
+            guard !pairs.isEmpty else { return "" }
+            return formatSummary(event: entry.event, pairs: pairs)
+        }
         let fields = entry.detailFields
         guard !fields.isEmpty else { return "" }
-        func count(_ key: String) -> Int { Int(fields[key] ?? "") ?? 0 }
-        switch entry.event {
+        return formatSummary(event: entry.event, fields: fields)
+    }
+
+    /// Reads one scalar field from `entry.detail`, avoiding `JSONSerialization`
+    /// for simple flat JSON objects while preserving exact fallback semantics.
+    static func detailValue(forKey targetKey: String, in entry: RelayAdminAuditEntry) -> String? {
+        guard let raw = entry.detail, !raw.isEmpty else { return nil }
+        if let pairs = parseFlatJSONObject(raw) {
+            for (key, value) in pairs where key == targetKey {
+                return value
+            }
+            return nil
+        }
+        return entry.detailFields[targetKey]
+    }
+
+    /// Extracts flat scalar fields from `entry.detail` using the fast UTF-8
+    /// scanner when possible, falling back to `entry.detailFields` for escapes,
+    /// floats, or nested JSON values.
+    static func fastDetailFields(for entry: RelayAdminAuditEntry) -> [String: String] {
+        guard let raw = entry.detail, !raw.isEmpty else { return [:] }
+        if let pairs = parseFlatJSONObject(raw) {
+            var dict: [String: String] = [:]
+            dict.reserveCapacity(pairs.count)
+            for (key, value) in pairs {
+                dict[key] = value
+            }
+            return dict
+        }
+        return entry.detailFields
+    }
+
+    private static func formatSummary(event: String, pairs: [(key: String, value: String)]) -> String {
+        func count(_ targetKey: String) -> Int {
+            for (key, value) in pairs where key == targetKey {
+                return Int(value) ?? 0
+            }
+            return 0
+        }
+        switch event {
         case "history_retention_applied":
             // The relay (retention.go) reports enrollment rows as "enrollments"; they are tokens to the user.
             return "\(RelayAdminFormat.plural(count("controllers"), "controller")) · \(RelayAdminFormat.plural(count("enrollments"), "token"))"
@@ -175,11 +235,194 @@ enum RelayAdminActivityFormat {
         case "admin_enrollment_history_cleared":
             return RelayAdminFormat.plural(count("deleted"), "token")
         default:
-            let hidden: Set<String> = ["controller_name", "session_id", "current_session_id", "retention_seconds"]
-            return fields.keys.sorted().filter { !hidden.contains($0) }.compactMap { key in
+            var visible: [(key: String, value: String)] = []
+            visible.reserveCapacity(pairs.count)
+            for pair in pairs where !pair.value.isEmpty && !hiddenSummaryKeys.contains(pair.key) {
+                visible.append(pair)
+            }
+            guard !visible.isEmpty else { return "" }
+            if visible.count > 1 {
+                visible.sort { $0.key < $1.key }
+            }
+            var result = ""
+            for (index, pair) in visible.enumerated() {
+                if index > 0 { result.append(" · ") }
+                let formatted = pair.value.count > 20 ? RelayAdminFormat.shortID(pair.value, head: 10, tail: 4) : pair.value
+                result.append(formatted)
+            }
+            return result
+        }
+    }
+
+    private static func formatSummary(event: String, fields: [String: String]) -> String {
+        func count(_ key: String) -> Int { Int(fields[key] ?? "") ?? 0 }
+        switch event {
+        case "history_retention_applied":
+            return "\(RelayAdminFormat.plural(count("controllers"), "controller")) · \(RelayAdminFormat.plural(count("enrollments"), "token"))"
+        case "controller_history_cleared":
+            return RelayAdminFormat.plural(count("deleted"), "controller")
+        case "admin_enrollment_history_cleared":
+            return RelayAdminFormat.plural(count("deleted"), "token")
+        default:
+            return fields.keys.sorted().filter { !hiddenSummaryKeys.contains($0) }.compactMap { key in
                 guard let value = fields[key], !value.isEmpty else { return nil }
                 return value.count > 20 ? RelayAdminFormat.shortID(value, head: 10, tail: 4) : value
             }.joined(separator: " · ")
+        }
+    }
+
+    /// Strict fast-path scanner for flat JSON objects containing unescaped
+    /// strings, plain integers, booleans, and null. Returns `nil` to signal
+    /// fallback to `JSONSerialization` on escapes, floats, nested structures,
+    /// duplicate keys, or invalid syntax.
+    private static func parseFlatJSONObject(_ raw: String) -> [(key: String, value: String)]? {
+        let parsed: [(key: String, value: String)]?? = raw.utf8.withContiguousStorageIfAvailable { buffer in
+            parseFlatJSONBytes(buffer)
+        }
+        if let parsed { return parsed }
+        let bytes = Array(raw.utf8)
+        return bytes.withUnsafeBufferPointer { parseFlatJSONBytes($0) }
+    }
+
+    private static func parseFlatJSONBytes(_ buf: UnsafeBufferPointer<UInt8>) -> [(key: String, value: String)]? {
+        guard let base = buf.baseAddress else { return nil }
+        let count = buf.count
+        var i = 0
+
+        @inline(__always)
+        func skipWhitespace() {
+            while i < count {
+                let b = base[i]
+                if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+        }
+
+        /// Reads an unescaped JSON string (`"..."`). Uses `memchr` to jump straight
+        /// to the closing quote and rejects backslash escapes or control characters.
+        @inline(__always)
+        func readPlainString() -> String? {
+            guard i < count, base[i] == 0x22 else { return nil }
+            let start = i + 1
+            guard let closePtr = memchr(base.advanced(by: start), 0x22, count - start) else { return nil }
+            let end = UnsafeRawPointer(base).distance(to: closePtr)
+            let len = end - start
+            if len > 0 {
+                if memchr(base.advanced(by: start), 0x5C, len) != nil { return nil }
+                var p = start
+                while p < end {
+                    if base[p] < 0x20 { return nil }
+                    p += 1
+                }
+            }
+            i = end + 1
+            let slice = UnsafeBufferPointer(start: base.advanced(by: start), count: len)
+            return String(decoding: slice, as: UTF8.self)
+        }
+
+        skipWhitespace()
+        guard i < count, base[i] == 0x7B else { return nil } // '{'
+        i += 1
+        skipWhitespace()
+        if i < count, base[i] == 0x7D { // '}'
+            i += 1
+            skipWhitespace()
+            return i == count ? [] : nil
+        }
+
+        var pairs: [(key: String, value: String)] = []
+        pairs.reserveCapacity(4)
+
+        while true {
+            skipWhitespace()
+            guard let key = readPlainString() else { return nil }
+            skipWhitespace()
+            guard i < count, base[i] == 0x3A else { return nil } // ':'
+            i += 1
+            skipWhitespace()
+            guard i < count else { return nil }
+
+            let valueStart = base[i]
+            let parsedValue: String?
+            if valueStart == 0x22 { // string
+                guard let str = readPlainString() else { return nil }
+                parsedValue = str
+            } else if valueStart == 0x74 { // true
+                guard i + 4 <= count,
+                      base[i + 1] == 0x72, base[i + 2] == 0x75, base[i + 3] == 0x65 else { return nil }
+                i += 4
+                parsedValue = "true"
+            } else if valueStart == 0x66 { // false
+                guard i + 5 <= count,
+                      base[i + 1] == 0x61, base[i + 2] == 0x6C, base[i + 3] == 0x73, base[i + 4] == 0x65 else { return nil }
+                i += 5
+                parsedValue = "false"
+            } else if valueStart == 0x6E { // null (dropped by detailFields)
+                guard i + 4 <= count,
+                      base[i + 1] == 0x75, base[i + 2] == 0x6C, base[i + 3] == 0x6C else { return nil }
+                i += 4
+                parsedValue = nil
+            } else if valueStart == 0x2D || (valueStart >= 0x30 && valueStart <= 0x39) { // integer
+                let start = i
+                var isNegative = false
+                if valueStart == 0x2D {
+                    isNegative = true
+                    i += 1
+                    guard i < count else { return nil }
+                }
+                let firstDigit = base[i]
+                if firstDigit == 0x30 {
+                    if isNegative { return nil } // -0 -> let NSNumber decide
+                    i += 1
+                } else if firstDigit >= 0x31 && firstDigit <= 0x39 {
+                    i += 1
+                    while i < count, base[i] >= 0x30 && base[i] <= 0x39 {
+                        i += 1
+                    }
+                } else {
+                    return nil
+                }
+                // Any fractional/exponent suffix or huge integer falls back to NSNumber.
+                let digitCount = i - start - (isNegative ? 1 : 0)
+                if digitCount > 18 { return nil }
+                if i < count {
+                    let next = base[i]
+                    if next == 0x2E || next == 0x65 || next == 0x45 || (next >= 0x30 && next <= 0x39) {
+                        return nil
+                    }
+                }
+                let slice = UnsafeBufferPointer(start: base.advanced(by: start), count: i - start)
+                parsedValue = String(decoding: slice, as: UTF8.self)
+            } else {
+                // Nested object/array or unexpected token -> fallback.
+                return nil
+            }
+
+            // Duplicate key falls back so dictionary last-wins matches JSONSerialization
+            // (including a later `null` overwriting an earlier scalar value).
+            for existing in pairs where existing.key == key {
+                return nil
+            }
+            if let value = parsedValue {
+                pairs.append((key: key, value: value))
+            }
+
+            skipWhitespace()
+            guard i < count else { return nil }
+            let sep = base[i]
+            if sep == 0x2C { // ','
+                i += 1
+                continue
+            }
+            if sep == 0x7D { // '}'
+                i += 1
+                skipWhitespace()
+                return i == count ? pairs : nil
+            }
+            return nil
         }
     }
 }
@@ -217,11 +460,15 @@ enum RelayAdminScopeCatalog {
     static let relayAdminNote = "Managed in the browser admin"
     static let ownerNote = "Owner access includes terminal, updates, and destructive system actions."
 
+    private static let entriesByScope: [ControllerScope: Entry] = Dictionary(
+        uniqueKeysWithValues: entries.map { ($0.scope, $0) }
+    )
+
     static func label(for scope: ControllerScope) -> String {
-        entries.first { $0.scope == scope }?.label ?? scope.rawValue
+        entriesByScope[scope]?.label ?? scope.rawValue
     }
 
     static func isElevated(_ scope: ControllerScope) -> Bool {
-        entries.first { $0.scope == scope }?.isElevated ?? false
+        entriesByScope[scope]?.isElevated ?? false
     }
 }

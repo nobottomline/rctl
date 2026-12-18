@@ -98,17 +98,19 @@ enum RelayAdminActivityPresentation {
     /// and the demo relay's `tokens` key on `history_retention_applied`.
     static func summary(for entry: RelayAdminAuditEntry) -> String {
         if entry.event == "history_retention_applied" {
-            let fields = entry.detailFields
+            let fields = RelayAdminActivityFormat.fastDetailFields(for: entry)
             let controllers = Int(fields["controllers"] ?? "") ?? 0
             let tokens = Int(fields["enrollments"] ?? fields["tokens"] ?? "") ?? 0
             return "\(RelayAdminFormat.plural(controllers, "controller")) · \(RelayAdminFormat.plural(tokens, "token"))"
         }
         if entry.event == "guest_history_retention_applied" {
-            let grants = Int(entry.detailFields["grants"] ?? "") ?? 0
+            let grants = Int(RelayAdminActivityFormat.detailValue(forKey: "grants", in: entry) ?? "") ?? 0
             return RelayAdminFormat.plural(grants, "guest grant")
         }
         return RelayAdminActivityFormat.summary(for: entry)
     }
+
+    private static let detailAcronyms: Set<String> = ["id", "ip", "url", "utc", "lan", "webrtc", "turn", "qr"]
 
     /// Human-readable label for a detail JSON key (`device_id` -> `Device ID`).
     static func detailKeyLabel(_ key: String) -> String {
@@ -119,12 +121,11 @@ enum RelayAdminActivityPresentation {
         case "url": return "URL"
         default: break
         }
-        let tokens = key.split(whereSeparator: { $0 == "_" || $0 == "-" }).map(String.init)
+        let tokens = key.split(whereSeparator: { $0 == "_" || $0 == "-" })
         guard !tokens.isEmpty else { return key }
-        let acronyms: Set<String> = ["id", "ip", "url", "utc", "lan", "webrtc", "turn", "qr"]
         return tokens.enumerated().map { index, token in
             let lower = token.lowercased()
-            if acronyms.contains(lower) {
+            if detailAcronyms.contains(lower) {
                 return lower == "webrtc" ? "WebRTC" : lower.uppercased()
             }
             if index == 0 {
@@ -218,13 +219,11 @@ struct RelayAdminActivityViewState: Equatable, Sendable {
         /// alternates between inline and stacked trailing captions in
         /// `RCCollectionList`.
         var detailLine: String? {
-            let parts: [String] = if let actorLabel, !actorLabel.isEmpty, actorKind != .system {
-                [relativeTime, actorLabel]
-            } else {
-                [relativeTime]
+            let hasActor = actorKind != .system && !(actorLabel?.isEmpty ?? true)
+            if hasActor, let actorLabel {
+                return relativeTime.isEmpty ? actorLabel : "\(relativeTime) · \(actorLabel)"
             }
-            let joined = parts.filter { !$0.isEmpty }.joined(separator: " · ")
-            return joined.isEmpty ? nil : joined
+            return relativeTime.isEmpty ? nil : relativeTime
         }
 
         var detailAccessory: String? {
@@ -297,16 +296,82 @@ struct RelayAdminActivityViewState: Equatable, Sendable {
         self.isLoadingMore = isLoadingMore
         filtersActive = filter.isActive
 
-        var eventLabelsByKey: [String: String] = [:]
+        struct EventMetadata {
+            let label: String
+            let glyph: RCIconGlyph
+            let tone: RelayAdminTone
+        }
+        struct ClientKey: Hashable {
+            let userAgent: String
+            let hints: String?
+            let touchPoints: Int?
+        }
+
+        var eventMetaByKey: [String: EventMetadata] = [:]
+        eventMetaByKey.reserveCapacity(min(entries.count, 48))
+        var clientLabels: [ClientKey: String] = [:]
+        clientLabels.reserveCapacity(16)
         var adminsByKey: [String: ActorOption] = [:]
         var controllersByKey: [String: ActorOption] = [:]
         var guestsByKey: [String: ActorOption] = [:]
 
-        for entry in entries {
-            if eventLabelsByKey[entry.event] == nil {
-                eventLabelsByKey[entry.event] = RelayAdminActivityFormat.label(for: entry.event)
+        let queryLower = filter.trimmedQuery.lowercased()
+        let hasQuery = !queryLower.isEmpty
+        let queryHasSpace = hasQuery && queryLower.contains(" ")
+        let queryASCIIBytes: [UInt8]? = hasQuery && queryLower.utf8.allSatisfy({ $0 < 0x80 }) ? Array(queryLower.utf8) : nil
+        let cutoff: Int64? = filter.timeRange.seconds.map { Int64(now.timeIntervalSince1970 - $0) }
+        let selectedEvent = filter.event
+        let selectedActor = filter.actorKey
+
+        func resolveActor(for entry: RelayAdminAuditEntry) -> RelayAdminActor? {
+            let kind = entry.actorKind ?? (entry.sessionID != nil ? .admin : nil)
+            if kind == .admin {
+                let id = entry.actorID ?? entry.sessionID ?? ""
+                guard !id.isEmpty else { return nil }
+                let session = context.sessions[id]
+                let userAgent = entry.actorUserAgent ?? session?.userAgent
+                let label: String
+                if let userAgent {
+                    let hints = entry.actorHints ?? session?.clientHints
+                    let touchPoints = entry.actorTouchPoints ?? session?.touchPoints
+                    let key = ClientKey(userAgent: userAgent, hints: hints, touchPoints: touchPoints)
+                    if let cached = clientLabels[key] {
+                        label = cached
+                    } else {
+                        let described = RelayAdminFormat.describeClient(userAgent: userAgent, hints: hints, touchPoints: touchPoints)
+                        clientLabels[key] = described
+                        label = described
+                    }
+                } else {
+                    label = "Admin session"
+                }
+                return RelayAdminActor(key: id, kind: .admin, label: label, detail: session?.ip ?? entry.ip,
+                                       isLive: session != nil || !context.knowsSessions)
             }
-            if let actor = RelayAdminActivityFormat.actor(for: entry, context: context), actor.kind != .system {
+            return RelayAdminActivityFormat.actor(for: entry, context: context)
+        }
+
+        var builtRows: [Row] = []
+        builtRows.reserveCapacity(hasQuery || selectedEvent != nil || selectedActor != nil || cutoff != nil ? min(entries.count, 128) : entries.count)
+
+        // Single pass: collect filter menu options and build matching rows without
+        // resolving actors twice per entry.
+        for entry in entries {
+            let meta: EventMetadata
+            if let existing = eventMetaByKey[entry.event] {
+                meta = existing
+            } else {
+                let created = EventMetadata(
+                    label: RelayAdminActivityFormat.label(for: entry.event),
+                    glyph: RelayAdminActivityPresentation.glyph(for: entry.event),
+                    tone: RelayAdminActivityFormat.tone(for: entry.event)
+                )
+                eventMetaByKey[entry.event] = created
+                meta = created
+            }
+
+            let actor = resolveActor(for: entry)
+            if let actor, actor.kind != .system {
                 switch actor.kind {
                 case .admin where adminsByKey[actor.key] == nil:
                     let menuLabel = actor.isLive ? actor.label : "\(actor.label) · signed out"
@@ -341,10 +406,49 @@ struct RelayAdminActivityViewState: Equatable, Sendable {
                     break
                 }
             }
+
+            if let selectedEvent, entry.event != selectedEvent { continue }
+            if let cutoff, entry.timestamp < cutoff { continue }
+            if let selectedActor, actor?.key != selectedActor { continue }
+            if hasQuery {
+                let matched = Self.matchesQuery(
+                    label: meta.label,
+                    ip: entry.ip,
+                    detail: entry.detail,
+                    actorLabel: actor?.label,
+                    actorDetail: actor?.detail,
+                    queryLower: queryLower,
+                    queryHasSpace: queryHasSpace,
+                    queryASCIIBytes: queryASCIIBytes
+                )
+                if !matched { continue }
+            }
+
+            let summary = RelayAdminActivityPresentation.summary(for: entry)
+            let summaryAndIP: String
+            if summary.isEmpty {
+                summaryAndIP = entry.ip
+            } else if entry.ip.isEmpty {
+                summaryAndIP = summary
+            } else {
+                summaryAndIP = "\(summary) · \(entry.ip)"
+            }
+            builtRows.append(Row(
+                id: entry.id,
+                event: entry.event,
+                label: meta.label,
+                actorKey: actor?.key,
+                actorKind: actor?.kind,
+                actorLabel: actor?.label,
+                summaryAndIP: summaryAndIP,
+                relativeTime: RelayAdminFormat.relative(entry.timestamp, now: now, locale: locale, timeZone: timeZone),
+                glyph: meta.glyph,
+                tone: meta.tone
+            ))
         }
 
-        eventOptions = eventLabelsByKey
-            .map { EventOption(event: $0.key, label: $0.value) }
+        eventOptions = eventMetaByKey
+            .map { EventOption(event: $0.key, label: $0.value.label) }
             .sorted { $0.label.localizedCaseInsensitiveCompare($1.label) == .orderedAscending }
 
         func sortActors(_ values: Dictionary<String, ActorOption>.Values) -> [ActorOption] {
@@ -357,42 +461,11 @@ struct RelayAdminActivityViewState: Equatable, Sendable {
         controllerActorOptions = sortActors(controllersByKey.values)
         guestActorOptions = sortActors(guestsByKey.values)
 
-        let queryLower = filter.trimmedQuery.lowercased()
-        let cutoff: Int64? = filter.timeRange.seconds.map { Int64(now.timeIntervalSince1970 - $0) }
-
-        var builtRows: [Row] = []
-        builtRows.reserveCapacity(entries.count)
-        for entry in entries {
-            if let selectedEvent = filter.event, entry.event != selectedEvent { continue }
-            if let cutoff, entry.timestamp < cutoff { continue }
-            let actor = RelayAdminActivityFormat.actor(for: entry, context: context)
-            if let selectedActor = filter.actorKey, actor?.key != selectedActor { continue }
-            let label = eventLabelsByKey[entry.event] ?? RelayAdminActivityFormat.label(for: entry.event)
-            if !queryLower.isEmpty {
-                let haystack = "\(label) \(entry.ip) \(entry.detail ?? "") \(actor?.label ?? "") \(actor?.detail ?? "")".lowercased()
-                if !haystack.contains(queryLower) { continue }
-            }
-            let summary = RelayAdminActivityPresentation.summary(for: entry)
-            let summaryAndIP = [summary, entry.ip].filter { !$0.isEmpty }.joined(separator: " · ")
-            builtRows.append(Row(
-                id: entry.id,
-                event: entry.event,
-                label: label,
-                actorKey: actor?.key,
-                actorKind: actor?.kind,
-                actorLabel: actor?.label,
-                summaryAndIP: summaryAndIP,
-                relativeTime: RelayAdminFormat.relative(entry.timestamp, now: now, locale: locale, timeZone: timeZone),
-                glyph: RelayAdminActivityPresentation.glyph(for: entry.event),
-                tone: RelayAdminActivityFormat.tone(for: entry.event)
-            ))
-        }
-
         rows = builtRows
         filteredCount = builtRows.count
 
-        if let selectedEvent = filter.event {
-            eventChipTitle = eventLabelsByKey[selectedEvent] ?? RelayAdminActivityFormat.label(for: selectedEvent)
+        if let selectedEvent {
+            eventChipTitle = eventMetaByKey[selectedEvent]?.label ?? RelayAdminActivityFormat.label(for: selectedEvent)
         } else {
             eventChipTitle = "All events"
         }
@@ -425,6 +498,64 @@ struct RelayAdminActivityViewState: Equatable, Sendable {
             statusLine = RelayAdminFormat.plural(entries.count, "event")
             offersLoadOlderButton = false
         }
+    }
+
+    private static func matchesQuery(
+        label: String,
+        ip: String,
+        detail: String?,
+        actorLabel: String?,
+        actorDetail: String?,
+        queryLower: String,
+        queryHasSpace: Bool,
+        queryASCIIBytes: [UInt8]?
+    ) -> Bool {
+        if fieldMatches(label, queryLower: queryLower, queryASCIIBytes: queryASCIIBytes) { return true }
+        if !ip.isEmpty, fieldMatches(ip, queryLower: queryLower, queryASCIIBytes: queryASCIIBytes) { return true }
+        if let detail, !detail.isEmpty, fieldMatches(detail, queryLower: queryLower, queryASCIIBytes: queryASCIIBytes) { return true }
+        if let actorLabel, !actorLabel.isEmpty, fieldMatches(actorLabel, queryLower: queryLower, queryASCIIBytes: queryASCIIBytes) { return true }
+        if let actorDetail, !actorDetail.isEmpty, fieldMatches(actorDetail, queryLower: queryLower, queryASCIIBytes: queryASCIIBytes) { return true }
+        guard queryHasSpace else { return false }
+        let haystack = "\(label) \(ip) \(detail ?? "") \(actorLabel ?? "") \(actorDetail ?? "")".lowercased()
+        return haystack.contains(queryLower)
+    }
+
+    private static func fieldMatches(_ field: String, queryLower: String, queryASCIIBytes: [UInt8]?) -> Bool {
+        guard let needle = queryASCIIBytes else {
+            return field.lowercased().contains(queryLower)
+        }
+        let needleCount = needle.count
+        guard needleCount > 0 else { return true }
+        let fastResult: Bool? = field.utf8.withContiguousStorageIfAvailable { buf -> Bool? in
+            guard let base = buf.baseAddress else { return false }
+            let count = buf.count
+            let limit = count - needleCount
+            let first = needle[0]
+            var hasNonLatin1 = false
+            var i = 0
+            while i < count {
+                var b = base[i]
+                if b >= 0xC4 { hasNonLatin1 = true }
+                if i <= limit {
+                    if b >= 0x41 && b <= 0x5A { b &+= 0x20 }
+                    if b == first {
+                        var j = 1
+                        while j < needleCount {
+                            var c = base[i + j]
+                            if c >= 0x41 && c <= 0x5A { c &+= 0x20 }
+                            if c != needle[j] { break }
+                            j += 1
+                        }
+                        if j == needleCount { return true }
+                    }
+                }
+                i += 1
+            }
+            // UTF-8 bytes < 0xC4 (ASCII + Latin-1 U+0080..U+00FF) never case-fold to ASCII.
+            return hasNonLatin1 ? nil : false
+        } ?? nil
+        if let fastResult { return fastResult }
+        return field.lowercased().contains(queryLower)
     }
 }
 

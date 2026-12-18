@@ -123,7 +123,14 @@ enum RelayAdminDeviceDisplay {
     }
 
     static func isCode(_ text: String) -> Bool {
-        text.range(of: "^[a-z][a-z0-9_]*$", options: .regularExpression) != nil
+        var iterator = text.utf8.makeIterator()
+        guard let first = iterator.next(), first >= 0x61 && first <= 0x7A else { return false }
+        while let byte = iterator.next() {
+            if !((byte >= 0x61 && byte <= 0x7A) || (byte >= 0x30 && byte <= 0x39) || byte == 0x5F) {
+                return false
+            }
+        }
+        return true
     }
 
     /// "Last seen 3h ago", or "Never connected".
@@ -167,7 +174,9 @@ struct RelayAdminDeviceRowState: Equatable {
         func relative(_ seconds: Int64?) -> String {
             RelayAdminFormat.relative(seconds, now: now, locale: locale, timeZone: timeZone)
         }
-        let lastSeen = RelayAdminDeviceDisplay.lastSeenText(device, now: now, locale: locale, timeZone: timeZone)
+        func lastSeen() -> String {
+            RelayAdminDeviceDisplay.lastSeenText(device, now: now, locale: locale, timeZone: timeZone)
+        }
         switch device.status {
         case .pending:
             group = .pending
@@ -182,21 +191,21 @@ struct RelayAdminDeviceRowState: Equatable {
         case .revoked:
             group = .revoked
             appearsEnabled = false
-            detail = device.revokedAt.map { "Revoked \(relative($0))" } ?? lastSeen
+            detail = device.revokedAt.map { "Revoked \(relative($0))" } ?? lastSeen()
             detailAccessory = nil
         case .unrecognized:
             group = .other
             appearsEnabled = false
-            detail = lastSeen
+            detail = lastSeen()
             detailAccessory = nil
         case .approved:
             group = .approved
             appearsEnabled = true
             if !device.compatible {
                 detail = device.protocolMajor.map { "Protocol \($0).\(device.protocolMinor ?? 0) not supported" } ?? "Protocol not supported"
-                detailAccessory = device.online ? nil : lastSeen.lowercasedFirst
+                detailAccessory = device.online ? nil : lastSeen().lowercasedFirst
             } else if !device.online {
-                detail = lastSeen
+                detail = lastSeen()
                 detailAccessory = RelayAdminDeviceDisplay.version(of: device).map { "rctl \($0)" }
             } else if RelayAdminDeviceDisplay.canUpdate(device, status: status) {
                 // The badge says "Update available"; the line says from what to what.
@@ -239,29 +248,49 @@ struct RelayAdminDevicesState: Equatable {
     let groups: [RelayAdminDevicesGroupState]
 
     init(devices: [RelayAdminDevice], status: RelayAdminStatus?, now: Date, locale: Locale = .current, timeZone: TimeZone = .current) {
-        let all = devices.map { RelayAdminDeviceRowState(device: $0, status: status, now: now, locale: locale, timeZone: timeZone) }
+        var pending: [RelayAdminDeviceRowState] = []
+        var approvedOnline: [RelayAdminDeviceRowState] = []
+        var approvedOffline: [RelayAdminDeviceRowState] = []
+        var revoked: [RelayAdminDeviceRowState] = []
+        var other: [RelayAdminDeviceRowState] = []
+
+        for device in devices {
+            let row = RelayAdminDeviceRowState(device: device, status: status, now: now, locale: locale, timeZone: timeZone)
+            switch row.group {
+            case .pending:
+                pending.append(row)
+            case .approved:
+                if row.isOnline { approvedOnline.append(row) } else { approvedOffline.append(row) }
+            case .revoked:
+                revoked.append(row)
+            case .other:
+                other.append(row)
+            }
+        }
         // Names first so rows keep their place across polls; ids break ties.
         func byName(_ lhs: RelayAdminDeviceRowState, _ rhs: RelayAdminDeviceRowState) -> Bool {
             let order = lhs.name.localizedStandardCompare(rhs.name)
             return order == .orderedSame ? lhs.id < rhs.id : order == .orderedAscending
         }
-        func rows(in group: RelayAdminDeviceRowState.Group) -> [RelayAdminDeviceRowState] {
-            all.filter { $0.group == group }.sorted(by: byName)
-        }
-        let pending = rows(in: .pending)
-        let approvedAll = rows(in: .approved)
-        let approved = approvedAll.filter(\.isOnline) + approvedAll.filter { !$0.isOnline }
-        let revoked = rows(in: .revoked)
-        let other = rows(in: .other)
+        pending.sort(by: byName)
+        approvedOnline.sort(by: byName)
+        approvedOffline.sort(by: byName)
+        revoked.sort(by: byName)
+        other.sort(by: byName)
+
+        let onlineCount = approvedOnline.count
+        var approved = approvedOnline
+        approved.append(contentsOf: approvedOffline)
+
         var groups: [RelayAdminDevicesGroupState] = []
+        groups.reserveCapacity(4)
         if !pending.isEmpty {
             groups.append(RelayAdminDevicesGroupState(group: .pending, title: "Awaiting approval",
                                                       subtitle: RelayAdminFormat.plural(pending.count, "device"), rows: pending))
         }
         if !approved.isEmpty {
-            let online = approved.filter(\.isOnline).count
             groups.append(RelayAdminDevicesGroupState(group: .approved, title: "Approved",
-                                                      subtitle: "\(RelayAdminFormat.plural(approved.count, "device")) · \(online) online", rows: approved))
+                                                      subtitle: "\(RelayAdminFormat.plural(approved.count, "device")) · \(onlineCount) online", rows: approved))
         }
         if !revoked.isEmpty {
             groups.append(RelayAdminDevicesGroupState(group: .revoked, title: "Revoked",
@@ -279,10 +308,17 @@ struct RelayAdminDevicesState: Equatable {
     /// the legacy bridge (only when nothing is rejected). Revoked devices
     /// cannot connect anyway and do not count.
     static func banners(for devices: [RelayAdminDevice]) -> [RelayAdminDevicesBanner] {
-        let live = devices.filter { $0.status != .revoked }
-        let pending = live.filter { $0.status == .pending }.count
-        let incompatible = live.filter { !$0.compatible }.count
-        let legacy = live.filter { $0.compatible && $0.legacyProtocol }.count
+        var pending = 0
+        var incompatible = 0
+        var legacy = 0
+        for device in devices where device.status != .revoked {
+            if device.status == .pending { pending += 1 }
+            if !device.compatible {
+                incompatible += 1
+            } else if device.legacyProtocol {
+                legacy += 1
+            }
+        }
         var banners: [RelayAdminDevicesBanner] = []
         if pending > 0 {
             banners.append(RelayAdminDevicesBanner(kind: .pending, text: "\(RelayAdminFormat.plural(pending, "device")) awaiting approval", tone: .attention))

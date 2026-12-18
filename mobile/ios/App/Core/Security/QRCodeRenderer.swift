@@ -8,6 +8,14 @@ enum QRCodeRenderer {
     /// Modules of white border around the code (the QR specification's quiet zone).
     static let quietZoneModules = 4
 
+    /// Thread-safe shared Core Image context; recreating a Metal-backed CIContext
+    /// per QR render allocates GPU queues and shader pipelines on every call.
+    private static let context = CIContext(options: [
+        .useSoftwareRenderer: false,
+        .cacheIntermediates: false,
+    ])
+    private static let whiteColor = UIColor.white.cgColor
+
     /// An image at most `side` points wide, or nil when the payload does not
     /// fit a QR code.
     @MainActor
@@ -20,11 +28,12 @@ enum QRCodeRenderer {
         let format = UIGraphicsImageRendererFormat()
         format.scale = scale
         format.opaque = true
+        format.preferredRange = .standard
         let pointSide = CGFloat(pixelSide) / scale
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: pointSide, height: pointSide), format: format)
         return renderer.image { context in
             let cg = context.cgContext
-            cg.setFillColor(UIColor.white.cgColor)
+            cg.setFillColor(whiteColor)
             cg.fill(CGRect(x: 0, y: 0, width: pointSide, height: pointSide))
             cg.interpolationQuality = .none
             let inset = CGFloat(pixelsPerModule * quietZoneModules) / scale
@@ -44,7 +53,6 @@ enum QRCodeRenderer {
         guard let output = filter.outputImage else { return nil }
         // The generator adds a one-module margin; the plate draws a full quiet zone instead.
         let cropped = output.cropped(to: output.extent.insetBy(dx: 1, dy: 1))
-        let context = CIContext(options: [.useSoftwareRenderer: false])
         return context.createCGImage(cropped, from: cropped.extent)
     }
 }

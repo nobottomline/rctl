@@ -201,9 +201,21 @@ struct RelayAdminUpdatesViewState: Equatable, Sendable {
         }
     }
 
+    private static let utcHourLabels: [String] = (0..<24).map { String(format: "%02d:00 UTC", $0) }
+    private static let utcShortLabels: [String] = (0..<24).map { String(format: "%02d:00", $0) }
+
+    private struct TimeFormatterKey: Hashable {
+        let localeID: String
+        let timeZoneID: String
+    }
+
+    private static let timeFormatterLock = NSLock()
+    private static let maxCachedTimeFormatters = 32
+    nonisolated(unsafe) private static var timeFormatters: [TimeFormatterKey: DateFormatter] = [:]
+
     static func utcHourLabel(_ hourUTC: Int) -> String {
         let clamped = min(23, max(0, hourUTC))
-        return String(format: "%02d:00 UTC", clamped)
+        return utcHourLabels[clamped]
     }
 
     static func localTimeShort(
@@ -214,14 +226,9 @@ struct RelayAdminUpdatesViewState: Equatable, Sendable {
     ) -> String {
         let clamped = min(23, max(0, hourUTC))
         guard let date = dateForUTCHour(clamped, onDayOf: now) else {
-            return String(format: "%02d:00", clamped)
+            return utcShortLabels[clamped]
         }
-        let formatter = DateFormatter()
-        formatter.locale = locale
-        formatter.timeZone = timeZone
-        formatter.dateStyle = .none
-        formatter.timeStyle = .short
-        return formatter.string(from: date)
+        return formatShortTime(date, locale: locale, timeZone: timeZone)
     }
 
     static func localTimeDescription(
@@ -231,10 +238,10 @@ struct RelayAdminUpdatesViewState: Equatable, Sendable {
         timeZone: TimeZone = .current
     ) -> String {
         let clamped = min(23, max(0, hourUTC))
-        let time = localTimeShort(forHourUTC: clamped, now: now, locale: locale, timeZone: timeZone)
         guard let date = dateForUTCHour(clamped, onDayOf: now) else {
-            return "\(time) local time"
+            return "\(utcShortLabels[clamped]) local time"
         }
+        let time = formatShortTime(date, locale: locale, timeZone: timeZone)
         if timeZone.secondsFromGMT(for: date) == 0 {
             return "\(time) local time (UTC)"
         }
@@ -250,14 +257,29 @@ struct RelayAdminUpdatesViewState: Equatable, Sendable {
         locale: Locale = .current,
         timeZone: TimeZone = .current
     ) -> [HourOption] {
-        (0..<24).map { hour in
-            HourOption(
+        let dayStart = utcDayStartSeconds(for: now)
+        let key = TimeFormatterKey(localeID: locale.identifier, timeZoneID: timeZone.identifier)
+        timeFormatterLock.lock()
+        defer { timeFormatterLock.unlock() }
+        let formatter = cachedShortTimeFormatterLocked(key: key, locale: locale, timeZone: timeZone)
+        var options: [HourOption] = []
+        options.reserveCapacity(24)
+        for hour in 0..<24 {
+            let local: String
+            if let dayStart {
+                let date = Date(timeIntervalSince1970: dayStart + Double(hour) * 3_600)
+                local = formatter.string(from: date)
+            } else {
+                local = utcShortLabels[hour]
+            }
+            options.append(HourOption(
                 hourUTC: hour,
-                title: utcHourLabel(hour),
-                localSubtitle: "\(localTimeShort(forHourUTC: hour, now: now, locale: locale, timeZone: timeZone)) local",
+                title: utcHourLabels[hour],
+                localSubtitle: "\(local) local",
                 isSelected: hour == selectedHourUTC
-            )
+            ))
         }
+        return options
     }
 
     static func deviceTarget(configured: Bool, version: String?) -> DeviceTarget {
@@ -289,15 +311,41 @@ struct RelayAdminUpdatesViewState: Equatable, Sendable {
         return value.allSatisfy { ($0.isASCII && $0.isLowercase) || ($0.isASCII && $0.isNumber) || $0 == "_" }
     }
 
+    private static func formatShortTime(_ date: Date, locale: Locale, timeZone: TimeZone) -> String {
+        let key = TimeFormatterKey(localeID: locale.identifier, timeZoneID: timeZone.identifier)
+        timeFormatterLock.lock()
+        defer { timeFormatterLock.unlock() }
+        let formatter = cachedShortTimeFormatterLocked(key: key, locale: locale, timeZone: timeZone)
+        return formatter.string(from: date)
+    }
+
+    private static func cachedShortTimeFormatterLocked(
+        key: TimeFormatterKey,
+        locale: Locale,
+        timeZone: TimeZone
+    ) -> DateFormatter {
+        if let cached = timeFormatters[key] { return cached }
+        if timeFormatters.count >= maxCachedTimeFormatters {
+            timeFormatters.removeAll(keepingCapacity: true)
+        }
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.timeZone = timeZone
+        formatter.dateStyle = .none
+        formatter.timeStyle = .short
+        timeFormatters[key] = formatter
+        return formatter
+    }
+
+    private static func utcDayStartSeconds(for reference: Date) -> TimeInterval? {
+        let ts = reference.timeIntervalSince1970
+        guard ts.isFinite else { return nil }
+        return floor(ts / 86_400) * 86_400
+    }
+
     private static func dateForUTCHour(_ hourUTC: Int, onDayOf reference: Date) -> Date? {
-        var calendar = Calendar(identifier: .gregorian)
-        guard let utc = TimeZone(secondsFromGMT: 0) else { return nil }
-        calendar.timeZone = utc
-        var components = calendar.dateComponents([.year, .month, .day], from: reference)
-        components.hour = hourUTC
-        components.minute = 0
-        components.second = 0
-        return calendar.date(from: components)
+        guard let dayStart = utcDayStartSeconds(for: reference) else { return nil }
+        return Date(timeIntervalSince1970: dayStart + Double(hourUTC) * 3_600)
     }
 
     // MARK: Confirmations & reasons

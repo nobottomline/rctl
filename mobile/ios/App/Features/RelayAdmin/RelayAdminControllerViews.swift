@@ -21,6 +21,7 @@ enum RelayAdminControllerStyle {
 final class RelayAdminControllerChipFlowView: RCView {
     private var chips: [String: Chip] = [:]
     private var order: [String] = []
+    private var lastValues: [RelayAdminControllerPermissionChip] = []
     private let emptyLabel = RCLabel("No permissions", style: .callout, color: RCColor.textTertiary)
     private static let insets = UIEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)
     private static let spacing: CGFloat = RCSpace.sm
@@ -31,8 +32,11 @@ final class RelayAdminControllerChipFlowView: RCView {
     }
 
     func configure(_ values: [RelayAdminControllerPermissionChip]) {
+        guard values != lastValues || (values.isEmpty && emptyLabel.isHidden) else { return }
+        lastValues = values
         let ids = values.map(\.id)
-        for (id, chip) in chips where !ids.contains(id) {
+        let idSet = Set(ids)
+        for (id, chip) in chips where !idSet.contains(id) {
             chip.removeFromSuperview()
             chips[id] = nil
         }
