@@ -20,15 +20,21 @@ struct PointerEvents {
         uint32_t changed = buttons ^ previous;
         CFArrayRef list = children(event);
         CFIndex count = list ? CFArrayGetCount(list) : 0;
+        if (!changed) {
+            if (count != 0) { CFRelease(event); return nullptr; }
+            return event;
+        }
         if (count != __builtin_popcount(changed)) { CFRelease(event); return nullptr; }
         CFIndex childIndex = 0;
-        for (unsigned bit = 0; bit < 5; ++bit) {
-            if (!(changed & (1u << bit))) continue;
+        uint32_t rem = changed;
+        while (rem) {
+            unsigned bit = static_cast<unsigned>(__builtin_ctz(rem));
+            rem &= rem - 1;
             Ref child = CFArrayGetValueAtIndex(list, childIndex++);
-            if (type(child) != buttonType) { CFRelease(event); return nullptr; }
+            if (!child || type(child) != buttonType) { CFRelease(event); return nullptr; }
             // Apple's relative-pointer constructor emits transitions in bit order,
             // but some versions label every child as button 1.
-            setInteger(child, buttonNumberField, bit + 1);
+            setInteger(child, buttonNumberField, static_cast<int>(bit + 1));
         }
         return event;
     }

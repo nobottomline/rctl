@@ -1,10 +1,13 @@
 #import "GamePointer.h"
 #include "PointerLease.h"
 #include "PointerEvents.h"
+#include "InputJsonFast.h"
 #import "ScriptValidation.h"
 #import <dlfcn.h>
 #import <mach/mach_time.h>
 #import <QuartzCore/QuartzCore.h>
+#include <cstdio>
+#include <cstring>
 
 namespace {
 using Ref = CFTypeRef;
@@ -80,19 +83,27 @@ bool emit(double dx, double dy, uint32_t buttons, double wheel) {
     });
     return ok;
 }
-NSString *json(NSDictionary *value) {
-    return [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:value options:0 error:nil] encoding:NSUTF8StringEncoding];
-}
-NSString *failure(NSString *reason) { return json(@{@"error": reason}); }
 NSString *success() {
-    return json(@{@"ok": @YES, @"active": @(!lease.owner.empty()), @"pointer_version": @1,
-                  @"lease_ms": @(rctl::PointerLease::durationMS), @"sequence": @(lease.sequence)});
+    if (lease.owner.empty() && lease.sequence == 0) {
+        return @"{\"ok\":true,\"active\":false,\"pointer_version\":1,\"lease_ms\":1500,\"sequence\":0}";
+    }
+    char buf[128];
+    int n = snprintf(buf, sizeof(buf),
+                     "{\"ok\":true,\"active\":%s,\"pointer_version\":1,\"lease_ms\":%llu,\"sequence\":%llu}",
+                     lease.owner.empty() ? "false" : "true",
+                     (unsigned long long)rctl::PointerLease::durationMS,
+                     (unsigned long long)lease.sequence);
+    return [[NSString alloc] initWithBytes:buf length:(NSUInteger)(n > 0 ? n : 0) encoding:NSUTF8StringEncoding];
+}
+inline bool owner_matches_lease(const char *owner32, uint64_t now) {
+    return lease.matches(owner32, 32, now);
 }
 bool start() {
     if (!available()) return false;
     client = hid.clientCreate(kCFAllocatorDefault, 4, NULL);
     if (!client) return false;
     queue = dispatch_queue_create("rctl.pointer.hid", DISPATCH_QUEUE_SERIAL);
+    if (!queue) { CFRelease(client); client = NULL; return false; }
     properties = [@{@"PrimaryUsagePage": @1, @"PrimaryUsage": @2,
         @"DeviceUsagePairs": @[@{@"DeviceUsagePage": @1, @"DeviceUsage": @2}],
         @"Product": @"rctl remote mouse", @"Transport": @"Virtual",
@@ -111,54 +122,98 @@ bool start() {
     dispatch_resume(timer);
     return true;
 }
+
+NSString *handle_parsed(const rctl::FastPointerRequest &req, uint64_t now) {
+    if (!req.validActionStr || !req.validOwner) return @"{\"error\":\"invalid_pointer_request\"}";
+    if (req.action == rctl::FastPointerRequest::Acquire) {
+        if (!lease.owner.empty())
+            return owner_matches_lease(req.owner, now) ? success() : @"{\"error\":\"pointer_busy\"}";
+        if (!start()) return @"{\"error\":\"hardware_pointer_unavailable\"}";
+        lease.acquire(std::string(req.owner, 32), now);
+        return success();
+    }
+    if (req.action == rctl::FastPointerRequest::Release) {
+        if (lease.owner.empty()) return success();
+        if (!owner_matches_lease(req.owner, now)) return @"{\"error\":\"pointer_not_owned\"}";
+        rctl_game_pointer_stop();
+        return success();
+    }
+    bool motion = (req.action == rctl::FastPointerRequest::Move);
+    if (!motion && req.action != rctl::FastPointerRequest::State)
+        return @"{\"error\":\"invalid_pointer_action\"}";
+    if (!req.validSeq || (!motion && !req.validButtons) || !req.validDx || !req.validDy || !req.validWheel)
+        return @"{\"error\":\"invalid_pointer_state\"}";
+    if (!owner_matches_lease(req.owner, now)) return @"{\"error\":\"pointer_not_owned\"}";
+    bool accepted = motion
+        ? lease.move(req.owner, 32, req.sequence, now)
+        : lease.apply(req.owner, 32, req.sequence, req.buttons, now);
+    if (!accepted) return @"{\"error\":\"stale_pointer_sequence\"}";
+    if (!emit(req.dx, req.dy, lease.buttons, req.wheel)) {
+        rctl_game_pointer_stop();
+        return @"{\"error\":\"pointer_dispatch_failed\"}";
+    }
+    return success();
+}
 }
 
 void rctl_game_pointer_stop(void) {
     if (timer) { dispatch_source_cancel(timer); timer = nil; }
-    if (service) {
-        if (emittedButtons) emit(0, 0, 0, 0);
-        dispatch_sync(queue, ^{ hid.remove(service); CFRelease(service); service = NULL; });
+    if (queue) {
+        dispatch_sync(queue, ^{
+            if (service) {
+                if (emittedButtons) {
+                    Ref event = hid.pointer.mouse(mach_absolute_time(), 0, 0, 0, emittedButtons);
+                    if (event) { hid.send(service, event); CFRelease(event); }
+                    emittedButtons = 0;
+                }
+                hid.remove(service);
+                CFRelease(service);
+                service = NULL;
+            }
+            if (client) hid.unschedule(client, queue);
+        });
     }
-    if (client) {
-        dispatch_sync(queue, ^{ hid.unschedule(client, queue); });
-        CFRelease(client); client = NULL;
-    }
+    if (client) { CFRelease(client); client = NULL; }
     queue = nil; properties = nil; emittedButtons = 0; lease.clear();
 }
 
 NSString *rctl_game_pointer_request(NSData *request) {
-    if (lease.expired(nowMS())) rctl_game_pointer_stop();
-    id object = request.length && request.length <= 1024 ? [NSJSONSerialization JSONObjectWithData:request options:0 error:nil] : nil;
-    if (![object isKindOfClass:[NSDictionary class]]) return failure(@"invalid_pointer_request");
+    const uint64_t now = nowMS();
+    if (lease.expired(now)) rctl_game_pointer_stop();
+    const NSUInteger len = request.length;
+    if (!len || len > 1024) return @"{\"error\":\"invalid_pointer_request\"}";
+
+    rctl::FastPointerRequest fast;
+    rctl::FastJsonStatus st = rctl::parse_fast_pointer_request(
+        static_cast<const uint8_t *>(request.bytes), len, &fast);
+    if (st == rctl::FastJsonStatus::OK) return handle_parsed(fast, now);
+    if (st == rctl::FastJsonStatus::Invalid) return @"{\"error\":\"invalid_pointer_request\"}";
+
+    // Fallback for escaped/complex JSON syntax.
+    id object = [NSJSONSerialization JSONObjectWithData:request options:0 error:nil];
+    if (![object isKindOfClass:[NSDictionary class]]) return @"{\"error\":\"invalid_pointer_request\"}";
     NSString *action = object[@"action"], *owner = object[@"owner"];
-    if (!rctl_script_string(action, 16) || !rctl_script_string(owner, 32) || owner.length != 32 ||
-        [owner rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"] invertedSet]].location != NSNotFound)
-        return failure(@"invalid_pointer_request");
-    std::string identity(owner.UTF8String);
-    if ([action isEqual:@"acquire"]) {
-        if (!lease.owner.empty()) return lease.matches(identity, nowMS()) ? success() : failure(@"pointer_busy");
-        if (!start()) return failure(@"hardware_pointer_unavailable");
-        lease.acquire(identity, nowMS()); return success();
+    if (!rctl_script_string(action, 16) || !rctl_script_string(owner, 32) || owner.length != 32)
+        return @"{\"error\":\"invalid_pointer_request\"}";
+    const char *ownerUTF8 = owner.UTF8String;
+    if (!ownerUTF8 || !rctl::is_lower_hex_32(ownerUTF8, strlen(ownerUTF8)))
+        return @"{\"error\":\"invalid_pointer_request\"}";
+
+    rctl::FastPointerRequest parsed;
+    parsed.hasAction = parsed.validActionStr = true;
+    if ([action isEqualToString:@"move"]) parsed.action = rctl::FastPointerRequest::Move;
+    else if ([action isEqualToString:@"state"]) parsed.action = rctl::FastPointerRequest::State;
+    else if ([action isEqualToString:@"acquire"]) parsed.action = rctl::FastPointerRequest::Acquire;
+    else if ([action isEqualToString:@"release"]) parsed.action = rctl::FastPointerRequest::Release;
+    parsed.hasOwner = parsed.validOwner = true;
+    memcpy(parsed.owner, ownerUTF8, 33);
+    if (parsed.action == rctl::FastPointerRequest::Move || parsed.action == rctl::FastPointerRequest::State) {
+        id seq = object[@"sequence"], btns = object[@"buttons"], dx = object[@"dx"], dy = object[@"dy"], wheel = object[@"wheel"];
+        if (rctl_script_number(seq, 1, UINT32_MAX, true)) { parsed.validSeq = true; parsed.sequence = [seq unsignedLongLongValue]; }
+        if (rctl_script_number(btns, 0, 31, true)) { parsed.validButtons = true; parsed.buttons = [btns unsignedIntValue]; }
+        if (rctl_script_number(dx, -2048, 2048, false)) { parsed.validDx = true; parsed.dx = [dx doubleValue]; }
+        if (rctl_script_number(dy, -2048, 2048, false)) { parsed.validDy = true; parsed.dy = [dy doubleValue]; }
+        if (rctl_script_number(wheel, -120, 120, false)) { parsed.validWheel = true; parsed.wheel = [wheel doubleValue]; }
     }
-    if ([action isEqual:@"release"]) {
-        if (lease.owner.empty()) return success();
-        if (!lease.matches(identity, nowMS())) return failure(@"pointer_not_owned");
-        rctl_game_pointer_stop(); return success();
-    }
-    bool motion = [action isEqual:@"move"];
-    if (!motion && ![action isEqual:@"state"]) return failure(@"invalid_pointer_action");
-    if (!rctl_script_number(object[@"sequence"], 1, UINT32_MAX, true) ||
-        (!motion && !rctl_script_number(object[@"buttons"], 0, 31, true)) ||
-        !rctl_script_number(object[@"dx"], -2048, 2048, false) ||
-        !rctl_script_number(object[@"dy"], -2048, 2048, false) ||
-        !rctl_script_number(object[@"wheel"], -120, 120, false)) return failure(@"invalid_pointer_state");
-    if (!lease.matches(identity, nowMS())) return failure(@"pointer_not_owned");
-    bool accepted = motion ? lease.move(identity, [object[@"sequence"] unsignedLongLongValue], nowMS())
-        : lease.apply(identity, [object[@"sequence"] unsignedLongLongValue], [object[@"buttons"] unsignedIntValue], nowMS());
-    if (!accepted)
-        return failure(@"stale_pointer_sequence");
-    if (!emit([object[@"dx"] doubleValue], [object[@"dy"] doubleValue], lease.buttons, [object[@"wheel"] doubleValue])) {
-        rctl_game_pointer_stop(); return failure(@"pointer_dispatch_failed");
-    }
-    return success();
+    return handle_parsed(parsed, now);
 }

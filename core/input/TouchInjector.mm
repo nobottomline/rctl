@@ -19,6 +19,8 @@
 #import <objc/runtime.h>
 #import <mach/mach_time.h>
 #import <dlfcn.h>
+#import <math.h>
+#import <stdatomic.h>
 #import <unistd.h>
 #import <stdio.h>
 #import <time.h>
@@ -68,7 +70,9 @@ typedef CFArrayRef (*CopyServices_f)(IOHIDEventSystemClientRef);
 typedef int (*ServiceConforms_f)(IOHIDServiceClientRef, uint32_t page, uint32_t usage);
 typedef uint64_t (*ServiceRegistryID_f)(IOHIDServiceClientRef);
 typedef void (*RegisterCallback_f)(IOHIDEventSystemClientRef, void *callback, void *target, void *refcon);
+typedef void (*UnregisterCallback_f)(IOHIDEventSystemClientRef, void *callback, void *target, void *refcon);
 typedef void (*ScheduleRunLoop_f)(IOHIDEventSystemClientRef, CFRunLoopRef, CFStringRef mode);
+typedef void (*UnscheduleRunLoop_f)(IOHIDEventSystemClientRef, CFRunLoopRef, CFStringRef mode);
 typedef void (*BKSSetDigitizerInfo_f)(IOHIDEventRef, uint32_t contextID, uint8_t, uint8_t,
                                       CFStringRef, CFTimeInterval, float);
 typedef IOHIDEventRef (*CreateKeyboard_f)(CFAllocatorRef, uint64_t, uint32_t usagePage,
@@ -88,13 +92,17 @@ static CopyServices_f      _CopyServices;
 static ServiceConforms_f   _ServiceConforms;
 static ServiceRegistryID_f _ServiceRegistryID;
 static RegisterCallback_f  _RegisterCallback;
+static UnregisterCallback_f _UnregisterCallback;
 static ScheduleRunLoop_f   _ScheduleRunLoop;
+static UnscheduleRunLoop_f _UnscheduleRunLoop;
 static BKSSetDigitizerInfo_f _BKSSetDigitizerInfo;
 static CreateKeyboard_f    _CreateKeyboard;
+static SEL                 gSelContextId;
+static SEL                 gSelEnqueueHIDEvent;
 
 static IOHIDEventSystemClientRef gClient;        // for dispatching synthetic events
 static IOHIDEventSystemClientRef gSenderClient;  // for capturing the real senderID
-static uint64_t gSenderID = 0;                   // real digitizer id (0 = not yet known)
+static _Atomic uint64_t gSenderID = 0;           // real digitizer id (0 = not yet known)
 static bool gReady;
 
 static void ilog(const char *s) {
@@ -121,9 +129,13 @@ static void ensure_init(void) {
         _ServiceConforms   = (ServiceConforms_f)dlsym(RTLD_DEFAULT, "IOHIDServiceClientConformsTo");
         _ServiceRegistryID = (ServiceRegistryID_f)dlsym(RTLD_DEFAULT, "IOHIDServiceClientGetRegistryID");
         _RegisterCallback  = (RegisterCallback_f)dlsym(RTLD_DEFAULT, "IOHIDEventSystemClientRegisterEventCallback");
+        _UnregisterCallback = (UnregisterCallback_f)dlsym(RTLD_DEFAULT, "IOHIDEventSystemClientUnregisterEventCallback");
         _ScheduleRunLoop   = (ScheduleRunLoop_f)dlsym(RTLD_DEFAULT, "IOHIDEventSystemClientScheduleWithRunLoop");
+        _UnscheduleRunLoop = (UnscheduleRunLoop_f)dlsym(RTLD_DEFAULT, "IOHIDEventSystemClientUnscheduleWithRunLoop");
         _BKSSetDigitizerInfo = (BKSSetDigitizerInfo_f)dlsym(bks ? bks : RTLD_DEFAULT, "BKSHIDEventSetDigitizerInfo");
         _CreateKeyboard    = (CreateKeyboard_f)dlsym(RTLD_DEFAULT, "IOHIDEventCreateKeyboardEvent");
+        gSelContextId      = NSSelectorFromString(@"_contextId");
+        gSelEnqueueHIDEvent = NSSelectorFromString(@"_enqueueHIDEvent:");
         if (_ClientCreate) gClient = _ClientCreate(kCFAllocatorDefault);
         gReady = _CreateDigitizer && _CreateFinger && _Append && _SetInt && _ClientDispatch;
         char b[256];
@@ -167,13 +179,26 @@ static uint64_t load_senderid(void) {
 // our OWN injected events (they carry kFallbackSenderID and are echoed back to
 // this listener) — otherwise we'd capture the fake id and poison every touch.
 static void senderid_callback(void *target, void *refcon, void *service, IOHIDEventRef event) {
-    if (gSenderID != 0 || !_GetSenderID) return;
+    (void)target; (void)refcon; (void)service;
+    if (atomic_load_explicit(&gSenderID, memory_order_acquire) != 0 || !_GetSenderID || !event) return;
     if (_GetEventType && _GetEventType(event) != kHIDEventTypeDigitizer) return;
     uint64_t sid = _GetSenderID(event);
     if (sid && sid != kFallbackSenderID) {
-        gSenderID = sid;
-        save_senderid(sid);
-        char b[80]; snprintf(b, sizeof b, "[input] real senderID captured: 0x%llx", sid); ilog(b);
+        uint64_t expected = 0;
+        if (atomic_compare_exchange_strong(&gSenderID, &expected, sid)) {
+            save_senderid(sid);
+            char b[80]; snprintf(b, sizeof b, "[input] real senderID captured: 0x%llx", sid); ilog(b);
+            // Tear down the temporary capture listener so SpringBoard does not
+            // receive callbacks on every physical HID event for the rest of the boot.
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (gSenderClient) {
+                    if (_UnregisterCallback) _UnregisterCallback(gSenderClient, (void *)senderid_callback, NULL, NULL);
+                    if (_UnscheduleRunLoop) _UnscheduleRunLoop(gSenderClient, CFRunLoopGetMain(), kCFRunLoopDefaultMode);
+                    CFRelease(gSenderClient);
+                    gSenderClient = NULL;
+                }
+            });
+        }
     }
 }
 
@@ -184,9 +209,10 @@ static void senderid_callback(void *target, void *refcon, void *service, IOHIDEv
 static void ensure_senderid(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        gSenderID = load_senderid();           // cached from an earlier touch this boot
-        if (gSenderID) {
-            char b[80]; snprintf(b, sizeof b, "[input] senderID loaded from cache: 0x%llx", gSenderID); ilog(b);
+        uint64_t cached = load_senderid();     // cached from an earlier touch this boot
+        if (cached) {
+            atomic_store_explicit(&gSenderID, cached, memory_order_release);
+            char b[80]; snprintf(b, sizeof b, "[input] senderID loaded from cache: 0x%llx", cached); ilog(b);
             return;                            // no physical touch needed
         }
         if (_RegisterCallback && _ScheduleRunLoop && _ClientCreate) {
@@ -211,6 +237,7 @@ static UIWindow *key_window(void) {
 // Only touched on the main thread, so no locking.
 #define RCTL_MAX_FINGERS 11
 static struct { bool active, lifting; double x, y; uint32_t mask; } gFinger[RCTL_MAX_FINGERS];
+static struct { bool active; double x, y; } gSBFinger;
 
 // System-wide path: dispatch a digitizer event with the real senderID so it
 // reaches the foreground app. (x,y) normalized [0,1] in the screen's fixed space.
@@ -245,6 +272,7 @@ static void do_touch_system(int finger, int phase, double nx, double ny) {
         if (child) {
             if (_SetFloat) { _SetFloat(child, kFieldMajorRadius, 0.04); _SetFloat(child, kFieldMinorRadius, 0.04); }
             _Append(parent, child, 0);
+            CFRelease(child); // IOHIDEventAppendEvent retains child
         }
     }
     _SetInt(parent, kFieldChildCount, 0x23);
@@ -252,11 +280,15 @@ static void do_touch_system(int finger, int phase, double nx, double ny) {
     _SetInt(parent, kFieldEventMaskField, 1);
 
     static int mtdbg = 0;
-    if (mtdbg++ < 16) { int c = 0; for (int i = 0; i < RCTL_MAX_FINGERS; i++) if (gFinger[i].active) c++;
-        char b[80]; snprintf(b, sizeof b, "[mt] finger=%d phase=%d activeFingers=%d", finger, phase, c); ilog(b); }
+    if (mtdbg < 16) {
+        mtdbg++;
+        int c = 0; for (int i = 0; i < RCTL_MAX_FINGERS; i++) if (gFinger[i].active) c++;
+        char b[80]; snprintf(b, sizeof b, "[mt] finger=%d phase=%d activeFingers=%d", finger, phase, c); ilog(b);
+    }
 
-    if (_SetSenderID) _SetSenderID(parent, gSenderID);
-    _ClientDispatch(gClient, parent);
+    uint64_t sid = atomic_load_explicit(&gSenderID, memory_order_acquire);
+    if (_SetSenderID) _SetSenderID(parent, sid);
+    if (gClient) _ClientDispatch(gClient, parent);
     CFRelease(parent);
 
     // Lifted fingers are gone now; held fingers continue with position updates.
@@ -269,12 +301,19 @@ static void do_touch_system(int finger, int phase, double nx, double ny) {
 // Fallback path (used only until a senderID is known): enqueue into the
 // foreground UIApplication. Controls SpringBoard UI only. (x,y) normalized.
 static void do_touch_springboard(int phase, double nx, double ny) {
+    if (phase == 2) {
+        gSBFinger.active = false;
+    } else {
+        gSBFinger.active = true;
+        gSBFinger.x = nx;
+        gSBFinger.y = ny;
+    }
     UIApplication *app = [UIApplication sharedApplication];
     UIWindow *kw = key_window();
     if (!kw) return;
     CGSize fsz = [UIScreen mainScreen].fixedCoordinateSpace.bounds.size;
     double x = nx * fsz.width, y = ny * fsz.height;
-    uint32_t ctx = ((uint32_t (*)(id, SEL))objc_msgSend)(kw, NSSelectorFromString(@"_contextId"));
+    uint32_t ctx = ((uint32_t (*)(id, SEL))objc_msgSend)(kw, gSelContextId);
 
     uint64_t ts = mach_absolute_time();
     IOHIDEventRef parent = _CreateDigitizer(kCFAllocatorDefault, ts, kHand, 0, 0, kEvTouch, 0,
@@ -288,13 +327,14 @@ static void do_touch_springboard(int phase, double nx, double ny) {
     if (child) {
         if (_SetFloat) { _SetFloat(child, kFieldMajorRadius, 0.04); _SetFloat(child, kFieldMinorRadius, 0.04); }
         _Append(parent, child, 0);
+        CFRelease(child); // IOHIDEventAppendEvent retains child
     }
     _SetInt(parent, kFieldTiltX, (int)kHand);
     _SetInt(parent, kFieldTiltY, 1);
     _SetInt(parent, kFieldAltitude, 1);
     if (_BKSSetDigitizerInfo) {
         _BKSSetDigitizerInfo(parent, ctx, 0, 0, NULL, 0, 0);
-        ((void (*)(id, SEL, IOHIDEventRef))objc_msgSend)(app, NSSelectorFromString(@"_enqueueHIDEvent:"), parent);
+        ((void (*)(id, SEL, IOHIDEventRef))objc_msgSend)(app, gSelEnqueueHIDEvent, parent);
     }
     if (_SetSenderID) _SetSenderID(parent, kFallbackSenderID);
     if (gClient) _ClientDispatch(gClient, parent);
@@ -304,18 +344,44 @@ static void do_touch_springboard(int phase, double nx, double ny) {
 // phase: 0=down, 1=move, 2=up. (x,y) normalized [0,1]. Runs on the main thread.
 static void do_touch(int finger, int phase, double nx, double ny) {
     if (!gReady) return;
+    if (finger < 0) finger = 0;
+    if (finger >= RCTL_MAX_FINGERS) finger = RCTL_MAX_FINGERS - 1;
+    if (!isfinite(nx) || !isfinite(ny)) {
+        if (phase != 2) return;
+        // Always honor lift even with malformed coordinates so no touch stays held.
+        if (gFinger[finger].active) {
+            nx = gFinger[finger].x;
+            ny = gFinger[finger].y;
+        } else if (gSBFinger.active) {
+            nx = gSBFinger.x;
+            ny = gSBFinger.y;
+        } else {
+            return;
+        }
+    }
+    if (nx < 0) nx = 0; else if (nx > 1) nx = 1;
+    if (ny < 0) ny = 0; else if (ny > 1) ny = 1;
     ensure_senderid();
 
+    uint64_t sid = atomic_load_explicit(&gSenderID, memory_order_acquire);
     static int dbg = 0;
-    if (dbg++ < 8) {
+    if (dbg < 8) {
+        dbg++;
         char b[160];
         snprintf(b, sizeof b, "[input] touch finger=%d phase=%d n=(%.3f,%.3f) sender=0x%llx path=%s",
-                 finger, phase, nx, ny, gSenderID, gSenderID ? "system" : "springboard");
+                 finger, phase, nx, ny, sid, (sid && gClient) ? "system" : "springboard");
         ilog(b);
     }
 
-    if (gSenderID) do_touch_system(finger, phase, nx, ny);
-    else           do_touch_springboard(phase, nx, ny);
+    if (sid && gClient) {
+        if (phase == 2 && !gFinger[finger].active && gSBFinger.active) {
+            do_touch_springboard(2, gSBFinger.x, gSBFinger.y);
+        } else {
+            do_touch_system(finger, phase, nx, ny);
+        }
+    } else {
+        do_touch_springboard(phase, nx, ny);
+    }
 }
 
 void rctl_input_touch_now(int finger, double nx, double ny, int phase) {
@@ -325,9 +391,53 @@ void rctl_input_touch_now(int finger, double nx, double ny, int phase) {
 
 void rctl_input_touch(int finger, double nx, double ny, int phase) {
     ensure_init();
-    if (nx < 0) nx = 0; if (nx > 1) nx = 1;
-    if (ny < 0) ny = 0; if (ny > 1) ny = 1;
+    if (phase != 2 && (!isfinite(nx) || !isfinite(ny))) return;
+    if (isfinite(nx)) { if (nx < 0) nx = 0; else if (nx > 1) nx = 1; }
+    if (isfinite(ny)) { if (ny < 0) ny = 0; else if (ny > 1) ny = 1; }
     dispatch_async(dispatch_get_main_queue(), ^{ do_touch(finger, phase, nx, ny); });
+}
+
+void rctl_input_release_all_touches(void) {
+    ensure_init();
+    void (^releaseAll)(void) = ^{
+        if (!gReady) return;
+        uint64_t sid = atomic_load_explicit(&gSenderID, memory_order_acquire);
+        bool any = false;
+        for (int i = 0; i < RCTL_MAX_FINGERS; i++) {
+            if (gFinger[i].active) { any = true; gFinger[i].lifting = true; gFinger[i].mask = kEvTouch; }
+        }
+        if (any && sid && gClient) {
+            uint64_t ts = mach_absolute_time();
+            IOHIDEventRef parent = _CreateDigitizer(kCFAllocatorDefault, ts, kHand, 99, 1, 0, 0,
+                                                    0, 0, 0, 0, 0, 0, 0, 0);
+            if (parent) {
+                _SetInt(parent, kFieldIsDisplayIntegrated, 1);
+                _SetInt(parent, 0x4, 1);
+                for (int i = 0; i < RCTL_MAX_FINGERS; i++) {
+                    if (!gFinger[i].active) continue;
+                    IOHIDEventRef child = _CreateFinger(kCFAllocatorDefault, ts, (uint32_t)i, 3, kEvTouch,
+                                                        gFinger[i].x, gFinger[i].y, 0, 0, 0, 0, 0, 0);
+                    if (child) {
+                        if (_SetFloat) { _SetFloat(child, kFieldMajorRadius, 0.04); _SetFloat(child, kFieldMinorRadius, 0.04); }
+                        _Append(parent, child, 0);
+                        CFRelease(child);
+                    }
+                }
+                _SetInt(parent, kFieldChildCount, 0x23);
+                _SetInt(parent, kFieldButtonMask, 1);
+                _SetInt(parent, kFieldEventMaskField, 1);
+                if (_SetSenderID) _SetSenderID(parent, sid);
+                _ClientDispatch(gClient, parent);
+                CFRelease(parent);
+            }
+        }
+        if (any) memset(gFinger, 0, sizeof(gFinger));
+        if (gSBFinger.active) {
+            do_touch_springboard(2, gSBFinger.x, gSBFinger.y);
+        }
+    };
+    if ([NSThread isMainThread]) releaseAll();
+    else dispatch_async(dispatch_get_main_queue(), releaseAll);
 }
 
 void rctl_input_tap(double nx, double ny) {
@@ -361,9 +471,8 @@ static void post_key(int page, int usage, int down) {
     bool enqueued = false;
     if (page == 0x07) {
         UIApplication *app = [UIApplication sharedApplication];
-        SEL enqueue = NSSelectorFromString(@"_enqueueHIDEvent:");
-        if ([app respondsToSelector:enqueue]) {
-            ((void (*)(id, SEL, IOHIDEventRef))objc_msgSend)(app, enqueue, ev);
+        if (app && [app respondsToSelector:gSelEnqueueHIDEvent]) {
+            ((void (*)(id, SEL, IOHIDEventRef))objc_msgSend)(app, gSelEnqueueHIDEvent, ev);
             enqueued = true;
         }
     }
