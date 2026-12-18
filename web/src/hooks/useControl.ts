@@ -8,6 +8,7 @@ import { FileTransfer } from '../lib/files'
 import { MicTalk, micSupported } from '../lib/mic'
 import { api, apiJSON } from '../lib/rctl'
 import { macroScript } from '../lib/macroPlayback'
+import { closeOverlays } from '../lib/overlays'
 
 const REC_PATH = '/var/mobile/rctl/mic-recording.m4a'
 
@@ -171,6 +172,7 @@ export function useControl(
           try { stage.releasePointerCapture(id) } catch { /* pointer already ended */ }
         }
         ptrs.clear()
+        closeOverlays()
         stage.focus({ preventScroll: true })
         void pointer.start()
       } else {
@@ -491,6 +493,9 @@ export function useControl(
           // Must run directly in the user's click, before any asynchronous work.
           Promise.resolve(stage.requestPointerLock()).catch(() => gamePointerRef.current?.stop('Mouse capture was denied by the browser'))
         } catch { gamePointerRef.current?.stop('Mouse capture is unavailable in this browser') }
+        // The captured mouse owns the screen: the flyout that offered capture
+        // (and any other) closes, so no guard is left over the stage.
+        closeOverlays()
       },
     },
     audio: { listening, busy: audioBusy, deviceSpeaker, toggleListen, toggleSpeaker },

@@ -3,9 +3,10 @@
 ## Ownership and UX
 
 In the rail's **Keyboard and mouse** flyout select **Game**, then **Capture mouse**.
-The click requests browser Pointer Lock before any asynchronous work. The
+The click requests browser Pointer Lock before any asynchronous work and
+closes every open flyout and menu, so nothing is left over the stage. The
 controller then acquires a SpringBoard-owned virtual mouse over WebRTC. An
-open panel closes after acquisition. Escape releases browser capture; blur,
+open panel closes once capture is active. Escape releases browser capture; blur,
 hidden document, channel loss and teardown clear the pointer session. Text mode
 and macro recording/playback also stop capture.
 
