@@ -1,4 +1,4 @@
-import { versionOf } from "@/lib/device-look"
+import { isRootless, targetVersion, versionOf } from "@/lib/device-look"
 import type { AuditEntry, Device, RelayStatus, UpdateStatus } from "@/types"
 
 /*
@@ -8,10 +8,7 @@ import type { AuditEntry, Device, RelayStatus, UpdateStatus } from "@/types"
 
 export const LOCAL_POLICY_FEATURE = "network.local_access_policy"
 const UPDATE_FEATURE = "update.transactional"
-const ROOTLESS_FEATURE = "update.transactional.rootless"
-
-/** Whether the device installs the rootless package (it says so in its features). */
-export const isRootless = (d: Device) => d.features.includes(ROOTLESS_FEATURE)
+export { isRootless, targetVersion }
 
 /** Whether the device can update itself transactionally. */
 export const canSelfUpdate = (d: Device) => d.features.includes(UPDATE_FEATURE)
@@ -24,11 +21,6 @@ export function installScheme(d: Device): "rootless" | "rootful" | null {
   if (isRootless(d)) return "rootless"
   if (canSelfUpdate(d)) return "rootful"
   return null
-}
-
-/** The package version this relay offers the device, for its install scheme. */
-export function targetVersion(d: Device, status: RelayStatus | null): string | undefined {
-  return (isRootless(d) ? status?.rootless_update_target_version : status?.update_target_version) || undefined
 }
 
 const shortDate = (sec: number) =>

@@ -4,12 +4,16 @@ import { DeviceGlyph } from "@/components/app/device-silhouette"
 import { ItemList, ItemListEntry, ItemRow, rowColumns } from "@/components/app/item-row"
 import { Button } from "@/components/ui/button"
 import { useAdminData } from "@/lib/admin-data"
-import { api } from "@/lib/api"
-import { useDeviceActions } from "@/lib/device-actions"
+import { api, ApiError } from "@/lib/api"
+import { onDeviceActionDone, useDeviceActions } from "@/lib/device-actions"
 import { lookOf } from "@/lib/device-look"
 import { byDevice } from "@/lib/sort"
 
 const POLICY_FEATURE = "network.local_access_policy"
+// After a change the device restarts its listener and reconnects; it is
+// asked again this long after, until it confirms (see useLocalPolicy).
+const RECHECK_MS = 5000
+const RECHECKS = 4
 
 /*
  * Relay only, per device. A device can stop accepting direct LAN and USB
@@ -18,15 +22,19 @@ const POLICY_FEATURE = "network.local_access_policy"
  * confirmation (lib/device-actions), never a switch flipped in passing.
  */
 export function LocalAccessSection() {
-  const { devices, status } = useAdminData()
+  const { devices, status, handleError } = useAdminData()
   const { run, busyId } = useDeviceActions()
   const capable = useMemo(
     () => devices.filter((d) => d.status === "approved" && d.features.includes(POLICY_FEATURE)).sort(byDevice),
     [devices]
   )
   const [modes, setModes] = useState<Record<string, "lan" | "relay-only">>({})
+  // Bumped to ask the reachable devices again.
+  const [round, setRound] = useState(0)
 
-  // Each reachable device is asked once while this tab is open.
+  // Each reachable device is asked once while this tab is open, and again
+  // after a change saved here: the row shows the new mode at once, then
+  // what the device reports once it is back.
   const reachable = capable
     .filter((d) => d.online && d.compatible)
     .map((d) => d.id)
@@ -37,12 +45,29 @@ export function LocalAccessSection() {
     for (const id of reachable.split(","))
       api.localAccess(id).then(
         (p) => !cancelled && setModes((m) => (m[id] === p.mode ? m : { ...m, [id]: p.mode })),
-        () => {}
+        (err) => {
+          // Offline or restarting: keep what the row shows. A 401 signs out.
+          if (!cancelled && err instanceof ApiError && err.status === 401) handleError(err)
+        }
       )
     return () => {
       cancelled = true
     }
-  }, [reachable, busyId])
+  }, [reachable, round, handleError])
+
+  useEffect(() => {
+    const timers: number[] = []
+    const off = onDeviceActionDone((done) => {
+      if (done.action !== "local-access") return
+      const mode = done.lan ? "lan" : "relay-only"
+      setModes((m) => ({ ...m, [done.deviceId]: mode }))
+      for (let i = 1; i <= RECHECKS; i++) timers.push(window.setTimeout(() => setRound((n) => n + 1), i * RECHECK_MS))
+    })
+    return () => {
+      off()
+      for (const t of timers) window.clearTimeout(t)
+    }
+  }, [])
 
   return (
     <section>

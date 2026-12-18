@@ -30,6 +30,16 @@ export function versionOf(d: Device): string {
   return d.package_version || d.daemon_version || ""
 }
 
+const ROOTLESS_FEATURE = "update.transactional.rootless"
+
+/** Whether the device installs the rootless package (it says so in its features). */
+export const isRootless = (d: Device) => d.features.includes(ROOTLESS_FEATURE)
+
+/** The package version this relay offers the device, for its install scheme. */
+export function targetVersion(d: Device, status: RelayStatus | null): string | undefined {
+  return (isRootless(d) ? status?.rootless_update_target_version : status?.update_target_version) || undefined
+}
+
 function incompatibleNote(d: Device, status: RelayStatus | null) {
   const relayMajor = status?.protocol_major
   if (d.protocol_major != null && relayMajor != null && d.protocol_major > relayMajor)
@@ -58,17 +68,17 @@ export function lookOf(d: Device, status: RelayStatus | null): DeviceLook {
       action: d.update_available && d.online ? { kind: "update", label: "Update" } : null,
       note: incompatibleNote(d, status),
     }
-  if (d.update_available)
+  if (d.update_available) {
+    const target = targetVersion(d, status)
     return {
       screen: d.online ? "attention" : "dark",
       badge: { tone: "brand", label: "Update" },
       state: d.online ? "Online" : "Offline",
       stateTone: d.online ? "positive" : "muted",
       action: d.online ? { kind: "update", label: "Update" } : null,
-      note: `A newer device package is available${
-        status?.update_target_version ? ` (${status.update_target_version})` : ""
-      }.`,
+      note: `A newer device package is available${target ? ` (${target})` : ""}.`,
     }
+  }
   if (d.online)
     return {
       screen: "live",
