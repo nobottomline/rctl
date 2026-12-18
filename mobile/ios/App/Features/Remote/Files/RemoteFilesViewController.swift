@@ -418,7 +418,9 @@ final class RemoteFilesViewController: RCViewController, UIScrollViewDelegate {
                         RCDialogAction("Replace", style: .primary) { decide(true) },
                         RCDialogAction("Cancel", style: .cancel) { decide(false) },
                     ],
-                    from: self
+                    from: self,
+                    // A dialog that never appeared must not hold the upload.
+                    onFinish: { decide(false) }
                 )
             },
             onFinish: { outcome in

@@ -468,16 +468,18 @@ final class ControllerOperationsClientTests: XCTestCase {
             return #"{"id":\#(request.id),"result":{"ok":true}}"#
         }
         await assertRefused(.invalidConfirmation) { try await client.issueConfirmation(for: "device.info", arguments: [:]) }
-        await assertRefused(.invalidConfirmation) {
-            try await client.issueConfirmation(for: "files.upload.begin", arguments: ["path": "/tmp/a", "size": 1, "overwrite": false])
-        }
         await assertRefused(.invalidArgument) {
             try await client.issueConfirmation(for: "system.respring", arguments: ["token": "x"])
         }
         XCTAssertTrue(peer.requests.isEmpty)
 
+        // A non-overwrite upload outside /var/mobile still needs a token; the
+        // device resolves the target, so the client must not refuse locally.
+        _ = try await client.issueConfirmation(for: "files.upload.begin", arguments: ["path": "/tmp/a", "size": 1, "overwrite": false])
+        XCTAssertEqual(peer.requests.map(\.op), ["confirmation.issue"])
+
         _ = try await client.performConfirmed("system.tweak_toggle", ["name": "ExampleTweak", "enabled": false])
-        let requests = peer.requests
+        let requests = Array(peer.requests.dropFirst())
         XCTAssertEqual(requests.map(\.op), ["confirmation.issue", "system.tweak_toggle"])
         XCTAssertEqual(requests[0].args["operation"] as? String, "system.tweak_toggle")
         XCTAssertEqual((requests[0].args["args"] as? NSDictionary), ["name": "ExampleTweak", "enabled": false] as NSDictionary)

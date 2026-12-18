@@ -129,12 +129,10 @@ struct RemoteFeatureContext: Equatable, Sendable {
     var channels: [String: RctlRealtimeChannelState]
     /// The screen peer is connected.
     var connected: Bool
-    /// The session shows the camera. Its peer carries the operations channel
-    /// only on devices that advertise `cameraOperationsFeature`.
+    /// The session shows the camera. Current devices also open the
+    /// operations channel on the camera peer (the open channel is the signal);
+    /// older ones open it only on the screen peer.
     var showsCamera = false
-
-    /// Advertised by devices whose camera peer also opens
-    /// `controller-operations`. Operations then use whichever peer is current.
 
     static let disconnectedLocal = RemoteFeatureContext(isLocal: true, scopes: nil, deviceFeatures: nil, channels: [:], connected: false)
 

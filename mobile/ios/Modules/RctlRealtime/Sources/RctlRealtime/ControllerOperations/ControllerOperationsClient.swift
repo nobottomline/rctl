@@ -350,7 +350,9 @@ public final class ControllerOperationsClient: @unchecked Sendable {
     // MARK: Confirmation
 
     /// Asks the device for a token bound to `operation` and exactly these
-    /// arguments. Only operations the table marks as confirmed qualify.
+    /// arguments. Only operations the table marks as confirmed qualify; the
+    /// device decides whether a conditional one ("overwrite": replacing a file,
+    /// or writing outside the user area) needs it for these arguments.
     public func issueConfirmation(for operation: String,
                                   arguments: ControllerOperationArguments) async throws -> ControllerOperationConfirmation {
         guard let target = ControllerOperationsContract.operation(named: operation),
@@ -382,8 +384,10 @@ public final class ControllerOperationsClient: @unchecked Sendable {
 
     static func needsConfirmation(_ operation: ControllerOperation, _ arguments: ControllerOperationArguments) -> Bool {
         switch operation.confirmation {
-        case "always": true
-        case "overwrite": arguments["overwrite"] == .bool(true)
+        // A conditional confirmation may apply even without `overwrite`, for
+        // a target outside /var/mobile (including through a symlink), which
+        // only the device can resolve.
+        case "always", "overwrite": true
         default: false
         }
     }
