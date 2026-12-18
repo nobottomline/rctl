@@ -8,11 +8,11 @@ on:
         required: true
         type: string
       rollback_tags:
-        description: Comma-separated immutable stable tags for rootful rollback (iphoneos-arm)
+        description: Comma-separated immutable published tags for rootful rollback (iphoneos-arm)
         required: true
         type: string
       rootless_rollback_tags:
-        description: Comma-separated immutable stable tags for rootless rollback (iphoneos-arm64)
+        description: Comma-separated immutable published tags for rootless rollback (iphoneos-arm64)
         required: true
         type: string
 

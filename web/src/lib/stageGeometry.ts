@@ -29,12 +29,30 @@ export function clientToNorm(
   cw: number,
   ch: number,
 ): [number, number] {
-  const rad = (-deg * Math.PI) / 180
   const r90 = deg === 90 || deg === -90
   const sc = fitScale(rect, r90 ? ch : cw, r90 ? cw : ch)
   const dx = (cx - (rect.left + rect.width / 2)) / sc
   const dy = (cy - (rect.top + rect.height / 2)) / sc
-  const rx = dx * Math.cos(rad) - dy * Math.sin(rad)
-  const ry = dx * Math.sin(rad) + dy * Math.cos(rad)
+  let rx: number
+  let ry: number
+  if (deg === 0) {
+    rx = dx
+    ry = dy
+  } else if (deg === 90) {
+    rx = dy
+    ry = -dx
+  } else if (deg === -90) {
+    rx = -dy
+    ry = dx
+  } else if (deg === 180 || deg === -180) {
+    rx = -dx
+    ry = -dy
+  } else {
+    const rad = (-deg * Math.PI) / 180
+    const cos = Math.cos(rad)
+    const sin = Math.sin(rad)
+    rx = dx * cos - dy * sin
+    ry = dx * sin + dy * cos
+  }
   return [(rx + cw / 2) / cw, (ry + ch / 2) / ch]
 }
