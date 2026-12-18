@@ -12,6 +12,7 @@ import { byGuest } from "@/lib/sort"
 import { cn } from "@/lib/utils"
 import type { Device } from "@/types"
 import { guestPhase, isOpenGrant, phaseLook } from "@/features/guests/guest-state"
+import { useNow } from "@/components/app/time"
 import { deviceActivity } from "./facts"
 
 /*
@@ -59,6 +60,7 @@ export function DeviceGuestLinks({ device }: { device: Device }) {
   const { grants } = useAdminData()
   const links = useMemo(() => grants.filter((g) => g.device_id === device.id).sort(byGuest), [grants, device.id])
   const open = links.filter(isOpenGrant).length
+  const now = useNow()
   const shown = links.slice(0, GUESTS_SHOWN)
   return (
     <Related
@@ -70,7 +72,7 @@ export function DeviceGuestLinks({ device }: { device: Device }) {
       ) : (
         <ItemList label={`Guest links to ${device.name}`} style={rowColumns({ status: "5.5rem" })} className="border-foreground/8">
           {shown.map((g) => {
-            const state = phaseLook(guestPhase(g, Date.now()))
+            const state = phaseLook(guestPhase(g, now))
             const live = isOpenGrant(g)
             const title = g.label || "Guest link"
             return (

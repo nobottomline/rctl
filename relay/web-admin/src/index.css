@@ -711,36 +711,6 @@
   }
 }
 
-/*
- * Legacy tokens. The feature panels written before this design system use
- * these names (text-fg, bg-surface-2, ring-line, text-signal...). They map
- * onto the theme above so those panels already wear its colors. Delete this
- * block, and the `muted` override with it, once nothing uses them; then
- * `muted` goes back to meaning a fill (var(--muted)).
- */
-@theme inline {
-  --color-bg: var(--background);
-  --color-bg-2: var(--background);
-  --color-surface-2: var(--raised);
-  --color-elevated: var(--popover);
-  --color-line: var(--border);
-  --color-line-2: color-mix(in oklab, var(--foreground) 16%, transparent);
-  --color-fg: var(--foreground);
-  --color-fg-dim: var(--text-2);
-  --color-muted: var(--muted-foreground);
-  --color-faint: color-mix(in oklab, var(--muted-foreground) 72%, transparent);
-  --color-signal: var(--brand);
-  --color-signal-hi: var(--brand);
-  --color-signal-lo: color-mix(in oklab, var(--brand) 14%, transparent);
-  --color-online: var(--positive);
-  --color-pending: var(--warning);
-  --color-danger: var(--destructive);
-  --color-danger-lo: color-mix(in oklab, var(--destructive) 12%, transparent);
-  --color-on-signal: var(--brand-foreground);
-  --color-on-danger: var(--background);
-  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
-}
-
 @utility tnum {
   font-variant-numeric: tabular-nums;
 }
