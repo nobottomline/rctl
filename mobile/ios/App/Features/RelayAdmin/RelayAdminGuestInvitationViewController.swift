@@ -147,6 +147,7 @@ final class RelayAdminGuestInvitationViewController: RCViewController, UIScrollV
 
 #if DEBUG
     var isTickerRunningForTesting: Bool { ticker != nil }
+    var isViewVisibleForTesting: Bool { isViewVisible }
 #endif
 
     override func accessibilityPerformEscape() -> Bool {

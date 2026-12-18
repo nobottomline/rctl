@@ -583,6 +583,8 @@ final class AppPerformanceAndLifecycleRegressionTests: XCTestCase {
             window.isHidden = true
             window.rootViewController = nil
         }
+        window.layoutIfNeeded()
+        try await Task.sleep(seconds: 0.05)
 
         weak var weakScreen: RelayAdminPairingCodeViewController?
         do {
@@ -648,6 +650,8 @@ final class AppPerformanceAndLifecycleRegressionTests: XCTestCase {
             window.isHidden = true
             window.rootViewController = nil
         }
+        window.layoutIfNeeded()
+        try await Task.sleep(seconds: 0.05)
 
         weak var weakScreen: RelayAdminGuestInvitationViewController?
         do {
@@ -705,6 +709,8 @@ final class AppPerformanceAndLifecycleRegressionTests: XCTestCase {
             window.isHidden = true
             window.rootViewController = nil
         }
+        window.layoutIfNeeded()
+        try await Task.sleep(seconds: 0.05)
 
         let pairingScreen = RelayAdminPairingCodeViewController(
             environment: env,
@@ -715,7 +721,7 @@ final class AppPerformanceAndLifecycleRegressionTests: XCTestCase {
         )
         nav.pushViewController(pairingScreen, animated: false)
         window.layoutIfNeeded()
-        try await Task.sleep(seconds: 0.05)
+        try await awaitCondition("pairing screen appeared", timeout: 10) { pairingScreen.isViewVisibleForTesting }
         XCTAssertFalse(pairingScreen.isTickerRunningForTesting, "Pairing ticker must not start while scene is inactive")
         XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled, "Idle timer must not be disabled while scene is inactive")
 
@@ -728,6 +734,7 @@ final class AppPerformanceAndLifecycleRegressionTests: XCTestCase {
         XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled)
         nav.popViewController(animated: false)
         window.layoutIfNeeded()
+        try await awaitCondition("pairing screen dismissed", timeout: 10) { !pairingScreen.isViewVisibleForTesting }
 
         let nowSec = Int64(Date().timeIntervalSince1970)
         let invitation = RelayAdminGuestInvitation(
@@ -744,7 +751,7 @@ final class AppPerformanceAndLifecycleRegressionTests: XCTestCase {
         )
         nav.pushViewController(guestScreen, animated: false)
         window.layoutIfNeeded()
-        try await Task.sleep(seconds: 0.05)
+        try await awaitCondition("guest screen appeared", timeout: 10) { guestScreen.isViewVisibleForTesting }
         XCTAssertFalse(guestScreen.isTickerRunningForTesting, "Guest ticker must not start while scene is inactive")
 
         env.lifecycle.setActive(true)

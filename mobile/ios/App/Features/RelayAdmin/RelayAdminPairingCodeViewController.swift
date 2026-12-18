@@ -331,6 +331,7 @@ final class RelayAdminPairingCodeViewController: AdminPageViewController {
 #if DEBUG
     var holdsCodeForTesting: Bool { payload != nil || qrView.image != nil }
     var isTickerRunningForTesting: Bool { ticker != nil }
+    var isViewVisibleForTesting: Bool { isViewVisible }
 #endif
 
     // MARK: Layout
