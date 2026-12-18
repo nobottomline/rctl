@@ -330,3 +330,40 @@ final class DemoTerminalConnectionTests: XCTestCase {
         XCTAssertFalse(demo.send([0x61]))
     }
 }
+
+extension TerminalScreenTests {
+    func testCtrlAndAltLatchesDoNotSurviveTheShell() {
+        let spy = SpyTerminalConnection()
+        let controller = TerminalViewController(services: makeServices(local: true)) { spy }
+        let window = host(controller)
+        controller.connect()
+        spy.state = .open
+        _ = controller.keyBar.buttons.first { $0.key.action == .control }!.accessibilityActivate()
+        _ = controller.keyBar.buttons.first { $0.key.action == .alt }!.accessibilityActivate()
+        XCTAssertTrue(controller.keyBar.isControlLatched)
+        XCTAssertTrue(controller.keyBar.isAltLatched)
+
+        spy.state = .closed
+        XCTAssertFalse(controller.keyBar.isControlLatched, "closing the shell clears Ctrl")
+        XCTAssertFalse(controller.keyBar.isAltLatched, "closing the shell clears Alt")
+
+        // A latch set while disconnected does not reach the next shell.
+        _ = controller.keyBar.buttons.first { $0.key.action == .control }!.accessibilityActivate()
+        controller.connect()
+        spy.state = .open
+        XCTAssertFalse(controller.keyBar.isControlLatched)
+        controller.terminalView.insertText("c")
+        XCTAssertEqual(spy.sent.last, [UInt8(ascii: "c")], "no stale Ctrl on the first key")
+        window.isHidden = true
+    }
+
+    func testStatusCardReadsOnlyWhatItShows() {
+        let card = TerminalStatusView()
+        card.apply(.connecting)
+        XCTAssertEqual(card.accessibilityElements?.count, 1, "title only while connecting")
+        card.apply(.closed("You closed this session."))
+        XCTAssertEqual(card.accessibilityElements?.count, 3, "title, reason and Reconnect")
+        card.apply(.unavailable("Available on a local network connection."))
+        XCTAssertEqual(card.accessibilityElements?.count, 2, "no hidden button")
+    }
+}

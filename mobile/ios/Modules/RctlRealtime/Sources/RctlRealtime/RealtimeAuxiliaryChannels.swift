@@ -46,13 +46,39 @@ final class RealtimeAuxiliaryChannels: @unchecked Sendable {
 
     private let lock = NSLock()
     private var channels: [String: LKRTCDataChannel] = [:]
+    /// Bumped by every `reset()`. A channel opened for an earlier peer
+    /// carries the old generation and is refused.
+    private var generation: UInt64 = 0
     private weak var audioReceiver: (any RctlAudioPacketReceiver)?
     private weak var pointerReceiver: (any RctlPointerReplyReceiver)?
     private weak var operations: ControllerOperationsClient?
 
-    func adopt(_ channel: LKRTCDataChannel) {
+    enum Adoption: Equatable {
+        case adopted
+        /// A `reset()` ran after `generation` was read: the channel belongs
+        /// to a stopped or replaced peer.
+        case stale
+        /// The channel closed before it could be adopted.
+        case closed
+    }
+
+    /// Read before hopping to the session queue, and passed to `adopt`.
+    var currentGeneration: UInt64 {
         lock.lock(); defer { lock.unlock() }
+        return generation
+    }
+
+    func adopt(_ channel: LKRTCDataChannel, generation expected: UInt64) -> Adoption {
+        lock.lock(); defer { lock.unlock() }
+        guard expected == generation else { return .stale }
+        guard channel.readyState != .closed else { return .closed }
         channels[channel.label] = channel
+        return .adopted
+    }
+
+    func isAdopted(_ channel: LKRTCDataChannel) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return channels[channel.label] === channel
     }
 
     func remove(_ channel: LKRTCDataChannel) {
@@ -66,6 +92,7 @@ final class RealtimeAuxiliaryChannels: @unchecked Sendable {
 
     func reset() {
         lock.lock()
+        generation &+= 1
         channels.removeAll(keepingCapacity: false)
         let operations = operations
         lock.unlock()
@@ -110,9 +137,10 @@ final class RealtimeAuxiliaryChannels: @unchecked Sendable {
                   buffer.data.count <= Self.maximumPointerMessageBytes else { return true }
             pointer?.receivePointerReply(buffer.data)
         case Self.operationsLabel:
-            // Binary replies are not part of the contract.
-            guard !buffer.isBinary, !buffer.data.isEmpty,
-                  buffer.data.count <= WireLimits.controllerReplyBytes else { return true }
+            // Binary replies are not part of the contract. Oversized text
+            // still reaches the client, which fails its request at once
+            // without decoding it.
+            guard !buffer.isBinary, !buffer.data.isEmpty else { return true }
             operations?.receive(buffer.data)
         default:
             break

@@ -188,20 +188,27 @@ public final class RctlTalkCapture: @unchecked Sendable {
         resamplerSourceBuffer = nil
         resamplerTargetBuffer = nil
         chunker.reset()
-        lock.audioLocked { freeBlocks.removeAll(keepingCapacity: false) }
+        // A `start` queued before a `stop` marks the pipeline running after
+        // `stop` cleared it; the stop that follows on the queue clears it.
+        lock.audioLocked {
+            running = false
+            levelPeak = 0
+            freeBlocks.removeAll(keepingCapacity: false)
+        }
     }
 
     private func fail(_ error: RctlAudioPipelineError, generation failed: Int) {
-        let handler: (@Sendable (RctlAudioPipelineError) -> Void)? = lock.audioLocked {
-            guard running, generation == failed else { return nil }
+        let outcome: (stop: Bool, handler: (@Sendable (RctlAudioPipelineError) -> Void)?) = lock.audioLocked {
+            guard running, generation == failed else { return (false, nil) }
             running = false
             generation &+= 1
             levelPeak = 0
-            return failureHandler
+            return (true, failureHandler)
         }
-        guard let handler else { return }
+        guard outcome.stop else { return }
+        // The engine and tap stop whether or not anyone listens for failures.
         queue.async { [self] in stopOnQueue() }
-        handler(error)
+        outcome.handler?(error)
     }
 
     /// Runs on the tap's thread: copy, downmix and hand off into a recycled
@@ -352,6 +359,25 @@ public final class RctlTalkCapture: @unchecked Sendable {
 
     func ingestForTesting(_ buffer: AVAudioPCMBuffer, generation: Int) {
         ingest(buffer, generation: generation)
+    }
+
+    /// What `startOnQueue` does to the flags, without opening an input. Call
+    /// on `queue`.
+    func markStartedOnQueueForTesting() -> Int {
+        lock.audioLocked {
+            running = true
+            generation &+= 1
+            return generation
+        }
+    }
+
+    func failForTesting(_ error: RctlAudioPipelineError, generation: Int) {
+        fail(error, generation: generation)
+    }
+
+    /// True while the pipeline holds its encoder (armed or running).
+    var isArmedForTesting: Bool {
+        queue.sync { encoder != nil }
     }
 #endif
 }

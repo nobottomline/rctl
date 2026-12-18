@@ -40,6 +40,8 @@ final class RemoteCameraViewModel: ObservableObject {
     @Published private(set) var isLoadingStatus = false
     @Published private(set) var isBusy = false
     @Published private(set) var isCapturingStill = false
+    /// The lens of the still being captured, for the button that shows progress.
+    @Published private(set) var capturingStillPosition: DeviceCameraPosition?
     @Published private(set) var isExportingRecording = false
     @Published private(set) var exportStatusText: String?
     @Published private(set) var exportedRecording: ExportedCameraRecording?
@@ -82,7 +84,7 @@ final class RemoteCameraViewModel: ObservableObject {
         currentMedia: ControllerMediaRole,
         photoSaver: any RemotePhotoLibrarySaving,
         shareFiles: TemporaryShareFiles = TemporaryShareFiles(
-            root: FileManager.default.temporaryDirectory.appendingPathComponent("rctl-camera-export", isDirectory: true)
+            root: RemoteTemporaryRoots.cameraExport
         ),
         pollInterval: TimeInterval = 1.0,
         remux: @escaping RemuxHandler = { input, output in
@@ -248,15 +250,19 @@ final class RemoteCameraViewModel: ObservableObject {
                     fps: LocalDeviceHTTP.defaultCameraFPS,
                     bitrate: LocalDeviceHTTP.defaultCameraBitrate
                 )
-                guard !Task.isCancelled else { return }
+                // Recorded even when the sheet closed meanwhile: the lease
+                // controller turns a camera nobody watches back off.
                 self.leaseController?.setOwnedLiveCamera(targetEnable)
+                guard !Task.isCancelled else { return }
                 self.applyStatus(updated)
                 let nextMedia: ControllerMediaRole = targetEnable ? .camera : .screen
                 self.currentMedia = nextMedia
                 self.onSelectMedia(nextMedia)
-            } catch is CancellationError {
-                return
             } catch {
+                if error is CancellationError || Task.isCancelled {
+                    if targetEnable { self.leaseController?.abandonLiveCameraStart() }
+                    return
+                }
                 self.errorMessage = error.localizedDescription
             }
         }
@@ -315,6 +321,16 @@ final class RemoteCameraViewModel: ObservableObject {
                 self.errorMessage = error.localizedDescription
             }
         }
+    }
+
+    static func discardConfirmation(deviceName: String, status: DeviceCameraStatus?) -> (title: String, message: String) {
+        let title = "Delete the recording on \(deviceName)?"
+        guard let status, status.recordBytes > 0 else {
+            return (title, "The file is removed from the device.")
+        }
+        let duration = formatDuration(milliseconds: status.recordMilliseconds)
+        let size = ByteCountFormatter.string(fromByteCount: Int64(clamping: status.recordBytes), countStyle: .file)
+        return (title, "\(duration) · \(size). The file is removed from the device.")
     }
 
     func discardRecording() {
@@ -465,11 +481,21 @@ final class RemoteCameraViewModel: ObservableObject {
         errorMessage = nil
         noticeMessage = nil
         isCapturingStill = true
-        defer { isCapturingStill = false }
+        capturingStillPosition = position
+        defer {
+            isCapturingStill = false
+            capturingStillPosition = nil
+        }
 
         do {
             let jpeg = try await cameraService.captureStill(position: position)
             guard !Task.isCancelled else { return nil }
+            // Header check before decoding: a huge canvas is refused, not allocated.
+            if let size = RemoteImageLimits.pixelSize(of: jpeg),
+               max(size.width, size.height) > RemoteImageLimits.maxPixelsPerSide {
+                errorMessage = RemoteImageLimits.Failure.tooLarge(width: size.width, height: size.height).localizedDescription
+                return nil
+            }
             guard let image = UIImage(data: jpeg) else {
                 errorMessage = DeviceCameraError.invalidStillImage.localizedDescription
                 return nil

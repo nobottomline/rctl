@@ -8,9 +8,31 @@ import UIKit
 ///
 /// A ring follows the finger as a cursor hint, and a one-line guide shows
 /// for a few seconds when the trackpad turns on.
+/// What the overlay drives; `RemoteInputController` in the app.
+@MainActor
+protocol RemoteTrackpadInput: AnyObject {
+    func trackpadTouchBegan(_ id: Int, at point: CGPoint, time: TimeInterval)
+    func trackpadTouchMoved(_ id: Int, to point: CGPoint, time: TimeInterval)
+    func trackpadTouchEnded(_ id: Int, at point: CGPoint, time: TimeInterval)
+    func trackpadTouchesCancelled()
+    func indirectMove(dx: Double, dy: Double)
+    func indirectButton(_ button: RemotePointerButton, down: Bool)
+    func indirectScroll(dy: Double)
+}
+
+extension RemoteInputController: RemoteTrackpadInput {}
+
 @MainActor
 final class RemoteTrackpadOverlayView: RCView, UIGestureRecognizerDelegate {
-    weak var controller: RemoteInputController?
+    weak var controller: (any RemoteTrackpadInput)?
+
+    /// One touch as the overlay tracks it (a `UITouch`, or a test stand-in).
+    struct TouchSample {
+        let key: ObjectIdentifier
+        let point: CGPoint
+        let time: TimeInterval
+        let isIndirect: Bool
+    }
 
     /// Region covered by chrome (keyboard panel); touches cannot start there.
     var inputExclusion: CGRect = .null
@@ -117,61 +139,93 @@ final class RemoteTrackpadOverlayView: RCView, UIGestureRecognizerDelegate {
         return false
     }
 
+    private func samples(_ touches: Set<UITouch>) -> [TouchSample] {
+        touches.map { TouchSample(key: ObjectIdentifier($0), point: $0.location(in: self), time: $0.timestamp,
+                                  isIndirect: isIndirect($0)) }
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        began(samples(touches), buttons: Self.buttons(for: event))
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        moved(samples(touches))
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        ended(samples(touches))
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        cancelled(samples(touches))
+    }
+
+    func began(_ touches: [TouchSample], buttons: [RemotePointerButton]) {
         guard let controller else { return }
         for touch in touches {
-            let point = touch.location(in: self)
-            if isIndirect(touch) {
-                let buttons = Self.buttons(for: event)
-                indirectTouches[ObjectIdentifier(touch)] = (point, buttons)
+            if touch.isIndirect {
+                indirectTouches[touch.key] = (touch.point, buttons)
                 buttons.forEach { controller.indirectButton($0, down: true) }
                 continue
             }
             let id = nextFingerID
             nextFingerID &+= 1
-            fingerIDs[ObjectIdentifier(touch)] = id
-            controller.trackpadTouchBegan(id, at: point, time: touch.timestamp)
-            if fingerIDs.count == 1 { showRing(at: point) }
+            fingerIDs[touch.key] = id
+            controller.trackpadTouchBegan(id, at: touch.point, time: touch.time)
+            if fingerIDs.count == 1 { showRing(at: touch.point) }
         }
     }
 
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+    func moved(_ touches: [TouchSample]) {
         guard let controller else { return }
         for touch in touches {
-            let point = touch.location(in: self)
-            let key = ObjectIdentifier(touch)
-            if let indirect = indirectTouches[key] {
-                controller.indirectMove(dx: Double(point.x - indirect.point.x), dy: Double(point.y - indirect.point.y))
-                indirectTouches[key] = (point, indirect.buttons)
+            if let indirect = indirectTouches[touch.key] {
+                controller.indirectMove(dx: Double(touch.point.x - indirect.point.x), dy: Double(touch.point.y - indirect.point.y))
+                indirectTouches[touch.key] = (touch.point, indirect.buttons)
                 continue
             }
-            guard let id = fingerIDs[key] else { continue }
-            controller.trackpadTouchMoved(id, to: point, time: touch.timestamp)
-            if fingerIDs.count == 1 { moveRing(to: point) }
+            guard let id = fingerIDs[touch.key] else { continue }
+            controller.trackpadTouchMoved(id, to: touch.point, time: touch.time)
+            if fingerIDs.count == 1 { moveRing(to: touch.point) }
         }
     }
 
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        finish(touches)
-    }
-
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        finish(touches)
-    }
-
-    private func finish(_ touches: Set<UITouch>) {
+    func ended(_ touches: [TouchSample]) {
         guard let controller else { return }
         for touch in touches {
-            let key = ObjectIdentifier(touch)
-            if let indirect = indirectTouches.removeValue(forKey: key) {
+            if let indirect = indirectTouches.removeValue(forKey: touch.key) {
                 indirect.buttons.forEach { controller.indirectButton($0, down: false) }
                 continue
             }
-            guard let id = fingerIDs.removeValue(forKey: key) else { continue }
-            controller.trackpadTouchEnded(id, at: touch.location(in: self), time: touch.timestamp)
+            guard let id = fingerIDs.removeValue(forKey: touch.key) else { continue }
+            controller.trackpadTouchEnded(id, at: touch.point, time: touch.time)
         }
         if fingerIDs.isEmpty { hideRing() }
     }
+
+    /// The system took the touches (an alert, a system gesture). That is not
+    /// a lift, so it must never read as a tap: the finger gesture is
+    /// abandoned as a whole and held buttons are released without a click.
+    func cancelled(_ touches: [TouchSample]) {
+        guard let controller else { return }
+        var cancelledFinger = false
+        for touch in touches {
+            if let indirect = indirectTouches.removeValue(forKey: touch.key) {
+                indirect.buttons.forEach { controller.indirectButton($0, down: false) }
+                continue
+            }
+            if fingerIDs.removeValue(forKey: touch.key) != nil { cancelledFinger = true }
+        }
+        if cancelledFinger {
+            // Fingers still down cannot finish a gesture that lost one of its
+            // fingers; they are ignored until they lift.
+            fingerIDs.removeAll()
+            controller.trackpadTouchesCancelled()
+        }
+        if fingerIDs.isEmpty { hideRing() }
+    }
+
+    var isRingVisibleForTesting: Bool { ring.opacity > 0 }
 
     private static func buttons(for event: UIEvent?) -> [RemotePointerButton] {
         guard #available(iOS 13.4, *), let mask = event?.buttonMask else { return [.left] }

@@ -14,6 +14,26 @@ struct RemoteTempFile: Equatable, Sendable {
     }
 }
 
+/// Temporary roots of the remote tools. Each run deletes what an earlier run
+/// left in them (`sweepEarlierRuns`), e.g. after a crash mid-transfer.
+enum RemoteTemporaryRoots {
+    static var transfers: URL { root("rctl-remote-transfers") }
+    static var cameraExport: URL { root("rctl-camera-export") }
+    static var screenshotShare: URL { root("rctl-screenshot-share") }
+
+    private static func root(_ name: String) -> URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
+    }
+
+    /// Called once at launch, off the main thread. Only entries created
+    /// before `launch` are removed, so a tool opened right away keeps its files.
+    static func sweepEarlierRuns() {
+        RemoteTransferFileStore(root: transfers).sweep()
+        TemporaryShareFiles(root: cameraExport).sweep()
+        TemporaryShareFiles(root: screenshotShare).sweep()
+    }
+}
+
 /// Manages temporary files for remote tool transfers (Files downloads, Photos
 /// previews/videos/shares). Every file is created with `0600` permissions in an
 /// owner-only `0700` directory excluded from backup, tracked for deterministic
@@ -24,7 +44,7 @@ final class RemoteTransferFileStore: @unchecked Sendable {
     private let lock = NSLock()
     private var outstanding: Set<String> = []
 
-    init(root: URL = FileManager.default.temporaryDirectory.appendingPathComponent("rctl-remote-transfers", isDirectory: true)) {
+    init(root: URL = RemoteTemporaryRoots.transfers) {
         self.root = root
         createdAt = Date()
     }

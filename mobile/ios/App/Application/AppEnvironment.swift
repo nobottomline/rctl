@@ -47,7 +47,10 @@ final class AppEnvironment {
         Task { await appModel.restore() }
         // Share files from a run that ended mid-share; file I/O stays off the main thread.
         let shareFiles = shareFiles
-        Task.detached(priority: .utility) { shareFiles.sweep() }
+        Task.detached(priority: .utility) {
+            shareFiles.sweep()
+            RemoteTemporaryRoots.sweepEarlierRuns()
+        }
         DebugLaunch.apply(to: self)
     }
 

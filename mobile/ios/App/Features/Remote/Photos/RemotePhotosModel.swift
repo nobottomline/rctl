@@ -25,6 +25,7 @@ final class RemotePhotosModel: ObservableObject {
     @Published private(set) var isLoadingMore = false
     @Published private(set) var loadMoreError: String?
     @Published private(set) var staleError: String?
+    private var reloadOnForeground = false
     @Published private(set) var generation: Int = 0
     @Published private(set) var canDelete: Bool = false
     @Published private(set) var activeTransfer: RemoteTransferBannerView.State?
@@ -323,11 +324,22 @@ final class RemotePhotosModel: ObservableObject {
     }
 
     func suspendForBackground() {
+        // A first-page load cut short here would leave the screen loading
+        // forever; it starts again on return (`resumeFromBackground`).
+        if phase == .loading, !isEnded { reloadOnForeground = true }
         debounceTask?.cancel()
         loadTask?.cancel()
         loadTask = nil
         cancelActiveTransfer()
         thumbnailCache.cancelAllLoads()
+    }
+
+    func resumeFromBackground() {
+        guard reloadOnForeground, !isEnded else { return }
+        reloadOnForeground = false
+        syncCapabilities()
+        if case .unavailable = phase { return }
+        loadFirstPage(refresh: false)
     }
 
     func end() {
@@ -432,7 +444,9 @@ final class RemotePhotosModel: ObservableObject {
             }
 
             totalCount = page.total
-            if let next = page.next {
+            // A cursor that does not move forward would request the same page
+            // again forever; treat it as the end of the library.
+            if let next = page.next, next > cursor {
                 nextCursor = CursorToken(cursor: next, filter: activeFilter, query: trimmedQuery)
                 hasMore = true
             } else {

@@ -74,6 +74,7 @@ enum RemoteScreenshotOrientation {
         _ data: Data,
         deviceOrientation: Int
     ) throws -> (image: UIImage, pngData: Data, width: Int, height: Int) {
+        try RemoteImageLimits.validate(data)
         guard let decoded = UIImage(data: data), let cgImage = decoded.cgImage else {
             throw DeviceScreenshotError.invalidPNGData
         }

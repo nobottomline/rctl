@@ -110,6 +110,30 @@ final class RemoteRelayOperationsGatingTests: XCTestCase {
                        .unavailable(.missingScope("device.control")))
     }
 
+    func testDevicesWithCameraOperationsKeepOperationsWhileShowingTheCamera() {
+        var features = Self.features
+        features.insert(RemoteFeatureContext.cameraOperationsFeature)
+        for capability in Self.operationCapabilities {
+            XCTAssertEqual(Self.relay(features: features, showsCamera: true).availability(of: capability), .available,
+                           "\(capability) uses the camera peer's operations channel")
+        }
+        // The camera peer's channel must still be open.
+        var channels = Self.channels
+        channels.removeValue(forKey: ControllerOperationsContract.operationsChannel)
+        XCTAssertEqual(Self.relay(features: features, channels: channels, showsCamera: true).availability(of: RemoteCapability.clipboard),
+                       .unavailable(.notConnected))
+        // Older devices keep the screen-only rule.
+        XCTAssertEqual(Self.relay(showsCamera: true).availability(of: RemoteCapability.cameraSwitch), .unavailable(.screenViewOnly))
+    }
+
+    func testRelayCameraLiveFailsClosedWhileTheDeviceFeaturesAreUnknown() {
+        XCTAssertEqual(Self.relay(features: nil).availability(of: RemoteCapability.cameraLive),
+                       .unavailable(.deviceUnsupported("camera.live")))
+        XCTAssertEqual(Self.relay().availability(of: RemoteCapability.cameraLive), .available)
+        let lan = RemoteFeatureContext(isLocal: true, scopes: nil, deviceFeatures: nil, channels: [:], connected: true)
+        XCTAssertEqual(lan.availability(of: RemoteCapability.cameraLive), .available, "LAN waits for the device's answer")
+    }
+
     func testDeviceFeatureAndMediaChannelStillApplyOnTheRelay() {
         var features = Self.features
         features.remove("audio.playback")

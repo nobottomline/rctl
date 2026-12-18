@@ -638,6 +638,9 @@ final class RemoteSessionViewController: RCViewController, AppRoutable, RemoteIn
             updateAccessibilityOrder()
         }
         viewport?.inputEnabled = presentation.controlsEnabled && (inputController?.stageTouchesEnabled ?? true)
+        // Clipboard availability (and with it Unicode paste) changes with the
+        // channels and device features, after the panel was built.
+        keyboardPanel?.allowsUnicode = inputController?.acceptsUnicodeText ?? false
         inputLayer.apply(compatibility: compatibilityDismissed ? nil : RemoteCompatibilityNotice.message(device: deviceProtocol),
                          animated: animated)
         updateKeyFocus()

@@ -49,7 +49,6 @@ final class RemoteFilesViewController: RCViewController, UIScrollViewDelegate {
     private var lastAppliedCanWrite: Bool?
     private var lastAppliedVisibleCount: Int = 0
     private var lastBreadcrumbPath: String?
-    private var uploadStageTask: Task<Void, Never>?
 
     /// Testable seams for system pickers/share sheets.
     var presentImportPicker: (@MainActor (_ presenter: UIViewController, _ sourceView: UIView, _ onPick: @escaping @MainActor (URL) -> Void) -> Void)?
@@ -131,6 +130,7 @@ final class RemoteFilesViewController: RCViewController, UIScrollViewDelegate {
 
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(didEnterBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
+        center.addObserver(self, selector: #selector(willEnterForeground), name: UIApplication.willEnterForegroundNotification, object: nil)
         center.addObserver(self, selector: #selector(keyboardWillChangeFrame(_:)), name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
         center.addObserver(self, selector: #selector(keyboardWillChangeFrame(_:)), name: UIResponder.keyboardWillHideNotification, object: nil)
 
@@ -404,94 +404,36 @@ final class RemoteFilesViewController: RCViewController, UIScrollViewDelegate {
     }
 
     private func prepareUpload(from pickedURL: URL, into directory: String) {
-        let filename = DeviceFilePath.safeLocalFilename(for: pickedURL.lastPathComponent, fallback: "upload")
-        guard let destination = DeviceFilePath.join(directory, filename) else {
-            RCToast.show("Upload failed", message: RemoteFilesError.invalidPath.localizedDescription, tone: .error, duration: 3.0)
-            return
-        }
-
-        // Copy out of the system inbox / security-scoped URL into an owner-only
-        // temp file off the main thread so large uploads never stall UIKit.
-        uploadStageTask?.cancel()
-        let fileStore = model.fileStore
-        uploadStageTask = Task { [weak self] in
-            let stagedResult: Result<RemoteTempFile, Error> = await Task.detached(priority: .userInitiated) {
-                let scoped = pickedURL.startAccessingSecurityScopedResource()
-                defer { if scoped { pickedURL.stopAccessingSecurityScopedResource() } }
-                do {
-                    try Task.checkCancellation()
-                    let temp = try fileStore.makeFile(forRemoteName: filename, fallback: "upload")
-                    do {
-                        try FileManager.default.removeItem(at: temp.url)
-                        try FileManager.default.copyItem(at: pickedURL, to: temp.url)
-                        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temp.url.path)
-                        if Task.isCancelled {
-                            fileStore.remove(temp)
-                            throw CancellationError()
-                        }
-                        return .success(temp)
-                    } catch {
-                        fileStore.remove(temp)
-                        throw error
-                    }
-                } catch {
-                    return .failure(error)
-                }
-            }.value
-
-            guard let self else {
-                if case let .success(temp) = stagedResult { fileStore.remove(temp) }
-                return
-            }
-            self.uploadStageTask = nil
-            let staged: RemoteTempFile
-            switch stagedResult {
-            case let .success(temp):
-                guard !Task.isCancelled else {
-                    fileStore.remove(temp)
-                    return
-                }
-                staged = temp
-            case let .failure(error):
-                if !(error is CancellationError) {
-                    RCToast.show("Could not read selected file", tone: .error, icon: .circleAlert, duration: 3.0)
-                }
-                return
-            }
-
-            let startUpload: @MainActor () -> Void = { [weak self] in
-                guard let self else { staged.remove(); return }
-                self.model.upload(localFile: staged.url, to: destination, displayName: filename, cleanupLocalFile: false) { [weak self] result in
-                    self?.model.fileStore.remove(staged)
-                    switch result {
-                    case let .success(bytes):
-                        RCHaptics.play(.success)
-                        RCToast.show("Uploaded \(filename)", message: RemoteFormatters.byteCount(bytes), tone: .success, icon: .check, duration: 2.5)
-                    case let .failure(error):
-                        RCHaptics.play(.error)
-                        RCToast.show("Upload failed", message: RemoteFilesModel.describe(error, fallback: "Could not upload \(filename)."), tone: .error, icon: .circleAlert, duration: 3.5)
-                    }
-                }
-            }
-
-            if directory == self.model.currentPath, self.model.hasEntryNamed(filename) {
+        model.beginUpload(
+            from: pickedURL,
+            into: directory,
+            confirmReplace: { [weak self] request, decide in
+                guard let self else { return decide(false) }
                 RCDialog.present(
-                    title: "Replace \"\(filename)\"?",
-                    message: "A file already exists at \(destination). Uploading will overwrite it on \(self.model.services.deviceName).",
+                    title: "Replace \"\(request.filename)\"?",
+                    message: "A file already exists at \(request.destination). Uploading will overwrite it on \(request.deviceName).",
                     icon: .upload,
                     tone: .accent,
                     actions: [
-                        RCDialogAction("Replace", style: .primary) { startUpload() },
-                        RCDialogAction("Cancel", style: .cancel) { [weak self] in
-                            self?.model.fileStore.remove(staged)
-                        },
+                        RCDialogAction("Replace", style: .primary) { decide(true) },
+                        RCDialogAction("Cancel", style: .cancel) { decide(false) },
                     ],
                     from: self
                 )
-            } else {
-                startUpload()
+            },
+            onFinish: { outcome in
+                switch outcome {
+                case let .uploaded(name, bytes):
+                    RCHaptics.play(.success)
+                    RCToast.show("Uploaded \(name)", message: RemoteFormatters.byteCount(bytes), tone: .success, icon: .check, duration: 2.5)
+                case .declined:
+                    break
+                case let .failed(title, message):
+                    RCHaptics.play(.error)
+                    RCToast.show(title, message: message, tone: .error, icon: .circleAlert, duration: 3.5)
+                }
             }
-        }
+        )
     }
 
     private func confirmDelete(_ item: RemoteFileRowItem) {
@@ -649,9 +591,11 @@ final class RemoteFilesViewController: RCViewController, UIScrollViewDelegate {
     // MARK: Lifecycle & keyboard
 
     @objc private func didEnterBackground() {
-        uploadStageTask?.cancel()
-        uploadStageTask = nil
         model.suspendForBackground()
+    }
+
+    @objc private func willEnterForeground() {
+        model.resumeFromBackground()
     }
 
     @objc private func keyboardWillChangeFrame(_ notification: Notification) {
@@ -667,8 +611,6 @@ final class RemoteFilesViewController: RCViewController, UIScrollViewDelegate {
 
     private func tearDown() {
         NotificationCenter.default.removeObserver(self)
-        uploadStageTask?.cancel()
-        uploadStageTask = nil
         renderer.cancelAll()
         model.end()
     }

@@ -54,10 +54,14 @@ final class RemoteConsoleModel: ObservableObject {
 
     private var brightnessInFlight = false
     private var pendingBrightness: Double?
+    /// Bumped by every send and by cancellation, so a cancelled send that
+    /// finishes late never clears the flags of a newer send.
+    private var brightnessGeneration = 0
     nonisolated(unsafe) private var brightnessTask: Task<Void, Never>?
 
     private var featureObserver: AnyCancellable?
     private var backgroundObserver: AnyCancellable?
+    private var foregroundObserver: AnyCancellable?
 
     init(services: RemoteDeviceServices, service: (any RemoteConsoleServicing)? = nil) {
         self.services = services
@@ -79,6 +83,12 @@ final class RemoteConsoleModel: ObservableObject {
             .publisher(for: UIApplication.didEnterBackgroundNotification)
             .sink { [weak self] _ in
                 MainActor.assumeIsolated { self?.cancelInFlightWork() }
+            }
+        foregroundObserver = NotificationCenter.default
+            .publisher(for: UIApplication.willEnterForegroundNotification)
+            .sink { [weak self] _ in
+                // Loads cut short by backgrounding went back to idle; read again.
+                MainActor.assumeIsolated { self?.loadInitial() }
             }
         services.onInvalidate { [weak self] in
             self?.stop()
@@ -102,6 +112,7 @@ final class RemoteConsoleModel: ObservableObject {
 
     func cancelInFlightWork() {
         pendingBrightness = nil
+        brightnessGeneration += 1
         brightnessTask?.cancel()
         brightnessTask = nil
         brightnessInFlight = false
@@ -109,6 +120,20 @@ final class RemoteConsoleModel: ObservableObject {
         activeTasks.removeAll()
         tasks.forEach { $0.cancel() }
         isRefreshing = false
+        // A cancelled load never finishes, so it must not leave its screen
+        // loading. Newer generations make any late reply stale.
+        if deviceInfo.isLoading {
+            deviceInfoGeneration += 1
+            deviceInfo = .idle
+        }
+        if diagnostics.isLoading {
+            diagnosticsGeneration += 1
+            diagnostics = .idle
+        }
+        if apps.isLoading {
+            appsGeneration += 1
+            apps = .idle
+        }
     }
 
     func stop() {
@@ -244,10 +269,13 @@ final class RemoteConsoleModel: ObservableObject {
     }
 
     private func sendBrightness(_ value: Double) {
+        brightnessGeneration += 1
+        let generation = brightnessGeneration
         brightnessInFlight = true
         brightnessTask = Task { [weak self] in
             guard let self else { return }
             _ = try? await self.service.setBrightness(value)
+            guard generation == self.brightnessGeneration else { return }
             guard !Task.isCancelled, !self.isStopped else {
                 self.brightnessInFlight = false
                 self.pendingBrightness = nil

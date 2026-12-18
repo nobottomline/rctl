@@ -461,6 +461,12 @@ final class RemoteSystemTweakDetailViewController: RCViewController, UIScrollVie
             } catch is CancellationError {
                 return
             } catch {
+                guard !Task.isCancelled else { return }
+                // Show what the device now reports, not what was asked for.
+                if let current = self.model.currentTweak(for: self.tweak) {
+                    self.tweak = current
+                    self.render()
+                }
                 RCHaptics.play(.warning)
                 RCToast.show("Could not update \(self.tweak.name)", message: error.localizedDescription, tone: .error, icon: .circleAlert, duration: 4)
             }

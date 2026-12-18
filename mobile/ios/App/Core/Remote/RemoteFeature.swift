@@ -129,8 +129,13 @@ struct RemoteFeatureContext: Equatable, Sendable {
     var channels: [String: RctlRealtimeChannelState]
     /// The screen peer is connected.
     var connected: Bool
-    /// The session shows the camera. Its peer carries no operations channel.
+    /// The session shows the camera. Its peer carries the operations channel
+    /// only on devices that advertise `cameraOperationsFeature`.
     var showsCamera = false
+
+    /// Advertised by devices whose camera peer also opens
+    /// `controller-operations`. Operations then use whichever peer is current.
+    static let cameraOperationsFeature = "controller.operations_camera_v1"
 
     static let disconnectedLocal = RemoteFeatureContext(isLocal: true, scopes: nil, deviceFeatures: nil, channels: [:], connected: false)
 
@@ -153,8 +158,11 @@ struct RemoteFeatureContext: Equatable, Sendable {
             }
         }
         if let feature = rule.deviceFeature {
-            // Unknown features fail closed only once the device answered.
-            if let deviceFeatures, !deviceFeatures.contains(feature) {
+            // On LAN an unknown feature waits for the device's answer. On the
+            // relay the device list is the only answer, so unknown fails closed.
+            if let deviceFeatures {
+                if !deviceFeatures.contains(feature) { return .unavailable(.deviceUnsupported(feature)) }
+            } else if !isLocal {
                 return .unavailable(.deviceUnsupported(feature))
             }
         }
@@ -185,7 +193,7 @@ struct RemoteFeatureContext: Equatable, Sendable {
             guard let scope = ControllerOperationsContract.scope(of: operation) else { return .localNetworkOnly }
             if !(scopes?.contains(scope) ?? false) { return .missingScope(scope) }
         }
-        if showsCamera { return .screenViewOnly }
+        if showsCamera, !(deviceFeatures?.contains(Self.cameraOperationsFeature) ?? false) { return .screenViewOnly }
         return open(ControllerOperationsContract.operationsChannel) ? nil : .notConnected
     }
 

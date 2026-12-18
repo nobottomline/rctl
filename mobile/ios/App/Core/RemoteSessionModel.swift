@@ -188,7 +188,7 @@ final class RemoteSessionModel: ObservableObject {
                     self?.publishFeatureContext(state: state, channels: channels, features: features, media: media)
                 }
             }
-        if case .relay = target {
+        if case let .relay(deviceID) = target {
             authorizationObserver = appModel.$profile.dropFirst().sink { [weak self] updated in
                 guard let self, let original = self.relayProfile else { return }
                 let sameIdentity = updated?.hasSameIdentity(as: original) == true
@@ -198,14 +198,41 @@ final class RemoteSessionModel: ObservableObject {
                 let negotiated = [.connecting, .connected, .disconnected].contains(self.state) ||
                     (self.state == .signaling && self.preparationTask == nil)
                 let revision = updated?.controller.authorizationRevision
-                if !sameIdentity || (negotiated && (scopes != self.sessionScopes || revision != self.sessionAuthorizationRevision)) {
+                let mustDisconnect = !sameIdentity ||
+                    (negotiated && (scopes != self.sessionScopes || revision != self.sessionAuthorizationRevision))
+                // The grant is updated before disconnecting, so nothing the
+                // disconnect publishes still carries a revoked scope. Another
+                // identity's grant never applies to this session.
+                self.sessionScopes = sameIdentity ? scopes : []
+                self.sessionAuthorizationRevision = sameIdentity ? revision : nil
+                if mustDisconnect {
                     self.disconnect()
                     self.errorMessage = "Controller access changed. Reconnect to use current permissions."
                 }
-                self.sessionScopes = scopes
-                self.sessionAuthorizationRevision = revision
+                self.republishFeatureContext()
+            }
+            // The relay device list is the only source of a relay device's
+            // features and protocol; follow it instead of the copy at init.
+            devicesObserver = appModel.$devices.dropFirst().sink { [weak self] devices in
+                self?.refreshRelayDevice(from: devices, id: deviceID)
             }
         }
+    }
+
+    private var devicesObserver: AnyCancellable?
+
+    /// Updates the relay device's features and protocol when the device list
+    /// knows it. A device missing from the list keeps its last known values.
+    private func refreshRelayDevice(from devices: [ControllerDevice], id: String) {
+        guard let device = devices.first(where: { $0.id == id }) else { return }
+        let features = Set(device.features)
+        let version = RemoteCompatibilityNotice.version(major: device.protocolMajor, minor: device.protocolMinor)
+        if deviceFeatures != features { deviceFeatures = features }
+        if deviceProtocol != version { deviceProtocol = version }
+    }
+
+    private func republishFeatureContext() {
+        publishFeatureContext(state: state, channels: channelStates, features: deviceFeatures, media: media)
     }
 
     private var sessionScopes: [ControllerScope]?
@@ -263,6 +290,9 @@ final class RemoteSessionModel: ObservableObject {
         interactionMode = .view
         errorMessage = nil
         let selectedMedia = media
+        if case let .relay(deviceID) = target {
+            refreshRelayDevice(from: appModel.devices, id: deviceID)
+        }
         let preparation = Task { [weak self, appModel, target, localClient, relayProfile] in
             switch target {
             case let .relay(deviceID):

@@ -219,6 +219,9 @@ final class RemoteTalkButton: RCControl {
     var onPressBegan: (() -> Void)?
     /// Finger up or cancelled, with how long it was down.
     var onPressEnded: ((TimeInterval) -> Void)?
+    /// The system took the touch (a scroll, a sheet drag, an alert). This is
+    /// not a release, so it never counts as a quick tap.
+    var onPressCancelled: (() -> Void)?
     var onAccessibilityToggle: (() -> Void)?
     let meter = RemoteAudioLevelMeter()
 
@@ -316,7 +319,10 @@ final class RemoteTalkButton: RCControl {
     }
 
     override func cancelTracking(with event: UIEvent?) {
-        finishPress(at: nil)
+        setPressed(false)
+        guard pressStart != nil else { return }
+        pressStart = nil
+        onPressCancelled?()
     }
 
     private func finishPress(at timestamp: TimeInterval?) {

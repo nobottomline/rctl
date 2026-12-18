@@ -7,6 +7,7 @@ enum RemoteFilesError: LocalizedError, Equatable, Sendable {
     case notFound
     case alreadyExists
     case directoryNotEmpty
+    case targetIsDirectory(String)
     case device(String)
 
     var errorDescription: String? {
@@ -16,6 +17,7 @@ enum RemoteFilesError: LocalizedError, Equatable, Sendable {
         case .notFound: "The item no longer exists on the device."
         case .alreadyExists: "An item with that name already exists."
         case .directoryNotEmpty: "Only empty folders can be deleted."
+        case let .targetIsDirectory(name): "A folder named \"\(name)\" is already there, so the file can't replace it."
         case let .device(message): message
         }
     }

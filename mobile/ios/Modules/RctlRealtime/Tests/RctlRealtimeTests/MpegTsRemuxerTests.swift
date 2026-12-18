@@ -506,4 +506,35 @@ final class MpegTsRemuxerTests: XCTestCase {
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: outputURL.path))
     }
+
+    // MARK: - Cancellation before run
+
+    /// `cancel()` before `run()` queues an abort while `run()` refuses to
+    /// start; both close the input. The input is touched only on the pump's
+    /// queue, so this is clean under the thread sanitizer and closes once.
+    func testCancelBeforeRunClosesTheInputOnTheQueueOnly() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rctl-remux-cancel-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let input = directory.appendingPathComponent("in.ts")
+        try Data(repeating: 0x47, count: 188 * 4).write(to: input)
+
+        for index in 0..<50 {
+            let pump = try MpegTsToMp4Remuxer.RemuxPump(
+                inputURL: input,
+                outputURL: directory.appendingPathComponent("out-\(index).mp4"),
+                maxInputBytes: 1 << 20,
+                maxPESBytes: 1 << 16
+            )
+            pump.cancel()
+            do {
+                _ = try await pump.run()
+                XCTFail("Expected CancellationError")
+            } catch is CancellationError {
+                // Expected
+            }
+            XCTAssertTrue(pump.inputIsClosedForTesting())
+        }
+    }
 }

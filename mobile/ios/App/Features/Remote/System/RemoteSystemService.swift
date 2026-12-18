@@ -3,10 +3,13 @@ import RctlRealtime
 
 enum RemoteSystemError: LocalizedError, Equatable {
     case unavailable(RemoteFeatureBlock)
+    /// The device answered but reported that the tweak did not change.
+    case tweakNotChanged(String)
 
     var errorDescription: String? {
         switch self {
         case let .unavailable(block): block.message
+        case let .tweakNotChanged(name): "The device did not change \(name). The list shows its current state."
         }
     }
 }

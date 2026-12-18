@@ -271,6 +271,14 @@ public final class RctlAudioPlayback: RctlAudioPacketReceiver, @unchecked Sendab
     }
 
     private func stopOnQueue(_ stream: RctlAudioStream) {
+        // A `start` queued before a `stop` sets the flag after `stop` cleared
+        // it; the stop that follows it on the queue clears it again, so a
+        // stopped player never accepts packets.
+        lock.audioLocked {
+            enabled[stream] = false
+            queued[stream].removeAll(keepingCapacity: true)
+            levels[stream] = nil
+        }
         if let player = players[stream] {
             players[stream] = nil
             player.node.stop()

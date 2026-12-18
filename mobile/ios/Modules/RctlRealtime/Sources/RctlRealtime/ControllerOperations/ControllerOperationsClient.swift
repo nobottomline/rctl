@@ -245,10 +245,24 @@ public final class ControllerOperationsClient: @unchecked Sendable {
     // MARK: Replies and channel state
 
     /// One text message from the channel.
+    ///
+    /// A reply that is too large or not valid JSON still frees its request at
+    /// once (failing it with `invalidReply`) when its id can be read cheaply
+    /// from the start of the message, instead of holding the slot until it
+    /// times out.
     public func receive(_ message: Data) {
-        guard !message.isEmpty, message.count <= limits.replyBytes,
-              let probe = try? JSONDecoder().decode(ReplyID.self, from: message),
-              let id = probe.id, (1...Self.maximumID).contains(id) else {
+        guard !message.isEmpty else { return }
+        var malformed = message.count > limits.replyBytes
+        var correlated: UInt64?
+        if !malformed {
+            if let probe = try? JSONDecoder().decode(ReplyID.self, from: message) {
+                correlated = probe.id
+            } else {
+                malformed = true
+            }
+        }
+        if malformed { correlated = Self.leadingID(in: message) }
+        guard let id = correlated, (1...Self.maximumID).contains(id) else {
             // Uncorrelated errors report a client defect; nothing to complete.
             return
         }
@@ -263,6 +277,10 @@ public final class ControllerOperationsClient: @unchecked Sendable {
         }
         lock.unlock()
         entry.timeout.cancel()
+        if malformed {
+            entry.continuation.resume(throwing: ControllerOperationError.invalidReply)
+            return
+        }
         switch try? JSONDecoder().decode(ReplyOutcome.self, from: message) {
         case .result?:
             entry.continuation.resume(returning: ControllerOperationResult(id: id, reply: message))
@@ -275,6 +293,44 @@ public final class ControllerOperationsClient: @unchecked Sendable {
         case nil:
             entry.continuation.resume(throwing: ControllerOperationError.invalidReply)
         }
+    }
+
+    /// The id of a reply that starts `{"id":<digits>` (whitespace allowed
+    /// between tokens), read from at most the first 64 bytes. Anything else
+    /// is uncorrelated.
+    static func leadingID(in message: Data) -> UInt64? {
+        let prefix = message.prefix(64)
+        var index = prefix.startIndex
+        func skipSpace() {
+            while index < prefix.endIndex, [0x20, 0x09, 0x0A, 0x0D].contains(prefix[index]) { index += 1 }
+        }
+        func expect(_ bytes: [UInt8]) -> Bool {
+            for byte in bytes {
+                guard index < prefix.endIndex, prefix[index] == byte else { return false }
+                index += 1
+            }
+            return true
+        }
+        skipSpace()
+        guard expect([0x7B]) else { return nil } // {
+        skipSpace()
+        guard expect(Array(#""id""#.utf8)) else { return nil }
+        skipSpace()
+        guard expect([0x3A]) else { return nil } // :
+        skipSpace()
+        var value: UInt64 = 0
+        var digits = 0
+        while index < prefix.endIndex, (0x30...0x39).contains(prefix[index]) {
+            guard digits < 16 else { return nil }
+            value = value * 10 + UInt64(prefix[index] - 0x30)
+            digits += 1
+            index += 1
+        }
+        guard digits > 0 else { return nil }
+        // The number must end here, not be cut off by the 64-byte window.
+        skipSpace()
+        guard index < prefix.endIndex, prefix[index] == 0x2C || prefix[index] == 0x7D else { return nil }
+        return value
     }
 
     /// The channel closed or the peer was replaced: every pending request

@@ -85,9 +85,17 @@ public final class LocalDeviceHTTP: @unchecked Sendable {
     public let address: LocalDeviceAddress
     private let session: URLSession
     private let router: TaskRouter
+    /// Tests only: runs after a task is registered and before it is attached
+    /// and resumed, to cancel inside that window.
+    private let beforeAttach: (@Sendable () -> Void)?
 
-    public init(address: LocalDeviceAddress, configuration: URLSessionConfiguration = .ephemeral) {
+    public convenience init(address: LocalDeviceAddress, configuration: URLSessionConfiguration = .ephemeral) {
+        self.init(address: address, configuration: configuration, beforeAttach: nil)
+    }
+
+    init(address: LocalDeviceAddress, configuration: URLSessionConfiguration, beforeAttach: (@Sendable () -> Void)?) {
         self.address = address
+        self.beforeAttach = beforeAttach
         let config = configuration.copy() as! URLSessionConfiguration
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
@@ -312,7 +320,16 @@ public final class LocalDeviceHTTP: @unchecked Sendable {
                     operation.fail(CancellationError())
                     return
                 }
-                operation.attach(task, deadline: timeout)
+                beforeAttach?()
+                // Cancellation or `invalidate()` may already have finished the
+                // operation. Its task must then never start: a mutating
+                // request would otherwise reach the device after the caller
+                // was told it was cancelled.
+                guard operation.attach(task, deadline: timeout) else {
+                    router.unregister(task)
+                    task.cancel()
+                    return
+                }
                 task.resume()
             }
         } onCancel: {
@@ -401,14 +418,21 @@ final class TaskOperation: @unchecked Sendable {
         return uploadProgress != nil || isUpload
     }
 
-    func attach(_ task: URLSessionTask, deadline seconds: TimeInterval) {
+    /// False when the operation already finished (cancelled or invalidated);
+    /// the caller must then cancel `task` and never resume it.
+    func attach(_ task: URLSessionTask, deadline seconds: TimeInterval) -> Bool {
         let now = Self.monotonicSeconds()
         lock.lock()
+        guard !finished else {
+            lock.unlock()
+            return false
+        }
         self.task = task
         idleLimit = max(1, seconds)
         lastActivity = now
         lock.unlock()
         scheduleDeadline(after: max(1, seconds))
+        return true
     }
 
     private func scheduleDeadline(after seconds: TimeInterval) {
@@ -748,6 +772,10 @@ final class TaskRouter: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         guard !invalidated else { return false }
         operations[task.taskIdentifier] = operation
         return true
+    }
+
+    func unregister(_ task: URLSessionTask) {
+        _ = operation(for: task, remove: true)
     }
 
     func invalidateAll() -> [TaskOperation] {

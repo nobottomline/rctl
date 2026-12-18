@@ -207,7 +207,7 @@ public enum MpegTsToMp4Remuxer {
     /// Owns `FileHandle`, `MpegTsDemuxer`, `AVAssetWriter` and `AVAssetWriterInput`.
     /// All mutable media state is confined to `queue`; `stateLock` coordinates
     /// cancellation and one-shot continuation resumption across threads.
-    private final class RemuxPump: @unchecked Sendable {
+    final class RemuxPump: @unchecked Sendable {
         private let inputURL: URL
         private let outputURL: URL
         private let maxInputBytes: Int64
@@ -271,7 +271,9 @@ public enum MpegTsToMp4Remuxer {
                     return true
                 }
                 if !shouldStart {
-                    closeInput()
+                    // `cancel()` may have queued `abortOnQueue` already; the
+                    // input is only ever touched on `queue`.
+                    queue.async { [self] in self.closeInput() }
                     continuation.resume(throwing: CancellationError())
                     return
                 }
@@ -584,6 +586,11 @@ public enum MpegTsToMp4Remuxer {
                     bufferedUnits.append(unit)
                 }
             }
+        }
+
+        /// Tests: waits for queued work, then reports whether the input is closed.
+        func inputIsClosedForTesting() -> Bool {
+            queue.sync { inputFD < 0 }
         }
 
         private func closeInput() {

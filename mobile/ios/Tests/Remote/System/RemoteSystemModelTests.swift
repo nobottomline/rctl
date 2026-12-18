@@ -192,7 +192,69 @@ private final class ScriptedSystemService: RemoteSystemServicing {
     func packageOwner(path: String) async throws -> String? { nil }
     func tweaks() async throws -> [DeviceTweak] { try await onTweaks() }
     func dylibs() async throws -> DeviceDylibList { try await onDylibs() }
-    func toggleTweak(path: String, enabled: Bool) async throws -> DeviceTweakToggleResult { DeviceTweakToggleResult(ok: true, enabled: enabled) }
+    var toggleOK = true
+    var toggles: [(path: String, enabled: Bool)] = []
+    func toggleTweak(path: String, enabled: Bool) async throws -> DeviceTweakToggleResult {
+        toggles.append((path, enabled))
+        return DeviceTweakToggleResult(ok: toggleOK, enabled: toggleOK ? enabled : !enabled)
+    }
     func removePackage(id: String) async throws -> DevicePackageRemoveResult { DevicePackageRemoveResult(ok: true, output: "") }
     func respring() async throws {}
+}
+
+extension RemoteSystemModelTests {
+    func testTweakToggleTheDeviceRefusedIsAnErrorAndShowsTheRealState() async throws {
+        let service = ScriptedSystemService()
+        let tweak = DeviceTweak(name: "ExampleTweak", path: "/Library/MobileSubstrate/DynamicLibraries/ExampleTweak.dylib",
+                                bundles: [], executables: [], size: 1, present: true, enabled: true)
+        service.onTweaks = { [tweak] }
+        service.toggleOK = false
+        let model = RemoteSystemModel(services: makeServices(), service: service)
+        await model.loadTabAsync(.tweaks)
+
+        do {
+            _ = try await model.toggleTweak(tweak)
+            XCTFail("ok: false must not read as success")
+        } catch {
+            XCTAssertEqual(error as? RemoteSystemError, .tweakNotChanged("ExampleTweak"))
+        }
+        XCTAssertFalse(model.needsRespring, "nothing changed, so no respring is offered")
+        XCTAssertEqual(service.toggles.count, 1)
+        XCTAssertEqual(model.currentTweak(for: tweak)?.enabled, true, "the re-read list is what the detail shows")
+    }
+
+    func testCurrentTweakFindsEitherPathVariant() async {
+        let service = ScriptedSystemService()
+        let disabled = DeviceTweak(name: "ExampleTweak", path: "/Library/MobileSubstrate/DynamicLibraries/ExampleTweak.dylib.disabled",
+                                   bundles: [], executables: [], size: 1, present: true, enabled: false)
+        service.onTweaks = { [disabled] }
+        let model = RemoteSystemModel(services: makeServices(), service: service)
+        await model.loadTabAsync(.tweaks)
+        let asked = DeviceTweak(name: "ExampleTweak", path: "/Library/MobileSubstrate/DynamicLibraries/ExampleTweak.dylib",
+                                bundles: [], executables: [], size: 1, present: true, enabled: true)
+        XCTAssertEqual(model.currentTweak(for: asked)?.path, disabled.path)
+    }
+
+    func testTabCutShortByBackgroundingLoadsAgainOnReturn() async {
+        let service = ScriptedSystemService()
+        var release: CheckedContinuation<Void, Never>?
+        service.onPackages = {
+            await withCheckedContinuation { release = $0 }
+            return []
+        }
+        let model = RemoteSystemModel(services: makeServices(), service: service)
+        model.loadTab(.packages)
+        let deadline = Date().addingTimeInterval(2)
+        while release == nil, Date() < deadline { try? await Task.sleep(nanoseconds: 10_000_000) }
+        model.cancelInFlightWork()
+        XCTAssertFalse(model.isLoaded(.packages))
+        XCTAssertFalse(model.isBusy(.packages))
+
+        service.onPackages = { [DevicePackage(id: "com.example.one", name: "One", section: "Tweaks", size: 1, role: "", installed: 1)] }
+        release?.resume()
+        model.resumeFromBackground()
+        let reloadDeadline = Date().addingTimeInterval(2)
+        while !model.isLoaded(.packages), Date() < reloadDeadline { try? await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(model.packages?.count, 1, "the skeleton does not stay forever")
+    }
 }
