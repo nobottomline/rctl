@@ -16,7 +16,6 @@ final class RelayAdminGuestScreenTests: XCTestCase {
         }
         windows = []
         retained = []
-        try await super.tearDown()
     }
 
     private func makeEnvironment(auth: DeviceOwnerAuthenticationResult = .authorized) -> (AppEnvironment, RelayAdminModelHarness, StubDeviceOwnerAuthentication) {
