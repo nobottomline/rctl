@@ -120,10 +120,12 @@ remain warnings or unavailable controls.
   enforced again by `rctld`; browser-admin and local-LAN sessions preserve the
   existing full-trust channel set.
 
-The legacy `files` channel is temporarily unavailable to scoped native sessions
-because its daemon-side reply destination is process-global. Native file support
-must first make transfer state and replies session-owned; failing closed avoids
-cross-controller delivery while the native screen controller proceeds independently.
+The legacy `files` channel stays unavailable to scoped native sessions. Its
+replies are routed per channel, but v1 keeps one process-global upload slot and
+has no transfer ids. Native files over the relay use the session-owned
+[controller-transfer v2](../protocol/datachannel/controller-transfer-v2.md)
+contract once the device advertises `controller.transfer_v2`; other relay tools
+use [controller operations](../protocol/controller-operations-v1.md).
 
 Do not combine screen and camera into one PeerConnection until the proven
 device-side second-SSRC failure has been removed and physically qualified.

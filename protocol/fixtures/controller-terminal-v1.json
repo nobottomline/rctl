@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "cases": [
+    {"name": "input", "from": "controller", "frames": [{"hex": "016c73202d6c610d"}], "expect": {"valid": true}},
+    {"name": "empty-input-is-noop", "from": "controller", "frames": [{"hex": "01"}], "expect": {"valid": true}},
+    {"name": "raw-control-bytes", "from": "controller", "frames": [{"hex": "0103041b5b41"}], "expect": {"valid": true}},
+    {"name": "resize", "from": "controller", "frames": [{"hex": "0200500018"}], "expect": {"valid": true}},
+    {"name": "resize-bounds", "from": "controller", "frames": [{"hex": "0200140005"}, {"hex": "0201f400c8"}], "expect": {"valid": true}},
+    {"name": "largest-input", "from": "controller", "frames": [{"hex": "01", "payload_fill": {"byte": 97, "count": 16384}}], "expect": {"valid": true}},
+    {"name": "oversized-input", "from": "controller", "frames": [{"hex": "01", "payload_fill": {"byte": 97, "count": 16385}}], "expect": {"error": "invalid_frame", "frame": 0}},
+    {"name": "empty-frame", "from": "controller", "frames": [{"hex": ""}], "expect": {"error": "invalid_frame", "frame": 0}},
+    {"name": "unknown-type", "from": "controller", "frames": [{"hex": "0300"}], "expect": {"error": "invalid_frame", "frame": 0}},
+    {"name": "short-resize", "from": "controller", "frames": [{"hex": "020050"}], "expect": {"error": "invalid_frame", "frame": 0}},
+    {"name": "long-resize", "from": "controller", "frames": [{"hex": "020050001800"}], "expect": {"error": "invalid_frame", "frame": 0}},
+    {"name": "resize-too-narrow", "from": "controller", "frames": [{"hex": "0200130018"}], "expect": {"error": "invalid_frame", "frame": 0}},
+    {"name": "resize-too-tall", "from": "controller", "frames": [{"hex": "02005000c9"}], "expect": {"error": "invalid_frame", "frame": 0}},
+    {"name": "output", "from": "device", "frames": [{"hex": "1b5b33326d7263746c20726f6f74207465726d696e616c1b5b306d0d0a"}], "expect": {"valid": true}},
+    {"name": "largest-output", "from": "device", "frames": [{"hex": "", "payload_fill": {"byte": 46, "count": 16384}}], "expect": {"valid": true}},
+    {"name": "oversized-output", "from": "device", "frames": [{"hex": "", "payload_fill": {"byte": 46, "count": 16385}}], "expect": {"error": "invalid_frame", "frame": 0}},
+    {"name": "exit-status", "from": "device", "frames": [{"text": "{\"v\":1,\"exit\":0}"}], "expect": {"valid": true}},
+    {"name": "exit-by-signal", "from": "device", "frames": [{"text": "{\"v\":1,\"exit\":null}"}], "expect": {"valid": true}},
+    {"name": "exit-unknown-version", "from": "device", "frames": [{"text": "{\"v\":2,\"exit\":0}"}], "expect": {"error": "invalid_frame", "frame": 0}}
+  ]
+}

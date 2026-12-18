@@ -45,3 +45,14 @@ must fail locally without invoking device behavior.
 
 [Guest operations v1](guest-operations-v1.md) defines the protected guest
 DataChannel, owned transfer handles and cancellation contract.
+
+[Controller operations v1](controller-operations-v1.md) defines the scoped
+native controller channels: `controller-operations` (typed RPC),
+[`controller-transfer` v2](datachannel/controller-transfer-v2.md) (bulk bytes)
+and [`controller-terminal` v1](datachannel/controller-terminal-v1.md) (root PTY).
+`controller-operations.json` owns the scope→operation table, error codes and
+confirmation rules; the generator emits it for the device (C++) and the iOS
+client (Swift). The relay forwards scopes and never interprets operations, so it
+receives no generated table. `check.mjs` replays the frame corpora through a
+reference receiver and checks that every golden operation case agrees with the
+table; the device dispatcher test executes the same operation cases.

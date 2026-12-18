@@ -119,6 +119,15 @@ GET /v1/cam_agent_state
 agents. `cam_status` reports `off`, `waiting_for_app`, or `live`, plus position,
 owner, frame counters and recording metadata.
 
+`cam_record?on=…` and `cam_record?discard=1` answer `409` while a native
+controller session owns the recording (see
+[controller operations](../protocol/controller-operations-v1.md)); status reads
+are unaffected. A controller switches position or records only after taking
+exclusive camera control; it never starts the camera itself, the camera
+PeerConnection does. When the last WebRTC camera viewer leaves, the camera stays
+on if a guest's `camera.live` reservation owns it; that guest's stop or session
+end turns it off.
+
 The browser renews a 30-second camera lease through `cam_status?lease=1`. If a
 tab closes, crashes, loses the relay, or is suspended long enough, the daemon
 stops camera and recording and resumes the screen. Capture is always off after a

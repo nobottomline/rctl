@@ -50,6 +50,9 @@
 #include "input/PointerLease.h"
 #import "net/WebRTCBridge.h"
 #import "net/GuestDispatcher.h"
+#import "net/ControllerDispatcher.h"
+#include "net/CaptureResources.h"
+#include "protocol/ControllerOperations.generated.h"
 #include <streambuf>
 #include <nlohmann/json.hpp>
 #include <mutex>
@@ -181,6 +184,8 @@ static pthread_mutex_t gAdaptLock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  gAdaptCond = PTHREAD_COND_INITIALIZER;
 static int gBitrateCeiling = 20000000;   // ceiling from the last /config preset
 static int gBitrateCurrent = 20000000;   // live adapted bitrate sent to SB
+static int gQualityFps = 30;             // last explicit encoder profile (SpringBoard defaults
+static double gQualityScale = 1.0;       // until the first one); guarded by gAdaptLock
 static rctl_ipc        *gSB    = NULL;                       // current SB connection
 static pthread_mutex_t  gSBLock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t  gAudioCtlLock = PTHREAD_MUTEX_INITIALIZER;
@@ -189,6 +194,7 @@ static bool             gAudioCaptureDesired = false;
 static pthread_mutex_t  gAudioOutputLock = PTHREAD_MUTEX_INITIALIZER;
 static bool             gDeviceAudioEnabled = true;
 static double           gSavedDeviceVolume = 0.5;
+static std::string      gDeviceAudioWriter;   // controller session that muted the speaker; gAudioOutputLock
 static std::mutex       gCamUploadMutex;
 static std::condition_variable gCamUploadCond;
 static uint64_t         gCamUploadGen = 0;
@@ -562,14 +568,24 @@ static void on_files_message(const uint8_t *data, size_t len, int is_binary, voi
     }
 }
 
-static void on_reconfigure(void *ctx, int fps, double scale, int bitrate) {
+// One shared encoder serves every viewer. LAN /config, the remote WebRTC
+// default and controller screen.quality.set all apply it here, so the last
+// explicit writer wins and every state channel learns the current profile.
+static void apply_encode_profile(int fps, double scale, int bitrate) {
     rctl_ipc_config m = { (int32_t)fps, scale, (int32_t)bitrate };
     send_to_sb(RCTL_MSG_CONFIG, &m, sizeof m);
     pthread_mutex_lock(&gAdaptLock);
     gBitrateCeiling = bitrate;       // the preset is the ceiling the loop adapts under
     gBitrateCurrent = bitrate;
+    gQualityFps = fps;
+    gQualityScale = scale;
     pthread_mutex_unlock(&gAdaptLock);
     rctl_http_signal_reset(gHttp);   // stream resolution/SPS will change
+    rctl_webrtc_set_quality(fps, scale, bitrate);
+}
+
+static void on_reconfigure(void *ctx, int fps, double scale, int bitrate) {
+    apply_encode_profile(fps, scale, bitrate);
 }
 
 // ---- REST automation plane (/v1/*) --------------------------------------
@@ -603,6 +619,11 @@ static bool gStreamViewers = false;             // any /stream client
 static bool gWebrtcViewers = false;             // any WebRTC video channel
 static bool gCameraWebrtcViewers = false;        // any WebRTC camera channel
 static bool gCameraLive = false;                 // camera owns the hardware encoder budget
+// A guest's typed camera.live reservation keeps the camera on independently of
+// WebRTC camera viewers; a viewer leaving must not stop a capture it does not
+// own. Only touched on gAuto.
+static bool gGuestCameraDemand = false;
+static void release_idle_playback(void);
 static int gCameraLeaseGen = 0;
 static void send_media_state(bool screen_capture, bool keep_awake) {
     uint8_t state[2] = { screen_capture ? (uint8_t)1 : (uint8_t)0,
@@ -623,7 +644,9 @@ static void apply_active(void) {
     else AFTER(4.0, ^{
         if (gen == gSessionGen) {
             send_media_state(false, false);
-            audio_capture_set(false, NULL, 0);
+            // Clearing listeners takes the capture reservation mutex, which a
+            // guest may hold while waiting on gAuto; never wait for it here.
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ release_idle_playback(); });
         }
     });
 }
@@ -662,6 +685,7 @@ static void on_camera_lease_expired(void) {
             return;
         }
         gCameraLive = false;
+        gGuestCameraDemand = false;   // the watchdog already stopped that capture
         // Let the foreground app tear down AVCapture/VideoToolbox before asking
         // SpringBoard to recreate its screen encoder. Re-enabling camera during
         // the grace period cancels the resume through the state check.
@@ -678,7 +702,7 @@ static void on_webrtc_camera_viewers(bool any) {
             apply_active();
             rctl_camera_set_active(true);
             renew_webrtc_camera_lease(generation);
-        } else {
+        } else if (!gGuestCameraDemand) {
             rctl_camera_set_active(false);
             gCameraLive = false;
             AFTER(0.75, ^{ if (!gCameraLive) apply_active(); });
@@ -698,12 +722,7 @@ static void on_webrtc_viewers(bool any) {
             // frames and NACK repairs loss, so this stays robust. RCTL_MSG_CONFIG
             // recreates the encoder; gate on !gStreamViewers so a LAN viewer (which
             // sends its own /config) always keeps full resolution.
-            rctl_ipc_config m = { 60, 0.5, 5000000 };
-            pthread_mutex_lock(&gAdaptLock);
-            gBitrateCeiling = 5000000;
-            gBitrateCurrent = 5000000;
-            pthread_mutex_unlock(&gAdaptLock);
-            send_to_sb(RCTL_MSG_CONFIG, &m, sizeof m);
+            apply_encode_profile(60, 0.5, 5000000);
             send_to_sb(RCTL_MSG_KEYFRAME, NULL, 0);
         }
     });
@@ -1701,6 +1720,9 @@ static char *rctl_pkg_meta_json(const char *cid) {
 }
 
 #include "GuestCameraTicket.inc"
+// Owner-class capture ownership (LAN and controller sessions); guarded by
+// guestResourcesMutex together with the guest reservations it is checked against.
+static rctl::CaptureRegistry gCaptureRegistry;
 
 static char *rest_handler(void *ctx, const char *method, const char *content_type,
                           const char *path, const char *query, const char *body,
@@ -1720,6 +1742,13 @@ static char *rest_handler(void *ctx, const char *method, const char *content_typ
         captureReservation=std::unique_lock<std::mutex>(guestResourcesMutex);
         if(guestResources.count(captureResource) || (!strcmp(path,"/v1/cam_record") && guestResources.count("camera"))) {
             *status=409;return strdup("{\"error\":\"guest_resource_in_use; revoke guest access first\"}");
+        }
+        // A recording is one artifact; a controller session owns it until it
+        // discards it or ends. Status reads stay available.
+        const bool micRecord = !strcmp(path,"/v1/mic_record"), camRecord = !strcmp(path,"/v1/cam_record");
+        if((micRecord || camRecord) && (strstr(query,"on=") || strstr(query,"discard=")) &&
+           gCaptureRegistry.reserved(micRecord ? rctl::ExclusiveCapture::MicRecord : rctl::ExclusiveCapture::CameraRecord)) {
+            *status=409;return strdup("{\"error\":\"controller_resource_in_use\"}");
         }
     }
     const bool destructive = !strcmp(path, "/v1/confirmation") || !strcmp(path, "/v1/rm") ||
@@ -1843,7 +1872,19 @@ static char *rest_handler(void *ctx, const char *method, const char *content_typ
         }
         char err[128] = {0};
         bool on = strstr(query, "on=1") != NULL;
-        if (!audio_capture_set(on, err, sizeof(err))) {
+        // The LAN owner is one listener beside controller sessions: on=1 still
+        // (re)starts the capture, but on=0 stops it only if nobody else listens.
+        const auto lan = rctl::CaptureRegistry::lanPrincipal;
+        bool ok = true;
+        if (on) {
+            gCaptureRegistry.listen(rctl::SharedCapture::Playback, lan, audio_capture_desired());
+            ok = audio_capture_set(true, err, sizeof(err));
+            if (!ok && gCaptureRegistry.unlisten(rctl::SharedCapture::Playback, lan, audio_capture_desired()))
+                audio_capture_set(false, NULL, 0);
+        } else if (gCaptureRegistry.unlisten(rctl::SharedCapture::Playback, lan, audio_capture_desired())) {
+            ok = audio_capture_set(false, err, sizeof(err));
+        }
+        if (!ok) {
             *status = 500;
             char out[192];
             snprintf(out, sizeof(out), "{\"ok\":false,\"error\":\"%s\"}", err[0] ? err : "audio capture failed");
@@ -1859,6 +1900,9 @@ static char *rest_handler(void *ctx, const char *method, const char *content_typ
         if(guestResources.count("output")){*status=409;return strdup("{\"error\":\"guest_resource_in_use\"}");}
         bool deviceOn = strstr(query, "device=0") || strstr(query, "mode=browser") ? false : true;
         set_device_audio_enabled(deviceOn);
+        pthread_mutex_lock(&gAudioOutputLock);
+        gDeviceAudioWriter.clear();   // the LAN owner's choice is not restored by a controller's end
+        pthread_mutex_unlock(&gAudioOutputLock);
         return audio_output_status_json();
     } else if (!strcmp(path, "/v1/clipboard")) {
         if (body && body[0]) {            // POST body -> set the pasteboard
@@ -2145,8 +2189,18 @@ static char *rest_handler(void *ctx, const char *method, const char *content_typ
     } else if (!strcmp(path, "/v1/mic_capture")) {    // listen to the iPad mic ANYTIME (daemon-side RemoteIO capture)
         char onp[8]; int on = 0;
         if (get_param(query, "on", onp, sizeof onp) && onp[0] == '1') on = 1;
-        bool active = rctl_mic_set_listen(on != 0);
-        if (on && !active) { *status = 500; return strdup("{\"error\":\"mic capture failed (see /tmp/rctld.log)\"}"); }
+        // Shared with controller sessions like playback capture above.
+        const auto lan = rctl::CaptureRegistry::lanPrincipal;
+        if (on) {
+            gCaptureRegistry.listen(rctl::SharedCapture::RoomMic, lan, rctl_mic_listen_wanted());
+            if (!rctl_mic_set_listen(true)) {
+                gCaptureRegistry.unlisten(rctl::SharedCapture::RoomMic, lan, false);
+                if (!gCaptureRegistry.listenerCount(rctl::SharedCapture::RoomMic)) rctl_mic_set_listen(false);
+                *status = 500; return strdup("{\"error\":\"mic capture failed (see /tmp/rctld.log)\"}");
+            }
+        } else if (gCaptureRegistry.unlisten(rctl::SharedCapture::RoomMic, lan, rctl_mic_listen_wanted())) {
+            rctl_mic_set_listen(false);
+        }
         // -> default {"ok":true}
     } else if (!strcmp(path, "/v1/mic_record")) {     // record the iPad mic to a file; download later via the files channel
         char onp[8], dp[8];
@@ -2256,6 +2310,13 @@ static char *rest_handler(void *ctx, const char *method, const char *content_typ
     return strdup("{\"ok\":true}");
 }
 #include "GuestDeviceAdapter.inc"
+#include "ControllerDeviceAdapter.inc"
+
+static void release_idle_playback(void) {
+    std::lock_guard<std::mutex> lock(guestResourcesMutex);
+    gCaptureRegistry.clear(rctl::SharedCapture::Playback);
+    audio_capture_set(false, NULL, 0);
+}
 
 
 // Accept the SB agent, pump its messages to the HTTP server, re-accept on drop.
@@ -2826,6 +2887,7 @@ int main(int argc, char **argv) {
         rctl_webrtc_set_pointer_cb(on_webrtc_pointer);
         rctl_webrtc_set_guest_input_cb(on_guest_input, on_guest_end);
         rctl_guest_dispatcher_init(guest_device_action);
+        rctl_controller_dispatcher_init(controller_device_action);
         guest_recording_limits_init();
         rctl_webrtc_set_files_cb(on_files_message);                 // file transfer over the files DataChannel
         dlog(localAccessEnabled ? "http listening on LAN :8080" : "http listening on loopback :8080");

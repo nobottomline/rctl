@@ -9,5 +9,17 @@
   "file_size_integer_max": 9007199254740991,
   "opus_packet_bytes": 4000,
   "features_count": 128,
-  "feature_utf8_bytes": 96
+  "feature_utf8_bytes": 96,
+  "controller_request_bytes": 49152,
+  "controller_reply_bytes": 65536,
+  "controller_in_flight": 6,
+  "controller_requests_per_second": 120,
+  "controller_confirmation_seconds": 30,
+  "controller_text_bytes": 512,
+  "controller_clipboard_bytes": 32768,
+  "controller_transfer_header_bytes": 16,
+  "controller_transfer_reads": 4,
+  "controller_transfer_uploads": 1,
+  "controller_transfer_ack_bytes": 1048576,
+  "controller_terminal_frame_bytes": 16384
 }

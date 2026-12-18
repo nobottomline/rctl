@@ -100,6 +100,7 @@ static void testGuestPolicyAndRetirement() {
         auto session = g_sessions.at(id);
         assert(session->track && session->control && session->stateDc);
         assert(!session->audioDc && !session->roomMic && !session->micIn && !session->filesDc && !session->pointer);
+        assert(!session->controllerOperations && !rctl_webrtc_controller_operations_current(id.c_str()));
         assert(session->guestInput && session->lease->authorized(authorization_now()));
         assert(session->guestInput->key(7, 4, 1, true, false));
         g_guestInputOwner = id;
@@ -229,7 +230,116 @@ static void testGuestOperationsRetirement() {
     fencedEnds = 0;
 }
 
+static bool controllerDrained = true;
+static unsigned controllerEnds = 0;
+static std::string controllerScopesSeen;
+static void controllerRequest(const char *, const char *scopes, const char *, size_t, rctl_controller_reply reply, void *ctx) {
+    controllerScopesSeen = scopes;
+    reply(ctx, "{\"id\":1,\"result\":{}}");
+}
+static bool controllerEnd(const char *) { ++controllerEnds; return controllerDrained; }
+static std::shared_ptr<Session> openController(const char *id, void *owner, const char *scopes, bool camera = false) {
+    rctl_webrtc_route_session(id, captureChallenge, owner);
+    auto open = json{{"id", id}, {"kind", "open"}, {"payload", {{"role", camera ? "camera" : "screen"},
+        {"scopes", json::parse(scopes)}, {"authorization_revision", 4}, {"ice", json::array()}}}};
+    rctl_webrtc_handle_signal(open.dump().c_str());
+    rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "authorization_renew"}, {"payload", {{"nonce", challengeNonce}, {"authorization_revision", 4}}}}.dump().c_str());
+    return g_sessions.at(id);
+}
+
+static void testControllerOperations() {
+    int owner;
+    rctl_webrtc_set_controller_operations(controllerRequest, controllerEnd);
+    const char *id = "controller-ops";
+    auto session = openController(id, &owner, R"(["audio.listen","microphone.talk","relay.admin","screen.view"])");
+    assert(session->controllerOperations && !session->guestOperations && session->audioDc && session->micIn);
+    assert(session->controllerScopes == R"(["audio.listen","microphone.talk","screen.view"])");
+    assert(rctl_webrtc_controller_operations_current(id) && !rctl_webrtc_guest_operations_current(id));
+
+    // Talk route belongs to this session and is validated.
+    assert(rctl_webrtc_controller_talk_route_get(id) == -1);
+    assert(rctl_webrtc_controller_talk_route(id, RCTL_TALK_BOTH) && rctl_webrtc_controller_talk_route_get(id) == RCTL_TALK_BOTH);
+    assert(!rctl_webrtc_controller_talk_route(id, 7) && rctl_webrtc_controller_talk_route_get(id) == RCTL_TALK_BOTH);
+    assert(rctl_webrtc_controller_talk_route(id, -1) && rctl_webrtc_controller_talk_route_get(id) == -1);
+
+    // Audio packets go only to listeners whose lease is current (review finding:
+    // pushes used to ignore the lease and send gate).
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        g_audio_dcs.push_back(AudioTarget{session, session->audioDc});
+        std::vector<AudioTarget> targets;
+        authorized_audio_targets_locked(g_audio_dcs, targets);
+        assert(targets.size() == 1);
+        const double expiry = session->lease->expiresAt;
+        session->lease->expiresAt = authorization_now() - 1;
+        targets.clear();
+        authorized_audio_targets_locked(g_audio_dcs, targets);
+        assert(targets.empty());
+        session->lease->expiresAt = expiry;
+    }
+
+    // Revocation: closed is acknowledged only after the dispatcher drained.
+    controllerDrained = false;
+    const unsigned endsBefore = controllerEnds;
+    rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "close"}}.dump().c_str());
+    assert(lastSignalKind == "close" && g_controllerOperationsRetiring.count(id) && controllerEnds > endsBefore);
+    assert(!rctl_webrtc_controller_operations_current(id) && session->mediaRetired.load());
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        assert(std::none_of(g_audio_dcs.begin(), g_audio_dcs.end(), [&](const AudioTarget &t) { return t.session == session; }));
+    }
+    assert(session->pc->state() == rtc::PeerConnection::State::Closed);
+    lastSignalKind.clear();
+    authorization_tick(authorization_now());
+    assert(lastSignalKind.empty() && g_controllerOperationsRetiring.count(id));
+    // A retiring id cannot be reopened while its cleanup is pending.
+    rctl_webrtc_handle_signal(R"({"id":"controller-ops","kind":"open","payload":{"role":"screen","scopes":["screen.view"],"authorization_revision":5,"ice":[]}})");
+    assert(!g_authorizations.count(id));
+    controllerDrained = true;
+    authorization_tick(authorization_now());
+    assert(lastSignalKind == "closed" && !g_controllerOperationsRetiring.count(id));
+    rctl_webrtc_unroute_session(id);
+
+    // A terminal transport state retires the controller lease without waiting
+    // for expiry; the watchdog then tears the session down.
+    auto failing = openController("controller-pc-closed", &owner, R"(["screen.view"])");
+    failing->pc->close();
+    for (int i = 0; i < 100; ++i) {
+        { std::lock_guard<std::mutex> lk(g_mtx); if (failing->lease->retired) break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    { std::lock_guard<std::mutex> lk(g_mtx); assert(failing->lease->retired); }
+    authorization_tick(authorization_now());
+    assert(!g_sessions.count("controller-pc-closed"));
+    rctl_webrtc_unroute_session("controller-pc-closed");
+
+    // Only lease-bound scoped screen sessions get the channel.
+    auto camera = openController("controller-camera", &owner, R"(["camera","screen.view"])", true);
+    assert(!camera->controllerOperations);
+    rctl_webrtc_route_session("controller-legacy", discard, &owner);
+    rctl_webrtc_handle_signal(R"({"id":"controller-legacy","kind":"open","payload":{"role":"screen","scopes":["screen.view","device.control"],"ice":[]}})");
+    assert(!g_sessions.at("controller-legacy")->controllerOperations && !rctl_webrtc_controller_operations_current("controller-legacy"));
+    rctl_webrtc_route_session("controller-lan", discard, &owner);
+    start_session("controller-lan", json::array(), false, rctl::legacyWebRTCPermissions());
+    assert(!g_sessions.at("controller-lan")->controllerOperations);
+    assert(!rctl_webrtc_controller_talk_route("controller-lan", RCTL_TALK_SPEAKER));
+    rctl_webrtc_close_owner(&owner);
+
+    // Quality is an additive state field that stays within the iOS 256-byte bound.
+    rctl_webrtc_set_quality(60, 0.5, 5000000);
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        auto state = state_message_locked();
+        auto parsed = json::parse(state);
+        assert(state.size() <= 256 && parsed["v"] == 1 && parsed["quality"]["fps"] == 60 && parsed["quality"]["scale"] == 0.5);
+        assert(parsed["quality"]["bitrate"] == 5000000 && parsed.contains("orientation"));
+    }
+    rctl_webrtc_set_controller_operations(nullptr, nullptr);
+    puts("Controller operations channel, per-session Talk, audio lease fence and confirmed retirement passed");
+}
+
 int main() {
+    testControllerOperations();
     testGuestOperationsRetirement();
     testVideoPacketBudget();
     testLeaseClock();
