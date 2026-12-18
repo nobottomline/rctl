@@ -214,7 +214,9 @@ channels; a listener whose lease is expired or retired receives no packet.
 Recording is exclusive: one session owns the single recording artifact until it
 discards it or ends. Starting fails with `resource_in_use` while a guest,
 another controller or the LAN owner has a recording armed or an unexported
-artifact. `stop` keeps the artifact for export; `discard` deletes it. A guest's
+artifact. Starting again while this session records keeps that recording and
+returns its status; after `stop`, a start replaces the artifact with a new
+recording. `stop` keeps the artifact for export; `discard` deletes it. A guest's
 exclusive reservation causes `resource_in_use` for every listen operation.
 
 ### `microphone.talk`
@@ -243,8 +245,9 @@ The camera PeerConnection's track remains the live lease; these operations do
 not start the camera. Switching and recording are exclusive per session: the
 first session to switch or record takes camera control, and another controller
 can watch but receives `resource_in_use` for both until that session ends.
-`camera_not_live` means no camera is running. A guest's camera reservation
-refuses control.
+`camera_not_live` means no camera is running; a switch never restarts a camera
+whose last viewer has left. `camera.record.start` while this session records
+keeps the recording. A guest's camera reservation refuses control.
 
 ### `files.read`, `files.write`, `system.destructive`, `terminal`
 
@@ -308,6 +311,9 @@ bootstrap and its ancestors, like the LAN delete. `files.delete` removes the
 named entry itself (a symlink, not its target, or an empty directory) and
 refuses a link into a protected path.
 
+A file name that is not valid UTF-8 cannot be carried in a reply; listings
+omit such entries, like the LAN browser.
+
 `system.tweak_toggle` refuses rctl's own tweaks, and `system.package_remove`
 refuses rctl, the package manager, firmware, the tweak loaders, OpenSSH and
 essential or required packages, both with `protected_package`. A package removal
@@ -318,7 +324,8 @@ failure is a result with `ok: false` and dpkg's output.
 
 Revocation, a revision change, lease expiry and a terminal PeerConnection state
 retire the session's lease first. The device then stops accepting requests and
-frames, drains admitted work, closes descriptors, deletes temporary uploads and
+frames, tells work that waits on the device (a camera still) to stop, drains
+admitted work, closes descriptors, deletes temporary uploads and
 unexported recordings, releases owned capture and camera control, restores a
 speaker it muted, closes the PTY and releases this session's held input only.
 The device answers the relay's `close` with `closed` only after that cleanup is

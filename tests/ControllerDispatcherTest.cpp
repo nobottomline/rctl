@@ -105,6 +105,8 @@ struct FakeDevice {
     std::map<std::string, std::string> lastArguments;           // operation -> canonical JSON
     bool block = false;
     unsigned blocked = 0;
+    unsigned cancels = 0;
+    bool cancelReleases = false;   // session.cancel unblocks waiting work, like a camera still
     std::string failSessionEndFor;
     std::map<std::string, std::string> errors;                  // operation -> error code
 } device;
@@ -149,6 +151,11 @@ char *fakeDeviceAction(const char *owner, const char *operation, const char *arg
         if (device.failSessionEndFor == owner) { *status = 503; return strdup("{\"error\":\"operation_failed\"}"); }
         return strdup("{\"ok\":true}");
     }
+    if (std::string(operation) == "session.cancel") {
+        ++device.cancels;
+        if (device.cancelReleases) { device.block = false; device.changed.notify_all(); }
+        return strdup("{\"ok\":true}");
+    }
     ++device.blocked;
     device.changed.notify_all();
     device.changed.wait(lock, [] { return !device.block; });
@@ -180,7 +187,8 @@ unsigned deviceCalls(const std::string &owner, const std::string &operation = ""
     std::lock_guard<std::mutex> lock(device.mutex);
     unsigned count = 0;
     for (const auto &call : device.calls)
-        if (call.first == owner && call.second != "session.end" && (operation.empty() || call.second == operation)) ++count;
+        if (call.first == owner && call.second != "session.end" && call.second != "session.cancel" &&
+            (operation.empty() || call.second == operation)) ++count;
     return count;
 }
 unsigned sessionEnds(const std::string &owner) {
@@ -925,6 +933,26 @@ void testStaleSessionCreation() {
     std::cout << "a session created after retirement is withdrawn, not leaked\n";
 }
 
+// Revocation tells the device to stop waiting work before draining it.
+void testCancelBeforeDrain() {
+    enableFeatures({spec::Feature::OperationsV1, spec::Feature::TransferV2});
+    const std::string owner = "cancel-first";
+    setCurrent(owner, true);
+    { std::lock_guard<std::mutex> lock(device.mutex); device.cancelReleases = true; device.cancels = 0; }
+    setBlocking(true);
+    PendingReply still;
+    sendAsync(owner, {"camera", "screen.view"}, json{{"id", 13}, {"op", "camera.snapshot"}, {"args", json::object()}}.dump(), still);
+    waitBlocked(1);
+    setCurrent(owner, false);
+    const auto started = std::chrono::steady_clock::now();
+    assert(installedEnd(owner.c_str()));
+    assert(std::chrono::steady_clock::now() - started < std::chrono::milliseconds(700));
+    assert(still.wait()["error"] == "access_ended");
+    { std::lock_guard<std::mutex> lock(device.mutex); assert(device.cancels == 1); device.cancelReleases = false; }
+    assert(sessionEnds(owner) == 1 && !sessionOf(owner));
+    std::cout << "session.cancel reaches the device before the drain\n";
+}
+
 // A camera PeerConnection session has controller-operations only: transfer and
 // terminal operations are unavailable there, the rest is the same dispatcher.
 void testCameraSession() {
@@ -987,6 +1015,7 @@ int main(int argc, char **argv) {
     testTerminalSessions();
     testDeepNesting();
     testStaleSessionCreation();
+    testCancelBeforeDrain();
     testCameraSession();
     testStrangerFloodBound();
     (void)system(("rm -rf '" + sandbox + "'").c_str());

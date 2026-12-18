@@ -794,6 +794,41 @@ void testWriteArea() {
     std::cout << "files.write user area: lexical, resolved parent, final and dangling links, chains, descriptors and the terminal marker passed\n";
 }
 
+// Rootless ElleKit links DynamicLibraries to TweakInject; only that alias, or
+// the real directory, inside the resolved jailbreak root is accepted.
+void testTweakDirectory() {
+    namespace files = rctl::files;
+    auto layout = [](const std::string &name) {
+        const std::string jb = sandbox + "/" + name;
+        for (const auto &directory : {jb, jb + "/Library", jb + "/Library/MobileSubstrate", jb + "/usr", jb + "/usr/lib",
+                                      jb + "/usr/lib/TweakInject", jb + "/elsewhere"})
+            mkdir(directory.c_str(), 0700);
+        return jb;
+    };
+    auto pathOf = [](int fd) { char buffer[PATH_MAX] = {}; assert(fcntl(fd, F_GETPATH, buffer) == 0); close(fd); return std::string(buffer); };
+    const std::string rootful = layout("rootful");
+    mkdir((rootful + "/Library/MobileSubstrate/DynamicLibraries").c_str(), 0700);
+    int fd = files::openTweakDirectory(rootful);
+    assert(fd >= 0 && pathOf(fd) == rootful + "/Library/MobileSubstrate/DynamicLibraries");
+    const std::string rootless = layout("rootless");
+    symlink((rootless + "/usr/lib/TweakInject").c_str(), (rootless + "/Library/MobileSubstrate/DynamicLibraries").c_str());
+    fd = files::openTweakDirectory(rootless + "/");
+    assert(fd >= 0 && pathOf(fd) == rootless + "/usr/lib/TweakInject");
+    // A jailbreak root reached through a link resolves the same way.
+    symlink(rootless.c_str(), (sandbox + "/jb-alias").c_str());
+    fd = files::openTweakDirectory(sandbox + "/jb-alias");
+    assert(fd >= 0 && pathOf(fd) == rootless + "/usr/lib/TweakInject");
+    const std::string redirected = layout("redirected");
+    symlink((redirected + "/elsewhere").c_str(), (redirected + "/Library/MobileSubstrate/DynamicLibraries").c_str());
+    assert(files::openTweakDirectory(redirected) == -1);
+    const std::string escaping = layout("escaping");
+    symlink((rootless + "/usr/lib/TweakInject").c_str(), (escaping + "/Library/MobileSubstrate/DynamicLibraries").c_str());
+    assert(files::openTweakDirectory(escaping) == -1);   // another tree's TweakInject
+    const std::string missing = layout("missing");
+    assert(files::openTweakDirectory(missing) == -1 && files::openTweakDirectory("") == -1);
+    std::cout << "tweak directory: rootful directory, rootless TweakInject alias and rejected redirections passed\n";
+}
+
 // A peer that floods frames and stops reading: acks and error frames stop at
 // the control bound instead of growing the send queue.
 void testControlFrameBound() {
@@ -876,6 +911,28 @@ void testCommitChecksBeforeEffect() {
     std::cout << "commit: a retired lease leaves the private temporary file untouched\n";
 }
 
+// A file name that is not UTF-8 is skipped instead of failing the listing.
+void testNonUTF8Listing() {
+    const std::string directory = sandbox + "/names";
+    mkdir(directory.c_str(), 0700);
+    writeFile(directory + "/plain.txt", "x");
+    namespace files = rctl::files;
+    assert(files::validUTF8("plain") && files::validUTF8("caf\xc3\xa9") && files::validUTF8("\xf0\x9f\x93\x84"));
+    for (const char *bad : {"\xff", "\xc3", "\xc0\xaf", "\xe0\x80\xaf", "\xed\xa0\x80", "\xf4\x90\x80\x80", "a\x80" "b"})
+        assert(!files::validUTF8(bad));
+    const std::string bad = directory + "/bad-\xff\xfe.txt";
+    int fd = open(bad.c_str(), O_WRONLY | O_CREAT, 0600);
+    if (fd < 0) {   // the host filesystem refuses such names: nothing to list
+        std::cout << "non-UTF-8 names: validator passed; the host filesystem refuses such names, listing skip not exercised\n";
+        return;
+    }
+    close(fd);
+    json result;
+    assert(rctl::files::list(directory, 0, result) == nullptr);
+    assert(result["items"].size() == 1 && result["items"][0]["name"] == "plain.txt");
+    assert(!result.dump().empty());   // strict serialization succeeds
+    std::cout << "non-UTF-8 names are skipped in listings\n";
+}
 
 } // namespace
 
@@ -894,9 +951,11 @@ int main(int argc, char **argv) {
     testUploads();
     testFilePolicy();
     testWriteArea();
+    testTweakDirectory();
     testControlFrameBound();
     testFinishCancellation();
     testCommitChecksBeforeEffect();
+    testNonUTF8Listing();
     testTerminal();
     std::string command = "rm -rf '" + sandbox + "'";
     (void)system(command.c_str());

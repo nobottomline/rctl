@@ -206,8 +206,12 @@ static char *ctl_mic_record(const char *owner, const std::string &op) {
         // The single recording path is an artifact; never overwrite one owned by
         // a guest, another controller or the LAN owner.
         if (guestResources.count("mic-record")) ctl_fail("resource_in_use");
-        if (!owned && (gCaptureRegistry.reserved(resource) || rctl_mic_record_wanted() || file_exists(RCTL_MIC_REC_PATH))) ctl_fail("resource_in_use");
-        gCaptureRegistry.reserve(resource, principal);
+        switch (gCaptureRegistry.startRecording(resource, principal, rctl_mic_record_wanted(), file_exists(RCTL_MIC_REC_PATH))) {
+        case rctl::RecordStart::Refused: ctl_fail("resource_in_use");
+        // Unlinking the file under the running writer would lose the recording.
+        case rctl::RecordStart::AlreadyRecording: return ctl_reply(ctl_mic_recording(true));
+        case rctl::RecordStart::Start: break;
+        }
         unlink(RCTL_MIC_REC_PATH);
         if (!rctl_mic_set_record(true, false)) {
             gCaptureRegistry.release(resource, principal);
@@ -238,24 +242,40 @@ static char *ctl_camera(const char *owner, const std::string &op, const CtlJSON 
     ctl_current(owner);
     // A viewer's camera track is the live lease; control and recording are an
     // exclusive right of one session so two controllers cannot fight over it.
-    auto takeControl = [&] {
-        if (!rctl_camera_is_enabled()) ctl_fail("camera_not_live");
+    // Whether the camera runs is decided on gAuto, where viewer transitions
+    // start and stop it (lock order: guestResourcesMutex, then gAuto), so a
+    // switch never restarts a camera its last viewer has just stopped.
+    // `apply` runs on gAuto only while the camera is live.
+    auto takeControl = [&](void (^apply)(void)) {
         if (guestResources.count("camera") || guestResources.count("camera-record")) ctl_fail("resource_in_use");
-        if (!gCaptureRegistry.reserve(rctl::ExclusiveCapture::CameraControl, principal)) ctl_fail("resource_in_use");
+        const auto control = rctl::ExclusiveCapture::CameraControl;
+        if (gCaptureRegistry.reserved(control) && !gCaptureRegistry.holds(control, principal)) ctl_fail("resource_in_use");
+        __block bool live = false;
+        dispatch_sync(gAuto, ^{
+            live = rctl_camera_is_enabled();
+            if (live && apply) apply();
+        });
+        if (!live) ctl_fail("camera_not_live");
+        gCaptureRegistry.reserve(control, principal);
     };
     if (op == "camera.live.position") {
-        takeControl();
         CtlJSON agent = ctl_take_json(rctl_camera_agent_state_json(), "operation_failed");
         const int position = args["position"].get<std::string>() == "front" ? 2 : 1;
-        rctl_camera_set_enabled(true, position, agent.value("fps", 10), agent.value("bitrate", 1500000));
+        const int fps = agent.value("fps", 10), bitrate = agent.value("bitrate", 1500000);
+        takeControl(^{ rctl_camera_set_enabled(true, position, fps, bitrate); });
         return ctl_reply(ctl_camera_status(principal));
     }
     const auto record = rctl::ExclusiveCapture::CameraRecord;
     const bool owned = gCaptureRegistry.holds(record, principal);
     if (op == "camera.record.start") {
-        takeControl();
-        if (!owned && (gCaptureRegistry.reserved(record) || file_exists(RCTL_CAMERA_RECORD_PATH))) ctl_fail("resource_in_use");
-        gCaptureRegistry.reserve(record, principal);
+        takeControl(nil);
+        const bool recording = ctl_take_json(rctl_camera_status_json(), "operation_failed").value("recording", false);
+        switch (gCaptureRegistry.startRecording(record, principal, recording, file_exists(RCTL_CAMERA_RECORD_PATH))) {
+        case rctl::RecordStart::Refused: ctl_fail("resource_in_use");
+        // Reopening the recorder would truncate the running recording.
+        case rctl::RecordStart::AlreadyRecording: return ctl_reply(ctl_camera_status(principal));
+        case rctl::RecordStart::Start: break;
+        }
         if (!rctl_camera_record_start()) {
             if (!owned) gCaptureRegistry.release(record, principal);
             ctl_fail("capture_failed");
@@ -274,17 +294,19 @@ static char *ctl_camera(const char *owner, const std::string &op, const CtlJSON 
 
 static char *ctl_output(const char *owner, const CtlJSON &args) {
     {
+        // Held across the change and the writer record, like the LAN and
+        // guest paths, so a guest cannot take the output in between.
         std::lock_guard<std::mutex> lock(guestResourcesMutex);
         ctl_current(owner);
         if (guestResources.count("output")) ctl_fail("resource_in_use");
+        const bool enabled = args["enabled"].get<bool>();
+        set_device_audio_enabled(enabled);
+        pthread_mutex_lock(&gAudioOutputLock);
+        // Remember who muted the speaker so session end can restore it, unless
+        // someone else has changed it since.
+        gDeviceAudioWriter = enabled ? std::string() : std::string(owner);
+        pthread_mutex_unlock(&gAudioOutputLock);
     }
-    const bool enabled = args["enabled"].get<bool>();
-    set_device_audio_enabled(enabled);
-    pthread_mutex_lock(&gAudioOutputLock);
-    // Remember who muted the speaker so session end can restore it, unless
-    // someone else has changed it since.
-    gDeviceAudioWriter = enabled ? std::string() : std::string(owner);
-    pthread_mutex_unlock(&gAudioOutputLock);
     CtlJSON result = ctl_take_json(audio_output_status_json(), "operation_failed");
     result.erase("ok");
     return ctl_reply(result);
@@ -436,6 +458,25 @@ static char *ctl_system(const char *owner, const std::string &op, const CtlJSON 
     return ctl_reply({{"ok", result.value("ok", false)}, {"output", output["text"]}, {"truncated", output["truncated"]}});
 }
 
+// Retirement started: work that waits on the device for this session stops
+// now (a camera still waits up to four seconds otherwise), before the
+// dispatcher drains it.
+static char *ctl_session_cancel(const char *owner) {
+    const std::string principal = ctl_principal(owner);
+    bool cancel = false;
+    {
+        std::lock_guard<std::mutex> lock(guestStillMutex);
+        if (guestStill && guestStill->owner == principal && !guestStill->ended) {
+            guestStill->ended = true;
+            guestStill->jpeg = nil;
+            guestStillCond.notify_all();
+            cancel = true;
+        }
+    }
+    if (cancel) notify_post("com.greatlove.rctl.cam.guest.cancel");
+    return strdup("{\"ok\":true}");
+}
+
 // Release everything this session owns. Confirmed only when every step ran;
 // none of these local calls can leave work pending.
 static char *ctl_session_end(const char *owner) {
@@ -468,22 +509,27 @@ static char *ctl_session_end(const char *owner) {
         if (retired.micRecord) rctl_mic_set_record(false, true);
         if (retired.cameraRecord) rctl_camera_record_discard();
     }
-    bool restore = false;
-    pthread_mutex_lock(&gAudioOutputLock);
-    if (gDeviceAudioWriter == owner) {
-        gDeviceAudioWriter.clear();
-        restore = !gDeviceAudioEnabled;
+    {
+        // A guest that took the output since keeps its choice.
+        std::lock_guard<std::mutex> lock(guestResourcesMutex);
+        bool restore = false;
+        pthread_mutex_lock(&gAudioOutputLock);
+        if (gDeviceAudioWriter == owner) {
+            gDeviceAudioWriter.clear();
+            restore = !gDeviceAudioEnabled && !guestResources.count("output");
+        }
+        pthread_mutex_unlock(&gAudioOutputLock);
+        if (restore) set_device_audio_enabled(true);
     }
-    pthread_mutex_unlock(&gAudioOutputLock);
-    if (restore) set_device_audio_enabled(true);
     return strdup("{\"ok\":true}");
 }
 
-static char *controller_device_action(const char *owner, const char *operation, const char *arguments, int *status) {
+static char *controller_device_action_body(const char *owner, const char *operation, const char *arguments, int *status) {
     try {
         if (!owner || !operation || !arguments) ctl_fail("invalid_request");
         const std::string op(operation);
         const CtlJSON args = CtlJSON::parse(arguments);
+        if (op == "session.cancel") return ctl_session_cancel(owner);
         if (op == "session.end") return ctl_session_end(owner);
         ctl_current(owner);
         if (op == "device.info") return ctl_reply(ctl_take_json(sb_query(RCTL_Q_DEVINFO, NULL, 0, 1.5), "device_timeout"));
@@ -597,5 +643,11 @@ static char *controller_device_action(const char *owner, const char *operation, 
         *status = 500;
         return strdup("{\"error\":\"operation_failed\"}");
     }
+}
+// Runs on GCD workers (global queues never drain a pool per work item) and on
+// the bridge's authorization thread, which has none: snapshots, inventories
+// and diagnostics are released when the call returns.
+static char *controller_device_action(const char *owner, const char *operation, const char *arguments, int *status) {
+    @autoreleasepool { return controller_device_action_body(owner, operation, arguments, status); }
 }
 }

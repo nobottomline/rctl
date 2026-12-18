@@ -653,7 +653,15 @@ bool end(const char *owner) {
         if (it == sessions.end()) return true;
         session = it->second;
     }
-    if (!session->ended.exchange(true)) session->drain(kDrainTimeout);
+    if (!session->ended.exchange(true)) {
+        // Work that waits on the device (a camera still) is told to stop
+        // first, so the drain does not wait for its whole timeout.
+        if (deviceAction) {
+            int status = 200;
+            free(deviceAction(owner, "session.cancel", "{}", &status));
+        }
+        session->drain(kDrainTimeout);
+    }
     if (session->pending.load() != 0) return false;
     // Transfers and the PTY first: descriptors close, temporary uploads are
     // deleted and the shell's process group is hung up and reaped.

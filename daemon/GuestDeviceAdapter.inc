@@ -62,12 +62,13 @@ static NSData *capture_private_still(const std::string &owner,int position,doubl
     return jpeg;
 }
 // Enables or disables <name>.dylib and <name>.plist by renaming the pair to or
-// from .disabled inside the tweak directory, never through a link. Throws the
-// guest reasons tweak_unavailable, tweak_state_conflict, tweak_change_failed
-// and tweak_recovery_required. Callers hold guestSystemMutex.
+// from .disabled inside the tweak directory, never through a link. On rootless
+// ElleKit the DynamicLibraries name is itself a link to TweakInject; only that
+// resolved alias inside the jailbreak root is accepted. Throws the guest
+// reasons tweak_unavailable, tweak_state_conflict, tweak_change_failed and
+// tweak_recovery_required. Callers hold guestSystemMutex.
 static void toggle_tweak_pair(const std::string &name,bool enabled) {
-    NSString *root=RCTL_ROOT_PATH_NS(@"/Library/MobileSubstrate/DynamicLibraries");
-    int dir=open(root.fileSystemRepresentation,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    int dir=rctl::files::openTweakDirectory(RCTL_ROOT_PATH("/"));
     if(dir<0)throw std::runtime_error("tweak_unavailable");
     std::unique_ptr<int,std::function<void(int*)>> directory(&dir,[](int *fd){close(*fd);});
     auto dylib=name+".dylib",plist=name+".plist";
@@ -83,7 +84,7 @@ static void toggle_tweak_pair(const std::string &name,bool enabled) {
     }
     fsync(dir);
 }
-static char *guest_device_action(const char *owner,double deadline,const char *operation,const char *arguments,int *status,int *length,const char **contentType) {
+static char *guest_device_action_body(const char *owner,double deadline,const char *operation,const char *arguments,int *status,int *length,const char **contentType) {
     try {
         const auto args=GuestJSON::parse(arguments);const std::string op(operation);
         if(op=="session.cancel") {
@@ -195,12 +196,11 @@ static char *guest_device_action(const char *owner,double deadline,const char *o
             guest_current(owner,deadline);
             auto name=guest_text(args,"name",160);
             if(name.empty()||name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.")!=std::string::npos||name.find("..")!=std::string::npos||name.rfind("rctl",0)==0)throw std::runtime_error("invalid_tweak");
-            NSString *root=RCTL_ROOT_PATH_NS(@"/Library/MobileSubstrate/DynamicLibraries");
             if(op=="system.tweak_toggle") {
                 toggle_tweak_pair(name,guest_bool(args,"enabled"));
                 return strdup("{\"ok\":true}");
             }
-            GuestScopedFD dir(open(root.fileSystemRepresentation,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC));
+            GuestScopedFD dir(rctl::files::openTweakDirectory(RCTL_ROOT_PATH("/")));
             GuestScopedFD fd(dir.fd<0?-1:openat(dir.fd,(name+".dylib").c_str(),O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC));
             struct stat st={};if(fd.fd<0||fstat(fd.fd,&st)||!S_ISREG(st.st_mode)||st.st_nlink!=1)throw std::runtime_error("tweak_unavailable");
             auto serialized=GuestJSON{{"_guest_fd",fd.fd},{"name",name+".dylib"}}.dump();
@@ -343,11 +343,15 @@ static char *guest_device_action(const char *owner,double deadline,const char *o
                 guestResources[resource]=owner;
             }
             if(!on&&it==guestResources.end())return strdup("{\"ok\":true}");
+            // A second start while this guest records keeps the recording and
+            // its five-minute limit: unlinking the file under the writer would
+            // lose it, and a fresh deadline would lift the limit.
+            const bool continuing=resource=="mic-record"&&on&&rctl_mic_record_wanted();
             try {
             if(resource=="playback") {char error[128]={};if(!audio_capture_set(on,error,sizeof error,owner,deadline))throw std::runtime_error("capture_failed");}
             if(resource=="microphone"){if(!rctl_mic_set_listen(on)&&on)throw std::runtime_error("microphone_unavailable");}
             if(resource=="mic-record") {
-                if(on){unlink(RCTL_MIC_REC_PATH);if(!rctl_mic_set_record(true,false))throw std::runtime_error("microphone_unavailable");}
+                if(on){if(!continuing){unlink(RCTL_MIC_REC_PATH);if(!rctl_mic_set_record(true,false))throw std::runtime_error("microphone_unavailable");}}
                 else {rctl_mic_set_record(false,false);}
             }
             if(resource=="camera") {
@@ -362,7 +366,7 @@ static char *guest_device_action(const char *owner,double deadline,const char *o
                 if(on){auto camera=guestResources.find("camera");if(camera==guestResources.end()||camera->second!=owner||!rctl_camera_record_start())throw std::runtime_error("start_owned_camera_first");}
                 else rctl_camera_record_stop();
             }
-            if(resource=="mic-record"||resource=="camera-record") {if(on)guestRecordingDeadlines[resource]=guest_clock()+300;else guestRecordingDeadlines.erase(resource);update_guest_recording_timer_locked();}
+            if(resource=="mic-record"||resource=="camera-record") {if(on){if(!continuing)guestRecordingDeadlines[resource]=guest_clock()+300;}else guestRecordingDeadlines.erase(resource);update_guest_recording_timer_locked();}
             } catch(...) {
                 if(resource=="microphone"){rctl_mic_set_listen(false);guestResources.erase(resource);}
                 if(resource=="mic-record"){rctl_mic_set_record(false,false);guestRecordingDeadlines.erase(resource);update_guest_recording_timer_locked();}
@@ -376,6 +380,11 @@ static char *guest_device_action(const char *owner,double deadline,const char *o
         }
         *status=501;return strdup("{\"error\":\"operation_unavailable\"}");
     } catch(const std::exception &error) {*status=400;return strdup(GuestJSON{{"error",error.what()}}.dump().c_str());}
+}
+// Reached from GCD workers and the authorization and cleanup threads, none of
+// which drains an autorelease pool per call.
+static char *guest_device_action(const char *owner,double deadline,const char *operation,const char *arguments,int *status,int *length,const char **contentType) {
+    @autoreleasepool { return guest_device_action_body(owner,deadline,operation,arguments,status,length,contentType); }
 }
 
 static void guest_recording_limits_init() {

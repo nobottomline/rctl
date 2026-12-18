@@ -127,9 +127,11 @@ exclusive camera control; it never starts the camera itself, the camera
 PeerConnection does. Those operations travel on `controller-operations`,
 which the device offers on the camera PeerConnection too (with its own lease),
 so a controller watching only the camera can switch and record; transfers such
-as recording downloads still need the screen PeerConnection. When the last
-WebRTC camera viewer leaves, the camera stays on if a guest's `camera.live`
-reservation owns it; that guest's stop or session end turns it off.
+as recording downloads still need the screen PeerConnection. A switch is
+decided on the same queue as viewer changes, so it never restarts a camera
+whose last viewer has just left. When the last WebRTC camera viewer leaves, the
+camera stays on if a guest's `camera.live` reservation owns it; that guest's
+stop or session end turns it off.
 
 The browser renews a 30-second camera lease through `cam_status?lease=1`. If a
 tab closes, crashes, loses the relay, or is suspended long enough, the daemon

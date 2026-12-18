@@ -18,6 +18,9 @@ namespace rctl::files {
 std::string lexical(const std::string &path);
 bool readAllowed(const std::string &normalized);
 bool writeAllowed(const std::string &normalized);
+// Replies are strict JSON: a name that is not UTF-8 cannot be encoded and
+// would fail the whole reply, so listings skip such entries.
+bool validUTF8(const std::string &text);
 
 // files.write without the terminal scope changes only the user data tree:
 // entries strictly below /var/mobile (or /private/var/mobile). Tests replace
@@ -70,5 +73,10 @@ nlohmann::json perform(const std::string &operation, const nlohmann::json &argum
 const char *packageRemovalRefusal(const std::string &id, const char *statusDatabase = nullptr);
 // system.tweak_toggle: rctl's own tweaks belong to the protected rctl package.
 const char *tweakToggleRefusal(const std::string &name);
+// The tweak directory below the jailbreak root `root` ("/" on rootful), opened
+// O_DIRECTORY|O_NOFOLLOW, or -1. Library/MobileSubstrate/DynamicLibraries may
+// be a link (rootless ElleKit points it at usr/lib/TweakInject); only those
+// two resolved directories inside the resolved root are accepted.
+int openTweakDirectory(const std::string &root);
 
 } // namespace rctl::files

@@ -150,6 +150,30 @@ bool readAllowed(const std::string &normalized) {
     return rctl_destructive_read_allowed(normalized.c_str(), reason, sizeof reason) && !temporaryUpload(baseName(normalized));
 }
 
+bool validUTF8(const std::string &text) {
+    const auto *p = reinterpret_cast<const unsigned char *>(text.data());
+    const auto *end = p + text.size();
+    while (p < end) {
+        const unsigned char c = *p;
+        size_t extra = 0;
+        uint32_t code = 0;
+        if (c < 0x80) { ++p; continue; }
+        if (c >= 0xC2 && c <= 0xDF) { extra = 1; code = c & 0x1F; }
+        else if (c >= 0xE0 && c <= 0xEF) { extra = 2; code = c & 0x0F; }
+        else if (c >= 0xF0 && c <= 0xF4) { extra = 3; code = c & 0x07; }
+        else return false;
+        if ((size_t)(end - p) <= extra) return false;
+        for (size_t i = 1; i <= extra; ++i) {
+            if ((p[i] & 0xC0) != 0x80) return false;
+            code = (code << 6) | (p[i] & 0x3F);
+        }
+        if ((extra == 2 && (code < 0x800 || (code >= 0xD800 && code <= 0xDFFF))) || (extra == 3 && (code < 0x10000 || code > 0x10FFFF)))
+            return false;
+        p += extra + 1;
+    }
+    return true;
+}
+
 bool writeAllowed(const std::string &normalized) {
     char reason[96];
     return readAllowed(normalized) && rctl_destructive_path_allowed(normalized.c_str(), reason, sizeof reason);
@@ -210,7 +234,7 @@ const char *list(const std::string &path, int64_t cursor, json &result) {
     bool truncated = false;
     while (auto *item = readdir(stream.get())) {
         const std::string name = item->d_name;
-        if (name == "." || name == "..") continue;
+        if (name == "." || name == ".." || !validUTF8(name)) continue;   // like the LAN listing
         // Credential artifacts are not listed at all; other protected entries
         // are, and refuse access when opened.
         if (rctl_relay_credential_path(join(actual, name).c_str())) continue;
@@ -267,6 +291,7 @@ const char *openRead(const std::string &path, int &fd, std::string &name) {
     std::string actual;
     if (!descriptorPath(file.fd, actual) || !readAllowed(actual) || credentialObject(st)) return "protected_path";
     name = baseName(actual);
+    if (!validUTF8(name)) name = baseName(lexical(path));   // a link may resolve to a name JSON cannot carry
     fd = file.release();
     return nullptr;
 }
@@ -302,6 +327,7 @@ const char *prepareUpload(const std::string &path, uint64_t size, bool overwrite
     out.directory = directory.release();
     out.name = name;
     out.path = join(actual, name);
+    if (!validUTF8(out.path)) out.path = normalized;   // reported to the controller as JSON
     return nullptr;
 }
 
@@ -371,6 +397,22 @@ const char *tweakToggleRefusal(const std::string &name) {
     std::string lower = name;
     std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return (char)std::tolower(c); });
     return lower.rfind("rctl", 0) == 0 || lower.find("com.greatlove.rctl") != std::string::npos ? "protected_package" : nullptr;
+}
+
+int openTweakDirectory(const std::string &root) {
+    char base[PATH_MAX], resolved[PATH_MAX];
+    if (root.empty() || !realpath(root.c_str(), base)) return -1;
+    const std::string jailbreak = base;
+    const std::string named = join(jailbreak, "Library/MobileSubstrate/DynamicLibraries");
+    if (!realpath(named.c_str(), resolved)) return -1;
+    // The directory itself, or the one ElleKit and libhooker alias it to.
+    const std::string target = resolved;
+    if (target != named && target != join(jailbreak, "usr/lib/TweakInject")) return -1;
+    Descriptor directory(open(resolved, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    std::string actual;
+    // A component swapped after resolution shows up in the descriptor's path.
+    if (directory.fd < 0 || !descriptorPath(directory.fd, actual) || actual != target) return -1;
+    return directory.release();
 }
 
 const char *packageRemovalRefusal(const std::string &id, const char *statusDatabase) {

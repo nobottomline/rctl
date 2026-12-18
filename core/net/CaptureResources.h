@@ -20,6 +20,7 @@ namespace rctl {
 
 enum class SharedCapture : uint8_t { Playback, RoomMic };
 enum class ExclusiveCapture : uint8_t { CameraControl, MicRecord, CameraRecord };
+enum class RecordStart : uint8_t { Refused, AlreadyRecording, Start };
 
 class CaptureRegistry {
 public:
@@ -65,6 +66,19 @@ public:
         return !holder.empty() && holder == principal;
     }
     bool reserved(ExclusiveCapture resource) const { return !holders_[index(resource)].empty(); }
+
+    // A principal starts the single recording of `resource`. `recording`: a
+    // recording runs now; `artifact`: its file exists. Another principal's
+    // reservation, recording or unexported artifact refuses it. The holder
+    // starting again while it records keeps that recording (the caller must
+    // not reopen or unlink the file under the writer); otherwise the caller
+    // starts a fresh one, and the principal holds the reservation.
+    RecordStart startRecording(ExclusiveCapture resource, const std::string &principal, bool recording, bool artifact) {
+        if (holds(resource, principal)) return recording ? RecordStart::AlreadyRecording : RecordStart::Start;
+        if (reserved(resource) || recording || artifact) return RecordStart::Refused;
+        reserve(resource, principal);
+        return RecordStart::Start;
+    }
 
     struct Retirement {
         bool stopPlayback = false;
