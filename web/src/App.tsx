@@ -120,19 +120,22 @@ export default function App() {
     tool === 'system' ? <SystemPanel onClose={close} /> :
     null
 
+  // The HTTP stream fallback reports frames only; WebRTC reports the rest.
+  const video = stats?.video ? stats : null
+  const rtc = stats && stats.path !== 'stream' ? stats : null
   const details = (
     <LinkDetails
       health={health}
       rows={[
-        ['Route', health.route === 'LAN' ? 'Local network' : health.route === 'Relay' ? 'TURN relay' : 'Peer to peer'],
+        ['Route', health.routeDetail],
         ['Round trip', health.latency ?? '—'],
-        ['Frame rate', stats ? `${stats.fps} fps` : '—'],
-        ['Resolution', stats?.res ?? '—'],
-        ['Decode', stats ? `${stats.decodeMs} ms/frame` : '—'],
-        ['Jitter buffer', stats ? `${stats.jitterMs} ms` : '—'],
-        ['Dropped', stats?.dropped ?? '—'],
-        ['Freezes', stats ? `${stats.freezes} (${stats.freezeS} s)` : '—'],
-        ['ICE', stats?.path ?? '—'],
+        ['Frame rate', video ? `${video.fps} fps` : '—'],
+        ['Resolution', video?.res ?? '—'],
+        ['Decode', rtc?.video ? `${rtc.decodeMs} ms/frame` : '—'],
+        ['Jitter buffer', rtc?.video ? `${rtc.jitterMs} ms` : '—'],
+        ['Dropped', rtc?.video ? rtc.dropped : '—'],
+        ['Freezes', rtc?.video ? `${rtc.freezes} (${rtc.freezeS} s)` : '—'],
+        ['ICE', rtc?.path ?? '—'],
       ]}
       footer={
         <div className="flex flex-col gap-1.5 border-t border-border pt-2.5">

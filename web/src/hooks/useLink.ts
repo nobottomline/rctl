@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { DiagStats } from '../lib/engine'
-import { FREEZE_WINDOW_MS, linkHealth, type LinkHealth } from '../lib/link'
+import { FREEZE_WINDOW_MS, linkHealth, markFreezes, type FreezeMark, type LinkHealth } from '../lib/link'
 
 // Samples the WebRTC link for the rail's connection indicator: every 2 s
 // while the page is visible, every second while its details are open, never
@@ -10,13 +10,13 @@ export function useLink(
   status: string,
   relayPage: boolean,
   detailed: boolean,
+  relayOnly = false,
 ): { stats: DiagStats | null; health: LinkHealth } {
   const [stats, setStats] = useState<DiagStats | null>(null)
   const sampleRef = useRef(sample)
   sampleRef.current = sample
-  // The first sample sets the baseline: freezes from before this page looked
-  // (or while the decoder warmed up) are not news.
-  const freezes = useRef<{ count: number; at: number } | null>(null)
+  // Freezes are news only after the baseline (lib/link markFreezes).
+  const freezes = useRef<FreezeMark | null>(null)
 
   useEffect(() => {
     let alive = true
@@ -25,10 +25,7 @@ export function useLink(
       if (document.hidden) return
       const next = (await sampleRef.current()) ?? null
       if (!alive) return
-      if (next) {
-        if (!freezes.current) freezes.current = { count: next.freezes, at: 0 }
-        else if (next.freezes > freezes.current.count) freezes.current = { count: next.freezes, at: performance.now() }
-      }
+      if (next) freezes.current = markFreezes(freezes.current, next, performance.now())
       setStats(next)
     }
     const schedule = () => {
@@ -48,5 +45,5 @@ export function useLink(
 
   const at = freezes.current?.at ?? 0
   const recentFreeze = at > 0 && performance.now() - at < FREEZE_WINDOW_MS
-  return { stats, health: linkHealth(status, stats, recentFreeze, relayPage) }
+  return { stats, health: linkHealth(status, stats, recentFreeze, relayPage, relayOnly) }
 }

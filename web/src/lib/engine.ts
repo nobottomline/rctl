@@ -66,6 +66,10 @@ export type DiagStats = {
   pli: number
   rttMs: number | string
   path: string
+  /** False when no video arrives to measure (a guest with tools only): the video fields are zero. */
+  video: boolean
+  /** Which connection the numbers come from; a reconnect starts a new one, whose counters restart at zero. */
+  peer: number
 }
 
 export type EngineCallbacks = {
@@ -105,6 +109,7 @@ export class ControlEngine {
   private stopped = false
   private guestInputBlocked = false
   private statsPrev: { decoded: number; t: number } | null = null
+  private peerGen = 0
   private rec: MacroEvent[] | null = null // input recording buffer (null = not recording)
   private recT0 = 0
   private recPaused = false
@@ -482,13 +487,15 @@ export class ControlEngine {
   // freezes, the negotiated ICE path. fps is derived from the framesDecoded
   // delta because Safari often omits the framesPerSecond field.
   async sampleStats(): Promise<DiagStats | null> {
-    if (!this.pc) return null
+    if (!this.pc) return this.streamStats()
+    const pc = this.pc
     let report: RTCStatsReport
     try {
-      report = await this.pc.getStats()
+      report = await pc.getStats()
     } catch {
       return null
     }
+    if (this.pc !== pc) return null
     type Any = Record<string, unknown>
     let v: Any | null = null
     let transport: Any | null = null
@@ -498,7 +505,6 @@ export class ControlEngine {
       if (x.type === 'inbound-rtp' && x.kind === 'video') v = x
       else if (x.type === 'transport') transport = x
     })
-    if (!v) return null
     const get = (id: unknown) => (typeof id === 'string' ? (report.get(id) as unknown as Any | undefined) : undefined)
     if (transport) pair = get((transport as Any).selectedCandidatePairId) ?? null
     if (!pair) report.forEach((r) => {
@@ -510,6 +516,14 @@ export class ControlEngine {
     if (pair) {
       local = (get((pair as Any).localCandidateId)?.candidateType as string) || '?'
       remote = (get((pair as Any).remoteCandidateId)?.candidateType as string) || '?'
+    }
+    const rtt = pair ? (pair as Any).currentRoundTripTime : undefined
+    const link = { rttMs: typeof rtt === 'number' ? Math.round(rtt * 1000) : '?', path: `${local}/${remote}`, peer: this.peerGen }
+    // No video (a guest with tools only, or before the first frame): the
+    // candidate pair still says which way the link travels and how far.
+    if (!v) {
+      if (!pair) return null
+      return { fps: 0, res: '', decodeMs: 0, jitterMs: 0, dropped: 0, freezes: 0, freezeS: 0, pli: 0, video: false, ...link }
     }
     const vv = v as Any
     const decoded = (vv.framesDecoded as number) || 0
@@ -523,7 +537,6 @@ export class ControlEngine {
     const emitted = (vv.jitterBufferEmittedCount as number) || 0
     const jitterMs = emitted ? Math.round((1000 * (vv.jitterBufferDelay as number)) / emitted) : 0
     const decodeMs = decoded ? +((1000 * (vv.totalDecodeTime as number)) / decoded).toFixed(1) : 0
-    const rtt = pair ? (pair as Any).currentRoundTripTime : undefined
     return {
       fps,
       res: `${(vv.frameWidth as number) || 0}×${(vv.frameHeight as number) || 0}`,
@@ -533,8 +546,25 @@ export class ControlEngine {
       freezes: (vv.freezeCount as number) || 0,
       freezeS: +(((vv.totalFreezesDuration as number) || 0)).toFixed(1),
       pli: (vv.pliCount as number) || 0,
-      rttMs: typeof rtt === 'number' ? Math.round(rtt * 1000) : '?',
-      path: `${local}/${remote}`,
+      video: true,
+      ...link,
+    }
+  }
+
+  // The HTTP /stream path has no WebRTC stats: once frames decode, it reports
+  // its frame rate and size so the status reads live, not "connecting".
+  private streamStats(): DiagStats | null {
+    if (!this.streamStarted || !this.frames) return null
+    const now = performance.now()
+    let fps = 0
+    if (this.statsPrev) {
+      const dt = (now - this.statsPrev.t) / 1000
+      if (dt > 0.2) fps = Math.max(0, Math.round((this.frames - this.statsPrev.decoded) / dt))
+    }
+    this.statsPrev = { decoded: this.frames, t: now }
+    return {
+      fps, res: `${this.canvas.width}×${this.canvas.height}`, decodeMs: 0, jitterMs: 0, dropped: 0,
+      freezes: 0, freezeS: 0, pli: 0, rttMs: '?', path: 'stream', video: true, peer: this.peerGen,
     }
   }
 
@@ -656,6 +686,8 @@ export class ControlEngine {
       return
     }
     this.status('connecting')
+    this.peerGen++
+    this.statsPrev = null
     this.dispEl = this.canvas
     this.canvas.style.display = ''
     if (!this.rafId) this.rafId = requestAnimationFrame(this.present)
@@ -850,6 +882,9 @@ export class ControlEngine {
     const createPeer = (iceServers: RTCIceServer[] = []) => {
       const pc = new RTCPeerConnection({ iceServers, ...(GUEST_ACCESS && !GUEST_ACCESS.allow_direct ? { iceTransportPolicy: 'relay' as const } : {}) })
       this.pc = pc
+      // A new connection: its counters (frames, freezes) start from zero.
+      this.peerGen++
+      this.statsPrev = null
       pc.ontrack = (e) => {
         if (this.stopped || this.pc !== pc) return
         vid.srcObject = e.streams[0] || new MediaStream([e.track])

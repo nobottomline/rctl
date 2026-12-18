@@ -61,7 +61,7 @@ export default function GuestControl() {
   const identityRef = useRef<HTMLButtonElement>(null)
   const panel = useRef<HTMLDivElement>(null)
   const activeTool = tools.find(tool => tool.id === view)
-  const { stats, health } = useLink(() => engine.current?.sampleStats() ?? Promise.resolve(null), ended ? 'Session disconnected' : status, true, detailsOpen)
+  const { stats, health } = useLink(() => engine.current?.sampleStats() ?? Promise.resolve(null), ended ? 'Session disconnected' : status, true, detailsOpen, !access.allow_direct)
 
   useEffect(() => {
     if (!view || ended) return
@@ -266,11 +266,13 @@ export default function GuestControl() {
     {sendEscape && <MenuItem onClick={() => engine.current?.key(0x29, 2)}><CornerDownLeft />Send Escape</MenuItem>}
   </> : undefined
   const details = <LinkDetails health={health} rows={[
-    ['Route', health.route === 'Relay' ? 'TURN relay' : 'Peer to peer'],
+    ['Route', health.routeDetail],
     ['Round trip', health.latency ?? '—'],
-    ['Frame rate', stats ? `${stats.fps} fps` : '—'],
-    ['Resolution', stats?.res ?? '—'],
-    ['Freezes', stats ? `${stats.freezes} (${stats.freezeS} s)` : '—'],
+    ...(screen ? [
+      ['Frame rate', stats?.video ? `${stats.fps} fps` : '—'],
+      ['Resolution', stats?.video ? stats.res : '—'],
+      ['Freezes', stats?.video ? `${stats.freezes} (${stats.freezeS} s)` : '—'],
+    ] satisfies [string, string][] : []),
   ]} />
 
   // Who shared this, for how long, and what this guest may do: at the head of

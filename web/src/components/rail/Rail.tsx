@@ -453,7 +453,7 @@ function LinkStatus({
       >
         <span aria-hidden className={cn('size-[7px] shrink-0 rounded-full', LEVEL_DOT[health.level])} />
         <span className={cn('flex flex-col leading-none', vertical ? 'items-center gap-[3px]' : 'items-start gap-[3px]')}>
-          <span className={cn('text-[11px] font-semibold tracking-[-0.005em]', LEVEL_TEXT[health.level])}>{health.route}</span>
+          <span className={cn('text-[11px] font-semibold tracking-[-0.005em]', LEVEL_TEXT[health.level])}>{health.route ?? '—'}</span>
           <span className="font-figure text-[11px] whitespace-nowrap text-foreground/80">{value}</span>
         </span>
       </PopoverTrigger>

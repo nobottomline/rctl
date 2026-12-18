@@ -10,12 +10,18 @@ export type LinkSample = {
   fps: number
   rttMs: number | string
   freezes: number
-  path: string // "<local candidate type>/<remote candidate type>"
+  /** "<local candidate type>/<remote candidate type>" ("?" when unknown), or "stream" for the HTTP video stream. */
+  path: string
+  /** False when the link carries no video to measure (a guest with tools only). */
+  video?: boolean
 }
 
 export type LinkHealth = {
   level: LinkLevel
-  route: LinkRoute
+  /** Null while the route is not known yet. */
+  route: LinkRoute | null
+  /** The route in words, for the details card. */
+  routeDetail: string
   /** "24 ms", "<1 ms", or null when the round trip is not known yet. */
   latency: string | null
   /** One short sentence for the accessible name and the details header. */
@@ -52,29 +58,48 @@ export function formatLatency(rtt: number): string {
 }
 
 /**
+ * How the media travels. On a LAN page it is the local network. Through the
+ * relay page it can still be direct peer-to-peer; only a TURN ("relay")
+ * candidate on either side, or the relay's HTTP stream, means it is relayed.
+ * A guest whose access forbids direct paths is relayed by policy. Without a
+ * measured candidate pair the route is not known yet.
+ */
+function route(sample: LinkSample | null, relayPage: boolean, relayOnly: boolean): LinkRoute | null {
+  if (!relayPage) return 'LAN'
+  if (relayOnly) return 'Relay'
+  if (!sample) return null
+  const ends = sample.path.split('/')
+  if (sample.path === 'stream' || ends.includes('relay')) return 'Relay'
+  return ends.every((end) => end === '?' || end === '') ? null : 'Direct'
+}
+
+const ROUTE_DETAIL: Record<LinkRoute, string> = { LAN: 'Local network', Direct: 'Peer to peer', Relay: 'TURN relay' }
+
+/**
  * `recentFreeze` is true while a video freeze happened in the last few
  * seconds (the caller keeps that window; see useLink). `relayPage` is true
- * when the page itself came through the relay (owner via relay, or a guest).
- * The media path can still be direct peer-to-peer then; only a TURN ("relay")
- * candidate on either side means it is relayed.
+ * when the page itself came through the relay (owner via relay, or a guest);
+ * `relayOnly` when the guest's access allows only relayed media.
  */
-export function linkHealth(status: string, sample: LinkSample | null, recentFreeze: boolean, relayPage: boolean): LinkHealth {
-  const relayed = !!sample && sample.path.split('/').includes('relay')
-  const route: LinkRoute = !relayPage ? 'LAN' : relayed ? 'Relay' : 'Direct'
+export function linkHealth(status: string, sample: LinkSample | null, recentFreeze: boolean, relayPage: boolean, relayOnly = false): LinkHealth {
+  const way = route(sample, relayPage, relayOnly)
+  const routeDetail = !way ? '—' : way === 'Relay' && sample?.path === 'stream' ? 'Relay stream' : ROUTE_DETAIL[way]
   const rtt = sample && typeof sample.rttMs === 'number' ? sample.rttMs : null
   const latency = rtt === null ? null : formatLatency(rtt)
-  const where = route === 'LAN' ? 'Local network' : route === 'Relay' ? 'Through the relay' : 'Direct'
+  const where = way === 'LAN' ? ' · Local network' : way === 'Relay' ? ' · Through the relay' : way === 'Direct' ? ' · Direct' : ''
+  const base = { route: way, routeDetail }
 
-  if (RECONNECTING.test(status)) return { level: 'fair', route, latency: null, summary: 'Reconnecting', reason: 'Reconnecting to the device' }
-  if (CONNECTING.test(status)) return { level: 'connecting', route, latency: null, summary: 'Connecting', reason: null }
+  if (RECONNECTING.test(status)) return { ...base, level: 'fair', latency: null, summary: 'Reconnecting', reason: 'Reconnecting to the device' }
+  if (CONNECTING.test(status)) return { ...base, level: 'connecting', latency: null, summary: 'Connecting', reason: null }
   const down = DOWN.find(([pattern]) => pattern.test(status))
-  if (down) return { level: 'down', route, latency: null, summary: 'Not connected', reason: down[1] }
+  if (down) return { ...base, level: 'down', latency: null, summary: 'Not connected', reason: down[1] }
   const input = INPUT.find(([pattern]) => pattern.test(status))?.[1] ?? null
 
-  // No video to measure (a guest with tools only): the transport's word stands.
-  if (!sample) return /^connected$/i.test(status) || input
-    ? { level: input ? 'fair' : 'good', route, latency: null, summary: `Connected · ${where}`, reason: input }
-    : { level: 'connecting', route, latency: null, summary: 'Waiting for video', reason: null }
+  // No video to measure (a guest with tools only): the transport's word
+  // stands, with the round trip when the candidate pair reports one.
+  if (!sample || sample.video === false) return /^connected$/i.test(status) || input
+    ? { ...base, level: input ? 'fair' : 'good', latency, summary: `Connected${where}`, reason: input }
+    : { ...base, level: 'connecting', latency: null, summary: 'Waiting for video', reason: null }
 
   // Frame rate is not a health signal: a still screen sends almost no frames.
   // A fresh freeze (the decoder starved) is.
@@ -85,8 +110,22 @@ export function linkHealth(status: string, sample: LinkSample | null, recentFree
   const quality = level === 'good' ? 'Connected' : level === 'fair' ? 'Slow connection' : 'Poor connection'
   const slow = rtt !== null && rtt > FAIR_RTT ? `Long round trip · ${latency}` : null
   const reason = input ?? (froze ? (slow ? `Video froze · ${latency} round trip` : 'The video froze a moment ago') : slow)
-  return { level, route, latency, summary: input ? `Connected · ${where}` : `${quality} · ${where}`, reason }
+  return { ...base, level, latency, summary: input ? `Connected${where}` : `${quality}${where}`, reason }
 }
 
 /** How long a freeze keeps the status amber. */
 export const FREEZE_WINDOW_MS = 10_000
+
+/**
+ * The freeze count a link is measured against, and when it last grew. The
+ * first sample sets the baseline (freezes from before this page looked are
+ * not news). A new peer connection counts from zero again, so a reconnect
+ * (another `peer`, or a count that went down) takes a fresh baseline, keeping
+ * the time of a freeze seen before it.
+ */
+export type FreezeMark = { peer: number; count: number; at: number }
+
+export function markFreezes(mark: FreezeMark | null, sample: { peer: number; freezes: number }, now: number): FreezeMark {
+  if (!mark || mark.peer !== sample.peer || sample.freezes < mark.count) return { peer: sample.peer, count: sample.freezes, at: mark?.at ?? 0 }
+  return sample.freezes > mark.count ? { peer: sample.peer, count: sample.freezes, at: now } : mark
+}

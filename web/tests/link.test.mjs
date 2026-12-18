@@ -63,3 +63,45 @@ test('input taken away keeps the picture live but says why', () => {
 test('an unknown round trip shows no number', () => {
   assert.equal(linkHealth('', sample('?'), false, false).latency, null)
 })
+
+test('the HTTP video stream reads live, relayed on a relay page', async () => {
+  const stream = { fps: 30, rttMs: '?', freezes: 0, path: 'stream', video: true }
+  const local = linkHealth('', stream, false, false)
+  assert.deepEqual([local.level, local.route, local.latency], ['good', 'LAN', null])
+  const relayed = linkHealth('', stream, false, true)
+  assert.deepEqual([relayed.level, relayed.route, relayed.routeDetail], ['good', 'Relay', 'Relay stream'])
+})
+
+test('a screenless guest gets the route and round trip of its candidate pair', () => {
+  const tools = (path) => ({ fps: 0, rttMs: 42, freezes: 0, path, video: false })
+  const direct = linkHealth('Connected', tools('srflx/host'), false, true)
+  assert.deepEqual([direct.level, direct.route, direct.latency, direct.summary], ['good', 'Direct', '42 ms', 'Connected · Direct'])
+  assert.equal(linkHealth('Connected', tools('relay/host'), false, true).route, 'Relay')
+  // No pair measured yet: the route is not claimed.
+  const unknown = linkHealth('Connected', null, false, true)
+  assert.deepEqual([unknown.route, unknown.routeDetail, unknown.summary], [null, '—', 'Connected'])
+  assert.equal(linkHealth('Connected', tools('?/?'), false, true).route, null)
+  // Access that forbids direct paths is relayed by policy, measured or not.
+  assert.equal(linkHealth('Connected', null, false, true, true).route, 'Relay')
+  assert.equal(linkHealth('Connected', tools('?/?'), false, true, true).routeDetail, 'TURN relay')
+  // Before the screen's first frame a pair without video is not "good" yet.
+  assert.equal(linkHealth('', tools('host/host'), false, true).level, 'connecting')
+})
+
+test('a reconnect takes a fresh freeze baseline', async () => {
+  const { markFreezes } = await import('../src/lib/link.ts')
+  let mark = markFreezes(null, { peer: 1, freezes: 4 }, 100)
+  assert.deepEqual(mark, { peer: 1, count: 4, at: 0 })
+  mark = markFreezes(mark, { peer: 1, freezes: 4 }, 200)
+  assert.equal(mark.at, 0)
+  mark = markFreezes(mark, { peer: 1, freezes: 5 }, 300)
+  assert.deepEqual(mark, { peer: 1, count: 5, at: 300 })
+  // New RTCPeerConnection: counters restart, so 2 freezes are not "below 5".
+  mark = markFreezes(mark, { peer: 2, freezes: 0 }, 400)
+  assert.deepEqual(mark, { peer: 2, count: 0, at: 300 })
+  mark = markFreezes(mark, { peer: 2, freezes: 2 }, 500)
+  assert.deepEqual(mark, { peer: 2, count: 2, at: 500 })
+  // A count that went down (same peer id) is also a restart.
+  mark = markFreezes(mark, { peer: 2, freezes: 1 }, 600)
+  assert.deepEqual(mark, { peer: 2, count: 1, at: 500 })
+})
