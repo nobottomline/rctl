@@ -2,7 +2,6 @@ import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffe
 import { cn } from '../lib/cn'
 import { clampSplit, detentSlot, panelMode, railSide, isPhone, settleDetent, SPLIT_DEFAULT, SPLITTER, type Detent, type PanelMode, type RailSide } from '../lib/panelLayout'
 import { closeOverlays, SwallowedPresses } from '../lib/overlays'
-import { deviceScreen } from '../lib/modality'
 import { useOverlayOpen } from '../hooks/useOverlay'
 
 // The Rail layout. The live screen never has chrome on it: the control rail
@@ -174,9 +173,6 @@ export function StageLayout({
       /* the pointer already ended: there is nothing left of it to swallow */
     }
     swallowed.press(event.pointerId, captured, overlayOpen)
-    // The press meant the device: keys typed while the overlays fade out go
-    // there too, not back to whichever trigger opened them.
-    deviceScreen()?.focus({ preventScroll: true })
     closeOverlays(true)
   }
   const guardRelease = (event: PointerEvent<HTMLDivElement>) => swallowed.end(event.pointerId)

@@ -51,9 +51,20 @@ export function forgetStagePress() {
 }
 
 if (typeof window !== 'undefined') {
-  // Capture phase, so this runs before the guard's own handler records a new stage press.
+  // Capture phase, ahead of everything else: a menu may close itself on this
+  // very press (its own outside-press handling) and take the guard down with
+  // it before the guard's handler runs, so the stage press is recorded here.
+  // Focus moves to the device screen once the press's own default (which
+  // would blur to the page) is done.
   const elsewhere = (event: Event) => {
-    if (!(event.target instanceof Element && event.target.closest('[data-stage-guard]'))) forgetStagePress()
+    if (!(event.target instanceof Element && event.target.closest('[data-stage-guard]'))) {
+      forgetStagePress()
+      return
+    }
+    stagePressAt = performance.now()
+    // The device screen (lib/modality's deviceScreen; inlined so this module
+    // stays free of imports for its unit tests).
+    setTimeout(() => document.querySelector<HTMLElement>('[aria-label="Device screen"]')?.focus({ preventScroll: true }), 0)
   }
   window.addEventListener('pointerdown', elsewhere, true)
   window.addEventListener('keydown', forgetStagePress, true)
