@@ -70,8 +70,18 @@ From the repository root:
 make mobile-ios-test       # protocol fixtures and the three package test suites
 make mobile-ios-build      # Debug simulator + Release device builds, no signing
 make mobile-ios-app-test   # unit, lifecycle and UI tests on a disposable simulator
+make mobile-ios-typecheck-ios13  # API availability against the iOS 13 target
 make mobile-test           # all of the above
 ```
+
+Current Xcode refuses an iOS 13 deployment target, so the builds above run at
+iOS 15 and would accept an API introduced in iOS 14 or 15 without complaint.
+`scripts/typecheck-mobile-ios13.sh` closes that gap: it builds the three
+packages for `arm64-apple-ios13.0-simulator` with `swiftc` and type-checks all
+of `App/` in Debug and Release with warnings as errors, using the WebRTC
+framework resolved in `.derivedData`. It proves that every API used without an
+`#available` check exists on iOS 13; it does not link, run SIL diagnostics, or
+show that the app behaves correctly on an iOS 13 device.
 
 `scripts/test-mobile-ios.sh` creates its own simulator, runs the shared
 scheme with ad-hoc signing (needed by Keychain; no Apple account), and deletes
