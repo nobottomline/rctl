@@ -84,15 +84,13 @@ final class RemoteViewportView: UIView {
         return super.point(inside: point, with: event)
     }
 
-    private var normalize: RemoteTouchTracker<ObjectIdentifier>.Normalizer {
-        { [videoView] point, clamped in videoView.normalizedRemotePoint(for: point, clamped: clamped) }
-    }
-
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard inputEnabled else { return }
-        let normalize = normalize
+        let videoView = self.videoView
         for touch in touches {
-            if let sent = tracker.begin(ObjectIdentifier(touch), at: touch.location(in: videoView), timestamp: touch.timestamp, normalize: normalize) {
+            if let sent = tracker.begin(ObjectIdentifier(touch), at: touch.location(in: videoView), timestamp: touch.timestamp, normalize: {
+                videoView.normalizedRemotePoint(for: $0, clamped: $1)
+            }) {
                 onTouch?(sent)
             }
         }
@@ -100,9 +98,11 @@ final class RemoteViewportView: UIView {
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard inputEnabled else { return }
-        let normalize = normalize
+        let videoView = self.videoView
         for touch in touches {
-            if let sent = tracker.move(ObjectIdentifier(touch), to: touch.location(in: videoView), timestamp: touch.timestamp, normalize: normalize) {
+            if let sent = tracker.move(ObjectIdentifier(touch), to: touch.location(in: videoView), timestamp: touch.timestamp, normalize: {
+                videoView.normalizedRemotePoint(for: $0, clamped: $1)
+            }) {
                 onTouch?(sent)
             }
         }
@@ -117,9 +117,11 @@ final class RemoteViewportView: UIView {
     }
 
     private func finish(_ touches: Set<UITouch>) {
-        let normalize = normalize
+        let videoView = self.videoView
         for touch in touches {
-            if let sent = tracker.end(ObjectIdentifier(touch), at: touch.location(in: videoView), normalize: normalize) {
+            if let sent = tracker.end(ObjectIdentifier(touch), at: touch.location(in: videoView), normalize: {
+                videoView.normalizedRemotePoint(for: $0, clamped: $1)
+            }) {
                 onTouch?(sent)
             }
         }
@@ -128,7 +130,8 @@ final class RemoteViewportView: UIView {
     /// Sends a release for every active touch (mode change, detach, teardown).
     func cancelActiveTouches() {
         guard tracker.activeCount > 0 else { return }
-        for release in tracker.cancelAll(normalize: normalize) {
+        let videoView = self.videoView
+        for release in tracker.cancelAll(normalize: { videoView.normalizedRemotePoint(for: $0, clamped: $1) }) {
             onTouch?(release)
         }
     }

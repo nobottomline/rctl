@@ -218,34 +218,115 @@ struct RemoteDiagnosticsPresentation: Equatable {
     var metrics: [Metric] { [framesPerSecond, bitrate, packetLoss, roundTrip, route] }
 
     init(_ diagnostics: RctlRealtimeDiagnostics, locale: Locale = .current) {
-        let whole = Self.formatter(fractionDigits: 0, locale: locale)
-        let tenths = Self.formatter(fractionDigits: 1, locale: locale)
-        func format(_ value: Double?, _ formatter: NumberFormatter, suffix: String) -> String {
-            guard let value, value.isFinite, let text = formatter.string(from: NSNumber(value: value)) else {
-                return Self.unavailable
-            }
-            return text + suffix
-        }
-        framesPerSecond = Metric(title: "Decoded FPS", value: format(diagnostics.framesPerSecond, tenths, suffix: ""))
-        bitrate = Metric(title: "Video bitrate", value: format(diagnostics.bitsPerSecond.map { $0 / 1000 }, whole, suffix: " kbps"))
-        packetLoss = Metric(title: "Packet loss", value: format(diagnostics.packetLossPercent, tenths, suffix: "%"))
-        roundTrip = Metric(title: "RTT", value: format(diagnostics.roundTripMilliseconds, whole, suffix: " ms"))
+        let (fpsText, bitrateText, lossText, rttText) = Self.formatMetrics(diagnostics, locale: locale)
+        framesPerSecond = Metric(title: "Decoded FPS", value: fpsText)
+        bitrate = Metric(title: "Video bitrate", value: bitrateText)
+        packetLoss = Metric(title: "Packet loss", value: lossText)
+        roundTrip = Metric(title: "RTT", value: rttText)
         route = Metric(title: "Media route", value: diagnostics.route.rawValue)
     }
 
-    /// Diagnostics render every second while the sheet is open; formatters
-    /// are expensive to create, so reuse one per locale and precision.
-    private static let formatterLock = NSLock()
-    nonisolated(unsafe) private static var formatters: [String: NumberFormatter] = [:]
+    private struct CachedLocaleFormatters {
+        let whole: NumberFormatter
+        let tenths: NumberFormatter
+        /// True when the locale uses standard ASCII digits `0…9` with standard
+        /// 3-digit grouping (`1,234.5` or `1.234,5`), enabling a zero-ICU fast path.
+        let supportsASCIIFastPath: Bool
+        let groupingSeparator: String
+        let decimalSeparator: String
+    }
 
-    private static func formatter(fractionDigits: Int, locale: Locale) -> NumberFormatter {
-        let key = "\(locale.identifier)|\(fractionDigits)"
+    /// Diagnostics render every second while the sheet is open; formatters
+    /// are expensive to create, so reuse one per locale while holding
+    /// `formatterLock` for thread safety.
+    private static let formatterLock = NSLock()
+    private static let maxCachedLocales = 16
+    nonisolated(unsafe) private static var localeCache: [String: CachedLocaleFormatters] = [:]
+
+    private static func formatMetrics(
+        _ diagnostics: RctlRealtimeDiagnostics,
+        locale: Locale
+    ) -> (fps: String, bitrate: String, loss: String, rtt: String) {
+        let localeID = locale.identifier
         formatterLock.lock()
         defer { formatterLock.unlock() }
-        if let cached = formatters[key] { return cached }
-        let formatter = makeFormatter(fractionDigits: fractionDigits, locale: locale)
-        formatters[key] = formatter
-        return formatter
+        let entry = cachedLocaleLocked(localeID: localeID, locale: locale)
+
+        func formatWhole(_ value: Double?, suffix: String) -> String {
+            guard let value, value.isFinite else { return Self.unavailable }
+            if entry.supportsASCIIFastPath, value >= 0, value < 999_999.5 {
+                let rounded = Int(value.rounded(.toNearestOrEven))
+                return formatGroupedASCII(rounded, grouping: entry.groupingSeparator) + suffix
+            }
+            guard let text = entry.whole.string(from: NSNumber(value: value)) else { return Self.unavailable }
+            return suffix.isEmpty ? text : text + suffix
+        }
+
+        func formatTenths(_ value: Double?, suffix: String) -> String {
+            guard let value, value.isFinite else { return Self.unavailable }
+            if entry.supportsASCIIFastPath, value >= 0, value < 999_999.95 {
+                let scaled = Int((value * 10.0).rounded(.toNearestOrEven))
+                let intPart = scaled / 10
+                let fracPart = scaled % 10
+                return "\(formatGroupedASCII(intPart, grouping: entry.groupingSeparator))\(entry.decimalSeparator)\(fracPart)\(suffix)"
+            }
+            guard let text = entry.tenths.string(from: NSNumber(value: value)) else { return Self.unavailable }
+            return suffix.isEmpty ? text : text + suffix
+        }
+
+        return (
+            fps: formatTenths(diagnostics.framesPerSecond, suffix: ""),
+            bitrate: formatWhole(diagnostics.bitsPerSecond.map { $0 / 1000 }, suffix: " kbps"),
+            loss: formatTenths(diagnostics.packetLossPercent, suffix: "%"),
+            rtt: formatWhole(diagnostics.roundTripMilliseconds, suffix: " ms")
+        )
+    }
+
+    private static func formatGroupedASCII(_ value: Int, grouping: String) -> String {
+        guard value >= 1_000, !grouping.isEmpty else { return String(value) }
+        let thousands = value / 1_000
+        let remainder = value % 1_000
+        let r2 = remainder / 100
+        let r1 = (remainder / 10) % 10
+        let r0 = remainder % 10
+        if thousands < 1_000 {
+            return "\(thousands)\(grouping)\(r2)\(r1)\(r0)"
+        }
+        let millions = thousands / 1_000
+        let remThousands = thousands % 1_000
+        let t2 = remThousands / 100
+        let t1 = (remThousands / 10) % 10
+        let t0 = remThousands % 10
+        return "\(millions)\(grouping)\(t2)\(t1)\(t0)\(grouping)\(r2)\(r1)\(r0)"
+    }
+
+    private static func cachedLocaleLocked(
+        localeID: String,
+        locale: Locale
+    ) -> CachedLocaleFormatters {
+        if let cached = localeCache[localeID] { return cached }
+        if localeCache.count >= maxCachedLocales {
+            localeCache.removeAll(keepingCapacity: true)
+        }
+        let whole = makeFormatter(fractionDigits: 0, locale: locale)
+        let tenths = makeFormatter(fractionDigits: 1, locale: locale)
+        let grouping = whole.groupingSeparator ?? ""
+        let decimal = tenths.decimalSeparator ?? "."
+        let probe = tenths.string(from: NSNumber(value: 123_456.7))
+        let expected = "123\(grouping)456\(decimal)7"
+        let supportsFast = probe == expected
+            && whole.groupingSize == 3
+            && (whole.secondaryGroupingSize == 0 || whole.secondaryGroupingSize == 3)
+            && whole.string(from: NSNumber(value: 1_000)) == "1\(grouping)000"
+        let created = CachedLocaleFormatters(
+            whole: whole,
+            tenths: tenths,
+            supportsASCIIFastPath: supportsFast,
+            groupingSeparator: grouping,
+            decimalSeparator: decimal
+        )
+        localeCache[localeID] = created
+        return created
     }
 
     private static func makeFormatter(fractionDigits: Int, locale: Locale) -> NumberFormatter {

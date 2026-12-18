@@ -36,6 +36,8 @@ struct RemoteTouchTracker<Key: Hashable> {
     /// Absorbs timestamp jitter so a 60 Hz digitizer is not halved to 30 Hz.
     static var moveTolerance: TimeInterval { 0.0005 }
 
+    private static var allFingersMask: UInt16 { (1 << 11) - 1 }
+
     private struct Active {
         let finger: Int
         var point: CGPoint
@@ -44,47 +46,64 @@ struct RemoteTouchTracker<Key: Hashable> {
     }
 
     private var active: [Key: Active] = [:]
+    /// Bitmask of in-use finger ids (bits 0…10) for O(1), allocation-free finger allocation.
+    private var usedFingersMask: UInt16 = 0
 
     var activeCount: Int { active.count }
-    var activeFingers: Set<Int> { Set(active.values.map(\.finger)) }
+    var activeFingers: Set<Int> {
+        var result = Set<Int>()
+        result.reserveCapacity(active.count)
+        var mask = usedFingersMask
+        while mask != 0 {
+            let bit = mask.trailingZeroBitCount
+            result.insert(bit)
+            mask &= mask &- 1
+        }
+        return result
+    }
 
     mutating func begin(_ key: Key, at point: CGPoint, timestamp: TimeInterval, normalize: Normalizer) -> RemoteTouchEvent? {
         guard active[key] == nil, let finger = nextFinger(), let remote = normalize(point, false) else { return nil }
+        usedFingersMask |= (1 << finger)
         active[key] = Active(finger: finger, point: point, remote: remote, lastMoveTimestamp: timestamp)
         return RemoteTouchEvent(phase: .began, finger: finger, remote: remote)
     }
 
     mutating func move(_ key: Key, to point: CGPoint, timestamp: TimeInterval, normalize: Normalizer) -> RemoteTouchEvent? {
-        guard var touch = active[key],
-              timestamp - touch.lastMoveTimestamp >= Self.moveInterval - Self.moveTolerance,
+        guard let index = active.index(forKey: key) else { return nil }
+        let touch = active.values[index]
+        guard timestamp - touch.lastMoveTimestamp >= Self.moveInterval - Self.moveTolerance,
               let remote = normalize(point, true) else { return nil }
-        touch.point = point
-        touch.remote = remote
-        touch.lastMoveTimestamp = timestamp
-        active[key] = touch
+        active.values[index].point = point
+        active.values[index].remote = remote
+        active.values[index].lastMoveTimestamp = timestamp
         return RemoteTouchEvent(phase: .moved, finger: touch.finger, remote: remote)
     }
 
     mutating func end(_ key: Key, at point: CGPoint, normalize: Normalizer) -> RemoteTouchEvent? {
         guard let touch = active.removeValue(forKey: key) else { return nil }
+        usedFingersMask &= ~(1 << touch.finger)
         let remote = normalize(point, true) ?? normalize(touch.point, true) ?? touch.remote
         return RemoteTouchEvent(phase: .ended, finger: touch.finger, remote: remote)
     }
 
     /// Releases for every active touch, ordered by finger id.
     mutating func cancelAll(normalize: Normalizer) -> [RemoteTouchEvent] {
+        guard !active.isEmpty else { return [] }
         let events = active.values
             .sorted { $0.finger < $1.finger }
             .map { touch in
                 RemoteTouchEvent(phase: .ended, finger: touch.finger, remote: normalize(touch.point, true) ?? touch.remote)
             }
         active.removeAll(keepingCapacity: true)
+        usedFingersMask = 0
         return events
     }
 
     private func nextFinger() -> Int? {
-        let used = activeFingers
-        return Self.fingers.first { !used.contains($0) }
+        let free = ~usedFingersMask & Self.allFingersMask
+        guard free != 0 else { return nil }
+        return free.trailingZeroBitCount
     }
 }
 

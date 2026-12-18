@@ -89,7 +89,10 @@ final class RemoteSessionModel: ObservableObject {
     @Published private(set) var state: RctlRealtimeConnectionState = .idle
     @Published private(set) var videoAvailable = false
     @Published private(set) var videoHealth: RctlVideoHealth = .waiting
-    @Published private(set) var diagnostics = RctlRealtimeDiagnostics()
+    private(set) var diagnostics = RctlRealtimeDiagnostics()
+    /// Emits when `diagnostics` changes without triggering `objectWillChange`,
+    /// so 1 Hz telemetry ticks do not re-render main session chrome when Tools is closed.
+    let diagnosticsDidChange = PassthroughSubject<Void, Never>()
     @Published private(set) var reconnecting = false
     @Published private(set) var reconnectAttempt = 0
     @Published private(set) var channelStates: [String: RctlRealtimeChannelState] = [:]
@@ -105,9 +108,9 @@ final class RemoteSessionModel: ObservableObject {
     private let localClient: LocalDeviceClient
     private var suspended = false
     private var connectionAttempt: UInt64 = 0
-    private var preparationTask: Task<URLRequest, Error>?
+    nonisolated(unsafe) private var preparationTask: Task<URLRequest, Error>?
     private var keyboardAvailableAt: TimeInterval = 0
-    private var reconnectTask: Task<Void, Never>?
+    nonisolated(unsafe) private var reconnectTask: Task<Void, Never>?
     private var wantsConnection = false
     private var retryableFailure = true
     private var authorizationObserver: AnyCancellable?
@@ -162,6 +165,11 @@ final class RemoteSessionModel: ObservableObject {
     private var sessionScopes: [ControllerScope]?
     private var sessionAuthorizationRevision: Int64?
 
+    deinit {
+        preparationTask?.cancel()
+        reconnectTask?.cancel()
+    }
+
     func connect() async {
         cancelReconnect()
         reconnectAttempt = 0
@@ -179,7 +187,7 @@ final class RemoteSessionModel: ObservableObject {
         state = .signaling
         videoAvailable = false
         videoHealth = .waiting
-        diagnostics = RctlRealtimeDiagnostics()
+        setDiagnostics(RctlRealtimeDiagnostics())
         retryableFailure = true
         channelStates = [:]
         interactionMode = .view
@@ -383,8 +391,14 @@ final class RemoteSessionModel: ObservableObject {
         session.cancelQueuedKeyboardControl()
     }
 
+    private func setDiagnostics(_ next: RctlRealtimeDiagnostics) {
+        guard next != diagnostics else { return }
+        diagnostics = next
+        diagnosticsDidChange.send()
+    }
+
     private func endControl() {
-        interactionMode = .view
+        if interactionMode != .view { interactionMode = .view }
         activeTouches.removeAll()
         keyboardAvailableAt = 0
         session.releaseAllControl()
@@ -423,15 +437,15 @@ final class RemoteSessionModel: ObservableObject {
     func handle(_ event: RctlRealtimeEvent) {
         switch event {
         case let .connection(value):
-            state = value
+            if state != value { state = value }
             if value != .connected {
                 endControl()
             }
             if value == .failed || value == .closed || value == .idle {
-                channelStates = [:]
-                videoAvailable = false
-                videoHealth = .waiting
-                diagnostics = RctlRealtimeDiagnostics()
+                if !channelStates.isEmpty { channelStates = [:] }
+                if videoAvailable { videoAvailable = false }
+                if videoHealth != .waiting { videoHealth = .waiting }
+                setDiagnostics(RctlRealtimeDiagnostics())
             }
             if (value == .failed || value == .closed), retryableFailure { scheduleReconnect() }
         case .firstVideoFrame:
@@ -439,20 +453,22 @@ final class RemoteSessionModel: ObservableObject {
             // Only the separately evaluated health event enables control.
             break
         case let .videoHealth(health):
-            videoHealth = health
-            videoAvailable = health == .flowing
-            if health != .flowing { endControl() }
+            if videoHealth != health { videoHealth = health }
+            let available = health == .flowing
+            if videoAvailable != available { videoAvailable = available }
+            if !available { endControl() }
         case let .diagnostics(value):
-            diagnostics = value
+            setDiagnostics(value)
         case .orientation:
             break
         case let .channel(label, value):
-            channelStates[label] = value
+            if channelStates[label] != value { channelStates[label] = value }
             if label == "control", value != .open {
                 endControl()
             }
         case let .failure(error):
-            errorMessage = error.localizedDescription
+            let message = error.localizedDescription
+            if errorMessage != message { errorMessage = message }
             if error == .authorizationChanged {
                 wantsConnection = false
                 cancelReconnect()

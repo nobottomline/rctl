@@ -172,8 +172,13 @@ class AdminSectionViewController: RCViewController, AppRoutable, UIScrollViewDel
     /// Pull to refresh and Retry.
     func refreshContent() async {
         let stores = observedStores
-        let loads = stores.map { store in Task { @MainActor in await store.refresh() } }
-        for load in loads { await load.value }
+        await withTaskGroup(of: Void.self) { group in
+            for store in stores {
+                group.addTask {
+                    await store.refresh()
+                }
+            }
+        }
     }
 
     // MARK: Lifecycle

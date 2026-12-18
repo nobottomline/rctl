@@ -1,3 +1,4 @@
+import Combine
 import RctlClient
 import UIKit
 
@@ -30,8 +31,15 @@ final class RelayAdminGuestInvitationViewController: RCViewController, UIScrollV
     private let onceNote = RelayAdminGuestNoteView(icon: .eyeOff, text: RelayAdminGuestCopy.shownOnce)
     private let doneButton = RCButton(title: "Done", variant: .secondary, size: .small)
     private var shield: SecretSnapshotShield?
-    private var ticker: Task<Void, Never>?
-    private var copiedReset: Task<Void, Never>?
+    nonisolated(unsafe) private var ticker: Task<Void, Never>?
+    nonisolated(unsafe) private var copiedReset: Task<Void, Never>?
+    private var isViewVisible = false
+    private var lifecycleObservation: AnyCancellable?
+
+    deinit {
+        ticker?.cancel()
+        copiedReset?.cancel()
+    }
 
     /// How long "Copied" stays on the button.
     static let copiedDuration: TimeInterval = 2
@@ -83,11 +91,43 @@ final class RelayAdminGuestInvitationViewController: RCViewController, UIScrollV
         topBar.showsBackButton = false
         topBar.trailingViews = [doneButton]
         view.addSubview(topBar)
+        lifecycleObservation = environment.lifecycle.$isActive
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] active in
+                MainActor.assumeIsolated { self?.sceneActivityChanged(active) }
+            }
         renderNotes()
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        isViewVisible = true
+        startTicker()
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        isViewVisible = false
+        stopTicker()
+        if isMovingFromParent || navigationController == nil {
+            lifecycleObservation = nil
+            discardSecret()
+        }
+    }
+
+    private func sceneActivityChanged(_ active: Bool) {
+        if active {
+            guard isViewVisible else { return }
+            renderNotes()
+            startTicker()
+        } else {
+            stopTicker()
+        }
+    }
+
+    private func startTicker() {
+        guard invitation != nil else { return }
         ticker?.cancel()
         ticker = Task { @MainActor [weak self] in
             while !Task.isCancelled {
@@ -97,14 +137,14 @@ final class RelayAdminGuestInvitationViewController: RCViewController, UIScrollV
         }
     }
 
-    override func viewDidDisappear(_ animated: Bool) {
-        super.viewDidDisappear(animated)
+    private func stopTicker() {
         ticker?.cancel()
         ticker = nil
-        if isMovingFromParent || navigationController == nil {
-            discardSecret()
-        }
     }
+
+#if DEBUG
+    var isTickerRunningForTesting: Bool { ticker != nil }
+#endif
 
     override func accessibilityPerformEscape() -> Bool {
         close()

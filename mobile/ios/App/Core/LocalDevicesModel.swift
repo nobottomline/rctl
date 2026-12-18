@@ -31,11 +31,16 @@ final class LocalDevicesModel: ObservableObject {
     private let browser = LocalDeviceBrowser()
     private let resolver = LocalDeviceResolver()
     private var foreground = false
-    private var selection: Task<LocalDeviceProfile, Error>?
+    nonisolated(unsafe) private var selection: Task<LocalDeviceProfile, Error>?
     private let defaults: UserDefaults
     private let storageKey = "rctl.controller.local-devices.v1"
     private var revision: UInt64 = 0
-    private var probe: Task<Void, Never>?
+    nonisolated(unsafe) private var probe: Task<Void, Never>?
+
+    deinit {
+        probe?.cancel()
+        selection?.cancel()
+    }
 
     init(defaults: UserDefaults = .standard, client: LocalDeviceClient = LocalDeviceClient()) {
         self.defaults = defaults
@@ -43,9 +48,9 @@ final class LocalDevicesModel: ObservableObject {
         discoveryEnabled = defaults.bool(forKey: "rctl.controller.discovery.enabled")
         browser.onChange = { [weak self] in
             guard let self else { return }
-            nearby = browser.devices
-            discoveryState = browser.state
-            discoverySearchSettled = browser.searchSettled
+            if nearby != browser.devices { nearby = browser.devices }
+            if discoveryState != browser.state { discoveryState = browser.state }
+            if discoverySearchSettled != browser.searchSettled { discoverySearchSettled = browser.searchSettled }
         }
         if let data = defaults.data(forKey: storageKey) {
             do {
@@ -152,7 +157,9 @@ final class LocalDevicesModel: ObservableObject {
         guard foreground, !discoveryEnabled, !selectingNearby else { return }
         let snapshot = devices
         guard !snapshot.isEmpty else { return }
-        for device in snapshot { reachability[device.id] = .checking }
+        var checking = reachability
+        for device in snapshot { checking[device.id] = .checking }
+        if checking != reachability { reachability = checking }
         let client = client
         let task = Task { @MainActor [weak self] in
             await withTaskGroup(of: (UUID, LocalDeviceReachability).self) { group in
@@ -187,9 +194,13 @@ final class LocalDevicesModel: ObservableObject {
         probe = nil
         // A cancelled probe never reports; rows must not keep a spinner
         // (for example when discovery takes over, which refuses to probe).
-        for (id, state) in reachability where state == .checking {
-            reachability[id] = .unknown
+        var updated = reachability
+        var changed = false
+        for (id, state) in updated where state == .checking {
+            updated[id] = .unknown
+            changed = true
         }
+        if changed { reachability = updated }
     }
 
     private func persist(_ updated: [LocalDeviceProfile]) throws {
