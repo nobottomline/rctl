@@ -53,6 +53,17 @@ final class RemotePhotosViewController: RCViewController, UICollectionViewDelega
     private var lastGridColumns: Int = 0
     private var cachedTilePixelSize: Int = 256
     private var lastGeneration: Int = 0
+    private var lastPagingState: PagingState?
+
+    /// Everything the grid footer shows. A change re-configures the visible
+    /// footer; the data source only configures one when it is dequeued.
+    private struct PagingState: Equatable {
+        var loadMoreError: String?
+        var isLoadingMore: Bool
+        var hasMore: Bool
+        var loaded: Int
+        var total: Int
+    }
     private var lastAppliedItemsRevision: Int = -1
     private var lastAppliedLoadedSnapshot: Bool = false
 
@@ -158,6 +169,7 @@ final class RemotePhotosViewController: RCViewController, UICollectionViewDelega
 
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(didEnterBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
+        center.addObserver(self, selector: #selector(willEnterForeground), name: UIApplication.willEnterForegroundNotification, object: nil)
         center.addObserver(self, selector: #selector(keyboardWillChangeFrame(_:)), name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
         center.addObserver(self, selector: #selector(keyboardWillChangeFrame(_:)), name: UIResponder.keyboardWillHideNotification, object: nil)
 
@@ -241,18 +253,7 @@ final class RemotePhotosViewController: RCViewController, UICollectionViewDelega
                 withReuseIdentifier: RemotePhotosFooterView.reuseIdentifier,
                 for: indexPath
             ) as! RemotePhotosFooterView
-            guard let self else { return footer }
-            if let error = self.model.loadMoreError {
-                footer.configure(.failed(error)) { [weak self] in self?.model.retryLoadMore() }
-            } else if self.model.isLoadingMore {
-                footer.configure(.loading, onRetry: nil)
-            } else if self.model.hasMore {
-                footer.configure(.more(loaded: self.model.items.count, total: self.model.totalCount)) { [weak self] in
-                    self?.model.loadMoreIfNeeded()
-                }
-            } else {
-                footer.configure(.hidden, onRetry: nil)
-            }
+            self?.configureFooter(footer)
             return footer
         }
         return source
@@ -275,7 +276,9 @@ final class RemotePhotosViewController: RCViewController, UICollectionViewDelega
 
         transferBanner.apply(model.activeTransfer)
 
-        if let bannerMessage = model.staleError {
+        // A failed page shows here too, so Retry stays reachable even when
+        // the footer is scrolled out of view.
+        if let bannerMessage = model.staleError ?? model.loadMoreError {
             staleBanner.configure(message: bannerMessage)
             staleBanner.isHidden = false
         } else {
@@ -374,7 +377,41 @@ final class RemotePhotosViewController: RCViewController, UICollectionViewDelega
         if abs(gridLayout.footerReferenceSize.height - footerHeight) > 0.5 {
             gridLayout.footerReferenceSize = CGSize(width: collectionView.bounds.width, height: footerHeight)
         }
+        let pagingState = currentPagingState
+        if pagingState != lastPagingState {
+            lastPagingState = pagingState
+            for case let footer as RemotePhotosFooterView in collectionView.visibleSupplementaryViews(ofKind: UICollectionView.elementKindSectionFooter) {
+                configureFooter(footer)
+            }
+        }
         view.setNeedsLayout()
+    }
+
+    private var currentPagingState: PagingState {
+        PagingState(loadMoreError: model.loadMoreError, isLoadingMore: model.isLoadingMore, hasMore: model.hasMore,
+                    loaded: model.items.count, total: model.totalCount)
+    }
+
+    private func configureFooter(_ footer: RemotePhotosFooterView) {
+        if let error = model.loadMoreError {
+            footer.configure(.failed(error)) { [weak self] in self?.model.retryLoadMore() }
+        } else if model.isLoadingMore {
+            footer.configure(.loading, onRetry: nil)
+        } else if model.hasMore {
+            footer.configure(.more(loaded: model.items.count, total: model.totalCount)) { [weak self] in
+                self?.model.loadMoreIfNeeded()
+            }
+        } else {
+            footer.configure(.hidden, onRetry: nil)
+        }
+    }
+
+    var isNoticeBannerVisibleForTesting: Bool { !staleBanner.isHidden }
+
+    /// Test hook: what the visible grid footer currently shows.
+    var visibleFooterStateForTesting: String? {
+        collectionView.visibleSupplementaryViews(ofKind: UICollectionView.elementKindSectionFooter)
+            .compactMap { ($0 as? RemotePhotosFooterView)?.stateDescription }.first
     }
 
     private func applySnapshot(ids: [String], forceReload: Bool) {
@@ -677,6 +714,10 @@ final class RemotePhotosViewController: RCViewController, UICollectionViewDelega
         model.suspendForBackground()
     }
 
+    @objc private func willEnterForeground() {
+        model.resumeFromBackground()
+    }
+
     @objc private func keyboardWillChangeFrame(_ notification: Notification) {
         guard let endFrame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect,
               let window = view.window else { return }
@@ -757,6 +798,7 @@ private final class RemotePhotosFooterView: UICollectionReusableView {
     private let spinner = RCSpinner(diameter: 20, lineWidth: 2)
     private let button = RCButton(title: "Load more", variant: .secondary, size: .small)
     private var action: (() -> Void)?
+    private(set) var stateDescription = "hidden"
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -773,6 +815,12 @@ private final class RemotePhotosFooterView: UICollectionReusableView {
 
     func configure(_ state: State, onRetry: (() -> Void)?) {
         action = onRetry
+        switch state {
+        case .hidden: stateDescription = "hidden"
+        case .loading: stateDescription = "loading"
+        case .more: stateDescription = "more"
+        case .failed: stateDescription = "failed"
+        }
         switch state {
         case .hidden:
             spinner.stopAnimating()

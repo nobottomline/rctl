@@ -135,6 +135,11 @@ final class RemotePhotoViewerViewController: RCViewController, UICollectionViewD
         }
     }
 
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        releaseDismissedPlayer()
+    }
+
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         if isMovingFromParent || parent == nil {
@@ -375,31 +380,46 @@ final class RemotePhotoViewerViewController: RCViewController, UICollectionViewD
                     self?.model.fileStore.remove(tempFile)
                     return
                 }
-                self.playbackTask = nil
                 self.playbackBannerState = nil
                 self.updateChromeForCurrentAsset()
 
                 if isMotionVideo {
+                    self.playbackTask = nil
                     self.presentVideoPlayer(file: tempFile)
+                    return
+                }
+                // `playbackTask` stays set while decoding so paging away or
+                // closing cancels the decode too.
+                let animated = await Self.decodeAnimation(at: tempFile.url)
+                self.cleanupPlaybackTempFile(tempFile)
+                guard !Task.isCancelled, self.currentAsset?.id == asset.id else { return }
+                if let animated,
+                   let cell = self.collectionView.cellForItem(at: IndexPath(item: self.currentIndex, section: 0)) as? RemotePhotoViewerPageCell {
+                    cell.showAnimatedImage(animated)
                 } else {
-                    let animated = await Task.detached(priority: .userInitiated) {
-                        RemotePhotoThumbnailCache.decodeAnimatedImage(from: tempFile.url)
-                    }.value
-                    self.model.fileStore.remove(tempFile)
-                    self.playbackTempFile = nil
-                    if let animated,
-                       let cell = self.collectionView.cellForItem(at: IndexPath(item: self.currentIndex, section: 0)) as? RemotePhotoViewerPageCell {
-                        cell.showAnimatedImage(animated)
-                    } else {
-                        RCToast.show("Could not decode animated image", tone: .error, duration: 3.0)
-                    }
+                    RCToast.show("Could not decode animated image", tone: .error, duration: 3.0)
                 }
             } catch is CancellationError {
                 self?.cleanupPlaybackTempFile(tempFile)
             } catch {
-                self?.cleanupPlaybackTempFile(tempFile)
+                guard let self else { return }
+                self.cleanupPlaybackTempFile(tempFile)
+                guard !Task.isCancelled, self.currentAsset?.id == asset.id else { return }
                 RCToast.show("Playback failed", message: RemotePhotosModel.describe(error, fallback: "Could not load original media."), tone: .error, duration: 3.5)
             }
+        }
+    }
+
+    /// Decodes off the main actor; cancelling the calling task stops the
+    /// decode between frames.
+    private nonisolated static func decodeAnimation(at url: URL) async -> UIImage? {
+        let decode = Task.detached(priority: .userInitiated) {
+            RemotePhotoThumbnailCache.decodeAnimatedImage(from: url)
+        }
+        return await withTaskCancellationHandler {
+            await decode.value
+        } onCancel: {
+            decode.cancel()
         }
     }
 
@@ -408,6 +428,9 @@ final class RemotePhotoViewerViewController: RCViewController, UICollectionViewD
         let player = AVPlayer(playerItem: playerItem)
         let playerVC = AVPlayerViewController()
         playerVC.player = player
+        // Full screen, so this controller's `viewDidAppear` marks the
+        // player's dismissal and releases it (`releaseDismissedPlayer`).
+        playerVC.modalPresentationStyle = .fullScreen
         activePlayerController = playerVC
 
         playerFailureCancellable = NotificationCenter.default
@@ -428,6 +451,14 @@ final class RemotePhotoViewerViewController: RCViewController, UICollectionViewD
         present(playerVC, animated: true) {
             player.play()
         }
+    }
+
+    /// The player was closed by the user: drop the player, its item and the
+    /// downloaded video now instead of whenever AVKit frees the controller.
+    func releaseDismissedPlayer() {
+        guard playerFailureCancellable != nil,
+              activePlayerController?.presentingViewController == nil else { return }
+        stopActivePlayer()
     }
 
     private func stopActivePlayer() {
