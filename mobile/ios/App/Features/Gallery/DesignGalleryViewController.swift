@@ -29,7 +29,7 @@ struct GallerySection {
 @MainActor
 enum GalleryCatalog {
     static func allSections() -> [GallerySection] {
-        primitives() + lists() + chrome() + menus() + modals()
+        primitives() + lists() + admin() + chrome() + menus() + modals()
     }
 }
 
