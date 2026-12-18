@@ -1,4 +1,5 @@
 import type { CSSProperties } from "react"
+import { createPortal } from "react-dom"
 import { Toaster as Sonner } from "sonner"
 import { CircleCheckIcon, InfoIcon, LoaderCircleIcon, OctagonXIcon, TriangleAlertIcon } from "lucide-react"
 import { useTheme } from "../../lib/theme/store"
@@ -6,11 +7,13 @@ import { useTheme } from "../../lib/theme/store"
 /*
  * Toasts go through lib/toast (same message never stacks; how long one stays
  * depends on what it asks). Sonner's focus hotkey is turned off: every
- * keystroke on this page belongs to the device or the terminal.
+ * keystroke on this page belongs to the device or the terminal. Toasts render
+ * into <body>, beside the panel dialogs (components/Sheet), so they stay above
+ * a viewer or confirmation that reports through them.
  */
 function Toaster() {
   const { resolved } = useTheme()
-  return (
+  return createPortal(
     <Sonner
       theme={resolved}
       position="bottom-center"
@@ -51,7 +54,8 @@ function Toaster() {
           closeButton: "cn-toast-close",
         },
       }}
-    />
+    />,
+    document.body,
   )
 }
 

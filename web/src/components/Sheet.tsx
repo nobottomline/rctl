@@ -1,5 +1,6 @@
 import { ChevronDown, ChevronUp, X } from 'lucide-react'
 import { useEffect, useId, useRef, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import { DETENTS } from '../lib/panelLayout'
 import { usePanelPlacement, type PanelPlacement } from './StageLayout'
 import { cn } from '../lib/cn'
@@ -124,7 +125,10 @@ function useDialogKeys(
 
 // A modal overlay stacked on top of a Sheet (confirm dialogs, media viewer,
 // camera view): full dialog semantics so Escape and keyboard navigation stay
-// inside the overlay and never leak to the parent sheet.
+// inside the overlay and never leak to the parent sheet. It renders into
+// <body>, above the whole layout: inside the panel it would share the
+// panel's stacking context and sit under chrome such as the compatibility
+// banner. `data-local-ui` and the dialog role keep its keys from the device.
 export function DialogOverlay({
   onClose,
   className,
@@ -141,17 +145,19 @@ export function DialogOverlay({
 }) {
   const surface = useRef<HTMLDivElement>(null)
   useDialogKeys(surface, onClose, guardClose)
-  return (
+  return createPortal(
     <div
       ref={surface}
       role="dialog"
       aria-modal="true"
       aria-label={ariaLabel}
       tabIndex={-1}
+      data-local-ui
       className={cn('outline-none', className)}
     >
       {children}
-    </div>
+    </div>,
+    document.body,
   )
 }
 
@@ -193,10 +199,9 @@ export function Sheet({
   }, [active])
   const onKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
     if (event.key !== 'Escape' || event.defaultPrevented || !closable) return
-    // A confirmation or viewer stacked on this panel owns its own Escape.
-    const target = event.target as HTMLElement
-    const overlay = target.closest('[role="dialog"]')
-    if (overlay && region.current?.contains(overlay)) return
+    // A confirmation or viewer stacked on this panel owns its own Escape. It
+    // renders into <body>, so its keys reach this handler through React only.
+    if ((event.target as HTMLElement).closest('[role="dialog"]')) return
     event.preventDefault()
     onClose()
   }
