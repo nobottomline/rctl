@@ -38,6 +38,15 @@ const MIN = 60
 const HOUR = 3600
 const DAY = 86400
 
+/**
+ * ADMIN_FIXTURE_RELAY_ADMIN=1: a relay that supports relay administration
+ * from a phone (controller.relay_admin_v1), with a phone holding it and
+ * the activity it took. Off by default, as on the current relay, which
+ * rejects the scope.
+ */
+export const RELAY_ADMIN = process.env.ADMIN_FIXTURE_RELAY_ADMIN === '1'
+
+
 export interface FixtureDevice extends Device {
   local_access: boolean
   info: {
@@ -253,7 +262,7 @@ function buildControllers(now: number): Controller[] {
       name: "Ilsa's iPhone",
       platform: 'ios',
       status: 'active',
-      scopes: [...ALL_SCOPES, 'relay.admin'],
+      scopes: RELAY_ADMIN ? [...ALL_SCOPES, 'relay.admin'] : [...ALL_SCOPES],
       authorization_revision: 3,
       created_at: now - 63 * DAY,
       last_seen_at: now - 25,
@@ -571,20 +580,24 @@ function buildAudit(now: number, s: Omit<FixtureState, 'audit' | 'hostUpdates' |
     else if (r < 0.97) admin(ts, 'admin_host_update_request', { action: pick(['check', 'install']) })
     else if (r < 0.98) {
       // Administered from a phone with relay.admin: the admin event carries
-      // the controller as its actor.
+      // the controller as its actor. Without that scenario, an approval.
       const d = pick(named)
       const c = activeControllers[0]
-      out.push({
-        ts,
-        event: rand() < 0.5 ? 'admin_device_local_access_changed' : 'admin_device_respring_requested',
-        ip: c.last_ip || pick(ips),
-        method: 'POST',
-        path: '/api/controller/admin',
-        detail: JSON.stringify({ device_id: d.id, mode: pick(['lan', 'relay-only']) }),
-        actor_kind: 'controller',
-        actor_id: c.id,
-        actor_label: c.name,
-      })
+      const event = rand() < 0.5 ? 'admin_device_local_access_changed' : 'admin_device_respring_requested'
+      const mode = pick(['lan', 'relay-only'])
+      if (!RELAY_ADMIN) admin(ts, 'admin_device_approved', { device_id: d.id })
+      else
+        out.push({
+          ts,
+          event,
+          ip: c.last_ip || pick(ips),
+          method: 'POST',
+          path: '/api/controller/admin',
+          detail: JSON.stringify({ device_id: d.id, mode }),
+          actor_kind: 'controller',
+          actor_id: c.id,
+          actor_label: c.name,
+        })
     }
     else
       out.push({
@@ -648,18 +661,20 @@ function buildAudit(now: number, s: Omit<FixtureState, 'audit' | 'hostUpdates' |
     actor_kind: 'system',
     actor_id: 'relay',
   })
-  byPhone(now - 41 * MIN, 'admin_device_local_access_changed', { device_id: named[0].id, mode: 'relay-only' }, `/api/controller/admin/devices/${named[0].id}/local-access`)
-  byPhone(now - 3 * HOUR, 'admin_device_local_access_changed', { device_id: named[1].id, mode: 'lan' }, `/api/controller/admin/devices/${named[1].id}/local-access`)
-  byPhone(now - 50 * MIN, 'admin_device_respring_requested', { device_id: named[0].id }, `/api/controller/admin/devices/${named[0].id}/respring`)
-  byPhone(now - 5 * HOUR, 'admin_host_update_request', { action: '/check' }, '/api/controller/admin/host-updates/check')
-  byPhone(now - 20 * HOUR, 'admin_session_revoked', { session_id: hex(32), current_revoked: false }, '/api/controller/admin/sessions/revoke')
-  byPhone(now - 4 * DAY, 'admin_all_sessions_revoked', { revoked: 3 }, '/api/controller/admin/sessions/revoke-all')
-  admin(now - 2 * HOUR, 'controller_permissions_changed', {
-    controller_id: phone.id,
-    previous_scopes: ['screen.view', 'device.control'],
-    scopes: ['screen.view', 'device.control', 'relay.admin'],
-    authorization_revision: 4,
-  }, `/api/admin/controllers/${phone.id}/permissions`)
+  if (RELAY_ADMIN) {
+    byPhone(now - 41 * MIN, 'admin_device_local_access_changed', { device_id: named[0].id, mode: 'relay-only' }, `/api/controller/admin/devices/${named[0].id}/local-access`)
+    byPhone(now - 3 * HOUR, 'admin_device_local_access_changed', { device_id: named[1].id, mode: 'lan' }, `/api/controller/admin/devices/${named[1].id}/local-access`)
+    byPhone(now - 50 * MIN, 'admin_device_respring_requested', { device_id: named[0].id }, `/api/controller/admin/devices/${named[0].id}/respring`)
+    byPhone(now - 5 * HOUR, 'admin_host_update_request', { action: '/check' }, '/api/controller/admin/host-updates/check')
+    byPhone(now - 20 * HOUR, 'admin_session_revoked', { session_id: hex(32), current_revoked: false }, '/api/controller/admin/sessions/revoke')
+    byPhone(now - 4 * DAY, 'admin_all_sessions_revoked', { revoked: 3 }, '/api/controller/admin/sessions/revoke-all')
+    admin(now - 2 * HOUR, 'controller_permissions_changed', {
+      controller_id: phone.id,
+      previous_scopes: ['screen.view', 'device.control'],
+      scopes: ['screen.view', 'device.control', 'relay.admin'],
+      authorization_revision: 4,
+    }, `/api/admin/controllers/${phone.id}/permissions`)
+  }
   const goneId = token('ctl')
   out.push({
     ts: now - 15 * DAY,
@@ -765,7 +780,7 @@ export function relayStatus(state: FixtureState): RelayStatus {
       'capability.negotiation',
       'update.orchestration',
       'package.personalization',
-      'controller.relay_admin_v1',
+      ...(RELAY_ADMIN ? ['controller.relay_admin_v1'] : []),
     ],
     update_configured: true,
     update_target_version: DEVICE_TARGET,

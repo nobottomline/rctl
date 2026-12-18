@@ -17,7 +17,8 @@ import type { Controller, ControllerScope } from "@/types"
  *
  * Every save names the authorization revision the edit started from; the
  * relay refuses it (409) when the permissions changed meanwhile, from
- * another browser or a phone with relay administration. Changes seen
+ * another browser (or, on a relay that supports it, a phone with relay
+ * administration). Changes seen
  * before saving are caught too: when the poll brings a newer revision, an
  * untouched editor follows it, and an edited one says so and offers
  * Reload permissions instead of overwriting what someone else saved.
@@ -125,7 +126,7 @@ function Editor({ controller }: { controller: Controller }) {
             setDraft(next)
             if (!conflict) setError("")
           }}
-          offerRelayAdmin={relayAdminOffered(status, [...base.scopes, ...draft])}
+          offerRelayAdmin={relayAdminOffered(status, base.scopes)}
           disabled={saving || stale}
         />
         {noticeShown && (

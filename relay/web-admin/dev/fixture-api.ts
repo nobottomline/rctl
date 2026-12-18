@@ -462,7 +462,7 @@ route('POST', '/api/admin/controllers/:id/permissions', (ctx) => {
   const c = find(ctx.state.controllers, ctx.params.id, 'controller')
   if (c.status !== 'active') throw new HttpError(409, 'controller_revoked')
   if (drift) {
-    // Someone else (here: a phone with relay.admin) saved first.
+    // Someone else saved first.
     drift = false
     driftPermissions(ctx.state, c)
   }
@@ -512,7 +512,10 @@ const RELAY_ID = token('relay')
 // Set by /__fixture/drift: the next permission save loses a race.
 let drift = false
 
-/** Another admin's save, from a phone with relay administration. */
+/**
+ * Someone else's save: another browser admin, or with the relay-admin
+ * scenario a phone with relay administration.
+ */
 function driftPermissions(state: FixtureState, c: FixtureState['controllers'][number]) {
   const has = c.scopes.includes('audio.listen')
   c.scopes = has ? c.scopes.filter((s) => s !== 'audio.listen') : [...c.scopes, 'audio.listen']
@@ -525,7 +528,7 @@ function driftPermissions(state: FixtureState, c: FixtureState['controllers'][nu
     event: 'controller_permissions_changed',
     ip: phone?.last_ip || '198.51.100.23',
     method: 'POST',
-    path: `/api/controller/admin/controllers/${c.id}/permissions`,
+    path: phone ? `/api/controller/admin/controllers/${c.id}/permissions` : `/api/admin/controllers/${c.id}/permissions`,
     detail: JSON.stringify({ controller_id: c.id, scopes: c.scopes, authorization_revision: c.authorization_revision }),
     ...(phone ? { actor_kind: 'controller' as const, actor_id: phone.id, actor_label: phone.name } : { actor_kind: 'admin' as const }),
   })
@@ -672,6 +675,10 @@ const CONTROL_PAGE = `<!doctype html><meta charset="utf-8"><meta name="viewport"
  *   /__fixture/claim               a phone scans the newest pairing code
  *   /__fixture/drift?on=1          the next controller permission save loses
  *                                  a race: someone saved first, so it gets 409
+ *   ADMIN_FIXTURE_RELAY_ADMIN=1    a relay with relay administration from a
+ *                                  phone (controller.relay_admin_v1): a phone
+ *                                  holding relay.admin and its activity. Off
+ *                                  by default, as on the current relay
  *   /__fixture/fail-next?status=500  the next change (any POST) fails so
  *   /__fixture/fail?match=<path part>&status=409&error=<code>&times=1
  *                                  the next matching calls fail that way;

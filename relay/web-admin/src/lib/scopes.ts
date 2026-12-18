@@ -6,8 +6,10 @@ import type { ControllerScope, RelayStatus } from '../types'
  *
  * `relay.admin` is a relay authority, not a device one. It is kept out of
  * the device list on purpose: presets are built from that list and it is
- * never part of one. Only the browser admin can grant or remove it, and the
- * relay checks it on every request; showing it here authorizes nothing.
+ * never part of one. Only a relay that advertises `controller.relay_admin_v1`
+ * accepts it (the current relay rejects it as an unknown scope), so the
+ * console offers it only then; showing it here authorizes nothing, the
+ * relay decides what a controller may do.
  */
 
 export type ScopeOption = { id: ControllerScope; label: string; elevated?: boolean }
@@ -85,12 +87,13 @@ export function holdsRelayAdmin(scopes: readonly string[]): boolean {
 }
 
 /**
- * Whether to offer `relay.admin` at all: the relay says it knows the scope,
- * or the controller already holds it (so it can be removed). Older relays
- * never see it offered.
+ * Whether to offer `relay.admin` at all: only when the relay advertises it.
+ * `saved` is what the relay has stored for a controller: one that holds the
+ * scope already (a relay that advertised it before) shows it so it can be
+ * removed. What is ticked in an unsaved draft never counts.
  */
-export function relayAdminOffered(status: RelayStatus | null, scopes: readonly string[] = []): boolean {
-  return !!status?.features?.includes(RELAY_ADMIN_SCOPE.feature) || holdsRelayAdmin(scopes)
+export function relayAdminOffered(status: RelayStatus | null, saved: readonly string[] = []): boolean {
+  return !!status?.features?.includes(RELAY_ADMIN_SCOPE.feature) || holdsRelayAdmin(saved)
 }
 
 const byId = new Map<string, { label: string; elevated?: boolean }>([

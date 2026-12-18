@@ -33,8 +33,13 @@ console polls (so "Load older" pages), and `/__fixture/audit?paging=0`,
 answer 500, or come back empty.
 For controllers: `/__fixture/claim` makes a phone scan the newest pairing
 code, `/__fixture/drift?on=1` makes the next permission save lose a race
-(409, as if a phone with relay administration saved first), and
+(409, as if someone else saved first), and
 `/__fixture/fail-next?status=500` fails the next change of any kind.
+`ADMIN_FIXTURE_RELAY_ADMIN=1` serves a relay that supports relay
+administration from a phone (it advertises `controller.relay_admin_v1`, one
+phone holds `relay.admin`, and the log shows what it did). It is off by
+default because the relay on `main` rejects that scope; the console offers
+it only when the relay advertises the feature.
 `/__fixture/fail?path=<api path>` is the same as `match=`; `/__fixture/unconfirmed?on=1` makes guest
 revokes and permission changes report a disconnect the device did not confirm.
 A new enrollment token or package is "installed" six seconds later: a device
