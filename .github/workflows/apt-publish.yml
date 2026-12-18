@@ -34,7 +34,7 @@ jobs:
           }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.release.tag_name || inputs.tag }}
+          ref: main
           persist-credentials: false
       - name: Verify and synchronize both package architectures
         env:

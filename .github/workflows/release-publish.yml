@@ -28,6 +28,10 @@ on:
         required: true
         type: string
 
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
@@ -38,12 +42,10 @@ env:
 jobs:
   verify:
     runs-on: ubuntu-24.04
-    concurrency:
-      group: release-${{ inputs.tag }}
-      cancel-in-progress: false
     permissions:
-      contents: read
+      contents: write
       attestations: read
+      actions: read
     outputs:
       version: ${{ steps.release.outputs.version }}
       source_sha: ${{ steps.release.outputs.source_sha }}
@@ -156,9 +158,6 @@ jobs:
   publish:
     needs: [verify]
     runs-on: ubuntu-24.04
-    concurrency:
-      group: release-${{ inputs.tag }}
-      cancel-in-progress: false
     permissions:
       contents: write
       packages: write
@@ -188,6 +187,10 @@ jobs:
           IMAGE_DIGEST: ${{ inputs.image_digest }}
           REPORT_SHA256: ${{ inputs.qualification_sha256 }}
         run: |
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true || {
+            echo "release $TAG is no longer a draft; refusing to overwrite a published release" >&2
+            exit 1
+          }
           awk -v heading="## $VERSION" '
             $0 == heading { found=1; next }
             found && /^## / { exit }
@@ -242,9 +245,6 @@ jobs:
   post-verify:
     needs: [verify, publish]
     runs-on: ubuntu-24.04
-    concurrency:
-      group: release-${{ inputs.tag }}
-      cancel-in-progress: false
     permissions:
       contents: read
       attestations: read
@@ -279,6 +279,19 @@ jobs:
             exit 1
           }
           gh release verify "$TAG"
+
+          pub_state="$(gh release view "$TAG" --json isDraft,isPrerelease,isLatest)"
+          if [[ "$CHANNEL" == stable ]]; then
+            test "$(printf '%s' "$pub_state" | jq -r '.isDraft == false and .isPrerelease == false and .isLatest == true')" = true || {
+              echo "published stable release metadata mismatch: $pub_state" >&2
+              exit 1
+            }
+          else
+            test "$(printf '%s' "$pub_state" | jq -r '.isDraft == false and .isPrerelease == true and .isLatest == false')" = true || {
+              echo "published preview release metadata mismatch: $pub_state" >&2
+              exit 1
+            }
+          fi
 
           expected=()
           while IFS= read -r name; do

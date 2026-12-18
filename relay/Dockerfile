@@ -8,8 +8,8 @@ RUN npm run build
 
 FROM --platform=$BUILDPLATFORM golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS build
 
-ARG TARGETOS=linux
-ARG TARGETARCH=amd64
+ARG TARGETOS
+ARG TARGETARCH
 ARG VERSION=dev
 ARG COMMIT=unknown
 
@@ -18,7 +18,7 @@ COPY relay/go.mod relay/go.sum* ./
 RUN go mod download
 COPY relay/ .
 COPY --from=admin /src/relay/internal/relay/webdist ./internal/relay/webdist
-RUN CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -trimpath \
+RUN CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-$(go env GOARCH)}" go build -trimpath \
     -ldflags="-s -w -X github.com/nobottomline/rctl/relay/internal/relay.Version=${VERSION}" \
     -o /out/rctl-relay ./cmd/rctl-relay
 RUN mkdir -p /out/data

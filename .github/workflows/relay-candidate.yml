@@ -22,6 +22,7 @@ jobs:
       contents: write
       id-token: write
       attestations: write
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -70,11 +71,12 @@ jobs:
           cache-dependency-path: |
             web/package-lock.json
             relay/web-admin/package-lock.json
-      - name: Build browser clients
+      - name: Build browser clients and verify relay race tests
         run: |
           node protocol/generate.mjs --check
           (cd web && npm ci && npm run build)
           (cd relay/web-admin && npm ci && npm run build)
+          (cd relay && go test -race ./... && go vet ./...)
       - name: Assemble exact candidate
         env:
           VERSION: ${{ steps.source.outputs.version }}

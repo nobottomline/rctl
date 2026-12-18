@@ -31,7 +31,7 @@ jobs:
   validate:
     runs-on: ubuntu-24.04
     permissions:
-      contents: read
+      contents: write
       attestations: read
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -96,6 +96,8 @@ jobs:
             declare -A seen=()
             IFS=',' read -r -a tags <<< "$raw_tags"
             for rt in "${tags[@]}"; do
+              rt="${rt#"${rt%%[![:space:]]*}"}"
+              rt="${rt%"${rt##*[![:space:]]}"}"
               [[ -n "$rt" ]] || continue
               printf '%s\n' "$rt" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' || {
                 echo "invalid $lane_name rollback tag: $rt" >&2
@@ -110,13 +112,22 @@ jobs:
                 exit 1
               }
               seen[$rt]=1
+              local rel_meta
+              rel_meta="$(gh release view "$rt" --json isDraft,isPrerelease,assets)" || {
+                echo "$lane_name rollback release not found: $rt" >&2
+                exit 1
+              }
+              [[ "$(printf '%s' "$rel_meta" | jq -r '.isDraft == false and .isPrerelease == false')" == true ]] || {
+                echo "$lane_name rollback tag must be a published stable release (not draft or prerelease): $rt" >&2
+                exit 1
+              }
               gh release verify "$rt" >/dev/null || {
                 echo "$lane_name rollback tag is not a verified immutable release: $rt" >&2
                 exit 1
               }
               local rv="${rt#v}"
               local asset="rctl_${rv}_${arch}.deb"
-              gh release view "$rt" --json assets --jq '.assets[].name' | grep -Fxq "$asset" || {
+              printf '%s' "$rel_meta" | jq -r '.assets[].name' | grep -Fxq "$asset" || {
                 echo "$lane_name rollback release $rt is missing required asset $asset" >&2
                 exit 1
               }
@@ -324,9 +335,12 @@ jobs:
           artifact_urls=("$TARGET_VERSION=https://github.com/$GITHUB_REPOSITORY/releases/download/$TARGET_TAG/$target_package")
           rollback_count=0
           for rollback_tag in "${rollback_tags[@]}"; do
+            rollback_tag="${rollback_tag#"${rollback_tag%%[![:space:]]*}"}"
+            rollback_tag="${rollback_tag%"${rollback_tag##*[![:space:]]}"}"
             [[ -n "$rollback_tag" ]] || continue
             printf '%s\n' "$rollback_tag" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
             test "$rollback_tag" != "$TARGET_TAG"
+            test "$(gh release view "$rollback_tag" --json isDraft,isPrerelease --jq '.isDraft == false and .isPrerelease == false')" = true
             rollback_version="${rollback_tag#v}"
             test -z "${seen_versions[$rollback_version]:-}"
             seen_versions[$rollback_version]=1
