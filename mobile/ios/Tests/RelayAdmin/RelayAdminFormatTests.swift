@@ -140,14 +140,52 @@ final class RelayAdminFormatTests: XCTestCase {
         deleted.actorLabel = "Old phone"
         XCTAssertEqual(RelayAdminActivityFormat.actor(for: deleted, context: context)?.detail, "deleted")
 
-        var guest = RelayAdminAuditEntry(id: 4, event: "guest_session_opened")
+        var guest = RelayAdminAuditEntry(id: 4, event: "guest_session_ended")
         guest.actorKind = .guest
         guest.actorLabel = "Neighbor"
         XCTAssertEqual(RelayAdminActivityFormat.actor(for: guest, context: context)?.label, "Guest Neighbor")
+        // The relay labels a claiming guest "Guest" (guest_access.go).
+        var claim = RelayAdminAuditEntry(id: 6, event: "guest_invitation_claimed")
+        claim.actorKind = .guest
+        claim.actorLabel = "Guest"
+        XCTAssertEqual(RelayAdminActivityFormat.actor(for: claim, context: context)?.label, "Guest")
+        claim.actorLabel = nil
+        XCTAssertEqual(RelayAdminActivityFormat.actor(for: claim, context: context)?.label, "Guest")
+        XCTAssertEqual(RelayAdminActivityFormat.label(for: "guest_session_ended"), "Guest session ended")
 
         var system = RelayAdminAuditEntry(id: 5, event: "history_retention_applied")
         system.actorKind = .system
         XCTAssertEqual(RelayAdminActivityFormat.actor(for: system, context: context)?.label, "Relay")
+    }
+
+    /// Before the sessions or controllers list loads, nobody reads as signed
+    /// out or deleted.
+    func testActorsAreNotCalledGoneBeforeTheirListLoads() {
+        var admin = RelayAdminAuditEntry(id: 1, event: "admin_login")
+        admin.actorKind = .admin
+        admin.actorID = "sess_unknown"
+        XCTAssertEqual(RelayAdminActivityFormat.actor(for: admin, context: .init())?.isLive, true)
+        XCTAssertEqual(RelayAdminActivityFormat.actor(for: admin, context: .init(sessions: []))?.isLive, false)
+
+        var controller = RelayAdminAuditEntry(id: 2, event: "controller_renamed")
+        controller.actorKind = .controller
+        controller.actorID = "ctl_abcdefghijkl"
+        let unknown = RelayAdminActivityFormat.actor(for: controller, context: .init())
+        XCTAssertEqual(unknown?.isLive, true)
+        XCTAssertFalse(unknown?.label.hasPrefix("Deleted") ?? true)
+        XCTAssertEqual(RelayAdminActivityFormat.actor(for: controller, context: .init(controllers: []))?.label, "Deleted controller ctl_abcd…")
+    }
+
+    /// Name limits count runes like the relay, and never split a character.
+    func testNameLimitsCountRunesLikeTheRelay() {
+        let thumbs = String(repeating: "👍🏽", count: 50)   // two scalars each
+        XCTAssertTrue(RelayAdminChoices.exceedsNameLimit(thumbs))
+        let clamped = RelayAdminChoices.clampedName(thumbs)
+        XCTAssertEqual(clamped.unicodeScalars.count, 80)
+        XCTAssertEqual(clamped.count, 40, "Whole characters only")
+        let flags = String(repeating: "a", count: 79) + "🇩🇪"
+        XCTAssertEqual(RelayAdminChoices.clampedName(flags), String(repeating: "a", count: 79), "A flag is not cut in half")
+        XCTAssertEqual(RelayAdminChoices.clampedName("Hall iPad"), "Hall iPad")
     }
 
     func testDetailSummaries() {

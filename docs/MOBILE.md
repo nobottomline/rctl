@@ -216,6 +216,12 @@ Rctl
     RctlProtocol / RctlClient / RctlRealtime
 ```
 
+Relay administration is not a separate app or tab. A controller holding
+`relay.admin` reaches it from the relay section on Devices (a row with pending
+approvals as its badge, and Manage relay in the Relay menu); other controllers
+never see it. The screens, their layout and secret handling are described in
+the [iOS README](../mobile/ios/README.md#relay-administration).
+
 Keep transport and hardware decode in the upstream WebRTC Objective-C SDK. The
 pinned SDK's Metal view accepted decoded frames without presenting them during
 physical-device validation, so the controller uses a bounded Core Image/Metal
@@ -358,7 +364,10 @@ Add a separate controller identity and session model:
 Suggested scopes are `screen.view`, `device.control`, `audio.listen`,
 `microphone.talk`, `camera`, `files.read`, `files.write`, `terminal`,
 `system.destructive`, `device.update` and `relay.admin`. The normal owner preset
-may grant all device scopes, but relay administration remains separate.
+may grant all device scopes; `relay.admin` is never part of a preset. Only the
+password-authenticated browser admin can grant or remove it, and a controller
+holding it administers its relay natively within the limits in
+[CONTROLLER-AUTH.md](CONTROLLER-AUTH.md#relay-administration).
 
 Native HTTPS and WebSocket requests can carry an `Authorization` header. Do not
 put access or refresh credentials in query strings. Continue to use Secure,

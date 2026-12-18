@@ -9,7 +9,7 @@ import UIKit
 /// of its own; it carries the device's route so administration closing
 /// (relay switched, access removed) takes it down with the detail.
 @MainActor
-final class RelayAdminDeviceDiagnosticsViewController: RelayAdminDeviceColumnsViewController {
+final class RelayAdminDeviceDiagnosticsViewController: AdminColumnsSectionViewController {
     let deviceID: String
     private let detail: RelayAdminDeviceDetail
 
@@ -18,7 +18,7 @@ final class RelayAdminDeviceDiagnosticsViewController: RelayAdminDeviceColumnsVi
     private let identity = RelayAdminDeviceFactRows(title: "Identity", identifierPrefix: "admin-diagnostics-identity")
     /// Shown while categories load or when they could not be read.
     private let categoriesStatus = RelayAdminDeviceFactRows(title: "Diagnostics", identifierPrefix: "admin-diagnostics-status")
-    private let categoriesNotice = RelayAdminDeviceNoticeRow()
+    private let categoriesNotice = AdminNoticeRow()
     private var categories: [String: RelayAdminDeviceFactRows] = [:]
     private var categoryOrder: [String] = []
     private var info: RelayAdminDeviceDiagnosticsState?
@@ -45,10 +45,27 @@ final class RelayAdminDeviceDiagnosticsViewController: RelayAdminDeviceColumnsVi
 
     override var observedStores: [any RelayAdminStoring] { [admin.devices, detail.info, detail.diagnostics] }
 
-    /// Device reads only while the device can answer.
-    override var pollingStores: [any RelayAdminStoring] {
-        guard let device = admin.devices.device(id: deviceID), RelayAdminDeviceRules.isReachable(device) else { return [admin.devices] }
-        return [admin.devices, detail.info, detail.diagnostics]
+    /// The device list always; the device's own reads are polled only while
+    /// it can answer, and that changes while the screen is shown.
+    override var pollingStores: [any RelayAdminStoring] { [admin.devices] }
+
+    private var isOnScreen = false
+    private var devicePolling: [RelayAdminPollingToken] = []
+
+    private func updateDevicePolling() {
+        let reachable = admin.devices.device(id: deviceID).map(RelayAdminDeviceRules.isReachable) ?? false
+        if isOnScreen, reachable {
+            if devicePolling.isEmpty { devicePolling = [detail.info.beginPolling(), detail.diagnostics.beginPolling()] }
+        } else if !devicePolling.isEmpty {
+            devicePolling.forEach { $0.end() }
+            devicePolling = []
+        }
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        isOnScreen = false
+        updateDevicePolling()
     }
 
     override func refreshContent() async {
@@ -64,6 +81,10 @@ final class RelayAdminDeviceDiagnosticsViewController: RelayAdminDeviceColumnsVi
         guard admin.devices.hasLoaded else { return .from(admin.devices.state) }
         guard let device = admin.devices.device(id: deviceID) else {
             return .empty(AdminEmptyState(glyph: .tabletSmartphone, title: "Device removed", message: "This device is no longer on the relay."))
+        }
+        if device.status == .revoked {
+            return .empty(AdminEmptyState(glyph: .gauge, title: "Diagnostics unavailable",
+                                          message: "Revoked devices no longer connect, so diagnostics are unavailable."))
         }
         if device.status != .approved {
             return .empty(AdminEmptyState(glyph: .gauge, title: "Diagnostics unavailable", message: "Approve the device to read its diagnostics."))
@@ -81,6 +102,8 @@ final class RelayAdminDeviceDiagnosticsViewController: RelayAdminDeviceColumnsVi
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        isOnScreen = true
+        updateDevicePolling()
         if let device = admin.devices.device(id: deviceID), RelayAdminDeviceRules.isReachable(device), !detail.diagnostics.hasLoaded {
             Task { [detail] in await detail.diagnostics.refreshIfStale(maxAge: 60) }
         }
@@ -89,6 +112,7 @@ final class RelayAdminDeviceDiagnosticsViewController: RelayAdminDeviceColumnsVi
     // MARK: Render
 
     override func renderContent(animated: Bool) {
+        updateDevicePolling()
         if let value = detail.info.value {
             let next = RelayAdminDeviceDiagnosticsState(info: value)
             if next != info {
@@ -129,8 +153,7 @@ final class RelayAdminDeviceDiagnosticsViewController: RelayAdminDeviceColumnsVi
             categoriesStatusShown = true
             guard failure != renderedCategoriesFailure else { return }
             renderedCategoriesFailure = failure
-            let name = admin.devices.device(id: deviceID)?.name ?? "the device"
-            categoriesNotice.configure(text: "Couldn’t read diagnostics. \(RelayAdminDeviceCopy.failureMessage(failure, name: name))",
+            categoriesNotice.configure(text: "Couldn’t read diagnostics. \(failure.message)",
                                        tone: .danger, hint: failure.accessibilityHint)
             categoriesStatus.applyNotice(categoriesNotice, animated: animated)
         } else {
@@ -150,11 +173,11 @@ final class RelayAdminDeviceDiagnosticsViewController: RelayAdminDeviceColumnsVi
 
     // MARK: Layout
 
-    override func columnSections() -> [(view: UIView, column: Column)] {
+    override func columnItems() -> [ColumnItem] {
         var sections: [UIView] = [hardware.section, system.section]
         if showsIdentity { sections.append(identity.section) }
         sections += categoryOrder.compactMap { categories[$0]?.section }
         if categoriesStatusShown { sections.append(categoriesStatus.section) }
-        return sections.map { (view: $0, column: .balanced) }
+        return sections.map { ColumnItem(view: $0, column: .balanced) }
     }
 }

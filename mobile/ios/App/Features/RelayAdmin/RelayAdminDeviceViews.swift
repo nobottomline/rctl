@@ -85,7 +85,7 @@ final class RelayAdminDeviceFactRows {
     }
 
     /// One message in place of the rows.
-    func applyNotice(_ notice: RelayAdminDeviceNoticeRow, animated: Bool) {
+    func applyNotice(_ notice: AdminNoticeRow, animated: Bool) {
         section.setItems([RCListGroupView.Item(id: "notice", view: notice)], animated: animated)
     }
 
@@ -152,128 +152,6 @@ final class RelayAdminDeviceSkeletonRow: RCView, RCListGroupRow {
         let barWidth = min(layout.valueFrame.width, layout.isStacked ? layout.valueFrame.width * 0.5 : 96)
         let x = layout.isStacked || effectiveUserInterfaceLayoutDirection == .rightToLeft ? layout.valueFrame.minX : layout.valueFrame.maxX - barWidth
         bar.frame = CGRect(x: x, y: layout.valueFrame.midY - barHeight / 2, width: barWidth, height: barHeight)
-    }
-}
-
-// MARK: - Notice row
-
-/// One sentence in a card where rows would be: why live info is missing,
-/// or that a read failed.
-@MainActor
-final class RelayAdminDeviceNoticeRow: RCView, RCListGroupRow {
-    private let label = RCLabel(style: .subheadline, color: RCColor.textSecondary, lines: 0)
-    var groupHighlightHandler: ((UIView, Bool) -> Void)?
-    var groupSizeHandler: ((UIView, Bool) -> Void)?
-
-    private static let insets = UIEdgeInsets(top: 12, left: 16, bottom: 12, right: 16)
-
-    override func setUp() {
-        isAccessibilityElement = true
-        accessibilityTraits = .staticText
-        addSubview(label)
-    }
-
-    func configure(text: String, tone: RelayAdminDeviceTone = .neutral, hint: String? = nil) {
-        let color = tone == .danger ? RCColor.dangerText : RCColor.textSecondary
-        let changed = label.text != text
-        label.text = text
-        label.color = color
-        accessibilityLabel = text
-        accessibilityHint = hint
-        guard changed, bounds.width > 0 else { return }
-        if let groupSizeHandler {
-            groupSizeHandler(self, window != nil)
-        } else {
-            superview?.setNeedsLayout()
-        }
-    }
-
-    var text: String? { label.text }
-
-    override func sizeThatFits(_ size: CGSize) -> CGSize {
-        let width = max(0, size.width - Self.insets.left - Self.insets.right)
-        let height = label.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
-        return CGSize(width: size.width, height: max(RCLayout.minimumHitTarget, ceil(height + Self.insets.top + Self.insets.bottom)))
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        label.frame = bounds.inset(by: Self.insets)
-    }
-}
-
-// MARK: - Header badges
-
-/// The device's status badges under its name ("Approved", "Online",
-/// "Update available"). Wraps onto more lines when they do not fit; read by
-/// VoiceOver as one sentence.
-@MainActor
-final class RelayAdminDeviceBadgesView: RCView {
-    private var badges: [RCStatusBadge] = []
-    private var values: [RelayAdminDeviceBadge] = []
-
-    private static let spacing: CGFloat = RCSpace.sm
-
-    override func setUp() {
-        isAccessibilityElement = true
-        accessibilityTraits = .staticText
-        accessibilityIdentifier = "admin-device-badges"
-    }
-
-    func configure(_ next: [RelayAdminDeviceBadge], animated: Bool) {
-        guard next != values else { return }
-        values = next
-        while badges.count < next.count {
-            let badge = RCStatusBadge()
-            badge.isAccessibilityElement = false
-            badges.append(badge)
-            addSubview(badge)
-        }
-        for (index, badge) in badges.enumerated() {
-            if index < next.count {
-                badge.isHidden = false
-                badge.configure(text: next[index].text, tone: next[index].tone.badgeTone, animated: animated && window != nil)
-            } else {
-                badge.isHidden = true
-            }
-        }
-        accessibilityLabel = next.map(\.text).joined(separator: ", ")
-        setNeedsLayout()
-    }
-
-    private func frames(width: CGFloat) -> (frames: [CGRect], height: CGFloat) {
-        var x: CGFloat = 0
-        var y: CGFloat = 0
-        var lineHeight: CGFloat = 0
-        var frames: [CGRect] = []
-        for badge in badges where !badge.isHidden {
-            var size = badge.sizeThatFits(.zero)
-            size.width = min(size.width, width)
-            if x > 0, x + size.width > width {
-                x = 0
-                y += lineHeight + Self.spacing
-                lineHeight = 0
-            }
-            frames.append(CGRect(origin: CGPoint(x: x, y: y), size: size))
-            x += size.width + Self.spacing
-            lineHeight = max(lineHeight, size.height)
-        }
-        return (frames, frames.isEmpty ? 0 : y + lineHeight)
-    }
-
-    override func sizeThatFits(_ size: CGSize) -> CGSize {
-        CGSize(width: size.width, height: frames(width: size.width).height)
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        let resolved = frames(width: bounds.width).frames
-        for (badge, frame) in zip(badges.filter { !$0.isHidden }, resolved) {
-            badge.frame = frame
-            if effectiveUserInterfaceLayoutDirection == .rightToLeft {
-                badge.frame.origin.x = bounds.width - frame.maxX
-            }
-        }
     }
 }
 

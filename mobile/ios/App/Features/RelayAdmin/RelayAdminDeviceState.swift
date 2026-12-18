@@ -53,6 +53,14 @@ enum RelayAdminDeviceDisplay {
         return isRelease(current, olderThan: target)
     }
 
+    /// The device runs something older than `target`. The relay's own answer
+    /// wins when it sent one; an unknown version counts as behind.
+    static func isBehind(_ device: RelayAdminDevice, target: String) -> Bool {
+        if let answer = device.updateAvailable { return answer }
+        guard let current = version(of: device) else { return true }
+        return isRelease(current, olderThan: target)
+    }
+
     /// Numeric comparison of dotted releases ("0.4.10" is newer than "0.4.9").
     /// Releases that do not parse compare as different, so a mismatch is
     /// still reported.
@@ -306,6 +314,12 @@ enum RelayAdminDeviceAction: String, CaseIterable, Equatable, Sendable {
 
     var isDestructive: Bool { self == .revoke || self == .delete }
 
+    /// Why an offered action cannot run right now (shown disabled with this
+    /// line), or nil when it can.
+    func unavailableReason(for device: RelayAdminDevice) -> String? {
+        self == .approve && !RelayAdminDeviceRules.canApprove(device) ? RelayAdminDeviceCopy.approvalNeedsConnectionShort : nil
+    }
+
     /// In order: details, approve (pending), revoke (approved), local network
     /// access (approved, online, compatible, policy feature), update (the
     /// relay has a newer release for the device's lane and it can install it),
@@ -352,6 +366,11 @@ enum RelayAdminDeviceDetailAction: String, CaseIterable, Equatable, Sendable {
 
     /// Respring, revoke and delete sit in the danger zone.
     var isDangerZone: Bool { self == .respring || self == .revoke || self == .delete }
+
+    /// Why an offered action cannot run right now, or nil when it can.
+    func unavailableReason(for device: RelayAdminDevice) -> String? {
+        self == .approve && !RelayAdminDeviceRules.canApprove(device) ? RelayAdminDeviceCopy.approvalNeedsConnection : nil
+    }
 
     var isDestructive: Bool { isDangerZone }
 
@@ -417,6 +436,12 @@ enum RelayAdminDeviceCopy {
                           actionTitle: "Restart SpringBoard", glyph: .rotateCcw)
     }
 
+    /// A pending device receives its credential when it is approved, so it
+    /// must be connected then (see `RelayAdminDeviceRules.canApprove`).
+    static let approvalNeedsConnection = "Turn the device on and connect it to the relay to approve it — it receives its credential at approval."
+    /// The same for a menu line, which has room for two short lines.
+    static let approvalNeedsConnectionShort = "Turn it on and connect it first. It receives its credential at approval."
+
     // Device-owner prompts complete "rctl needs to …".
     static func approveReason(name: String) -> String { "approve “\(name)”" }
     static func updateReason(name: String) -> String { "update “\(name)”" }
@@ -435,19 +460,6 @@ enum RelayAdminDeviceCopy {
     }
 
     static let copiedIDToast = AdminToast(title: "Device ID copied")
-
-    /// Failure text for device actions: the central copy, plus the codes
-    /// only device screens meet.
-    static func failureMessage(_ failure: RelayAdminFailure, name: String) -> String {
-        switch failure.code {
-        case "protocol_major_mismatch":
-            "“\(name)” uses a protocol this relay does not support. Update it with a package instead."
-        case "approved_relay_required":
-            RelayAdminLocalAccessCopy.approvedRelayRequired(name: name)
-        default:
-            failure.message
-        }
-    }
 }
 
 private extension String {

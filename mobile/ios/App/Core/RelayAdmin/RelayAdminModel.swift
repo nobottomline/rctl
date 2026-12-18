@@ -31,8 +31,8 @@ struct RelayAdminContext: Equatable, Sendable {
 }
 
 /// The relay an administration action was confirmed for.
-/// `AdminSectionViewController.perform` binds it for the action's task, and
-/// the live service refuses to send that action to any other relay: a relay
+/// `RelayAdminModel.run(on:)` binds it for the action's task; the stores and
+/// the live service refuse to send that action to any other relay, so a relay
 /// switch while a confirmation or the system prompt is up cancels it.
 enum RelayAdminActionScope {
     static let confirmedRelay = TaskLocal<RelayAdminContext?>(wrappedValue: nil)
@@ -193,5 +193,17 @@ protocol RelayAdminAreaStore: RelayAdminStoring {
 extension RelayAdminStore: RelayAdminAreaStore {
     func attach(to model: RelayAdminModel) {
         coordinator = model
+    }
+}
+
+extension RelayAdminModel {
+    /// Runs a confirmed action for `relay`, the relay the user was looking at
+    /// when the confirmation or device-owner prompt began (capture `context`
+    /// before either). If another relay is selected by now nothing is sent and
+    /// the call ends silently; otherwise the stores and the live service
+    /// refuse to send it anywhere else while it runs.
+    func run<Output: Sendable>(on relay: RelayAdminContext, _ operation: () async throws -> Output) async throws -> Output {
+        guard relay.hasSameIdentity(as: context) else { throw RelayAdminFailure.relayChanged }
+        return try await RelayAdminActionScope.confirmedRelay.withValue(relay) { try await operation() }
     }
 }

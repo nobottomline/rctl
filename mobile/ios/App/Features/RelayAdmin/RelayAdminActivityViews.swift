@@ -1,219 +1,5 @@
 import UIKit
 
-/// Copyable stacked key/value row whose value wraps onto multiple lines at all
-/// text sizes. Used for long audit detail values and raw User-Agent strings
-/// where truncation would hide the text the user needs to read.
-@MainActor
-final class RelayAdminWrappingValueRow: RCControl, RCListGroupRow {
-    struct Content: Equatable, Sendable {
-        var label: String?
-        var value: String
-        var valueIsMonospaced = true
-        var isCopyable = true
-        var copyExpirationInterval: TimeInterval = RCKeyValueRow.defaultCopyExpiration
-    }
-
-    private(set) var content: Content
-    var accessibilityLabelOverride: String? {
-        didSet { updateAccessibility() }
-    }
-    var onCopy: ((String) -> Void)?
-    var pasteboard: RCPasteboardWriting = RCSystemPasteboard.shared
-    var now: () -> Date = Date.init
-    var groupHighlightHandler: ((UIView, Bool) -> Void)?
-    var groupSizeHandler: ((UIView, Bool) -> Void)?
-
-    private let labelView = RCLabel(style: .subheadline, color: RCColor.textSecondary, lines: 0)
-    private let valueView = RCLabel(style: .mono, color: RCColor.text, lines: 0)
-    private let copyIcon = RCIconView(.copy, pointSize: 15)
-    private let highlightLayer = CALayer()
-    private var contextMenu: RCContextMenuInteraction?
-    private var isShowingCopied = false
-    private var copyGeneration = 0
-
-    private static let insets = RCListRow.insets
-    private static let copySide: CGFloat = 15
-    private static let labelGap: CGFloat = RCSpace.xs
-
-    init(content: Content) {
-        self.content = content
-        super.init(frame: .zero)
-        configure(content)
-    }
-
-    override func setUp() {
-        isAccessibilityElement = true
-        layer.addSublayer(highlightLayer)
-        highlightLayer.opacity = 0
-        for view in [labelView, valueView, copyIcon] as [UIView] {
-            view.isUserInteractionEnabled = false
-            view.isAccessibilityElement = false
-            addSubview(view)
-        }
-        addTapAction { [weak self] in _ = self?.copyValue() }
-    }
-
-    var canCopy: Bool {
-        isEnabled && content.isCopyable && !content.value.isEmpty
-    }
-
-    func configure(_ next: Content) {
-        let old = content
-        content = next
-        if old.value != next.value, isShowingCopied {
-            resetCopied(animated: false)
-        }
-        labelView.text = next.label
-        labelView.isHidden = next.label?.isEmpty != false
-        valueView.text = next.value.isEmpty ? RCKeyValueRow.emptyPlaceholder : next.value
-        valueView.style = next.valueIsMonospaced ? .mono : .subheadline
-        valueView.lineBreakMode = next.valueIsMonospaced ? .byCharWrapping : .byWordWrapping
-        copyIcon.isHidden = !canCopy
-        if canCopy { ensureContextMenu() }
-        updateAccessibility()
-        invalidateIntrinsicContentSize()
-        setNeedsLayout()
-        if let groupSizeHandler, bounds.width > 0 {
-            groupSizeHandler(self, false)
-        }
-    }
-
-    override func updateAppearance() {
-        withoutImplicitAnimations {
-            highlightLayer.backgroundColor = RCColor.pressWash.cgColor(for: self)
-        }
-        copyIcon.tintColor = isShowingCopied ? RCColor.successText : RCColor.textTertiary
-    }
-
-    override var isHighlighted: Bool {
-        didSet {
-            guard isHighlighted != oldValue else { return }
-            let visible = isHighlighted && canCopy
-            withoutImplicitAnimations { highlightLayer.opacity = visible ? 1 : 0 }
-            groupHighlightHandler?(self, visible)
-        }
-    }
-
-    @discardableResult
-    func copyValue() -> Bool {
-        guard canCopy else { return false }
-        let expiration = now().addingTimeInterval(max(1, content.copyExpirationInterval))
-        pasteboard.setExpiringLocalString(content.value, expirationDate: expiration)
-        RCHaptics.play(.success)
-        showCopied()
-        onCopy?(content.value)
-        if UIAccessibility.isVoiceOverRunning {
-            UIAccessibility.post(notification: .announcement, argument: "Copied")
-        }
-        return true
-    }
-
-    private func ensureContextMenu() {
-        guard contextMenu == nil else { return }
-        let interaction = RCContextMenuInteraction { [weak self] in
-            guard let self, self.canCopy else { return nil }
-            return [RCMenuSection(items: [
-                RCMenuItem("Copy", icon: .copy) { [weak self] in _ = self?.copyValue() },
-            ])]
-        }
-        interaction.attach(to: self)
-        accessibilityCustomActions = nil
-        contextMenu = interaction
-    }
-
-    private func showCopied() {
-        copyGeneration += 1
-        let generation = copyGeneration
-        isShowingCopied = true
-        copyIcon.tintColor = RCColor.successText
-        copyIcon.setGlyph(.check, animated: window != nil)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, self.copyGeneration == generation else { return }
-                self.resetCopied(animated: self.window != nil)
-            }
-        }
-    }
-
-    private func resetCopied(animated: Bool) {
-        copyGeneration += 1
-        isShowingCopied = false
-        copyIcon.tintColor = RCColor.textTertiary
-        copyIcon.setGlyph(.copy, animated: animated)
-    }
-
-    private func updateAccessibility() {
-        accessibilityLabel = content.label ?? accessibilityLabelOverride ?? "Value"
-        accessibilityValue = content.value.isEmpty ? RCKeyValueRow.emptyPlaceholder : content.value
-        accessibilityTraits = canCopy ? .button : .staticText
-        accessibilityHint = canCopy ? "Double-tap to copy" : nil
-    }
-
-    override var accessibilityCustomActions: [UIAccessibilityCustomAction]? {
-        get {
-            guard canCopy else { return nil }
-            return [UIAccessibilityCustomAction(name: "Copy") { [weak self] _ in
-                self?.copyValue() ?? false
-            }]
-        }
-        set {}
-    }
-
-    override func accessibilityActivate() -> Bool {
-        canCopy ? copyValue() : false
-    }
-
-    private struct Layout {
-        var labelFrame: CGRect
-        var valueFrame: CGRect
-        var copyFrame: CGRect
-        var height: CGFloat
-    }
-
-    private func makeLayout(width: CGFloat) -> Layout {
-        let insets = Self.insets
-        let copyReserve = canCopy ? Self.copySide + RCSpace.sm : 0
-        let textWidth = max(0, width - insets.left - insets.right - copyReserve)
-        let fit = CGSize(width: textWidth, height: .greatestFiniteMagnitude)
-        var y = insets.top
-        var labelFrame = CGRect.zero
-        if !labelView.isHidden {
-            let labelHeight = ceil(labelView.sizeThatFits(fit).height)
-            labelFrame = CGRect(x: insets.left, y: y, width: textWidth, height: labelHeight)
-            y = labelFrame.maxY + Self.labelGap
-        }
-        let valueHeight = ceil(valueView.sizeThatFits(fit).height)
-        let valueFrame = CGRect(x: insets.left, y: y, width: textWidth, height: valueHeight)
-        let height = max(RCLayout.minimumHitTarget, ceil(valueFrame.maxY + insets.bottom))
-        let copyY = labelView.isHidden ? insets.top + 2 : labelFrame.minY + 2
-        let copyFrame = canCopy
-            ? CGRect(x: width - insets.right - Self.copySide, y: copyY, width: Self.copySide, height: Self.copySide)
-            : .zero
-        return Layout(labelFrame: labelFrame, valueFrame: valueFrame, copyFrame: copyFrame, height: height)
-    }
-
-    override func sizeThatFits(_ size: CGSize) -> CGSize {
-        CGSize(width: size.width, height: makeLayout(width: size.width).height)
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        withoutImplicitAnimations {
-            highlightLayer.frame = bounds.insetBy(dx: 4, dy: 2)
-            highlightLayer.cornerRadius = RCRadius.md
-            highlightLayer.cornerCurve = .continuous
-        }
-        let layout = makeLayout(width: bounds.width)
-        let rtl = effectiveUserInterfaceLayoutDirection == .rightToLeft
-        func place(_ rect: CGRect) -> CGRect {
-            RCLayout.pixelAligned(rtl ? CGRect(x: bounds.width - rect.maxX, y: rect.minY, width: rect.width, height: rect.height) : rect)
-        }
-        if !labelView.isHidden { labelView.frame = place(layout.labelFrame) }
-        valueView.frame = place(layout.valueFrame)
-        if canCopy { copyIcon.frame = place(layout.copyFrame) }
-    }
-}
-
 /// Compact dropdown or action chip used in the Activity filter strip.
 /// Keeps a stable height and 44 pt hit target via `RCControl`.
 @MainActor
@@ -384,7 +170,8 @@ final class RelayAdminFilterChipControl: RCControl {
 
 /// Scrolling header hosted at the top of `RelayAdminActivityViewController`'s
 /// collection view: large title, optional stale notice, search field, fixed-row
-/// horizontal filter chip bar, and local filter status strip.
+/// horizontal filter chip bar, and local filter status strip. A failed page
+/// shows in the list's footer, where the next page would be.
 @MainActor
 final class RelayAdminActivityHeaderView: RCView {
     let largeTitle = RCLargeTitleView(title: RelayAdminSection.activity.title)
@@ -397,9 +184,19 @@ final class RelayAdminActivityHeaderView: RCView {
     let clearChip = RelayAdminFilterChipControl(filterKindName: "Clear filters", title: "Clear", icon: .x, showsChevron: false)
     let statusLabel = RCLabel(style: .footnote, color: RCColor.textTertiary, lines: 0)
     let loadOlderButton = RCButton(title: "Load older events", icon: .history, variant: .secondary, size: .small)
-    let loadMoreErrorCallout = RCCallout(text: "", icon: .circleAlert, tone: .danger)
 
     private static let chipSpacing: CGFloat = RCSpace.sm
+
+    /// Distance from the header's edges to the screen edges. The filter
+    /// strip scrolls across it, so a chip that does not fit slides out at
+    /// the screen edge instead of being cut at the column edge; at rest the
+    /// chips start at the column edge.
+    var chipStripBleed: (leading: CGFloat, trailing: CGFloat) = (0, 0) {
+        didSet {
+            guard chipStripBleed != oldValue else { return }
+            setNeedsLayout()
+        }
+    }
 
     override func setUp() {
         staleNotice.isHidden = true
@@ -416,16 +213,23 @@ final class RelayAdminActivityHeaderView: RCView {
         chipScrollView.showsVerticalScrollIndicator = false
         chipScrollView.alwaysBounceHorizontal = false
         chipScrollView.clipsToBounds = true
+        // The strip reaches the screen edges itself; its insets already
+        // include the safe area.
+        chipScrollView.contentInsetAdjustmentBehavior = .never
         [eventChip, actorChip, timeChip, clearChip].forEach(chipScrollView.addSubview)
 
         statusLabel.accessibilityIdentifier = "admin-activity-status"
         loadOlderButton.accessibilityIdentifier = "admin-activity-load-more"
         loadOlderButton.isHidden = true
 
-        loadMoreErrorCallout.isHidden = true
-        loadMoreErrorCallout.accessibilityIdentifier = "admin-activity-load-more-error"
 
-        [largeTitle, staleNotice, searchField, chipScrollView, statusLabel, loadOlderButton, loadMoreErrorCallout].forEach(addSubview)
+        [largeTitle, staleNotice, searchField, chipScrollView, statusLabel, loadOlderButton].forEach(addSubview)
+    }
+
+    /// The filter strip extends past the header's sides; touches there still
+    /// reach it.
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        super.point(inside: point, with: event) || (!chipScrollView.isHidden && chipScrollView.frame.contains(point))
     }
 
     func setFiltersEnabled(_ enabled: Bool) {
@@ -445,7 +249,6 @@ final class RelayAdminActivityHeaderView: RCView {
         var chipContentWidth: CGFloat
         var statusFrame: CGRect
         var loadOlderFrame: CGRect
-        var errorFrame: CGRect
         var height: CGFloat
     }
 
@@ -476,14 +279,15 @@ final class RelayAdminActivityHeaderView: RCView {
         let chipSizes = visibleChips.map { $0.sizeThatFits(chipLimit) }
         let maxChipHeight = chipSizes.map(\.height).max() ?? 36
         let stripHeight = max(RCLayout.minimumHitTarget, maxChipHeight)
-        let chipScrollFrame = CGRect(x: 0, y: y, width: width, height: stripHeight)
+        let bleed = chipStripBleed
+        let chipScrollFrame = CGRect(x: -bleed.leading, y: y, width: width + bleed.leading + bleed.trailing, height: stripHeight)
         var chipX: CGFloat = 0
         var chipFrames: [CGRect] = []
         for size in chipSizes {
             chipFrames.append(CGRect(x: chipX, y: ((stripHeight - size.height) / 2).rounded(), width: size.width, height: size.height))
             chipX += size.width + Self.chipSpacing
         }
-        let chipContentWidth = max(width, max(0, chipX - Self.chipSpacing))
+        let chipContentWidth = max(0, chipX - Self.chipSpacing)
         y = chipScrollFrame.maxY + RCSpace.xs + 2
 
         var statusFrame = CGRect.zero
@@ -519,13 +323,6 @@ final class RelayAdminActivityHeaderView: RCView {
             y += RCSpace.sm
         }
 
-        var errorFrame = CGRect.zero
-        if !loadMoreErrorCallout.isHidden {
-            let errorHeight = ceil(loadMoreErrorCallout.sizeThatFits(fit).height)
-            errorFrame = CGRect(x: 0, y: y, width: width, height: errorHeight)
-            y = errorFrame.maxY + RCSpace.sm
-        }
-
         return Layout(
             titleFrame: titleFrame,
             staleFrame: staleFrame,
@@ -535,7 +332,6 @@ final class RelayAdminActivityHeaderView: RCView {
             chipContentWidth: chipContentWidth,
             statusFrame: statusFrame,
             loadOlderFrame: loadOlderFrame,
-            errorFrame: errorFrame,
             height: ceil(y + RCSpace.xs)
         )
     }
@@ -551,6 +347,11 @@ final class RelayAdminActivityHeaderView: RCView {
         if !staleNotice.isHidden { staleNotice.frame = layout.staleFrame }
         searchField.frame = layout.searchFrame
         chipScrollView.frame = layout.chipScrollFrame
+        let insets = UIEdgeInsets(top: 0, left: chipStripBleed.leading, bottom: 0, right: chipStripBleed.trailing)
+        if chipScrollView.contentInset != insets {
+            chipScrollView.contentInset = insets
+            chipScrollView.contentOffset.x = -insets.left
+        }
         chipScrollView.contentSize = CGSize(width: layout.chipContentWidth, height: layout.chipScrollFrame.height)
         let visibleChips: [RelayAdminFilterChipControl] = clearChip.isHidden
             ? [eventChip, actorChip, timeChip]
@@ -561,9 +362,6 @@ final class RelayAdminActivityHeaderView: RCView {
         statusLabel.frame = RCLayout.pixelAligned(layout.statusFrame)
         if !loadOlderButton.isHidden {
             loadOlderButton.frame = RCLayout.pixelAligned(layout.loadOlderFrame)
-        }
-        if !loadMoreErrorCallout.isHidden {
-            loadMoreErrorCallout.frame = layout.errorFrame
         }
     }
 }

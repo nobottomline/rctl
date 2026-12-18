@@ -69,7 +69,7 @@ struct RelayAdminDeviceDetailState: Equatable {
         } else if let value = info.value {
             live = .loaded(Self.liveFacts(value), staleSince: info.failure != nil ? info.loadedAt : nil)
         } else if let failure = info.failure {
-            live = .failed(message: RelayAdminDeviceCopy.failureMessage(failure, name: device.name), hint: failure.accessibilityHint)
+            live = .failed(message: failure.message, hint: failure.accessibilityHint)
         } else {
             live = .loading
         }
@@ -112,10 +112,10 @@ struct RelayAdminDeviceDetailState: Equatable {
             compatibility.append(RelayAdminDeviceFact(label: "Reason", value: RelayAdminDeviceDisplay.incompatibilityReason(device)))
         }
         if let target = RelayAdminDeviceDisplay.updateTarget(for: device, status: status), device.status == .approved {
-            let current = RelayAdminDeviceDisplay.version(of: device)
-            let behind = RelayAdminDeviceDisplay.canUpdate(device, status: status)
-                || RelayAdminDeviceDisplay.needsManualUpdate(device, status: status)
-            compatibility.append(RelayAdminDeviceFact(label: "Relay target", value: behind || current == nil ? "\(target) available" : "Up to date",
+            // From the versions, not from whether an update can start now: an
+            // offline or incompatible device can be behind too.
+            let behind = RelayAdminDeviceDisplay.isBehind(device, target: target)
+            compatibility.append(RelayAdminDeviceFact(label: "Relay target", value: behind ? "\(target) available" : "Up to date",
                                                       tone: behind ? .accent : nil))
         }
         self.compatibility = compatibility
@@ -280,12 +280,6 @@ enum RelayAdminLocalAccessCopy {
         case .lanAndRelay: AdminToast(title: "LAN access enabled; device is reconnecting")
         case .relayOnly: AdminToast(title: "Relay-only mode enabled; device is reconnecting")
         }
-    }
-
-    /// The device refuses Relay only while it has no approved relay
-    /// connection, so turning off LAN can never lock the owner out.
-    static func approvedRelayRequired(name: String) -> String {
-        "“\(name)” keeps LAN access on until its own connection to an approved relay is working, so turning it off cannot lock you out. Check the device’s relay connection, then try again."
     }
 
     /// Whether Apply changes anything. An unknown current mode always applies.

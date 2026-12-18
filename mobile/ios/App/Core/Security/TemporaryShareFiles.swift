@@ -178,8 +178,13 @@ final class TemporaryShareFiles: @unchecked Sendable {
         let sheet = UIActivityViewController(activityItems: [file.url], applicationActivities: nil)
         sheet.excludedActivityTypes = Self.excludedActivityTypes
         // UIKit calls this on the main thread but does not declare it; hop
-        // instead of assuming, so a future change cannot trap.
-        sheet.completionWithItemsHandler = { [weak self] _, completed, _, _ in
+        // instead of assuming, so a future change cannot trap. It also calls
+        // it with `completed == false` and an activity when one activity (an
+        // AirDrop target, Save to Files) was cancelled while the sheet stays
+        // up: the file must survive that. Only a finished share or the sheet
+        // closing (no activity) ends it; the reaper covers a forced close.
+        sheet.completionWithItemsHandler = { [weak self] activity, completed, _, _ in
+            guard completed || activity == nil else { return }
             Task { @MainActor in
                 self?.remove(file)
                 completion?(completed)
@@ -216,4 +221,16 @@ final class ShareFileReaper: NSObject {
         objc_getAssociatedObject(sheet, &key) is ShareFileReaper
     }
 #endif
+}
+
+/// A share sheet for a secret given as text or a link (an enrollment token, a
+/// guest invitation). It leaves out the same activities as package files, so
+/// the secret never lands on the system pasteboard or in synced lists.
+@MainActor
+enum SecretShareSheet {
+    static func make(items: [Any]) -> UIActivityViewController {
+        let sheet = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        sheet.excludedActivityTypes = TemporaryShareFiles.excludedActivityTypes
+        return sheet
+    }
 }

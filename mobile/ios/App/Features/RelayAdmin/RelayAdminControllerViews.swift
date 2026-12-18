@@ -15,60 +15,6 @@ enum RelayAdminControllerStyle {
     }
 }
 
-/// Status badges in a row that wraps when the column is narrow.
-@MainActor
-final class RelayAdminControllerBadgeStrip: RCView {
-    private var badges: [RCStatusBadge] = []
-    private static let spacing: CGFloat = RCSpace.sm
-
-    func configure(_ values: [RelayAdminControllerBadge], animated: Bool) {
-        while badges.count < values.count {
-            let badge = RCStatusBadge()
-            addSubview(badge)
-            badges.append(badge)
-        }
-        while badges.count > values.count {
-            badges.removeLast().removeFromSuperview()
-        }
-        for (badge, value) in zip(badges, values) {
-            badge.configure(text: value.text, tone: RelayAdminControllerStyle.badgeTone(value.tone), animated: animated)
-        }
-        setNeedsLayout()
-    }
-
-    private func frames(width: CGFloat) -> [CGRect] {
-        var frames: [CGRect] = []
-        var x: CGFloat = 0
-        var y: CGFloat = 0
-        var lineHeight: CGFloat = 0
-        for badge in badges {
-            var size = badge.sizeThatFits(.zero)
-            size.width = min(size.width, width)
-            if x > 0, x + size.width > width {
-                x = 0
-                y += lineHeight + Self.spacing
-                lineHeight = 0
-            }
-            frames.append(CGRect(origin: CGPoint(x: x, y: y), size: size))
-            x += size.width + Self.spacing
-            lineHeight = max(lineHeight, size.height)
-        }
-        return frames
-    }
-
-    override func sizeThatFits(_ size: CGSize) -> CGSize {
-        CGSize(width: size.width, height: frames(width: size.width).map(\.maxY).max() ?? 0)
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        let rtl = effectiveUserInterfaceLayoutDirection == .rightToLeft
-        for (badge, frame) in zip(badges, frames(width: bounds.width)) {
-            badge.frame = rtl ? CGRect(x: bounds.width - frame.maxX, y: frame.minY, width: frame.width, height: frame.height) : frame
-        }
-    }
-}
-
 /// Granted permissions as pills inside a list card. Elevated ones carry a
 /// shield and the word in their accessibility label, never color alone.
 @MainActor

@@ -12,7 +12,7 @@ final class RelayAdminFailureTests: XCTestCase {
         (404, "device_offline"), (403, "device_not_approved"), (502, "device_unreachable"), (504, "device_timeout"),
         (400, "device_rejected_request"), (502, "device_failed"), (503, "device_busy"), (502, "device_response_too_large"),
         (502, "invalid_device_response"), (400, "invalid_local_access_request"), (400, "invalid_respring_request"),
-        (409, "device_local_access_not_supported"), (409, "approved_relay_required"), (409, "device_updater_not_supported"),
+        (409, "device_local_access_not_supported"), (409, "approved_relay_required"), (409, "protocol_major_mismatch"), (409, "device_updater_not_supported"),
         (409, "device_already_current"), (409, "device_update_not_newer"), (503, "update_manifest_not_configured"),
         (502, "device_confirmation_failed"), (502, "device_update_start_failed"), (409, "enrollment_active"),
         (503, "device_package_unavailable"), (429, "device_package_busy"), (400, "unsupported_package_architecture"),
@@ -20,6 +20,7 @@ final class RelayAdminFailureTests: XCTestCase {
         (409, "controller_revoked"), (409, "guest_permissions_changed"), (409, "guest_grant_active"), (400, "invalid_guest_grant"),
         (409, "device_guest_access_not_supported"), (409, "device_guest_operations_not_supported"), (409, "webrtc_disabled"),
         (503, "turn_unavailable"), (409, "guest_https_required"), (409, "guest_grant_limit"), (503, "host_updates_not_managed"),
+        (409, "update_request_rejected"), (503, "host_updater_unavailable"), (502, "invalid_updater_response"),
     ]
 
     func testEveryDocumentedCodeHasASentence() {

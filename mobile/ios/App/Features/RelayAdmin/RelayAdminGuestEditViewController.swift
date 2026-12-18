@@ -13,6 +13,7 @@ final class RelayAdminGuestEditViewController: RelayAdminGuestFormViewController
     private(set) var selection: Set<String>
     private var relayConflict = false
     private var isReloading = false
+    private var saveTask: Task<Void, Never>?
     private var state: RelayAdminGuestEditState?
 
     private let factsSection = RCSection(title: "Access")
@@ -34,15 +35,15 @@ final class RelayAdminGuestEditViewController: RelayAdminGuestFormViewController
 
     override func viewDidLoad() {
         factsSection.group.separatorInset = RCListRow.insets.left
-        factsSection.onHeightChange = { [weak self] _ in self?.setNeedsFormLayout(animated: UIView.inheritedAnimationDuration > 0) }
+        factsSection.onHeightChange = { [weak self] _ in self?.setNeedsContentLayout(animated: UIView.inheritedAnimationDuration > 0) }
         conflictCallout.accessibilityIdentifier = "guest-conflict"
         conflictCallout.isHidden = true
         conflictCallout.setAction(title: "Reload") { [weak self] in self?.reload() }
         picker.onChange = { [weak self] next in
             self?.selection = next
-            self?.renderer.setNeedsRender()
+            self?.setNeedsRender()
         }
-        picker.onHeightChange = { [weak self] in self?.setNeedsFormLayout(animated: UIView.inheritedAnimationDuration > 0) }
+        picker.onHeightChange = { [weak self] in self?.setNeedsContentLayout(animated: UIView.inheritedAnimationDuration > 0) }
         [factsSection, connectionNote, conflictCallout, picker].forEach(contentView.addSubview)
         super.viewDidLoad()
     }
@@ -66,7 +67,7 @@ final class RelayAdminGuestEditViewController: RelayAdminGuestFormViewController
             : .init(message: "Device details are unavailable. Retrying…")
     }
 
-    override func renderForm(animated: Bool) {
+    override func renderContent(animated: Bool) {
         let next = RelayAdminGuestEditState(baseline: baseline, list: admin.guests.value, selection: selection,
                                             relayConflict: relayConflict, now: Date())
         state = next
@@ -87,6 +88,7 @@ final class RelayAdminGuestEditViewController: RelayAdminGuestFormViewController
         if conflictCallout.isHidden == showsCallout {
             conflictCallout.isHidden = !showsCallout
             if showsCallout, animated { conflictCallout.shake() }
+            if showsCallout { announceConflict() }
         }
         picker.isEnabled = !isBusy && !isReloading && next.phase != .ended
         picker.configure(selection: selection, operationsSupported: operationsSupported,
@@ -99,7 +101,8 @@ final class RelayAdminGuestEditViewController: RelayAdminGuestFormViewController
 
     // MARK: Layout
 
-    override func layoutForm(width: CGFloat, wide: Bool) -> CGFloat {
+    override func layoutContent(width: CGFloat) -> CGFloat {
+        let wide = isWide
         let leftWidth = wide ? min(360, floor(width * 0.36)) : width
         let rightX = wide ? leftWidth + RCSpace.xxxl : 0
         let rightWidth = wide ? width - rightX : width
@@ -125,33 +128,57 @@ final class RelayAdminGuestEditViewController: RelayAdminGuestFormViewController
 
     // MARK: Actions
 
-    /// Re-reads the grant, then starts over from its current permissions.
+    /// Re-reads the grant, then starts over from its current permissions. A
+    /// refresh that failed keeps the conflict: the stored grant is the old one.
     func reload() {
         guard !isBusy, !isReloading else { return }
         isReloading = true
-        renderer.setNeedsRender()
+        setNeedsRender()
         Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.admin.guests.refresh()
+            let store = self.admin.guests
+            let before = store.loadedAt
+            await store.refresh()
             self.isReloading = false
-            if let fresh = self.admin.guests.value?.first(where: { $0.id == self.grantID }) {
+            let refreshed = store.state.failure == nil && store.loadedAt != nil && store.loadedAt != before
+            if refreshed, let fresh = store.value?.first(where: { $0.id == self.grantID }) {
                 self.baseline = fresh
                 self.selection = Set(fresh.permissions)
                 self.relayConflict = false
                 self.picker.configure(selection: self.selection, operationsSupported: self.operationsSupported,
                                       deviceName: fresh.deviceName, animated: false)
                 self.picker.resetPosition()
-            } else if let failure = self.admin.guests.state.failure {
-                self.showToast("Could not reload", message: failure.message, tone: .error)
+            } else if !refreshed {
+                let message = store.state.failure?.message ?? "Nothing new came back from the relay. Try again."
+                self.showToast(AdminToast(title: "Could not reload", message: message, tone: .error))
+                self.announceConflict()
             }
-            self.renderer.setNeedsRender()
+            self.setNeedsRender()
         }
+    }
+
+    /// The conflict needs the user's action: VoiceOver moves to it and the
+    /// form scrolls to it.
+    private func announceConflict() {
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, !self.conflictCallout.isHidden else { return }
+                self.reveal(self.conflictCallout, animated: true)
+                UIAccessibility.post(notification: .layoutChanged, argument: self.conflictCallout)
+            }
+        }
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        // Gone while the prompt was up: the prompt goes with the task.
+        if isMovingFromParent || navigationController == nil { saveTask?.cancel() }
     }
 
 #if DEBUG
     fileprivate func relayConflictForDebug() {
         relayConflict = true
-        renderer.setNeedsRender()
+        setNeedsRender()
     }
 #endif
 
@@ -161,20 +188,25 @@ final class RelayAdminGuestEditViewController: RelayAdminGuestFormViewController
         else { return }
         let grant = baseline
         let permissions = RelayAdminGuestPermissionRules.ordered(selection)
+        // The relay this change is confirmed for, captured before the prompt.
+        guard saveTask == nil, let relay = admin.context else { return }
         isBusy = true
-        Task { @MainActor [weak self] in
+        saveTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            guard await self.confirmDeviceOwner(reason: "change permissions for “\(RelayAdminGuestListState.title(of: grant))”") else {
+            defer { self.saveTask = nil }
+            guard await self.confirmDeviceOwner(reason: "change permissions for “\(RelayAdminGuestListState.title(of: grant))”"),
+                  !Task.isCancelled else {
                 self.isBusy = false
                 return
             }
             do {
-                let result = try await self.admin.guests.updatePermissions(of: grant, to: permissions)
+                let admin = self.admin
+                let result = try await admin.run(on: relay) { try await admin.guests.updatePermissions(of: grant, to: permissions) }
                 self.isBusy = false
                 let feedback = RelayAdminGuestFeedback.permissionsSaved(result)
                 RCHaptics.play(feedback.tone == .warning ? .warning : .success)
-                self.showToast(feedback.title, message: feedback.message, tone: feedback.tone.toastTone)
-                self.goBack()
+                self.showToast(AdminToast(title: feedback.title, message: feedback.message, tone: feedback.tone.toastTone))
+                if self.navigationController?.topViewController === self { self.handleBack() }
             } catch {
                 self.isBusy = false
                 let failure = RelayAdminFailure(error)
@@ -182,9 +214,9 @@ final class RelayAdminGuestEditViewController: RelayAdminGuestFormViewController
                 RCHaptics.play(.error)
                 if failure.isConflict {
                     self.relayConflict = true
-                    self.renderer.setNeedsRender()
+                    self.setNeedsRender()
                 } else {
-                    self.showToast("Could not save permissions", message: failure.message, tone: .error)
+                    self.showToast(AdminToast(title: "Could not save permissions", message: failure.message, tone: .error))
                 }
             }
         }

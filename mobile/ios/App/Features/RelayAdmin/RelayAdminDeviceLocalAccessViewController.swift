@@ -12,7 +12,10 @@ import UIKit
 final class RelayAdminDeviceLocalAccessViewController: UIViewController, RCSheetScrollable {
     private let device: RelayAdminDevice
     private let detail: RelayAdminDeviceDetail
-    private unowned let host: AdminSectionViewController
+    /// The screen that opened the sheet. Administration closing can take it
+    /// away while a prompt or request is running.
+    private weak var host: AdminSectionViewController?
+    private let admin: RelayAdminModel
     private let onApplied: (() -> Void)?
     private lazy var renderer = RenderScheduler { [weak self] in self?.render() }
 
@@ -33,7 +36,15 @@ final class RelayAdminDeviceLocalAccessViewController: UIViewController, RCSheet
     private var picked: RelayAdminLocalAccessChoice?
     private var failureText: String?
     private var isSaving = false
+    /// The device-owner prompt is up: Apply, Cancel and the cards wait.
+    private var isAuthenticating = false
+    /// A failed Apply may still have reached the device; the mode is read
+    /// again before Apply is offered.
+    private var isRereading = false
     private var finished = false
+    private var applyTask: Task<Void, Never>?
+
+    private var isBusy: Bool { isSaving || isAuthenticating }
 
     private static let padding: CGFloat = RCSpace.xxl
     private static let topPadding: CGFloat = RCSpace.xxxl
@@ -42,6 +53,7 @@ final class RelayAdminDeviceLocalAccessViewController: UIViewController, RCSheet
         self.device = device
         self.detail = detail
         self.host = host
+        admin = host.admin
         self.onApplied = onApplied
         super.init(nibName: nil, bundle: nil)
     }
@@ -98,6 +110,13 @@ final class RelayAdminDeviceLocalAccessViewController: UIViewController, RCSheet
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         renderer.suspend()
+        if isBeingDismissed || presentingViewController == nil {
+            // Closed from outside (administration ended): a pending prompt is
+            // dismissed with its task and nothing is sent.
+            finished = true
+            applyTask?.cancel()
+            applyTask = nil
+        }
     }
 
     /// Measures the content before presentation so the sheet opens at its final height.
@@ -110,7 +129,7 @@ final class RelayAdminDeviceLocalAccessViewController: UIViewController, RCSheet
     // MARK: State
 
     private func pick(_ choice: RelayAdminLocalAccessChoice) {
-        guard !isSaving, picked != choice || current == nil else { return }
+        guard !isBusy, picked != choice || current == nil else { return }
         picked = choice
         failureText = nil
         render()
@@ -121,14 +140,14 @@ final class RelayAdminDeviceLocalAccessViewController: UIViewController, RCSheet
         let selection = selected
         lanCard.isChosen = selection == .lanAndRelay
         relayCard.isChosen = selection == .relayOnly
-        lanCard.isEnabled = !isSaving
-        relayCard.isEnabled = !isSaving
+        lanCard.isEnabled = !isBusy
+        relayCard.isEnabled = !isBusy
         setVisible(warning, selection == .relayOnly, below: notice.isHidden ? relayCard : notice)
         let loading = detail.localAccess.state.isLoading && !detail.localAccess.hasLoaded
         if detail.localAccess.state.failure != nil, !detail.localAccess.hasLoaded {
             notice.text = RelayAdminLocalAccessCopy.currentUnknown
             notice.isHidden = false
-        } else if loading {
+        } else if loading || isRereading {
             notice.text = "Reading the current mode…"
             notice.isHidden = false
         } else {
@@ -136,8 +155,8 @@ final class RelayAdminDeviceLocalAccessViewController: UIViewController, RCSheet
         }
         if let failureText { failure.text = failureText }
         setVisible(failure, failureText != nil, below: warning.isHidden ? relayCard : warning)
-        cancelButton.isEnabled = !isSaving
-        applyButton.isEnabled = selection != nil
+        cancelButton.isEnabled = !isBusy
+        applyButton.isEnabled = selection != nil && !isRereading && !isAuthenticating
         applyButton.setLoading(isSaving, animated: view.window != nil)
         guard isViewLoaded, view.bounds.width > 0 else { return }
         // A new height resizes the sheet, which lays this view out inside
@@ -168,53 +187,88 @@ final class RelayAdminDeviceLocalAccessViewController: UIViewController, RCSheet
     // MARK: Actions
 
     private func close() {
-        guard !isSaving else { return }
+        guard !isBusy else { return }
         finished = true
         RCSheet.dismiss(self)
     }
 
     private func apply() {
-        guard !isSaving, let choice = selected else { return }
+        guard !isBusy, !isRereading, applyTask == nil, let choice = selected else { return }
         guard RelayAdminLocalAccessCopy.applyChangesMode(current: current, selected: choice) else {
             close()
             return
         }
-        Task { @MainActor [weak self] in
+        // The relay this change is confirmed for, captured before the prompt.
+        guard let host, let relay = admin.context else { return }
+        isAuthenticating = true
+        failureText = nil
+        render()
+        applyTask = Task { @MainActor [weak self, weak host] in
+            let confirmed = await host?.confirmDeviceOwner(reason: RelayAdminLocalAccessCopy.reasonForChange(name: self?.device.name ?? "")) ?? false
             guard let self else { return }
-            guard await self.host.confirmDeviceOwner(reason: RelayAdminLocalAccessCopy.reasonForChange(name: self.device.name)) else { return }
-            self.isSaving = true
-            self.failureText = nil
-            self.render()
-            do {
-                _ = try await self.host.admin.devices.setLocalAccess(id: self.device.id, enabled: choice.enabled)
-                self.isSaving = false
-                self.finished = true
-                RCHaptics.play(.success)
-                // The device restarts its listener; read the mode again once it is back.
-                let detail = self.detail
-                Task { @MainActor in
-                    try? await Task.sleep(seconds: RelayAdminDevicesStore.localAccessSettleDelay)
-                    await detail.localAccess.refresh()
-                }
-                let host = self.host
-                let onApplied = self.onApplied
-                RCSheet.dismiss(self) {
-                    host.showToast(RelayAdminLocalAccessCopy.toast(for: choice))
-                    onApplied?()
-                }
-            } catch {
-                self.isSaving = false
-                let failure = RelayAdminFailure(error)
-                guard !failure.isSilent else {
-                    self.render()
-                    return
-                }
-                RCHaptics.play(.error)
-                self.failureText = RelayAdminDeviceCopy.failureMessage(failure, name: self.device.name)
-                self.failure.accessibilityHint = failure.accessibilityHint
+            self.isAuthenticating = false
+            guard confirmed, !Task.isCancelled, !self.finished else {
+                self.applyTask = nil
                 self.render()
-                UIAccessibility.post(notification: .announcement, argument: self.failureText)
+                return
             }
+            await self.save(choice, on: relay)
+            self.applyTask = nil
+        }
+    }
+
+    private func save(_ choice: RelayAdminLocalAccessChoice, on relay: RelayAdminContext) async {
+        isSaving = true
+        render()
+        do {
+            let admin = admin
+            let access = try await admin.run(on: relay) { try await admin.devices.setLocalAccess(id: device.id, enabled: choice.enabled) }
+            isSaving = false
+            finished = true
+            RCHaptics.play(.success)
+            // The answer is the new mode; the device then restarts its
+            // listener, so it is read again once it is back.
+            detail.localAccess.replaceValue(access)
+            rereadLocalAccess(on: relay, after: RelayAdminDevicesStore.localAccessSettleDelay)
+            let host = host
+            let onApplied = onApplied
+            RCSheet.dismiss(self) {
+                host?.showToast(RelayAdminLocalAccessCopy.toast(for: choice))
+                onApplied?()
+            }
+        } catch {
+            isSaving = false
+            let failure = RelayAdminFailure(error)
+            guard !failure.isSilent else {
+                render()
+                return
+            }
+            RCHaptics.play(.error)
+            failureText = failure.message
+            self.failure.accessibilityHint = failure.accessibilityHint
+            // The request may have reached the device before it failed: show
+            // the mode it reports now before offering Apply again.
+            picked = nil
+            isRereading = true
+            render()
+            UIAccessibility.post(notification: .announcement, argument: failureText)
+            let detail = detail
+            Task { @MainActor [weak self] in
+                await detail.localAccess.refresh()
+                self?.isRereading = false
+                self?.render()
+            }
+        }
+    }
+
+    /// Reads the mode again after `delay`, only while `relay` is still the
+    /// selected relay (the detail store would otherwise ask another relay).
+    private func rereadLocalAccess(on relay: RelayAdminContext, after delay: TimeInterval) {
+        let detail = detail
+        Task { @MainActor [weak admin] in
+            try? await Task.sleep(seconds: delay)
+            guard let admin, relay.hasSameIdentity(as: admin.context) else { return }
+            await detail.localAccess.refresh()
         }
     }
 

@@ -208,6 +208,25 @@ final class RelayAdminControllersScreenTests: XCTestCase {
         XCTAssertFalse((shown("admin-permissions-save", in: editor) as? UIControl)?.isEnabled ?? true, "Reloading starts from the relay's set")
     }
 
+    /// A reload that fails keeps the editor stale: the stored record is the
+    /// old one and must not become the base of the next save.
+    func testAFailedReloadKeepsTheConflict() async throws {
+        let editor = try await editor()
+        harness.service.fail("updateControllerPermissions", with: ControllerClientError.http(status: 409, code: "controller_permissions_changed"))
+        tap(shown("admin-permission-terminal", in: editor))
+        try await settle()
+        tap(shown("admin-permissions-save", in: editor))
+        try await awaitCondition("stale notice") { self.shown("admin-permissions-stale", in: editor) != nil }
+        harness.service.fail("controllers", with: ControllerClientError.http(status: 503, code: "http_error"))
+        let stale = try XCTUnwrap(shown("admin-permissions-stale", in: editor))
+        tap(views(in: stale).compactMap { $0 as? RCButton }.first { $0.title == "Reload permissions" })
+        try await awaitCondition("the failure is explained") { self.shown("admin-permissions-error", in: editor) != nil }
+        let error = try XCTUnwrap(shown("admin-permissions-error", in: editor) as? RCCallout)
+        XCTAssertTrue(error.text.hasPrefix("Could not reload the current permissions."))
+        XCTAssertNotNil(shown("admin-permissions-stale", in: editor), "Still stale")
+        XCTAssertFalse((shown("admin-permissions-save", in: editor) as? UIControl)?.isEnabled ?? true)
+    }
+
     func testLostAnswerSaysTheChangeMayHaveApplied() async throws {
         let editor = try await editor()
         harness.service.fail("updateControllerPermissions", with: URLError(.timedOut))
@@ -266,8 +285,9 @@ final class RelayAdminControllersScreenTests: XCTestCase {
         let known = Set(harness.model.controllers.value?.map(\.id) ?? [])
         let scopes = RelayAdminScopeCatalog.everyday
         let pairing = try await harness.model.controllers.createPairing(name: "My phone", scopes: scopes, ttlSeconds: 300)
-        let code = RelayAdminPairingCodeViewController(environment: environment, pairing: pairing, scopes: scopes,
-                                                       knownControllerIDs: known, createdAt: Date())
+        let relay = try XCTUnwrap(harness.model.context)
+        let code = RelayAdminPairingCodeViewController(environment: environment, pairing: pairing, relay: relay, scopes: scopes,
+                                                       knownControllerIDs: known)
         try await show(code)
         return (code, pairing)
     }
@@ -308,10 +328,40 @@ final class RelayAdminControllersScreenTests: XCTestCase {
         try await settle()
         XCTAssertNotNil(shown("admin-pairing-paired", in: code))
         XCTAssertNil(shown("admin-pairing-qr", in: code), "The code is gone once claimed")
-        XCTAssertTrue(code.allowsInteractivePop)
+        XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled, "Nothing to scan: the screen may sleep again")
         tap(shown("admin-pairing-done", in: code))
         try await awaitCondition("closed") { [navigation] in navigation?.topViewController !== code }
-        XCTAssertEqual(harness.service.count("revokeControllerPairing"), 0, "A claimed code needs no closing")
+        // A controller that looks like the claimant is no proof: the relay is
+        // asked to close the code, and its 404 for a claimed code is fine.
+        XCTAssertEqual(harness.service.count("revokeControllerPairing"), 1)
+    }
+
+    func testVoiceOverEscapeClosesTheCode() async throws {
+        let (code, _) = try await codeScreen()
+        XCTAssertTrue(code.accessibilityPerformEscape())
+        try await awaitCondition("closed") { [navigation] in navigation?.topViewController !== code }
+        XCTAssertEqual(harness.service.count("revokeControllerPairing"), 1)
+    }
+
+    func testLeavingDropsTheCodeFromMemory() async throws {
+        let (code, _) = try await codeScreen()
+        XCTAssertTrue(code.holdsCodeForTesting)
+        tap(shown("admin-pairing-done", in: code))
+        try await awaitCondition("closed") { [navigation] in navigation?.topViewController !== code }
+        // Once the pop has finished and the screen is gone for good.
+        try await awaitCondition("payload and QR image are released") { !code.holdsCodeForTesting }
+    }
+
+    /// Closing goes to the relay the code was created on, never to one
+    /// selected since.
+    func testClosingIsBoundToTheCodesRelay() async throws {
+        let (code, _) = try await codeScreen()
+        harness.context.send(RelayAdminModelHarness.otherRelay)
+        navigation.popToRootViewController(animated: false)
+        window.layoutIfNeeded()
+        try await settle(0.1)
+        XCTAssertNil(code.navigationController)
+        XCTAssertEqual(harness.service.count("revokeControllerPairing"), 0, "Not sent to the other relay")
     }
 
     func testLeavingWithoutDoneStillClosesTheCode() async throws {

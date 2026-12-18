@@ -88,8 +88,7 @@ enum RelayAdminActivityFormat {
         "guest_access_revoked": ("Guest access revoked", .danger),
         "guest_grant_deleted": ("Guest access deleted from history", .muted),
         "guest_invitation_claimed": ("Guest invitation claimed", .signal),
-        "guest_session_opened": ("Guest session opened", .signal),
-        "guest_session_closed": ("Guest session closed", .muted),
+        "guest_session_ended": ("Guest session ended", .muted),
     ]
 
     // MARK: Actors
@@ -98,10 +97,16 @@ enum RelayAdminActivityFormat {
     struct Context: Sendable {
         var sessions: [String: RelayAdminBrowserSession] = [:]
         var controllers: [String: RelayAdminController] = [:]
+        /// The lists were read. Until then nobody is called signed out or
+        /// deleted: absence from a list that never loaded proves nothing.
+        var knowsSessions: Bool
+        var knowsControllers: Bool
 
-        init(sessions: [RelayAdminBrowserSession] = [], controllers: [RelayAdminController] = []) {
-            self.sessions = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            self.controllers = Dictionary(controllers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        init(sessions: [RelayAdminBrowserSession]? = nil, controllers: [RelayAdminController]? = nil) {
+            self.sessions = Dictionary((sessions ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            self.controllers = Dictionary((controllers ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            knowsSessions = sessions != nil
+            knowsControllers = controllers != nil
         }
     }
 
@@ -118,16 +123,22 @@ enum RelayAdminActivityFormat {
                 RelayAdminFormat.describeClient(userAgent: $0, hints: entry.actorHints ?? session?.clientHints,
                                                 touchPoints: entry.actorTouchPoints ?? session?.touchPoints)
             } ?? "Admin session"
-            return RelayAdminActor(key: id, kind: .admin, label: label, detail: session?.ip ?? entry.ip, isLive: session != nil)
+            return RelayAdminActor(key: id, kind: .admin, label: label, detail: session?.ip ?? entry.ip,
+                                   isLive: session != nil || !context.knowsSessions)
         case .controller:
             guard !id.isEmpty else { return nil }
             let controller = context.controllers[id]
-            let label = controller?.name ?? entry.actorLabel ?? "Deleted controller \(RelayAdminFormat.shortID(id, head: 8, tail: 0))"
-            let detail = controller.map { $0.platform.uppercased() } ?? (entry.actorLabel != nil ? "deleted" : "")
-            return RelayAdminActor(key: id, kind: .controller, label: label, detail: detail, isLive: controller != nil)
+            let gone = controller == nil && context.knowsControllers
+            let label = controller?.name ?? entry.actorLabel
+                ?? "\(gone ? "Deleted controller" : "Controller") \(RelayAdminFormat.shortID(id, head: 8, tail: 0))"
+            let detail = controller.map { $0.platform.uppercased() } ?? (gone && entry.actorLabel != nil ? "deleted" : "")
+            return RelayAdminActor(key: id, kind: .controller, label: label, detail: detail, isLive: !gone)
         case .guest:
-            let name = entry.actorLabel ?? "guest"
-            return RelayAdminActor(key: id.isEmpty ? "guest:\(name)" : id, kind: .guest, label: "Guest \(name)", detail: entry.ip, isLive: false)
+            // The relay labels a claiming guest just "Guest"; never "Guest Guest".
+            let name = (entry.actorLabel ?? "").trimmingCharacters(in: .whitespaces)
+            let label = name.isEmpty || name.caseInsensitiveCompare("guest") == .orderedSame ? "Guest"
+                : name.lowercased().hasPrefix("guest ") ? name : "Guest \(name)"
+            return RelayAdminActor(key: id.isEmpty ? "guest:\(name.isEmpty ? "guest" : name)" : id, kind: .guest, label: label, detail: entry.ip, isLive: false)
         case .system:
             return RelayAdminActor(key: "system", kind: .system, label: "Relay", detail: "automatic", isLive: true)
         case .device, .unrecognized, nil:

@@ -136,6 +136,16 @@ final class RelayAdminDeviceDetailStateTests: XCTestCase {
         var behind = device()
         behind.packageVersion = "0.4.0"
         XCTAssertEqual(state(behind, status: status).compatibility.last?.value, "0.4.2 available")
+        // Behind is a matter of versions, not of whether an update can start now.
+        var offlineBehind = device(online: false)
+        offlineBehind.packageVersion = "0.4.0"
+        XCTAssertEqual(state(offlineBehind, status: status).compatibility.last?.value, "0.4.2 available")
+        var incompatibleBehind = behind
+        incompatibleBehind.compatible = false
+        XCTAssertEqual(state(incompatibleBehind, status: status).compatibility.last?.value, "0.4.2 available")
+        var newer = device()
+        newer.packageVersion = "0.4.10"
+        XCTAssertEqual(state(newer, status: status).compatibility.last?.value, "Up to date")
     }
 
     // MARK: Last update

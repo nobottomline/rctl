@@ -10,8 +10,6 @@ import UIKit
 final class RelayAdminGuestAccessViewController: AdminSectionViewController {
     private let introLabel = RCLabel(RelayAdminGuestCopy.intro, style: .callout, color: RCColor.textSecondary, lines: 0)
     private let deviceNote = RCCallout(text: "", icon: .tablet, tone: .neutral)
-    // Titles stay static until the segmented control can retitle in place;
-    // then they become `RelayAdminGuestListState.segmentTitle` ("Available 2").
     private let segmented = RCSegmentedControl(items: [RCSegmentedControl.Item(title: "Available"), RCSegmentedControl.Item(title: "Ended")])
     private let listGroup = RCListGroupView()
     private let segmentEmptyLabel = RCLabel(style: .callout, color: RCColor.textTertiary, lines: 0, alignment: .center)
@@ -88,8 +86,10 @@ final class RelayAdminGuestAccessViewController: AdminSectionViewController {
         deviceNote.text = state.createNote ?? ""
         deviceNote.isHidden = state.createNote == nil
 
+        for item in RelayAdminGuestListState.Segment.allCases {
+            segmented.setTitle(state.segmentTitle(item), forSegmentAt: item.rawValue, animated: animated)
+        }
         if segmented.selectedIndex != segment.rawValue { segmented.setSelectedIndex(segment.rawValue, animated: false) }
-        segmented.accessibilityValue = "\(state.available.count) available, \(state.ended.count) ended"
         segmented.isHidden = state.isEmpty
         emptyView.isHidden = !state.isEmpty
 

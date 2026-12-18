@@ -128,22 +128,13 @@ final class RelayAdminActivityDetailSheetController: UIViewController, RCSheetSc
     private func configureSection(_ section: RCSection, fields: [RelayAdminActivityDetailState.Field]) {
         section.group.separatorInset = RCKeyValueRow.insets.left
         let items: [RCListGroupView.Item] = fields.map { field in
-            if field.wrapsValue, let value = field.value, !value.isEmpty {
-                let row = RelayAdminWrappingValueRow(content: .init(
-                    label: field.label,
-                    value: value,
-                    valueIsMonospaced: field.isMonospaced,
-                    isCopyable: field.isCopyable
-                ))
-                row.accessibilityIdentifier = "admin-activity-detail-\(field.id)"
-                return RCListGroupView.Item(id: field.id, view: row)
-            }
-            let row = RCKeyValueRow(
+            let row = RCKeyValueRow(content: RCKeyValueRow.Content(
                 label: field.label,
                 value: field.value,
                 valueIsMonospaced: field.isMonospaced,
-                isCopyable: field.isCopyable
-            )
+                isCopyable: field.isCopyable,
+                wrapsValue: field.wrapsValue && !(field.value ?? "").isEmpty
+            ))
             row.accessibilityIdentifier = "admin-activity-detail-\(field.id)"
             return RCListGroupView.Item(id: field.id, view: row)
         }

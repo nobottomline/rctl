@@ -118,6 +118,48 @@ final class SecretUtilitiesTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: file.url.path), "Kept while the sheet exists")
     }
 
+    /// Cancelling one activity (an AirDrop target, Save to Files) leaves the
+    /// sheet up and the file in place; finishing or closing the sheet deletes it.
+    func testTheShareFileOutlivesACancelledActivity() async throws {
+        let files = TemporaryShareFiles(root: makeShareRoot())
+        let file = try files.makeFile(named: "rctl_0.5.0+relay_iphoneos-arm.deb")
+        var completions: [Bool] = []
+        let sheet = files.makeShareSheet(for: file) { completions.append($0) }
+        let handler = try XCTUnwrap(sheet.completionWithItemsHandler)
+        handler(.airDrop, false, nil, nil)
+        try await Task.sleep(seconds: 0.05)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.url.path), "Still shareable")
+        XCTAssertTrue(completions.isEmpty)
+        handler(nil, false, nil, nil)
+        try await awaitCondition("closing the sheet deletes the file") { !FileManager.default.fileExists(atPath: file.directory.path) }
+        XCTAssertEqual(completions, [false])
+    }
+
+    /// Text and link secrets share without the system Copy either.
+    func testSecretShareSheetsLeaveOutTheSystemPasteboard() {
+        let sheet = SecretShareSheet.make(items: ["RELAY_URL=wss://relay.example.net/ws"])
+        let excluded = Set(sheet.excludedActivityTypes ?? [])
+        XCTAssertTrue(excluded.contains(.copyToPasteboard))
+        XCTAssertTrue(excluded.contains(.addToReadingList))
+    }
+
+    /// Secret text offers only selection and Copy, and Copy stays local and expires.
+    func testSecretTextViewCopiesLocallyAndOffersNothingElse() throws {
+        let view = AdminSecretTextView()
+        view.text = "ENROLL_TOKEN=enr_secret_value"
+        let pasteboard = RecordingSecretPasteboard()
+        view.pasteboard = pasteboard
+        XCTAssertFalse(view.canPerformAction(NSSelectorFromString("_share:"), withSender: nil))
+        XCTAssertFalse(view.canPerformAction(NSSelectorFromString("_define:"), withSender: nil))
+        XCTAssertFalse(view.canPerformAction(#selector(UIResponderStandardEditActions.cut(_:)), withSender: nil))
+        XCTAssertTrue(view.canPerformAction(#selector(UIResponderStandardEditActions.copy(_:)), withSender: nil))
+        view.selectedRange = NSRange(location: 13, length: 16)
+        view.copy(nil)
+        XCTAssertEqual(pasteboard.items.first?[SecretPasteboard.plainTextType] as? String, "enr_secret_value")
+        XCTAssertEqual(pasteboard.options[.localOnly] as? Bool, true)
+        XCTAssertNotNil(pasteboard.options[.expirationDate])
+    }
+
     func testQRCodesAreCrispWithAQuietZone() throws {
         let payload = Data(#"{"v":1,"origin":"https://relay.example","pairing_id":"pair_demo"}"#.utf8)
         let modules = try XCTUnwrap(QRCodeRenderer.moduleImage(for: payload))
@@ -281,5 +323,17 @@ private struct PixelBuffer {
     func isBlack(x: Int, y: Int) -> Bool { value(x: x, y: y) < 5 }
     var onlyBlackAndWhite: Bool {
         stride(from: 0, to: bytes.count, by: 4).allSatisfy { bytes[$0] < 5 || bytes[$0] > 250 }
+    }
+}
+
+/// Records what would reach the system pasteboard.
+@MainActor
+private final class RecordingSecretPasteboard: SecretPasteboardWriting {
+    private(set) var items: [[String: Any]] = []
+    private(set) var options: [UIPasteboard.OptionsKey: Any] = [:]
+
+    func setItems(_ items: [[String: Any]], options: [UIPasteboard.OptionsKey: Any]) {
+        self.items = items
+        self.options = options
     }
 }

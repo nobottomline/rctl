@@ -294,6 +294,8 @@ struct RelayAdminClientTests {
     @Test("Package filenames are sanitized", arguments: [
         (#"attachment; filename="rctl-device.deb""#, "rctl-device.deb"),
         (#"attachment; filename=rctl_0.4.0.deb"#, "rctl_0.4.0.deb"),
+        (#"attachment; filename=rctl_0.5.0+relay_iphoneos-arm.deb"#, "rctl_0.5.0+relay_iphoneos-arm.deb"),
+        (#"attachment; filename="rctl_0.5.0~beta1+relay_iphoneos-arm64.deb""#, "rctl_0.5.0~beta1+relay_iphoneos-arm64.deb"),
         (#"attachment; filename="/etc/passwd""#, "rctl-device.deb"),
         (#"attachment; filename="C:\\temp\\kit.deb""#, "kit.deb"),
         (#"attachment; filename="script.sh""#, "rctl-device.deb"),

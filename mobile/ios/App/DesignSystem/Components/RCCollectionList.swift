@@ -21,6 +21,9 @@ final class RCCollectionList<Item: Identifiable & Hashable>: RCView, UICollectio
         case loading
         /// Reached the end of the feed; renders no footer and suppresses `onReachEnd`.
         case end
+        /// The next page failed: the message and Try again below the card
+        /// (`onRetry`), and `onReachEnd` stays quiet until the retry.
+        case failed(message: String, hint: String?)
     }
 
     typealias RowProvider = @MainActor (Item) -> RCListRow.Content
@@ -40,8 +43,17 @@ final class RCCollectionList<Item: Identifiable & Hashable>: RCView, UICollectio
     var footerState: FooterState = .idle {
         didSet {
             guard footerState != oldValue else { return }
+            if case .failed = oldValue, case .failed = footerState, let cell = visibleFailureCell,
+               case let .failed(message, hint) = footerState {
+                cell.configure(message: message, hint: hint)
+                return
+            }
             applyCurrentSnapshot(animated: window != nil)
         }
+    }
+
+    private var visibleFailureCell: RCCollectionFailureCell? {
+        collectionView.visibleCells.lazy.compactMap { $0 as? RCCollectionFailureCell }.first
     }
 
     /// Leading inset of row separators (default aligns with `RCListRow` text after a 40 pt tile).
@@ -89,6 +101,11 @@ final class RCCollectionList<Item: Identifiable & Hashable>: RCView, UICollectio
     }
     /// Called once per page when the user scrolls near the end of `items` while `footerState == .idle`.
     var onReachEnd: (() -> Void)?
+    /// Try again in the `.failed` footer. The list re-arms `onReachEnd` first.
+    var onRetry: (() -> Void)?
+    /// VoiceOver actions for a row beyond activating it (for example
+    /// "Filter by …", which sighted users reach with a long press).
+    var accessibilityActionsProvider: ((Item) -> [UIAccessibilityCustomAction])?
     var haptic: RCHaptics.Kind? = .light
 
     /// View centered in the readable column when `!isShowingSkeleton && items.isEmpty`.
@@ -118,6 +135,7 @@ final class RCCollectionList<Item: Identifiable & Hashable>: RCView, UICollectio
     private static var rowReuseID: String { "rc.collection.row" }
     private static var skeletonReuseID: String { "rc.collection.skeleton" }
     private static var footerReuseID: String { "rc.collection.footer" }
+    private static var failureReuseID: String { "rc.collection.failure" }
     private static var cardInnerVerticalPadding: CGFloat { 4 }
 
     init(configure: @escaping RowProvider) {
@@ -130,6 +148,7 @@ final class RCCollectionList<Item: Identifiable & Hashable>: RCView, UICollectio
         collectionView.register(RCCollectionRowCell.self, forCellWithReuseIdentifier: Self.rowReuseID)
         collectionView.register(RCCollectionSkeletonCell.self, forCellWithReuseIdentifier: Self.skeletonReuseID)
         collectionView.register(RCCollectionLoadingCell.self, forCellWithReuseIdentifier: Self.footerReuseID)
+        collectionView.register(RCCollectionFailureCell.self, forCellWithReuseIdentifier: Self.failureReuseID)
         dataSource = makeDataSource()
         updateEmptyStateVisibility()
     }
@@ -272,7 +291,7 @@ final class RCCollectionList<Item: Identifiable & Hashable>: RCView, UICollectio
             case .footer:
                 let itemSize = NSCollectionLayoutSize(
                     widthDimension: .fractionalWidth(1.0),
-                    heightDimension: .absolute(RCCollectionLoadingCell.height)
+                    heightDimension: .estimated(RCCollectionLoadingCell.height)
                 )
                 let item = NSCollectionLayoutItem(layoutSize: itemSize)
                 let group = NSCollectionLayoutGroup.vertical(layoutSize: itemSize, subitems: [item])
@@ -317,6 +336,7 @@ final class RCCollectionList<Item: Identifiable & Hashable>: RCView, UICollectio
                         onSelect(current)
                         return true
                     }
+                    cell.accessibilityCustomActions = self.accessibilityActionsProvider?(item)
                 }
                 return cell
 
@@ -334,12 +354,28 @@ final class RCCollectionList<Item: Identifiable & Hashable>: RCView, UICollectio
                 }
                 cell.startAnimating()
                 return cell
+
+            case .footerFailure:
+                guard let cell = collectionView.dequeueReusableCell(withReuseIdentifier: Self.failureReuseID, for: indexPath) as? RCCollectionFailureCell else {
+                    return nil
+                }
+                if case let .failed(message, hint) = self.footerState { cell.configure(message: message, hint: hint) }
+                cell.onRetry = { [weak self] in
+                    guard let self else { return }
+                    self.resetReachEndTrigger()
+                    self.onRetry?()
+                }
+                return cell
             }
         }
     }
 
     private var showsFooterSection: Bool {
-        !isShowingSkeleton && !items.isEmpty && footerState == .loading
+        guard !isShowingSkeleton, !items.isEmpty else { return false }
+        switch footerState {
+        case .loading, .failed: return true
+        case .idle, .end: return false
+        }
     }
 
     private func applyCurrentSnapshot(animated: Bool) {
@@ -373,7 +409,11 @@ final class RCCollectionList<Item: Identifiable & Hashable>: RCView, UICollectio
             if showsFooterSection {
                 sections.append(.footer)
                 snapshot.appendSections([.footer])
-                snapshot.appendItems([.footerLoading], toSection: .footer)
+                if case .failed = footerState {
+                    snapshot.appendItems([.footerFailure], toSection: .footer)
+                } else {
+                    snapshot.appendItems([.footerLoading], toSection: .footer)
+                }
             }
         }
         activeSections = sections
@@ -528,6 +568,12 @@ final class RCCollectionList<Item: Identifiable & Hashable>: RCView, UICollectio
         scrollDelegate?.scrollViewDidScrollToTop?(scrollView)
     }
 
+    /// Hosts change the content inset directly (a header above the rows, the
+    /// keyboard); the empty state follows so it is never placed under them.
+    func scrollViewDidChangeAdjustedContentInset(_ scrollView: UIScrollView) {
+        emptyHost.contentInsets = collectionView.adjustedContentInset
+    }
+
     // MARK: Layout & traits
 
     override func safeAreaInsetsDidChange() {
@@ -572,6 +618,7 @@ private enum RCCollectionRowID<ID: Hashable & Sendable>: Hashable, Sendable {
     case item(ID)
     case skeleton(Int)
     case footerLoading
+    case footerFailure
 }
 
 /// Background decoration view matching `RCListGroupView`'s card surface
@@ -811,6 +858,12 @@ private final class RCCollectionLoadingCell: UICollectionViewCell {
         spinner.startAnimating()
     }
 
+    override func preferredLayoutAttributesFitting(_ layoutAttributes: UICollectionViewLayoutAttributes) -> UICollectionViewLayoutAttributes {
+        let attributes = (layoutAttributes.copy() as? UICollectionViewLayoutAttributes) ?? layoutAttributes
+        attributes.size.height = Self.height
+        return attributes
+    }
+
     func stopAnimating() {
         spinner.stopAnimating()
     }
@@ -833,29 +886,101 @@ private final class RCCollectionEmptyHostView: UIView {
     var contentInsets: UIEdgeInsets = .zero { didSet { if contentInsets != oldValue { setNeedsLayout() } } }
     var maxContentWidth: CGFloat = RCLayout.maxContentWidth
     private var content: UIView?
+    /// Scrolls the state when it is taller than the space left by the
+    /// header, the keyboard or a short landscape screen, so its message and
+    /// buttons are never cut off.
+    private let scroller = UIScrollView()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        scroller.contentInsetAdjustmentBehavior = .never
+        scroller.showsHorizontalScrollIndicator = false
+        scroller.alwaysBounceVertical = false
+        addSubview(scroller)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 
     func setContent(_ view: UIView?) {
         content?.removeFromSuperview()
         content = view
-        if let view { addSubview(view) }
+        if let view { scroller.addSubview(view) }
         setNeedsLayout()
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        guard let content else { return }
         let safe = UIEdgeInsets(
             top: max(safeAreaInsets.top, contentInsets.top),
             left: safeAreaInsets.left,
             bottom: max(safeAreaInsets.bottom, contentInsets.bottom),
             right: safeAreaInsets.right
         )
-        let column = RCLayout.columnInset(width: bounds.width, safeArea: safe, maxWidth: maxContentWidth)
+        let available = CGRect(x: 0, y: safe.top, width: bounds.width, height: max(0, bounds.height - safe.top - safe.bottom))
+        if scroller.frame != available { scroller.frame = available }
+        guard let content else { return }
+        let column = RCLayout.columnInset(width: bounds.width, safeArea: UIEdgeInsets(top: 0, left: safe.left, bottom: 0, right: safe.right),
+                                          maxWidth: maxContentWidth)
         let width = max(0, bounds.width - column.left - column.right)
-        let availableHeight = max(0, bounds.height - safe.top - safe.bottom)
-        let fittedHeight = ceil(content.sizeThatFits(CGSize(width: width, height: availableHeight)).height)
-        let height = min(availableHeight, fittedHeight)
-        let y = safe.top + max(0, (availableHeight - height) / 2)
-        content.frame = CGRect(x: column.left, y: y, width: width, height: height)
+        let fittedHeight = ceil(content.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height)
+        let y = max(0, (available.height - fittedHeight) / 2)
+        content.frame = CGRect(x: column.left, y: y, width: width, height: fittedHeight)
+        let size = CGSize(width: bounds.width, height: max(available.height, fittedHeight))
+        if scroller.contentSize != size { scroller.contentSize = size }
+    }
+}
+
+/// The `.failed` footer: why the next page did not load, and Try again.
+@MainActor
+private final class RCCollectionFailureCell: UICollectionViewCell {
+    private let messageLabel = RCLabel(style: .subheadline, color: RCColor.dangerText, lines: 0, alignment: .center)
+    private let retryButton = RCButton(title: "Try again", icon: .refreshCw, variant: .secondary, size: .small)
+    var onRetry: (() -> Void)?
+
+    private static let insets = UIEdgeInsets(top: RCSpace.md, left: RCSpace.lg, bottom: RCSpace.md, right: RCSpace.lg)
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        contentView.backgroundColor = .clear
+        accessibilityIdentifier = "rc-collection-footer-failure"
+        retryButton.accessibilityIdentifier = "rc-collection-footer-retry"
+        retryButton.onTap = { [weak self] in self?.onRetry?() }
+        contentView.addSubview(messageLabel)
+        contentView.addSubview(retryButton)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+    func configure(message: String, hint: String?) {
+        messageLabel.text = message
+        messageLabel.accessibilityHint = hint
+        setNeedsLayout()
+    }
+
+    private func frames(width: CGFloat) -> (message: CGRect, button: CGRect, height: CGFloat) {
+        let inner = max(0, width - Self.insets.left - Self.insets.right)
+        let messageHeight = ceil(messageLabel.sizeThatFits(CGSize(width: inner, height: .greatestFiniteMagnitude)).height)
+        let message = CGRect(x: Self.insets.left, y: Self.insets.top, width: inner, height: messageHeight)
+        let buttonSize = retryButton.sizeThatFits(CGSize(width: inner, height: .greatestFiniteMagnitude))
+        let buttonWidth = min(inner, buttonSize.width)
+        let button = CGRect(x: (width - buttonWidth) / 2, y: message.maxY + RCSpace.sm, width: buttonWidth, height: buttonSize.height)
+        return (message, button, ceil(button.maxY + Self.insets.bottom))
+    }
+
+    override func preferredLayoutAttributesFitting(_ layoutAttributes: UICollectionViewLayoutAttributes) -> UICollectionViewLayoutAttributes {
+        let attributes = (layoutAttributes.copy() as? UICollectionViewLayoutAttributes) ?? layoutAttributes
+        guard attributes.size.width > 0 else { return attributes }
+        attributes.size.height = frames(width: attributes.size.width).height
+        return attributes
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let layout = frames(width: contentView.bounds.width)
+        messageLabel.frame = layout.message
+        retryButton.frame = layout.button
     }
 }

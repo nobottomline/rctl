@@ -76,10 +76,11 @@ struct RelayAdminHubState: Equatable {
 
     static func attention(status: RelayAdminStatus?, devices: [RelayAdminDevice]?, updates: RelayAdminHostUpdates?) -> [Attention] {
         var items: [Attention] = []
-        let pending = devices.map { $0.filter { $0.status == .pending }.count } ?? status?.devicesPending ?? 0
+        let pendingDevices = devices?.filter { $0.status == .pending }
+        let pending = pendingDevices?.count ?? status?.devicesPending ?? 0
         if pending > 0 {
             items.append(Attention(id: "pending", title: "\(RelayAdminFormat.plural(pending, "device")) awaiting approval",
-                                   detail: "Review them in Devices",
+                                   detail: pendingDetail(pending: pending, offline: pendingDevices?.filter { !$0.online }.count ?? 0),
                                    glyph: .shieldAlert, tone: .signal, section: .devices))
         }
         if let devices, let status {
@@ -109,6 +110,14 @@ struct RelayAdminHubState: Equatable {
             }
         }
         return items
+    }
+
+    /// Offline devices cannot be approved (they take their credential at
+    /// approval), so the item says what the owner has to do first.
+    private static func pendingDetail(pending: Int, offline: Int) -> String {
+        if offline == 0 { return "Review them in Devices" }
+        if offline == pending { return pending == 1 ? "Offline · turn it on to approve it" : "Offline · turn them on to approve them" }
+        return "\(pending - offline) ready to approve · \(offline) offline"
     }
 
     static func trailing(for section: RelayAdminSection, snapshot: RelayAdminHubSnapshot) -> Trailing {

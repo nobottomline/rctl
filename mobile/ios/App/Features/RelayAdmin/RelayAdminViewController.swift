@@ -423,12 +423,22 @@ final class RelayAdminViewController: RCViewController, AppRoutable, UIScrollVie
     override var canBecomeFirstResponder: Bool { layout == .regular }
 
     override var keyCommands: [UIKeyCommand]? {
-        guard layout == .regular else { return nil }
+        // Arrows belong to a text field being edited (Activity's search in
+        // the detail column), not to the area list.
+        guard layout == .regular, !isEditingText else { return nil }
         return [UIKeyCommand.inputUpArrow, UIKeyCommand.inputDownArrow].map { input in
             let command = UIKeyCommand(input: input, modifierFlags: [], action: #selector(moveSelection(_:)))
             if #available(iOS 15, *) { command.wantsPriorityOverSystemBehavior = true }
             return command
         }
+    }
+
+    /// A text input anywhere on this screen, the embedded area included, has focus.
+    var isEditingText: Bool {
+        func editing(_ view: UIView) -> Bool {
+            (view.isFirstResponder && view is UITextInput) || view.subviews.contains(where: editing)
+        }
+        return isViewLoaded && editing(view)
     }
 
     @objc private func moveSelection(_ command: UIKeyCommand) {

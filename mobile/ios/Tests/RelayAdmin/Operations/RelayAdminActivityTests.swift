@@ -204,21 +204,20 @@ final class RelayAdminActivityTests: XCTestCase {
         XCTAssertEqual(detail.detailFields.first { $0.label == "Scopes" }?.value, "screen.view, camera")
     }
 
-    func testWrappingValueRowCopiesToLocalExpiringPasteboard() {
-        let pasteboard = OperationsRecordingPasteboard()
-        let row = RelayAdminWrappingValueRow(content: .init(
-            label: "User agent",
-            value: "Mozilla/5.0 Example",
-            valueIsMonospaced: true,
-            isCopyable: true
-        ))
-        row.pasteboard = pasteboard
-        row.now = { self.now }
+    /// Long values (the request line, long details) wrap in full instead of
+    /// truncating; short ones stay on one line.
+    func testActivityDetailSheetWrapsLongValues() throws {
+        let fixture = makeFixture()
+        let detail = RelayAdminActivityDetailState(entry: fixture.entries[0], sessions: fixture.sessions,
+                                                   controllers: fixture.controllers, now: now, locale: us, timeZone: utc)
+        let sheet = RelayAdminActivityDetailSheetController(state: detail)
+        RelayAdminOperationsTestSupport.host(sheet)
 
-        XCTAssertTrue(row.copyValue())
-        XCTAssertEqual(pasteboard.writes.count, 1)
-        XCTAssertEqual(pasteboard.writes.first?.value, "Mozilla/5.0 Example")
-        XCTAssertEqual(pasteboard.writes.first?.expiration, now.addingTimeInterval(RCKeyValueRow.defaultCopyExpiration))
+        let request = try XCTUnwrap(RelayAdminOperationsTestSupport.visibleView(identifier: "admin-activity-detail-request", in: sheet.view) as? RCKeyValueRow)
+        XCTAssertTrue(request.content.wrapsValue)
+        XCTAssertEqual(request.content.value, "POST /api/admin/devices/dev-studio/approve")
+        let time = try XCTUnwrap(RelayAdminOperationsTestSupport.visibleView(identifier: "admin-activity-detail-time", in: sheet.view) as? RCKeyValueRow)
+        XCTAssertFalse(time.content.wrapsValue)
     }
 
     // MARK: Screen tests

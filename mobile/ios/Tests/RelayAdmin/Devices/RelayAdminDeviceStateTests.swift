@@ -224,6 +224,22 @@ final class RelayAdminDeviceStateTests: XCTestCase {
         XCTAssertEqual(RelayAdminDeviceAction.allCases.filter(\.isDestructive), [.revoke, .delete])
     }
 
+    /// The relay delivers a device's credential only at approval, so an
+    /// offline pending device keeps Approve visible but unavailable.
+    func testOnlyConnectedPendingDevicesCanBeApproved() {
+        let offline = device(status: .pending, online: false)
+        XCTAssertFalse(RelayAdminDeviceRules.canApprove(offline))
+        XCTAssertTrue(RelayAdminDeviceRules.canApprove(device(status: .pending)))
+        XCTAssertFalse(RelayAdminDeviceRules.canApprove(device()), "Approved devices are not approved again")
+        XCTAssertEqual(RelayAdminDeviceAction.available(for: offline, status: relayStatus()), [.details, .approve, .copyID, .delete])
+        XCTAssertEqual(RelayAdminDeviceAction.approve.unavailableReason(for: offline), RelayAdminDeviceCopy.approvalNeedsConnectionShort)
+        XCTAssertNil(RelayAdminDeviceAction.approve.unavailableReason(for: device(status: .pending)))
+        XCTAssertNil(RelayAdminDeviceAction.delete.unavailableReason(for: offline))
+        XCTAssertEqual(RelayAdminDeviceDetailAction.available(for: offline, status: relayStatus(), canOpenRemote: true), [.approve, .delete])
+        XCTAssertEqual(RelayAdminDeviceDetailAction.approve.unavailableReason(for: offline), RelayAdminDeviceCopy.approvalNeedsConnection)
+        XCTAssertFalse(RelayAdminDeviceCopy.approvalNeedsConnection.contains("!"))
+    }
+
     func testDetailActionsAddRemoteControlAndRespring() {
         let status = relayStatus()
         XCTAssertEqual(RelayAdminDeviceDetailAction.available(for: device(version: "0.4.0"), status: status, canOpenRemote: true),
@@ -284,18 +300,16 @@ final class RelayAdminDeviceStateTests: XCTestCase {
         XCTAssertEqual(RelayAdminLocalAccessCopy.toast(for: .lanAndRelay).title, "LAN access enabled; device is reconnecting")
     }
 
+    /// Device codes read as sentences from the central copy on every screen.
     func testDeviceFailuresReadAsSentences() {
         let refusal = RelayAdminFailure(ControllerClientError.http(status: 409, code: "approved_relay_required"))
-        let text = RelayAdminDeviceCopy.failureMessage(refusal, name: "Hall")
-        XCTAssertTrue(text.contains("“Hall”"))
-        XCTAssertTrue(text.contains("approved relay"), "The device needs an approved relay before it turns off LAN")
-        XCTAssertFalse(text.contains("_"))
+        XCTAssertTrue(refusal.message.contains("approved relay"), "The device needs an approved relay before it turns off LAN")
+        XCTAssertFalse(refusal.message.contains("_"))
 
         let mismatch = RelayAdminFailure(ControllerClientError.http(status: 409, code: "protocol_major_mismatch"))
-        XCTAssertFalse(RelayAdminDeviceCopy.failureMessage(mismatch, name: "Hall").contains("_"))
-
-        let offline = RelayAdminFailure(ControllerClientError.http(status: 404, code: "device_offline"))
-        XCTAssertEqual(RelayAdminDeviceCopy.failureMessage(offline, name: "Hall"), offline.message, "Other codes use the central copy")
+        XCTAssertTrue(mismatch.message.contains("protocol"))
+        XCTAssertFalse(mismatch.message.contains("_"))
+        XCTAssertEqual(mismatch.accessibilityHint, "Relay code protocol major mismatch.")
     }
 
     func testIncompatibilityReasonNeverShowsACode() {

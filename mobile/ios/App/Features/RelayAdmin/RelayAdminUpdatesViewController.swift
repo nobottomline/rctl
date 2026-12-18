@@ -60,6 +60,12 @@ final class RelayAdminUpdatesViewController: AdminSectionViewController {
     private var deviceRowsByID: [String: RCKeyValueRow] = [:]
     private var viewState: RelayAdminUpdatesViewState?
     private var inlineActionError: String?
+    /// Actions between the first tap and the relay's answer (confirmation
+    /// and device-owner prompt included), shown busy like running mutations.
+    private var confirming: Set<String> = [] {
+        didSet { renderer.setNeedsRender() }
+    }
+    private var actionTask: Task<Void, Never>?
     private var currentReleaseNotesURL: URL?
 
     init(environment: AppEnvironment, presentation: Presentation) {
@@ -108,14 +114,12 @@ final class RelayAdminUpdatesViewController: AdminSectionViewController {
 
         checkButton.accessibilityIdentifier = "admin-updates-check"
         checkButton.onTap = { [weak self] in
-            guard let self else { return }
-            Task { await self.checkForUpdates() }
+            self?.startAction { await $0.checkForUpdates() }
         }
 
         updateButton.accessibilityIdentifier = "admin-updates-install"
         updateButton.onTap = { [weak self] in
-            guard let self else { return }
-            Task { await self.installRelayUpdate() }
+            self?.startAction { await $0.installRelayUpdate() }
         }
 
         releaseNotesButton.accessibilityIdentifier = "admin-updates-release-notes"
@@ -128,7 +132,11 @@ final class RelayAdminUpdatesViewController: AdminSectionViewController {
         automaticToggle.accessibilityIdentifier = "admin-updates-automatic-toggle"
         automaticToggle.onChange = { [weak self] enabled in
             guard let self else { return }
-            Task { await self.handleAutomaticToggle(enabled) }
+            guard self.actionTask == nil else {
+                self.renderer.setNeedsRender()
+                return
+            }
+            self.startAction { await $0.handleAutomaticToggle(enabled) }
         }
 
         maintenanceHourRow.accessibilityIdentifier = "admin-updates-maintenance-hour"
@@ -170,7 +178,7 @@ final class RelayAdminUpdatesViewController: AdminSectionViewController {
     override func renderContent(animated: Bool) {
         let next = RelayAdminUpdatesViewState(
             updatesResource: admin.updates.state,
-            pendingMutations: admin.updates.pendingMutations,
+            pendingMutations: admin.updates.pendingMutations.union(confirming),
             inlineActionError: inlineActionError,
             overviewResource: admin.overview.state,
             now: Date()
@@ -554,11 +562,33 @@ final class RelayAdminUpdatesViewController: AdminSectionViewController {
         await super.refreshContent()
     }
 
+    /// One action at a time: a second tap while a confirmation, prompt or
+    /// request runs does nothing. The task is cancelled when the screen goes
+    /// away, which also dismisses a device-owner prompt.
+    private func startAction(_ body: @escaping @MainActor (RelayAdminUpdatesViewController) async -> Void) {
+        guard actionTask == nil else { return }
+        actionTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await body(self)
+            self.actionTask = nil
+        }
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if navigationController == nil, parent == nil {
+            actionTask?.cancel()
+            actionTask = nil
+        }
+    }
+
     private func checkForUpdates() async {
+        guard let relay = admin.context else { return }
         inlineActionError = nil
         renderer.setNeedsRender()
         do {
-            _ = try await admin.updates.check()
+            let admin = admin
+            _ = try await admin.run(on: relay) { try await admin.updates.check() }
             RCHaptics.play(.success)
         } catch {
             presentActionError(error)
@@ -568,15 +598,18 @@ final class RelayAdminUpdatesViewController: AdminSectionViewController {
     private func installRelayUpdate() async {
         guard case let .loaded(loaded) = viewState?.relayServer,
               loaded.canInstallUpdate,
-              let version = loaded.installTargetVersion else { return }
-
-        guard await confirm(RelayAdminUpdatesViewState.installConfirmation(version: version)) else { return }
-        guard await confirmDeviceOwner(reason: RelayAdminUpdatesViewState.installOwnerReason(version: version)) else { return }
+              let version = loaded.installTargetVersion,
+              let relay = admin.context else { return }
+        confirming.insert("install")
+        defer { confirming.remove("install") }
+        guard await confirm(RelayAdminUpdatesViewState.installConfirmation(version: version)), !Task.isCancelled else { return }
+        guard await confirmDeviceOwner(reason: RelayAdminUpdatesViewState.installOwnerReason(version: version)), !Task.isCancelled else { return }
 
         inlineActionError = nil
         renderer.setNeedsRender()
         do {
-            _ = try await admin.updates.install(version: version)
+            let admin = admin
+            _ = try await admin.run(on: relay) { try await admin.updates.install(version: version) }
             RCHaptics.play(.success)
             showToast(AdminToast(title: "Updating relay to \(version)", tone: .info))
         } catch {
@@ -585,22 +618,25 @@ final class RelayAdminUpdatesViewController: AdminSectionViewController {
     }
 
     private func handleAutomaticToggle(_ requestedEnabled: Bool) async {
-        guard case let .loaded(loaded) = viewState?.relayServer, loaded.canEditPolicy else {
+        guard case let .loaded(loaded) = viewState?.relayServer, loaded.canEditPolicy, let relay = admin.context else {
             renderer.setNeedsRender()
             return
         }
         // Revert visual switch immediately: no optimistic updates until the relay confirms.
         automaticToggle.setOn(loaded.automaticUpdatesEnabled, animated: true)
+        confirming.insert("policy")
+        defer { confirming.remove("policy") }
 
         if requestedEnabled {
-            guard await confirm(RelayAdminUpdatesViewState.enableAutomaticConfirmation) else { return }
-            guard await confirmDeviceOwner(reason: RelayAdminUpdatesViewState.enableAutomaticOwnerReason) else { return }
+            guard await confirm(RelayAdminUpdatesViewState.enableAutomaticConfirmation), !Task.isCancelled else { return }
+            guard await confirmDeviceOwner(reason: RelayAdminUpdatesViewState.enableAutomaticOwnerReason), !Task.isCancelled else { return }
         }
 
         inlineActionError = nil
         renderer.setNeedsRender()
         do {
-            _ = try await admin.updates.setPolicy(automatic: requestedEnabled, hourUTC: loaded.maintenanceHourUTC)
+            let admin = admin
+            _ = try await admin.run(on: relay) { try await admin.updates.setPolicy(automatic: requestedEnabled, hourUTC: loaded.maintenanceHourUTC) }
             RCHaptics.play(.success)
             showToast(AdminToast(
                 title: requestedEnabled ? "Automatic relay updates enabled" : "Automatic relay updates turned off",
@@ -620,8 +656,7 @@ final class RelayAdminUpdatesViewController: AdminSectionViewController {
                 subtitle: option.localSubtitle,
                 isChecked: option.isSelected
             ) { [weak self] in
-                guard let self else { return }
-                Task { await self.selectMaintenanceHour(option.hourUTC) }
+                self?.startAction { await $0.selectMaintenanceHour(option.hourUTC) }
             }
         })]
     }
@@ -629,11 +664,21 @@ final class RelayAdminUpdatesViewController: AdminSectionViewController {
     private func selectMaintenanceHour(_ hourUTC: Int) async {
         guard case let .loaded(loaded) = viewState?.relayServer,
               loaded.canEditPolicy,
-              hourUTC != loaded.maintenanceHourUTC else { return }
+              hourUTC != loaded.maintenanceHourUTC,
+              let relay = admin.context else { return }
+        confirming.insert("policy")
+        defer { confirming.remove("policy") }
+        // With automatic updates on, a new hour can start an install within
+        // the minute, so it is the same decision as turning them on.
+        if loaded.automaticUpdatesEnabled {
+            let reason = RelayAdminUpdatesViewState.maintenanceHourOwnerReason(hourUTC: hourUTC)
+            guard await confirmDeviceOwner(reason: reason), !Task.isCancelled else { return }
+        }
         inlineActionError = nil
         renderer.setNeedsRender()
         do {
-            _ = try await admin.updates.setPolicy(automatic: loaded.automaticUpdatesEnabled, hourUTC: hourUTC)
+            let admin = admin
+            _ = try await admin.run(on: relay) { try await admin.updates.setPolicy(automatic: loaded.automaticUpdatesEnabled, hourUTC: hourUTC) }
             RCHaptics.play(.success)
             showToast(AdminToast(
                 title: "Maintenance hour set to \(RelayAdminUpdatesViewState.utcHourLabel(hourUTC))",

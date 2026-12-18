@@ -82,7 +82,8 @@ final class RelayAdminEnrollmentUITests: XCTestCase {
         XCTAssertTrue(hallToken.waitForNonExistence(timeout: 5), "Revoked token leaves Active")
 
         // Switch to History and clear history with confirmation.
-        let historySegment = app.buttons["admin-enrollment-segment-history"]
+        // The segment's title carries its count ("History 2").
+        let historySegment = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "History ")).firstMatch
         XCTAssertTrue(historySegment.exists)
         historySegment.tap()
 

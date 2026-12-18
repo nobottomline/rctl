@@ -37,12 +37,12 @@ final class RelayAdminGuestPermissionPicker: RCView {
     private var hasPlacedInitialPosition = false
     private(set) var state: RelayAdminGuestPickerState
 
-    private let titleLabel = RCLabel("Permissions", style: .headline, lines: 1)
-    private let summaryLabel = RCLabel(style: .footnote, color: RCColor.textSecondary, lines: 1)
+    private let titleLabel = RCLabel("Permissions", style: .headline, lines: 0)
+    private let summaryLabel = RCLabel(style: .footnote, color: RCColor.textSecondary, lines: 0)
     private let viewOnlyButton = RCButton(title: "View only", icon: .eye, variant: .secondary, size: .small)
     private let noteCallout = RCCallout(text: "", icon: .info, tone: .neutral)
     let searchField = RCSearchField(placeholder: "Find a permission…")
-    private let listTitleLabel = RCLabel(style: .footnoteStrong, color: RCColor.textSecondary, lines: 1)
+    private let listTitleLabel = RCLabel(style: .footnoteStrong, color: RCColor.textSecondary, lines: 0)
     private let toggleButton = RCButton(title: "Review selected", variant: .ghost, size: .small)
     /// Narrow: categories with their open permissions, or a flat result list.
     private let listCard = RCListGroupView()
@@ -373,18 +373,32 @@ final class RelayAdminGuestPermissionPicker: RCView {
 
     private func makeLayout(width: CGFloat) -> Layout {
         let fit = { (view: UIView, width: CGFloat) -> CGFloat in ceil(view.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height) }
-        let buttonSize = viewOnlyButton.sizeThatFits(CGSize(width: width / 2, height: .greatestFiniteMagnitude))
-        let buttonWidth = ceil(buttonSize.width)
-        let headerTextWidth = max(0, width - buttonWidth - RCSpace.md)
+        // At accessibility sizes the headers' buttons move under their text,
+        // so neither is squeezed into a sliver.
+        let stacksHeaders = traitCollection.preferredContentSizeCategory.isAccessibilityCategory
+        let buttonSize = viewOnlyButton.sizeThatFits(CGSize(width: stacksHeaders ? width : width / 2, height: .greatestFiniteMagnitude))
+        let buttonWidth = min(width, ceil(buttonSize.width))
+        let buttonHeight = max(RCButton.Size.small.height, ceil(buttonSize.height))
+        let headerTextWidth = stacksHeaders ? width : max(0, width - buttonWidth - RCSpace.md)
         let titleHeight = fit(titleLabel, headerTextWidth)
         let summaryHeight = fit(summaryLabel, headerTextWidth)
-        let headerHeight = max(titleHeight + 2 + summaryHeight, max(RCButton.Size.small.height, ceil(buttonSize.height)))
-        let textTop = (headerHeight - titleHeight - 2 - summaryHeight) / 2
-        let title = CGRect(x: 0, y: textTop, width: headerTextWidth, height: titleHeight)
-        let summary = CGRect(x: 0, y: title.maxY + 2, width: headerTextWidth, height: summaryHeight)
-        let buttonHeight = max(RCButton.Size.small.height, ceil(buttonSize.height))
-        let viewOnly = CGRect(x: width - buttonWidth, y: (headerHeight - buttonHeight) / 2, width: buttonWidth, height: buttonHeight)
-        var y = headerHeight + RCSpace.md
+        let title: CGRect
+        let summary: CGRect
+        let viewOnly: CGRect
+        var y: CGFloat
+        if stacksHeaders {
+            title = CGRect(x: 0, y: 0, width: width, height: titleHeight)
+            summary = CGRect(x: 0, y: title.maxY + 2, width: width, height: summaryHeight)
+            viewOnly = CGRect(x: 0, y: summary.maxY + RCSpace.sm, width: buttonWidth, height: buttonHeight)
+            y = viewOnly.maxY + RCSpace.md
+        } else {
+            let headerHeight = max(titleHeight + 2 + summaryHeight, buttonHeight)
+            let textTop = (headerHeight - titleHeight - 2 - summaryHeight) / 2
+            title = CGRect(x: 0, y: textTop, width: headerTextWidth, height: titleHeight)
+            summary = CGRect(x: 0, y: title.maxY + 2, width: headerTextWidth, height: summaryHeight)
+            viewOnly = CGRect(x: width - buttonWidth, y: (headerHeight - buttonHeight) / 2, width: buttonWidth, height: buttonHeight)
+            y = headerHeight + RCSpace.md
+        }
 
         var note = CGRect(x: 0, y: y, width: width, height: 0)
         if !noteCallout.isHidden {
@@ -397,16 +411,24 @@ final class RelayAdminGuestPermissionPicker: RCView {
         let columnWidth = usesColumns ? min(260, floor(width * 0.38)) : width
         let permissionsX = usesColumns ? columnWidth + RCSpace.lg : 0
         let permissionsWidth = width - permissionsX
-        let toggleSize = toggleButton.sizeThatFits(CGSize(width: permissionsWidth / 2, height: .greatestFiniteMagnitude))
-        let toggleWidth = ceil(toggleSize.width)
+        let toggleSize = toggleButton.sizeThatFits(CGSize(width: stacksHeaders ? permissionsWidth : permissionsWidth / 2, height: .greatestFiniteMagnitude))
+        let toggleWidth = min(permissionsWidth, ceil(toggleSize.width))
         let toggleHeight = max(RCButton.Size.small.height, ceil(toggleSize.height))
-        let listTitleWidth = max(0, permissionsWidth - toggleWidth - RCSpace.sm)
+        let listTitleWidth = max(0, (stacksHeaders ? permissionsWidth : permissionsWidth - toggleWidth - RCSpace.sm) - 4)
         let listTitleHeight = fit(listTitleLabel, listTitleWidth)
-        let rowHeight = max(toggleHeight, listTitleHeight)
-        let listTitle = CGRect(x: permissionsX + 4, y: y + (rowHeight - listTitleHeight) / 2, width: listTitleWidth - 4, height: listTitleHeight)
-        let toggle = CGRect(x: width - toggleWidth, y: y + (rowHeight - toggleHeight) / 2, width: toggleWidth, height: toggleHeight)
         let categoriesTop = y
-        y += rowHeight + RCSpace.sm
+        let listTitle: CGRect
+        let toggle: CGRect
+        if stacksHeaders {
+            listTitle = CGRect(x: permissionsX + 4, y: y, width: listTitleWidth, height: listTitleHeight)
+            toggle = CGRect(x: permissionsX, y: listTitle.maxY + RCSpace.xs, width: toggleWidth, height: toggleHeight)
+            y = toggle.maxY + RCSpace.sm
+        } else {
+            let rowHeight = max(toggleHeight, listTitleHeight)
+            listTitle = CGRect(x: permissionsX + 4, y: y + (rowHeight - listTitleHeight) / 2, width: listTitleWidth, height: listTitleHeight)
+            toggle = CGRect(x: width - toggleWidth, y: y + (rowHeight - toggleHeight) / 2, width: toggleWidth, height: toggleHeight)
+            y += rowHeight + RCSpace.sm
+        }
 
         var list = CGRect(x: 0, y: y, width: width, height: 0)
         var categories = CGRect(x: 0, y: categoriesTop, width: columnWidth, height: 0)

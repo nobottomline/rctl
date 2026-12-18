@@ -95,6 +95,36 @@ final class ScriptedRelayAdminService: RelayAdminService {
     private(set) var lastPermissionScopes: [String]?
 }
 
+/// A device-owner prompt that stays up until the test answers it, like the
+/// system sheet. Cancelling the asking task answers `.cancelled`, as
+/// LocalAuthentication does when its context is invalidated.
+@MainActor
+final class HeldDeviceOwnerAuthentication: DeviceOwnerAuthenticating {
+    private(set) var reasons: [String] = []
+    private(set) var cancellations = 0
+    private var pending: CheckedContinuation<DeviceOwnerAuthenticationResult, Never>?
+
+    var isPrompting: Bool { pending != nil }
+
+    func authenticate(reason: String) async -> DeviceOwnerAuthenticationResult {
+        reasons.append(reason)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { pending = $0 }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, self.pending != nil else { return }
+                self.cancellations += 1
+                self.answer(.cancelled)
+            }
+        }
+    }
+
+    func answer(_ result: DeviceOwnerAuthenticationResult) {
+        pending?.resume(returning: result)
+        pending = nil
+    }
+}
+
 /// A `RelayAdminModel` over the scripted relay with test-controlled context
 /// and scene activity.
 @MainActor

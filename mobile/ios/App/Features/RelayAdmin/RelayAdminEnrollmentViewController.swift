@@ -5,9 +5,9 @@ import UIKit
 /// and entry to device pairing.
 @MainActor
 final class RelayAdminEnrollmentViewController: AdminSectionViewController {
-    private let segmentControl = EnrollmentSegmentedControl(segments: [
-        .init(title: "Active 0", accessibilityIdentifier: "admin-enrollment-segment-active"),
-        .init(title: "History 0", accessibilityIdentifier: "admin-enrollment-segment-history"),
+    private let segmentControl = RCSegmentedControl(items: [
+        RCSegmentedControl.Item(title: "Active 0"),
+        RCSegmentedControl.Item(title: "History 0"),
     ])
     private let listSection = RCSection(title: "Active")
     private let segmentEmptyView = RCEmptyStateView(icon: .keyRound, title: "", message: "")
@@ -131,10 +131,9 @@ final class RelayAdminEnrollmentViewController: AdminSectionViewController {
         lastRenderedSegment = next.selectedSegment
 
         largeTitle.subtitle = next.subtitle
-        segmentControl.updateSegments([
-            .init(title: next.segmentTitles[0], accessibilityIdentifier: "admin-enrollment-segment-active"),
-            .init(title: next.segmentTitles[1], accessibilityIdentifier: "admin-enrollment-segment-history"),
-        ])
+        for (index, title) in next.segmentTitles.enumerated() {
+            segmentControl.setTitle(title, forSegmentAt: index, animated: animated)
+        }
         segmentControl.setSelectedIndex(next.selectedSegment.rawValue, animated: animated && segmentChanged)
 
         rowStatesByID = Dictionary(uniqueKeysWithValues: next.rows.map { ($0.id, $0) })
@@ -311,9 +310,11 @@ final class RelayAdminEnrollmentViewController: AdminSectionViewController {
     }
 
     private func deleteHistoryToken(id: String) {
+        guard let relay = admin.context else { return }
         Task {
             do {
-                try await admin.enrollment.delete(id: id)
+                let admin = admin
+                try await admin.run(on: relay) { try await admin.enrollment.delete(id: id) }
                 RCHaptics.play(.success)
                 showToast(AdminToast(title: "Token removed from history"))
             } catch {

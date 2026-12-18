@@ -534,7 +534,7 @@ enum RelayAdminGuestLifetime {
 enum RelayAdminGuestCreateRules {
     /// Typed labels are cut to the relay's limit as they are entered.
     static func limitedLabel(_ text: String) -> String {
-        String(text.prefix(RelayAdminChoices.maximumNameLength))
+        RelayAdminChoices.clampedName(text)
     }
 
     /// The device to preselect: the previous choice while it stays eligible, else the first.

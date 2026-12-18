@@ -22,7 +22,7 @@ final class RelayAdminGuestInvitationViewController: RCViewController, UIScrollV
     private let guestDetail = RCLabel(style: .footnote, color: RCColor.textTertiary, lines: 0)
     private let linkBlock = RelayAdminGuestLinkBlock()
     // Placeholder glyph until the design system ships a share glyph.
-    private let shareButton = RCButton(title: "Share link", icon: .externalLink, variant: .accent, size: .large)
+    private let shareButton = RCButton(title: "Share link", icon: .share, variant: .accent, size: .large)
     private let copyButton = RCButton(title: "Copy link", icon: .copy, variant: .secondary, size: .medium)
     private let qrButton = RCButton(title: "Show QR code", icon: .qrCode, variant: .secondary, size: .medium)
     private let claimNote = RelayAdminGuestNoteView(icon: .history)
@@ -137,10 +137,8 @@ final class RelayAdminGuestInvitationViewController: RCViewController, UIScrollV
     private func share() {
         guard let link = invitation?.invitationURL else { return }
         let item: Any = URL(string: link) ?? link
-        let sheet = UIActivityViewController(activityItems: [item], applicationActivities: nil)
-        // The system copy would sync through Universal Clipboard without an
-        // expiry, and Reading List syncs to iCloud; Copy link covers copying.
-        sheet.excludedActivityTypes = [.copyToPasteboard, .addToReadingList]
+        // No system Copy (Universal Clipboard, no expiry); Copy link covers it.
+        let sheet = SecretShareSheet.make(items: [item])
         if let popover = sheet.popoverPresentationController {
             popover.sourceView = shareButton
             popover.sourceRect = shareButton.bounds

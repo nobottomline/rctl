@@ -307,7 +307,7 @@ final class DemoRelayAdminService: RelayAdminService {
         row.expiresAt = seconds(expiry)
         enrollments.insert(row, at: 0)
         record("admin_device_package_created", detail: ["architecture": architecture.rawValue, "enrollment_id": id])
-        return RelayAdminDevicePackage(fileURL: destination, filename: "rctl-relay-device_\(Self.deviceTarget)_\(architecture.rawValue).deb",
+        return RelayAdminDevicePackage(fileURL: destination, filename: "rctl_\(Self.deviceTarget)+relay_\(architecture.rawValue).deb",
                                        byteCount: Int64(data.count))
     }
 

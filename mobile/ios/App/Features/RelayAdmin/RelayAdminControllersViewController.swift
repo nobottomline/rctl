@@ -14,11 +14,10 @@ final class RelayAdminControllersViewController: AdminSectionViewController {
         return button
     }()
 
-    private var segments: RCSegmentedControl?
-    private var segmentTitles: [String] = []
+    private let segments = RCSegmentedControl(items: RelayAdminControllerSegment.allCases.map { _ in RCSegmentedControl.Item(title: " ") })
     private let infoButton = RCIconButton(icon: .info, variant: .ghost, diameter: 36, iconSize: 18, accessibilityLabel: "About presence")
     private let list = RCListGroupView()
-    private let emptyRow = RelayAdminControllerMessageRow()
+    private let emptyRow = AdminNoticeRow()
     private let footnote = RCLabel(style: .footnote, color: RCColor.textTertiary, lines: 0)
     private let clearButton = RCButton(title: "Clear history", icon: .trash2, variant: .secondary, size: .small)
 
@@ -47,7 +46,9 @@ final class RelayAdminControllersViewController: AdminSectionViewController {
             guard let self, let count = self.state?.revoked.count else { return }
             Task { await self.actions.clearHistory(count: count) }
         }
-        [infoButton, list, footnote, clearButton].forEach(contentView.addSubview)
+        segments.accessibilityIdentifier = "admin-controllers-segments"
+        segments.onChange = { [weak self] index in self?.selectSegment(index) }
+        [segments, infoButton, list, footnote, clearButton].forEach(contentView.addSubview)
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -83,7 +84,7 @@ final class RelayAdminControllersViewController: AdminSectionViewController {
         self.segment = segment
         state = next
         largeTitle.subtitle = next.summary
-        applySegments(next, selected: segment)
+        applySegments(next, selected: segment, animated: animated)
 
         let models = next.rows(for: segment)
         var items = models.map { model -> RCListGroupView.Item in
@@ -92,7 +93,7 @@ final class RelayAdminControllersViewController: AdminSectionViewController {
         let keep = Set(next.authorized.map(\.id) + next.revoked.map(\.id))
         for id in rows.keys where !keep.contains(id) { rows[id] = nil }
         if let message = next.emptyMessage(for: segment) {
-            emptyRow.text = message
+            emptyRow.configure(text: message)
             items = [RCListGroupView.Item(id: "empty-\(segment.rawValue)", view: emptyRow)]
         }
         let switching = previousSegment != nil && previousSegment != segment
@@ -108,23 +109,11 @@ final class RelayAdminControllersViewController: AdminSectionViewController {
         clearButton.setLoading(store.isPending("clear-history"), animated: animated)
     }
 
-    private func applySegments(_ state: RelayAdminControllersListState, selected: RelayAdminControllerSegment) {
-        let titles = RelayAdminControllerSegment.allCases.map(state.segmentTitle)
-        if titles != segmentTitles || segments == nil {
-            // The control has no API to retitle a segment; counts change only after
-            // a mutation or a refresh that changed the lists, so swapping is rare.
-            let control = RCSegmentedControl(items: titles.map { RCSegmentedControl.Item(title: $0) }, selectedIndex: selected.rawValue)
-            // Start where the old one was, so the swap never animates in from the corner.
-            if let previous = segments { control.frame = previous.frame }
-            segments?.removeFromSuperview()
-            control.accessibilityIdentifier = "admin-controllers-segments"
-            control.onChange = { [weak self] index in self?.selectSegment(index) }
-            contentView.addSubview(control)
-            segments = control
-            segmentTitles = titles
-        } else if segments?.selectedIndex != selected.rawValue {
-            segments?.setSelectedIndex(selected.rawValue, animated: false)
+    private func applySegments(_ state: RelayAdminControllersListState, selected: RelayAdminControllerSegment, animated: Bool) {
+        for segment in RelayAdminControllerSegment.allCases {
+            segments.setTitle(state.segmentTitle(segment), forSegmentAt: segment.rawValue, animated: animated)
         }
+        if segments.selectedIndex != selected.rawValue { segments.setSelectedIndex(selected.rawValue, animated: false) }
     }
 
     private func selectSegment(_ index: Int) {
@@ -215,7 +204,7 @@ final class RelayAdminControllersViewController: AdminSectionViewController {
         var frames = Frames()
         let infoSide = RCLayout.minimumHitTarget
         let segmentsWidth = min(max(0, width - infoSide - RCSpace.sm), 420)
-        let segmentsHeight = segments?.sizeThatFits(CGSize(width: segmentsWidth, height: .greatestFiniteMagnitude)).height ?? 0
+        let segmentsHeight = segments.sizeThatFits(CGSize(width: segmentsWidth, height: .greatestFiniteMagnitude)).height
         let rowHeight = max(segmentsHeight, infoSide)
         frames.segments = CGRect(x: 0, y: (rowHeight - segmentsHeight) / 2, width: segmentsWidth, height: segmentsHeight)
         frames.info = CGRect(x: width - infoSide, y: (rowHeight - infoSide) / 2, width: infoSide, height: infoSide)
@@ -248,50 +237,11 @@ final class RelayAdminControllersViewController: AdminSectionViewController {
         func place(_ rect: CGRect) -> CGRect {
             rtl ? CGRect(x: width - rect.maxX, y: rect.minY, width: rect.width, height: rect.height) : rect
         }
-        segments?.frame = place(frames.segments)
+        segments.frame = place(frames.segments)
         infoButton.frame = place(frames.info)
         list.frame = frames.list
         list.layoutIfNeeded()
         footnote.frame = place(frames.footnote)
         clearButton.frame = place(frames.clear)
-    }
-}
-
-/// A calm message inside a list card (an empty segment).
-@MainActor
-final class RelayAdminControllerMessageRow: RCView, RCListGroupRow {
-    var groupHighlightHandler: ((UIView, Bool) -> Void)?
-    var groupSizeHandler: ((UIView, Bool) -> Void)?
-    private let label = RCLabel(style: .callout, color: RCColor.textSecondary, lines: 0)
-    private static let insets = UIEdgeInsets(top: 14, left: 16, bottom: 14, right: 16)
-
-    var text: String {
-        get { label.text ?? "" }
-        set {
-            guard newValue != label.text else { return }
-            label.text = newValue
-            accessibilityLabel = newValue
-            setNeedsLayout()
-        }
-    }
-
-    override func setUp() {
-        isAccessibilityElement = true
-        accessibilityTraits = .staticText
-        label.isAccessibilityElement = false
-        addSubview(label)
-    }
-
-    override func sizeThatFits(_ size: CGSize) -> CGSize {
-        let inner = max(0, size.width - Self.insets.left - Self.insets.right)
-        let height = ceil(label.sizeThatFits(CGSize(width: inner, height: .greatestFiniteMagnitude)).height)
-        return CGSize(width: size.width, height: max(RCLayout.minimumHitTarget, height + Self.insets.top + Self.insets.bottom))
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        let inner = max(0, bounds.width - Self.insets.left - Self.insets.right)
-        let height = ceil(label.sizeThatFits(CGSize(width: inner, height: .greatestFiniteMagnitude)).height)
-        label.frame = CGRect(x: Self.insets.left, y: (bounds.height - height) / 2, width: inner, height: height)
     }
 }

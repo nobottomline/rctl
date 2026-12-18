@@ -6,11 +6,11 @@ import UIKit
 /// Wide regular layouts put the facts on the left and the commands and
 /// activity on the right.
 @MainActor
-final class RelayAdminControllerDetailViewController: AdminSectionViewController {
+final class RelayAdminControllerDetailViewController: AdminColumnsSectionViewController {
     let controllerID: String
     private lazy var actions = RelayAdminControllerActions(host: self)
 
-    private let badges = RelayAdminControllerBadgeStrip()
+    private let badges = AdminBadgeStripView()
     private let manage = RCSection(title: "Manage")
     private let danger = RCListGroupView()
     private let access = RCSection(title: "Access")
@@ -23,19 +23,12 @@ final class RelayAdminControllerDetailViewController: AdminSectionViewController
     private let network = RCSection(title: "Network")
     private let identity = RCSection(title: "Identity")
     private let activity = RCSection(title: "Recent activity · this controller")
-    private let activityMessage = RelayAdminControllerMessageRow()
+    private let activityMessage = AdminNoticeRow()
 
     private var actionRows: [RelayAdminControllerAction: RCListRow] = [:]
     private var factRows: [String: RCKeyValueRow] = [:]
     private var activityRows: [Int64: RCListRow] = [:]
     private var state: RelayAdminControllerDetailState?
-    private var isWide = false
-
-    static let twoColumnMinimumWidth: CGFloat = 860
-    /// Local override point until the section base offers a wider regular
-    /// column (planned at about 960 pt); then this screen should use it.
-    static let twoColumnMaximumWidth: CGFloat = 960
-    static let columnGap: CGFloat = RCSpace.xxxl
 
     init(environment: AppEnvironment, controllerID: String) {
         self.controllerID = controllerID
@@ -51,6 +44,8 @@ final class RelayAdminControllerDetailViewController: AdminSectionViewController
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        // Disconnecting this phone runs on the app model; its progress disables the commands.
+        renderer.observe(environment.appModel)
         for section in [manage, access, permissions, device, capabilities, condition, network, identity, activity] {
             section.onHeightChange = { [weak self] _ in self?.setNeedsContentLayout(animated: UIView.inheritedAnimationDuration > 0) }
         }
@@ -88,7 +83,8 @@ final class RelayAdminControllerDetailViewController: AdminSectionViewController
         largeTitle.subtitle = next.deviceLine
         if next != state {
             state = next
-            badges.configure(next.badges, animated: animated)
+            badges.configure(next.badges.map { AdminBadgeStripView.Badge(text: $0.text, tone: RelayAdminControllerStyle.badgeTone($0.tone)) },
+                             animated: animated)
             renderActions(next, controller: controller, animated: animated)
             apply(next.access, to: access, prefix: "access", animated: animated)
             permissionChips.configure(next.permissions)
@@ -209,17 +205,17 @@ final class RelayAdminControllerDetailViewController: AdminSectionViewController
         let store = admin.activity
         guard let feed = store.value else {
             if let failure = store.state.failure {
-                activityMessage.text = failure.message
+                activityMessage.configure(text: failure.message, tone: .danger, hint: failure.accessibilityHint)
                 setActivityItems([RCListGroupView.Item(id: "message", view: activityMessage)], animated: animated)
             } else if !activity.group.isTargetPlaceholder {
                 activity.showPlaceholder(rows: 2, animated: false)
             }
             return
         }
-        let context = RelayAdminActivityFormat.Context(controllers: admin.controllers.value ?? [])
+        let context = RelayAdminActivityFormat.Context(controllers: admin.controllers.value)
         let entries = RelayAdminControllerDetailState.activity(for: controllerID, entries: feed.entries, context: context, now: now)
         guard !entries.isEmpty else {
-            activityMessage.text = "No recent activity for this controller."
+            activityMessage.configure(text: "No recent activity for this controller.")
             setActivityItems([RCListGroupView.Item(id: "message", view: activityMessage)], animated: animated)
             return
         }
@@ -252,7 +248,8 @@ final class RelayAdminControllerDetailViewController: AdminSectionViewController
         switch action {
         case .delete:
             Task {
-                if await actions.delete(controller) { environment.router.pop() }
+                // Only when this screen is still on top: another one pushed meanwhile stays.
+                if await actions.delete(controller), navigationController?.topViewController === self { environment.router.pop() }
             }
         default:
             actions.run(action, for: controller)
@@ -261,86 +258,25 @@ final class RelayAdminControllerDetailViewController: AdminSectionViewController
 
     // MARK: Layout
 
-    /// Two columns on wide regular layouts. The base lays content out in the
-    /// 620 pt reading column; this screen widens the title and content to the
-    /// wide column so facts and commands sit side by side.
-    private func wideColumn() -> (x: CGFloat, width: CGFloat)? {
-        guard traitCollection.horizontalSizeClass == .regular else { return nil }
-        let safe = view.safeAreaInsets
-        let available = view.bounds.width - safe.left - safe.right - RCLayout.gutter * 2
-        guard available >= Self.twoColumnMinimumWidth else { return nil }
-        let width = min(available, Self.twoColumnMaximumWidth)
-        return (safe.left + RCLayout.gutter + floor((available - width) / 2), width)
-    }
+    /// Facts on the left, commands and activity in a narrower right column.
+    override var twoColumnMinimumWidth: CGFloat { 860 }
+    override var leadingFraction: CGFloat { 0.6 }
+    override var columnGap: CGFloat { RCSpace.xxxl }
 
-    override func viewWillLayoutSubviews() {
-        super.viewWillLayoutSubviews()
-        let wide = wideColumn()
-        isWide = wide != nil
-        let column = wide?.width ?? RCLayout.maxContentWidth
-        if topBar.contentColumnWidth != column { topBar.contentColumnWidth = column }
-    }
-
-    private struct Frames {
-        var frames: [ObjectIdentifier: CGRect] = [:]
-        var height: CGFloat = 0
-    }
-
-    private func frames(width: CGFloat) -> Frames {
-        var result = Frames()
-        func height(_ view: UIView, _ width: CGFloat) -> CGFloat {
-            ceil(view.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height)
-        }
-        func stack(_ views: [UIView], x: CGFloat, y: CGFloat, width: CGFloat) -> CGFloat {
-            var y = y
-            var first = true
-            for view in views where !view.isHidden {
-                if !first { y += view === danger ? RCSpace.xl : RCSpace.xxl }
-                first = false
-                let h = height(view, width)
-                result.frames[ObjectIdentifier(view)] = CGRect(x: x, y: y, width: width, height: h)
-                y += h
+    override func columnItems() -> [ColumnItem] {
+        let facts: [UIView] = [access, permissions, device, capabilities, condition, network, identity].filter { !$0.isHidden }
+        let commands: [UIView] = [manage, danger].filter { !$0.isHidden }
+        // The first section under the badges sits closer; Danger hugs Manage.
+        func items(_ views: [UIView], column: Column) -> [ColumnItem] {
+            views.enumerated().map { index, view in
+                ColumnItem(view: view, column: column, spacing: index == 0 || view === danger ? RCSpace.xl : Self.sectionGap)
             }
-            return y
         }
-        let badgeHeight = height(badges, width)
-        result.frames[ObjectIdentifier(badges)] = CGRect(x: 0, y: 0, width: width, height: badgeHeight)
-        let top = badgeHeight + RCSpace.xl
-        let facts: [UIView] = [access, permissions, device, capabilities, condition, network, identity]
-        if isWide {
-            let side = min(420, max(320, floor(width * 0.38)))
-            let main = width - side - Self.columnGap
-            let left = stack(facts, x: 0, y: top, width: main)
-            let right = stack([manage, danger, activity], x: main + Self.columnGap, y: top, width: side)
-            result.height = max(left, right)
-        } else {
-            result.height = stack([manage, danger] + facts + [activity], x: 0, y: top, width: width)
+        let header = ColumnItem(view: badges, column: .full)
+        if isShowingTwoColumns {
+            return [header] + items(facts, column: .leading) + items(commands + [activity], column: .trailing)
         }
-        return result
-    }
-
-    private func effectiveWidth(_ width: CGFloat) -> CGFloat {
-        wideColumn()?.width ?? width
-    }
-
-    override func contentHeight(forWidth width: CGFloat) -> CGFloat {
-        frames(width: effectiveWidth(width)).height
-    }
-
-    override func layoutContent(width: CGFloat) {
-        let wide = wideColumn()
-        let width = wide?.width ?? width
-        if let wide {
-            largeTitle.frame = CGRect(x: wide.x, y: largeTitle.frame.minY, width: wide.width, height: largeTitle.frame.height)
-            contentView.frame = CGRect(x: wide.x, y: contentView.frame.minY, width: wide.width, height: contentView.frame.height)
-        }
-        let frames = frames(width: width)
-        let rtl = view.effectiveUserInterfaceLayoutDirection == .rightToLeft
-        for view in sections {
-            guard let frame = frames.frames[ObjectIdentifier(view)] else { continue }
-            view.frame = rtl ? CGRect(x: width - frame.maxX, y: frame.minY, width: frame.width, height: frame.height) : frame
-            view.layoutIfNeeded()
-        }
+        return [header] + items(commands + facts + [activity], column: .leading)
     }
 }
 

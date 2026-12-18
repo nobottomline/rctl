@@ -7,16 +7,19 @@ import UIKit
 /// the record's revision; a change made elsewhere turns the screen stale until
 /// it is reloaded, so a save never overwrites what someone else just set.
 @MainActor
-final class RelayAdminControllerPermissionsViewController: RelayAdminControllerPageViewController {
+final class RelayAdminControllerPermissionsViewController: AdminPageViewController {
     let controllerID: String
     private var snapshot: RelayAdminController
     private var selection: Set<ControllerScope>
     private var conflict = false
     private var revokedOnRelay = false
+    /// From the device-owner prompt until the relay answered.
     private var isSaving = false
+    private var isReloading = false
     private var saveError: (message: String, hint: String?)?
+    private var saveTask: Task<Void, Never>?
 
-    private let notice = RelayAdminControllerNoticeView()
+    private let notice = RCEmptyStateView(icon: .shieldAlert, title: "Permissions unavailable", message: "")
     private let staleCallout = RCCallout(text: RelayAdminPermissionsEditorState.staleMessage, icon: .history, tone: .danger)
     private let errorCallout = RCCallout(text: "", icon: .circleAlert, tone: .danger)
     private let validationCallout = RCCallout(text: RelayAdminPermissionsEditorState.emptyMessage, icon: .info, tone: .neutral)
@@ -83,11 +86,11 @@ final class RelayAdminControllerPermissionsViewController: RelayAdminControllerP
         let unavailable: String? = if case let .unavailable(message) = next.availability { message } else { nil }
         notice.isHidden = unavailable == nil
         if let unavailable {
-            notice.configure(glyph: .shieldAlert, title: "Permissions unavailable", message: unavailable)
+            notice.update(title: "Permissions unavailable", message: unavailable)
         }
         let editing = unavailable == nil
         staleCallout.isHidden = !editing || next.availability != .stale
-        errorCallout.isHidden = !editing || saveError == nil || next.availability == .stale
+        errorCallout.isHidden = !editing || saveError == nil
         if let saveError {
             errorCallout.text = saveError.message
             errorCallout.accessibilityHint = saveError.hint
@@ -96,14 +99,15 @@ final class RelayAdminControllerPermissionsViewController: RelayAdminControllerP
         deviceSection.isHidden = !editing
         relaySection.isHidden = !editing || !next.showsRelayAdmin
         saveButton.isHidden = !editing
+        // Rows that cannot change now are disabled for VoiceOver too, not just untappable.
+        let rowsEditable = next.availability == .editable && !isSaving && !isReloading
         for choice in next.choices {
             guard let row = rows[choice.scope] else { continue }
             row.configure(RCCheckRow.Content(title: choice.label,
                                              trailingCaption: choice.isElevated ? RelayAdminScopeChoice.elevatedCaption : nil,
-                                             isChecked: choice.isSelected), animated: animated)
+                                             isChecked: choice.isSelected, availability: rowsEditable ? .enabled : .disabled), animated: animated)
         }
-        deviceSection.isUserInteractionEnabled = next.availability == .editable && !isSaving
-        saveButton.isEnabled = next.canSave
+        saveButton.isEnabled = next.canSave && !isReloading
         topBar.backButton.isEnabled = !isSaving
     }
 
@@ -113,12 +117,28 @@ final class RelayAdminControllerPermissionsViewController: RelayAdminControllerP
         setNeedsRender()
     }
 
-    /// Starts again from the relay's current record.
+    /// Starts again from the relay's current record. A reload that brought
+    /// nothing new (the refresh failed) keeps the conflict: stale data must
+    /// not quietly become the base of the next save.
     private func reload() {
+        guard !isReloading, !isSaving else { return }
+        isReloading = true
+        setNeedsRender()
         Task { @MainActor [weak self] in
             guard let self else { return }
-            await admin.controllers.refresh()
-            guard let current = admin.controllers.controller(id: controllerID) else {
+            let store = admin.controllers
+            let before = store.loadedAt
+            await store.refresh()
+            isReloading = false
+            let fresh = store.state.failure == nil && store.loadedAt != nil && store.loadedAt != before
+            guard fresh else {
+                let failure = store.state.failure
+                saveError = (RelayAdminPermissionsEditorState.reloadFailedMessage(failure?.message), failure?.accessibilityHint)
+                setNeedsRender()
+                announce(errorCallout)
+                return
+            }
+            guard let current = store.controller(id: controllerID) else {
                 setNeedsRender()
                 return
             }
@@ -131,6 +151,17 @@ final class RelayAdminControllerPermissionsViewController: RelayAdminControllerP
         }
     }
 
+    /// Moves VoiceOver to a callout that just appeared and scrolls it into view.
+    private func announce(_ callout: UIView) {
+        DispatchQueue.main.async { [weak self, weak callout] in
+            MainActor.assumeIsolated {
+                guard let self, let callout, !callout.isHidden else { return }
+                self.reveal(callout, animated: true)
+                UIAccessibility.post(notification: .layoutChanged, argument: callout)
+            }
+        }
+    }
+
     // MARK: Save
 
     override func handleBack() {
@@ -138,19 +169,33 @@ final class RelayAdminControllerPermissionsViewController: RelayAdminControllerP
         super.handleBack()
     }
 
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        // Gone while the prompt was up: the prompt goes with the task.
+        if isMovingFromParent || navigationController == nil { saveTask?.cancel() }
+    }
+
     private func save() {
-        guard let state, state.canSave else { return }
+        guard let state, state.canSave, !isSaving, saveTask == nil else { return }
+        // The relay this change is confirmed for, captured before the prompt.
+        guard let relay = admin.context else { return }
         let target = snapshot
         let scopes = ControllerScope.deviceScopes.filter(selection.contains)
-        Task { @MainActor [weak self] in
+        isSaving = true
+        saveError = nil
+        setNeedsRender()
+        saveTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            guard await confirmDeviceOwner(reason: "change permissions for “\(target.name)”") else { return }
-            isSaving = true
-            saveError = nil
+            defer { self.saveTask = nil }
+            guard await confirmDeviceOwner(reason: "change permissions for “\(target.name)”"), !Task.isCancelled else {
+                isSaving = false
+                setNeedsRender()
+                return
+            }
             saveButton.setLoading(true, animated: true)
-            setNeedsRender()
             do {
-                _ = try await admin.controllers.updatePermissions(of: target, deviceScopes: scopes)
+                let admin = admin
+                _ = try await admin.run(on: relay) { try await admin.controllers.updatePermissions(of: target, deviceScopes: scopes) }
                 isSaving = false
                 RCHaptics.play(.success)
                 showToast(RelayAdminControllerCopy.permissionsSaved)
@@ -170,6 +215,7 @@ final class RelayAdminControllerPermissionsViewController: RelayAdminControllerP
         switch RelayAdminPermissionsEditorState.outcome(for: failure) {
         case .conflict:
             conflict = true
+            announce(staleCallout)
         case .revoked:
             revokedOnRelay = true
         case .interrupted:
