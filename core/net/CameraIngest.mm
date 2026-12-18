@@ -370,6 +370,7 @@ static void *camera_listener_main(void *raw_listener) {
                 int fd = accept(listener, NULL, NULL);
                 if (fd < 0) {
                     if (errno == EINTR) continue;
+                    if (errno == EMFILE || errno == ENFILE) usleep(10000);
                     break;
                 }
                 camera_set_cloexec(fd);

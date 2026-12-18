@@ -500,10 +500,10 @@ void request(const char *owner,double deadline,const char *rights,const char *bo
         context=slot;
     } catch (...) {reply(raw,"{\"error\":\"operation_unavailable\"}");return;}
     auto payload=std::make_shared<std::string>(body,length);
-    unsigned curPending=context->pending.load(std::memory_order_acquire);
+    unsigned curPending=context->pending.load(std::memory_order_seq_cst);
     for(;;) {
         if(curPending>=2) {reply(raw,"{\"error\":\"busy\"}");return;}
-        if(context->pending.compare_exchange_weak(curPending,curPending+1,std::memory_order_acq_rel)) break;
+        if(context->pending.compare_exchange_weak(curPending,curPending+1,std::memory_order_seq_cst,std::memory_order_seq_cst)) break;
     }
     if(context->ended.load()) {
         {std::lock_guard<std::mutex> dlk(context->drainMutex);context->pending.fetch_sub(1);}

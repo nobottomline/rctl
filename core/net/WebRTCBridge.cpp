@@ -1635,21 +1635,25 @@ static void send_opus_packet(const std::vector<std::shared_ptr<rtc::DataChannel>
                              int channels, const unsigned char *out, int n,
                              size_t maxBuffered) {
     if (n <= 0) return;
-    size_t eligible = 0;
+    // Snapshot eligible recipients once so volatile isOpen()/bufferedAmount()
+    // changes cannot drift across passes or send a moved-from binary payload.
+    thread_local std::vector<rtc::DataChannel *> targets;
+    struct ClearTargets {
+        std::vector<rtc::DataChannel *> &v;
+        ~ClearTargets() { v.clear(); }
+    } clearTargets{targets};
+    targets.clear();
     for (const auto &d : dcs) {
-        if (d->isOpen() && d->bufferedAmount() <= maxBuffered) ++eligible;
+        if (d->isOpen() && d->bufferedAmount() <= maxBuffered) targets.push_back(d.get());
     }
-    if (eligible == 0) return;
+    if (targets.empty()) return;
     rtc::binary msg(1 + (size_t)n);
     msg[0] = static_cast<std::byte>(channels);
     std::memcpy(msg.data() + 1, out, (size_t)n);
-    size_t remaining = eligible;
-    for (const auto &d : dcs) {
-        if (!d->isOpen() || d->bufferedAmount() > maxBuffered) continue;
-        --remaining;
+    for (size_t i = 0; i < targets.size(); ++i) {
         try {
-            if (remaining == 0) d->send(std::move(msg));
-            else d->send(msg);
+            if (i + 1 == targets.size()) targets[i]->send(std::move(msg));
+            else targets[i]->send(msg);
         } catch (...) {}
     }
 }
