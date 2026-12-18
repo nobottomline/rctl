@@ -16,12 +16,17 @@ final class RelayAdminUpdatesStore: RelayAdminStore<RelayAdminHostUpdates> {
         try await service.hostUpdates()
     }
 
-    /// 5 s while a check or install runs, 30 s otherwise.
-    override var pollingInterval: TimeInterval { isBusy ? 5 : 30 }
+    /// 5 s while a check/install runs or the relay is restarting, 30 s otherwise.
+    override var pollingInterval: TimeInterval { (isBusy || isReconnecting) ? 5 : 30 }
 
     /// A job is running or a request is pending: controls that start another stay disabled.
     var isBusy: Bool {
         !pendingMutations.isEmpty || value?.phase.isBusy == true
+    }
+
+    /// The latest poll failed for a managed relay (e.g. while restarting during install).
+    var isReconnecting: Bool {
+        state.failure != nil && !isNotManaged
     }
 
     /// Supervisor not installed (`host_updates_not_managed`): the screen explains instead of retrying.

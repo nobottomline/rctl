@@ -7,7 +7,7 @@ import RctlClient
 @MainActor
 final class RelayAdminSessionsStore: RelayAdminStore<[RelayAdminBrowserSession]> {
     /// Browser sessions younger than this can only be signed out from a browser.
-    static let recentSignInWindow: TimeInterval = 10 * 60
+    nonisolated static let recentSignInWindow: TimeInterval = 10 * 60
 
     init(service: RelayAdminService) {
         super.init(section: .sessions, service: service)
