@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { CheckIcon, QrCodeIcon, RotateCwIcon } from "lucide-react"
 import { QRCodeSVG } from "qrcode.react"
 import { ConfirmDialog } from "@/components/app/confirm-dialog"
@@ -19,14 +19,15 @@ import { api, ApiError } from "@/lib/api"
 import { shortId } from "@/lib/format"
 import { navigate } from "@/lib/router"
 import { EVERYDAY_SCOPES, holdsRelayAdmin, RELAY_ADMIN_SCOPE, relayAdminOffered } from "@/lib/scopes"
-import type { Controller, ControllerPairing, ControllerScope } from "@/types"
+import type { AuditEntry, Controller, ControllerPairing, ControllerScope } from "@/types"
 
 /*
  * Pairing a controller app: a name and its permissions, then a one-time QR
  * code the app scans. The code's secret exists only in this dialog: it is
- * drawn locally, never sent anywhere, and closing the dialog revokes a code
- * that was not used. While the code shows, a press outside does not close
- * the dialog; Done, Close and Escape do, and revoke it.
+ * drawn locally, never sent anywhere, and a code that was not used is
+ * revoked when the dialog goes away (closed, or the page left).
+ * While the code shows, a press outside does not close the dialog; Done,
+ * Close and Escape do, and revoke it.
  *
  * While the code waits, the list reloads every few seconds, so the dialog
  * can say the moment a phone has paired.
@@ -36,21 +37,35 @@ const TTL_OPTIONS = ["120", "300", "600"] as const
 type Ttl = (typeof TTL_OPTIONS)[number]
 const WATCH_MS = 3_000
 
-type Issued = { pairing: ControllerPairing; known: Set<string>; issuedAt: number }
+type Issued = { pairing: ControllerPairing; name: string; known: Set<string> }
 
-export function PairDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
-  // Each opening starts afresh.
-  const [seq, setSeq] = useState(0)
-  const [wasOpen, setWasOpen] = useState(open)
-  if (open !== wasOpen) {
-    setWasOpen(open)
-    if (open) setSeq(seq + 1)
+/**
+ * The controller this code paired, if any. The relay's own record of the
+ * code's use names it exactly (`controller_paired` with the pairing id);
+ * until the audit poll brings that, an active controller that was not in
+ * the list when the code was issued is it (by name when several are new).
+ * No clock is compared: the browser's and the relay's may disagree.
+ */
+function pairedBy(issued: Issued, controllers: Controller[], audit: AuditEntry[]): Controller | undefined {
+  for (const e of audit) {
+    if (e.event !== "controller_paired" || !e.detail?.includes(issued.pairing.pairing_id)) continue
+    try {
+      const d = JSON.parse(e.detail) as { pairing_id?: unknown; controller_id?: unknown }
+      if (d.pairing_id !== issued.pairing.pairing_id) continue
+      const c = controllers.find((x) => x.id === d.controller_id)
+      if (c) return c
+    } catch {
+      /* not this one */
+    }
   }
-  return <PairFlow key={seq} open={open} onClose={onClose} />
+  const fresh = controllers.filter((c) => c.status === "active" && !issued.known.has(c.id))
+  return fresh.find((c) => c.name === issued.name) ?? fresh[0]
 }
 
-function PairFlow({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const { controllers, status, reload, reloadAudit, handleError } = useAdminData()
+const nowSec = () => Math.floor(Date.now() / 1000)
+
+export function PairDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const { controllers, audit, status, reload, reloadAudit, handleError } = useAdminData()
   const [name, setName] = useState("")
   const [scopes, setScopes] = useState<ControllerScope[]>(EVERYDAY_SCOPES)
   const [ttl, setTtl] = useState<Ttl>("300")
@@ -61,13 +76,34 @@ function PairFlow({ open, onClose }: { open: boolean; onClose: () => void }) {
   const [showText, setShowText] = useState(false)
   const [now, setNow] = useState(0)
 
+  // Each opening starts afresh. The dialog itself stays mounted, so on
+  // close focus goes back to what opened it; what it showed stays while
+  // it fades out.
+  const [wasOpen, setWasOpen] = useState(open)
+  const [opening, setOpening] = useState(0)
+  if (open !== wasOpen) {
+    setWasOpen(open)
+    if (open) {
+      setOpening(opening + 1)
+      setName("")
+      setScopes(EVERYDAY_SCOPES)
+      setTtl("300")
+      setIssued(null)
+      setClosing(false)
+      setConfirmAdmin(false)
+      setShowText(false)
+      setNow(0)
+    }
+  }
+
   const payload = useMemo(() => (issued ? JSON.stringify(issued.pairing) : ""), [issued])
-  const claimed: Controller | undefined = issued
-    ? controllers.find((c) => c.status === "active" && !issued.known.has(c.id) && c.created_at >= issued.issuedAt - 5)
-    : undefined
+  const claimed = useMemo(
+    () => (issued ? pairedBy(issued, controllers, audit) : undefined),
+    [issued, controllers, audit]
+  )
   const remaining = issued ? Math.max(0, issued.pairing.expires_at - Math.floor(now / 1000)) : 0
   const expired = !!issued && !claimed && now > 0 && remaining === 0
-  const waiting = !!issued && !claimed && !expired
+  const waiting = open && !!issued && !claimed && !expired
 
   // The countdown, once a second while the code waits.
   useEffect(() => {
@@ -83,20 +119,44 @@ function PairFlow({ open, onClose }: { open: boolean; onClose: () => void }) {
     return () => window.clearInterval(timer)
   }, [waiting, reload])
 
+  /*
+   * A code that can still be used is revoked however the dialog goes away:
+   * closed, or unmounted with its page (Back, another tab, a sign-out). The
+   * dialog is modal, so a sign-out while it shows means the session ended
+   * elsewhere (a 401); the relay then refuses the revoke and the code
+   * simply expires.
+   */
+  const settled = useRef(new Set<string>())
+  const unused = useRef<ControllerPairing | null>(null)
+  useEffect(() => {
+    unused.current = issued && !claimed ? issued.pairing : null
+  })
+  const revokeUnused = useCallback(async () => {
+    const p = unused.current
+    if (!p || settled.current.has(p.pairing_id) || p.expires_at <= nowSec()) return
+    settled.current.add(p.pairing_id)
+    try {
+      await api.revokeControllerPairing(p.pairing_id)
+    } catch {
+      /* used or expired meanwhile: nothing left to revoke */
+    }
+  }, [])
+  useEffect(() => () => void revokeUnused(), [revokeUnused])
+
   async function create() {
     setConfirmAdmin(false)
     setCreating(true)
     try {
       const known = new Set(controllers.map((c) => c.id))
+      const chosen = name.trim() || "My phone"
       const res = await api.createControllerPairing({
-        name: name.trim() || "My phone",
+        name: chosen,
         scopes,
         ttl_seconds: Number(ttl),
       })
-      const at = Date.now()
-      setNow(at)
+      setNow(Date.now())
       setShowText(false)
-      setIssued({ pairing: res.pairing, known, issuedAt: Math.floor(at / 1000) })
+      setIssued({ pairing: res.pairing, name: chosen, known })
       reloadAudit()
     } catch (err) {
       handleError(err)
@@ -132,6 +192,7 @@ function PairFlow({ open, onClose }: { open: boolean; onClose: () => void }) {
         return
       }
     }
+    settled.current.add(issued.pairing.pairing_id)
     setClosing(false)
     onClose()
     void reload({ silent: true })
@@ -158,6 +219,7 @@ function PairFlow({ open, onClose }: { open: boolean; onClose: () => void }) {
       >
         {step === "form" && (
           <form
+            key={opening}
             className="flex flex-col gap-5"
             onSubmit={(e) => {
               e.preventDefault()

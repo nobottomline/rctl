@@ -33,13 +33,17 @@ export function PermissionEditor({ controller }: { controller: Controller }) {
 }
 
 function Editor({ controller }: { controller: Controller }) {
-  const { status, reload, reloadAudit, handleError } = useAdminData()
+  const { status, loadedAt, reload, reloadAudit, handleError } = useAdminData()
   const live: Base = { scopes: controller.scopes, revision: controller.authorization_revision ?? 0 }
   const [base, setBase] = useState<Base>(live)
   const [draft, setDraft] = useState<ControllerScope[]>(controller.scopes)
   const [saving, setSaving] = useState(false)
   // The relay refused a save as stale; set until the newer state is loaded.
   const [conflict, setConflict] = useState(false)
+  // When the relay refused it. Any live load after that (the reload below,
+  // or a poll) is the relay's current word, even when it brings no newer
+  // revision, so Reload permissions is offered then instead of spinning.
+  const [conflictAt, setConflictAt] = useState(0)
   const [error, setError] = useState("")
   const [confirmAdmin, setConfirmAdmin] = useState(false)
 
@@ -54,7 +58,7 @@ function Editor({ controller }: { controller: Controller }) {
     setError("")
   }
   const stale = conflict || (newer && dirty)
-  const canReload = newer
+  const canReload = newer || (conflict && loadedAt !== null && loadedAt > conflictAt)
   const grantsAdmin = holdsRelayAdmin(draft) && !holdsRelayAdmin(base.scopes)
 
   // A notice that appears while the person edits higher up is brought into view.
@@ -88,6 +92,7 @@ function Editor({ controller }: { controller: Controller }) {
       if (err instanceof ApiError && err.status === 401) handleError(err)
       else if (err instanceof ApiError && err.code === "controller_permissions_changed") {
         setConflict(true)
+        setConflictAt(Date.now())
         setError("Someone changed these permissions meanwhile. Reload them, then make your change again.")
       } else if (err instanceof ApiError && err.code === "controller_revoked") {
         setError("This controller was revoked meanwhile.")

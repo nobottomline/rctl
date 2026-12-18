@@ -1,4 +1,4 @@
-import { useState, useSyncExternalStore } from "react"
+import { useEffect, useState, useSyncExternalStore } from "react"
 import { BanIcon, PencilIcon, Trash2Icon } from "lucide-react"
 import type { MenuAction } from "@/components/app/action-menu"
 import { ConfirmDialog } from "@/components/app/confirm-dialog"
@@ -82,6 +82,9 @@ export function controllerMenu(c: Controller, { rename = true }: { rename?: bool
 /** The controller dialogs. Rendered once, by the Controllers page. */
 export function ControllerDialogs() {
   const ask = useAsked()
+  // A question belongs to this visit of the page: leaving it (Back, another
+  // tab, a sign-out) drops it, so it does not reopen on the way back.
+  useEffect(() => () => set(null), [])
   const { controllers, status, reload, reloadAudit, handleError } = useAdminData()
   const [pending, setPending] = useState(false)
   const close = () => !pending && set(null)
