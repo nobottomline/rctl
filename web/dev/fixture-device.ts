@@ -113,6 +113,9 @@ class FixtureScreen {
   }
 
   touch(phase: number, finger: number, nx: number, ny: number) {
+    // The last normalized touch, for checking the input mapping from a test
+    // driver (stage-rect mapping in split view).
+    w.RCTL_FIXTURE_LAST_TOUCH = { phase, nx, ny }
     const point = this.toLogical(nx, ny)
     if (phase === 0) {
       this.ripples.push({ ...point, t: performance.now() })
@@ -805,6 +808,31 @@ function attachGuestOperations(channel: RTCDataChannel) {
     } catch (error) {
       if (channel.readyState === 'open') channel.send(JSON.stringify({ id, error: error instanceof Error ? error.message.replaceAll(' ', '_') : 'failed' }))
     }
+  }
+}
+
+/* --------------------------- Simulated link ------------------------------ */
+
+// `?net=degraded` makes the controller's WebRTC stats read like a slow,
+// stuttering path (a long round trip, a freeze every few seconds) so the
+// connection indicator's degraded state can be seen. Loopback itself is
+// always fast; only the reported numbers change.
+if (new URLSearchParams(location.search).get('net') === 'degraded') {
+  const realGetStats = RTCPeerConnection.prototype.getStats
+  const started = performance.now()
+  RTCPeerConnection.prototype.getStats = async function (this: RTCPeerConnection, ...args: [MediaStreamTrack?]) {
+    const report = await realGetStats.apply(this, args)
+    const patched = new Map<string, unknown>()
+    report.forEach((value: Record<string, unknown>, key: string) => {
+      const entry = { ...value }
+      if (entry.type === 'candidate-pair') entry.currentRoundTripTime = 0.16 + Math.random() * 0.03
+      if (entry.type === 'inbound-rtp' && entry.kind === 'video') {
+        entry.freezeCount = Math.floor((performance.now() - started) / 6000)
+        entry.totalFreezesDuration = Number(entry.freezeCount) * 0.4
+      }
+      patched.set(key, entry)
+    })
+    return patched as unknown as RTCStatsReport
   }
 }
 

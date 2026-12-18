@@ -1,78 +1,49 @@
 /* Guest chrome, on the same Glass Ledger tokens and materials as the owner
-   client (index.css). What sits directly on the video (session, connection,
-   clock, controls button) wears the stage material and stays dark in every
-   theme; the control center, tool sheets and cards follow the chosen theme.
+   client (index.css). The guest gets the owner's rail and split panel
+   (components/StageLayout, rail/Rail); only the access chip sits on the video,
+   in the stage material. Panels and cards follow the chosen theme.
    Nothing here blurs: a backdrop filter over live video costs frames on iPad. */
 .guest-control { position: fixed; inset: 0; overflow: hidden; color: var(--foreground); background: #000; font-family: var(--font-sans); font-size: 13px; }
 .guest-control [hidden] { display: none !important; }
 .guest-stage { position: absolute; inset: 0; overflow: hidden; outline: none; }
 .guest-stage canvas, .guest-stage video { position: absolute; pointer-events: none; }
 
-/* On the video: the stage material (fixed colors, see .stage-pin). */
-.guest-hud { position: absolute; z-index: 20; top: max(10px, env(safe-area-inset-top)); left: max(12px, env(safe-area-inset-left)); right: max(12px, env(safe-area-inset-right)); display: flex; align-items: center; flex-wrap: wrap; gap: 6px; pointer-events: none; color: #f3f3f5; }
-.guest-session, .guest-connection, .guest-clock, .guest-hud .guest-mode, .guest-activity, .guest-controls-button:not(.is-active) {
-  background-color: rgb(22 22 25 / 0.86);
-  box-shadow: inset 0 0.5px 0 rgb(255 255 255 / 0.1), 0 0 0 1px rgb(255 255 255 / 0.08), 0 8px 24px -8px rgb(0 0 0 / 0.6);
+/* The one thing on the video: a quiet chip, top-left, in the stage material
+   (fixed colors, see .stage-pin). Everything else lives in the rail. */
+.guest-hud { position: absolute; z-index: 20; top: max(8px, env(safe-area-inset-top)); left: max(8px, env(safe-area-inset-left)); right: 8px; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; pointer-events: none; color: #f3f3f5; }
+.guest-session, .guest-hud > .guest-mode, .guest-activity {
+  background-color: rgb(22 22 25 / 0.8);
+  box-shadow: inset 0 0.5px 0 rgb(255 255 255 / 0.1), 0 0 0 1px rgb(255 255 255 / 0.07), 0 6px 18px -8px rgb(0 0 0 / 0.6);
 }
-.guest-session, .guest-connection, .guest-clock, .guest-hud .guest-mode, .guest-activity { display: inline-flex; align-items: center; gap: 7px; min-height: 30px; padding: 4px 12px; border-radius: 999px; }
-.guest-session { max-width: min(340px, 100%); color: inherit; cursor: pointer; pointer-events: auto; font-size: 12.5px; font-weight: 600; transition: background-color .15s; outline: none; }
-.guest-session:hover:not(:disabled) { background-color: rgb(40 40 44 / 0.9); }
+.guest-session, .guest-hud > .guest-mode, .guest-activity { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 3px 10px; border-radius: 999px; }
+.guest-session { max-width: min(360px, 100%); color: rgb(243 243 245 / 0.86); cursor: pointer; pointer-events: auto; font-size: 12px; font-weight: 500; transition: background-color .15s, color .15s; outline: none; }
+.guest-session:hover { background-color: rgb(40 40 44 / 0.9); color: #f3f3f5; }
 .guest-session:focus-visible { box-shadow: 0 0 0 3px rgb(255 255 255 / 0.45); }
-.guest-session:disabled { cursor: default; }
 .guest-session > svg { flex-shrink: 0; color: #f0a07a; }
 .guest-session-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.guest-session .guest-mode { flex-shrink: 0; color: rgb(243 243 245 / 0.65); font-size: 11px; font-weight: 500; padding-left: 8px; border-left: 1px solid rgb(255 255 255 / 0.16); }
-.guest-connection { color: rgb(243 243 245 / 0.8); font-size: 11.5px; }
-.guest-connection i { width: 6px; height: 6px; flex-shrink: 0; border-radius: 50%; background: #f2c55c; }
-.guest-connection i.is-live { background: #6fd39b; }
-.guest-connection i.is-ended { background: #9e9ea7; }
-.guest-clock { color: rgb(243 243 245 / 0.75); font-family: var(--font-mono); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+/* Quiet: shield and clock only, until hovered or focused. */
+.guest-session.is-quiet:not(:hover, :focus-visible) :is(.guest-session-name, .guest-mode) { display: none; }
+.guest-session.is-quiet:not(:hover, :focus-visible) .guest-clock { padding-left: 0; border-left: 0; }
+.guest-title-clock { display: inline-flex; align-items: center; gap: 4px; margin-left: 10px; color: var(--muted-foreground); font-family: var(--font-mono); font-size: 11.5px; font-weight: 400; letter-spacing: 0; font-variant-numeric: tabular-nums; }
+.guest-session .guest-clock { display: inline-flex; flex-shrink: 0; align-items: center; gap: 4px; padding-left: 7px; border-left: 1px solid rgb(255 255 255 / 0.14); color: rgb(243 243 245 / 0.62); font-family: var(--font-mono); font-size: 11px; font-variant-numeric: tabular-nums; }
+.guest-session .guest-mode { flex-shrink: 0; color: rgb(243 243 245 / 0.62); font-size: 11px; padding-left: 7px; border-left: 1px solid rgb(255 255 255 / 0.14); }
 .guest-hud > .guest-mode, .guest-activity { color: #f5c79f; font-size: 11.5px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.guest-controls-button { position: absolute; bottom: max(12px, env(safe-area-inset-bottom)); right: max(12px, env(safe-area-inset-right)); z-index: 50; width: 44px; height: 44px; display: grid; place-items: center; border-radius: 50%; color: #f3f3f5; outline: none; transition: background-color .15s, color .15s, scale .15s; }
-.guest-controls-button:hover:not(.is-active) { background-color: rgb(40 40 44 / 0.9); }
-.guest-controls-button:active { scale: .95; }
-.guest-controls-button:focus-visible { outline: 3px solid rgb(255 255 255 / 0.5); outline-offset: 2px; }
-.guest-controls-button.is-active { background: #fff; color: #000; box-shadow: 0 8px 24px -8px rgb(0 0 0 / 0.6); }
 
-/* The control center: themed glass, as the owner's. */
-.guest-control-center {
-  position: absolute; z-index: 45; right: max(12px, env(safe-area-inset-right)); bottom: calc(max(12px, env(safe-area-inset-bottom)) + 54px);
-  width: 272px; max-width: calc(100vw - 24px); max-height: calc(100dvh - 120px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); overflow-y: auto; overscroll-behavior: contain;
-  padding: 10px; border-radius: 16px; color: var(--popover-foreground);
-  background-color: var(--popover); background-color: color-mix(in oklab, var(--popover) var(--glass-alpha), transparent);
-  box-shadow: inset 0 0.5px 0 var(--glass-sheen), 0 0 0 1px var(--glass-edge), var(--glass-shadow);
-  transform-origin: bottom right; animation: pop 180ms var(--ease-out) backwards;
-}
-.guest-control-center > header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; padding-left: 6px; }
-.guest-control-center strong { font-size: 13px; font-weight: 600; color: var(--popover-foreground); }
-.guest-control-center section + section { margin-top: 12px; }
-.guest-control-center h3 { margin: 0 0 6px 4px; font-size: 11px; font-weight: 500; color: var(--muted-foreground); }
-.guest-control-center button, .guest-empty button, .guest-access-panel > button {
+.guest-launchers { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.guest-empty button, .guest-access-panel > button {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 36px; padding: 6px 10px; border-radius: 12px;
   background: var(--wash); color: var(--foreground); font-size: 12.5px; font-weight: 500; outline: none; transition: background-color .15s, color .15s, scale .15s;
 }
-.guest-control-center button:hover, .guest-empty button:hover, .guest-access-panel > button:hover { background: var(--wash-strong); }
-.guest-control-center button:active, .guest-empty button:active { scale: .97; }
-.guest-control-center button:focus-visible, .guest-empty button:focus-visible, .guest-access-panel > button:focus-visible, .guest-tool-nav button:focus-visible, .guest-workspace button:focus-visible, .guest-ended-actions button:focus-visible { box-shadow: 0 0 0 3px color-mix(in oklab, var(--ring) 40%, transparent); }
-.guest-control-center button[aria-pressed="true"] { background: var(--primary); color: var(--primary-foreground); }
-.guest-control-center .guest-icon-button { width: 28px; min-height: 28px; padding: 0; border-radius: 999px; background: transparent; color: var(--muted-foreground); }
-.guest-control-center .guest-icon-button:hover { background: var(--wash); color: var(--foreground); }
-.guest-quick-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
-.guest-wide-action { width: 100%; }
-.guest-launchers { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
-.guest-control-center .guest-launchers button, .guest-empty .guest-launchers button { flex-direction: column; gap: 6px; min-height: 64px; font-size: 11px; color: var(--muted-foreground); }
+.guest-empty button:hover, .guest-access-panel > button:hover { background: var(--wash-strong); }
+.guest-empty button:active { scale: .97; }
+.guest-empty button:focus-visible, .guest-access-panel > button:focus-visible, .guest-workspace button:focus-visible, .guest-ended-actions button:focus-visible { box-shadow: 0 0 0 3px color-mix(in oklab, var(--ring) 40%, transparent); }
+.guest-empty .guest-launchers button { flex-direction: column; gap: 6px; min-height: 64px; font-size: 11px; color: var(--muted-foreground); }
 .guest-launchers button svg { color: var(--foreground); }
-.guest-control-center footer { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding-top: 10px; margin-top: 12px; border-top: 1px solid var(--border); }
-.guest-control-center .guest-end-button, .guest-access-panel > .guest-end-button { color: var(--destructive); }
-.guest-control-center .guest-end-button:hover, .guest-access-panel > .guest-end-button:hover { background: color-mix(in oklab, var(--destructive) 12%, transparent); }
+.guest-access-panel > .guest-end-button { color: var(--destructive); }
+.guest-access-panel > .guest-end-button:hover { background: color-mix(in oklab, var(--destructive) 12%, transparent); }
 
 /* Tool sheets. */
 .guest-control h2[data-panel-title] { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -0.015em; outline: none; }
-.guest-tool-nav { display: flex; gap: 4px; overflow-x: auto; scrollbar-width: none; }
-.guest-tool-nav::-webkit-scrollbar { display: none; }
-.guest-tool-nav button { display: inline-flex; flex-shrink: 0; align-items: center; justify-content: center; gap: 6px; min-height: 32px; padding: 4px 12px; border-radius: 999px; color: var(--muted-foreground); font-size: 13px; font-weight: 500; outline: none; transition: background-color .15s, color .15s; }
-.guest-tool-nav button:hover { background: var(--wash); color: var(--foreground); }
-.guest-tool-nav button[aria-current] { background: var(--primary); color: var(--primary-foreground); }
 .guest-workspace { padding: 12px; }
 .guest-tools-status { display: flex; align-items: center; gap: 7px; margin: 0 0 12px 4px; color: var(--muted-foreground); font-size: 12px; }
 .guest-tools-status i { width: 6px; height: 6px; flex-shrink: 0; border-radius: 50%; background: var(--warning); }
@@ -167,23 +138,19 @@
 .guest-workspace[data-tool="files"] details[data-tool]:not([data-tool="files"]),
 .guest-workspace[data-tool="system"] details[data-tool]:not([data-tool="system"]),
 .guest-workspace[data-tool="terminal"] details[data-tool]:not([data-tool="terminal"]) { display: none; }
-@media (max-width: 480px) { .guest-hud { gap: 5px; } .guest-session { max-width: 100%; } .guest-workspace { padding: 10px; } .guest-ended, .guest-empty { padding: 22px; } .guest-clock { margin-left: auto; } }
+@media (max-width: 480px) { .guest-hud { gap: 5px; } .guest-session { max-width: 100%; } .guest-workspace { padding: 10px; } .guest-ended, .guest-empty { padding: 22px; } }
 @media (prefers-reduced-motion: reduce) { .guest-control *, .guest-control *::before, .guest-control *::after { transition: none !important; animation: none !important; } }
 @media (prefers-reduced-transparency: reduce) {
-  .guest-control-center, .guest-ended, .guest-empty { background-color: var(--popover) !important; }
-  .guest-session, .guest-connection, .guest-clock, .guest-hud .guest-mode, .guest-activity, .guest-controls-button:not(.is-active) { background-color: rgb(22 22 25) !important; }
+  .guest-ended, .guest-empty { background-color: var(--popover) !important; }
+  .guest-session, .guest-hud > .guest-mode, .guest-activity { background-color: rgb(22 22 25) !important; }
 }
-/* No video to sit on: the HUD takes the theme's glass like everything else. */
+/* No video to sit on: the chip takes the theme's glass like everything else. */
 .guest-tools-only .guest-hud { color: var(--foreground); }
-.guest-tools-only :is(.guest-session, .guest-connection, .guest-clock, .guest-hud .guest-mode, .guest-activity, .guest-controls-button:not(.is-active)) {
+.guest-tools-only :is(.guest-session, .guest-hud > .guest-mode, .guest-activity) {
   color: var(--popover-foreground);
   background-color: var(--popover);
   box-shadow: inset 0 0.5px 0 var(--glass-sheen), 0 0 0 1px var(--glass-edge), var(--lift-shadow);
 }
-.guest-tools-only .guest-session:hover:not(:disabled), .guest-tools-only .guest-controls-button:hover:not(.is-active) { background-color: var(--raised); }
+.guest-tools-only .guest-session:hover { background-color: var(--raised); }
 .guest-tools-only .guest-session > svg { color: var(--brand); }
-.guest-tools-only .guest-session .guest-mode { color: var(--muted-foreground); border-left-color: var(--border); }
-.guest-tools-only .guest-connection, .guest-tools-only .guest-clock { color: var(--muted-foreground); }
-.guest-tools-only .guest-connection i { background: var(--warning); }
-.guest-tools-only .guest-connection i.is-live { background: var(--positive); }
-.guest-tools-only .guest-controls-button.is-active { background: var(--primary); color: var(--primary-foreground); }
+.guest-tools-only .guest-session :is(.guest-mode, .guest-clock) { color: var(--muted-foreground); border-left-color: var(--border); }

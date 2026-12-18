@@ -1,14 +1,13 @@
 import { X } from 'lucide-react'
-import { useEffect, useId, useRef, type ReactNode } from 'react'
+import { createContext, useContext, useEffect, useId, useRef, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
 import { cn } from '../lib/cn'
 import { Button } from './ui/button'
 
 // Shared dialog plumbing: topmost-dialog Escape rule, a Tab focus trap
 // (including <summary> elements and native video controls), focus moved in on
 // open, and focus restored on close to the opener — or, when the opener is
-// already gone (owner launch buttons unmount with the control center, menu
-// items unmount with their overlay), to the nearest still-visible dialog's
-// title, falling back to the owner's controls toggle.
+// already gone (menu items unmount with their overlay), to the nearest still-visible dialog's
+// title, falling back to the docked panel's title and then the device screen.
 function visibleDialogs(): HTMLElement[] {
   return [...document.querySelectorAll<HTMLElement>('[role="dialog"]:not([hidden])')]
     .filter((dialog) => !dialog.closest('[hidden]') && dialog.getClientRects().length > 0)
@@ -32,7 +31,9 @@ function restoreFocusTo(opener: HTMLElement | null) {
     dialog.focus()
     if (document.activeElement !== document.body) return
   }
-  document.querySelector<HTMLElement>('button[aria-label="controls"], button[aria-label="Controls"]')?.focus()
+  // No dialog left: the docked panel, if one is open, then the device screen.
+  ;(document.querySelector<HTMLElement>('[data-local-ui] [data-sheet-title]') ??
+    document.querySelector<HTMLElement>('[aria-label="Device screen"]'))?.focus()
 }
 
 // Tab-cycle members: real interactive elements only. Full-screen backdrops
@@ -153,6 +154,67 @@ export function DialogOverlay({
   )
 }
 
+// Inside the owner's split view a Sheet is not an overlay: it fills the panel
+// beside the live screen (components/StageLayout), so the device stays
+// visible and usable while the panel is open. Docked, it is a labelled region,
+// not a modal: no backdrop, no focus trap (the rail and the screen stay one
+// Tab or tap away), and Escape closes it only while focus is inside it.
+export const SheetDock = createContext(false)
+
+function DockedSheet({
+  title,
+  onClose,
+  toolbar,
+  children,
+  active,
+}: {
+  title: ReactNode
+  onClose: () => void
+  toolbar?: ReactNode
+  children: ReactNode
+  active: boolean
+}) {
+  const region = useRef<HTMLElement>(null)
+  const titleId = useId()
+  useEffect(() => {
+    if (!active) return
+    const opener = document.activeElement as HTMLElement | null
+    region.current?.querySelector<HTMLElement>('[data-sheet-title]')?.focus({ preventScroll: true })
+    return () => {
+      if (opener && opener !== document.body && opener.isConnected && opener.getClientRects().length > 0) opener.focus({ preventScroll: true })
+      else document.querySelector<HTMLElement>('[aria-label="Device screen"]')?.focus({ preventScroll: true })
+    }
+  }, [active])
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
+    if (event.key !== 'Escape' || event.defaultPrevented) return
+    // A confirmation or viewer stacked on this panel owns its own Escape.
+    const target = event.target as HTMLElement
+    const overlay = target.closest('[role="dialog"]')
+    if (overlay && region.current?.contains(overlay)) return
+    event.preventDefault()
+    onClose()
+  }
+  return (
+    <section
+      ref={region}
+      aria-labelledby={titleId}
+      data-local-ui
+      tabIndex={-1}
+      onKeyDown={onKeyDown}
+      className="glass-panel animate-appear flex h-full min-h-0 w-full flex-col overflow-hidden rounded-2xl text-popover-foreground outline-none"
+    >
+      <header className="flex h-12 shrink-0 items-center gap-2 pr-2 pl-4">
+        <div id={titleId} data-sheet-title tabIndex={-1} className="mr-auto min-w-0 truncate text-[15px] font-semibold tracking-[-0.015em] outline-none">{title}</div>
+        <Button variant="ghost" size="icon" onClick={onClose} aria-label="Close panel" className="text-muted-foreground hover:text-foreground">
+          <X />
+        </Button>
+      </header>
+      {toolbar && <div className="shrink-0 border-b border-border px-3 pb-2.5">{toolbar}</div>}
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">{children}</div>
+    </section>
+  )
+}
+
 // Responsive overlay surface: a centered floating card on desktop, a full-height
 // bottom sheet on mobile. Themed glass (lib/theme) so it follows the chosen
 // theme; it never blurs the video beneath (index.css). Shared by every panel so
@@ -172,9 +234,31 @@ export function Sheet({
   onClose: () => void
   toolbar?: ReactNode
   children: ReactNode
-  dim?: boolean // focused tasks dim the video; the control center keeps it visible
+  dim?: boolean // focused tasks dim the video
   wide?: boolean // content-dense panels (Console) get a wider desktop card
   active?: boolean // false while kept mounted inside a hidden container
+}) {
+  const docked = useContext(SheetDock)
+  if (docked) return <DockedSheet title={title} onClose={onClose} toolbar={toolbar} active={active}>{children}</DockedSheet>
+  return <OverlaySheet title={title} onClose={onClose} toolbar={toolbar} dim={dim} wide={wide} active={active}>{children}</OverlaySheet>
+}
+
+function OverlaySheet({
+  title,
+  onClose,
+  toolbar,
+  children,
+  dim,
+  wide,
+  active,
+}: {
+  title: ReactNode
+  onClose: () => void
+  toolbar?: ReactNode
+  children: ReactNode
+  dim: boolean
+  wide: boolean
+  active: boolean
 }) {
   const dialog = useRef<HTMLDivElement>(null)
   // Sheets stack (a control-center sheet under a task sheet), so each needs

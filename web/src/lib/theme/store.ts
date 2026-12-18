@@ -16,7 +16,7 @@ import {
 // admin. On a relay the control page shares the admin's origin, so a theme
 // picked in either one applies to both; on a direct LAN connection the device
 // origin keeps its own choice. The video stage stays black whatever the theme:
-// only the chrome (control center, sheets, menus, toasts) follows it.
+// only the chrome (rail, panels, menus, toasts) follows it.
 //
 // A plain external store rather than a React context: the owner client and
 // the guest client are separate roots, and the theme must apply before the

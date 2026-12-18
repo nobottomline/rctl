@@ -17,8 +17,9 @@ function Toaster() {
       hotkey={[]}
       closeButton
       containerAriaLabel="Notifications"
-      offset={{ bottom: "max(1.5rem, env(safe-area-inset-bottom))" }}
-      mobileOffset={{ bottom: "max(1rem, env(safe-area-inset-bottom))" }}
+      // Above the control rail when it docks at the bottom (StageLayout sets it).
+      offset={{ bottom: "calc(var(--rail-inset-bottom, 0px) + max(1.5rem, env(safe-area-inset-bottom)))" }}
+      mobileOffset={{ bottom: "calc(var(--rail-inset-bottom, 0px) + max(1rem, env(safe-area-inset-bottom)))" }}
       icons={{
         success: <CircleCheckIcon className="size-4" />,
         info: <InfoIcon className="size-4" />,

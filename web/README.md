@@ -25,8 +25,9 @@ that state.
 | `/guest/control` | guest with every permission (`?perms=view`, `control` or `tools` for narrower grants) |
 
 Add `?device=iphone`, `?orient=portrait|landscape`, `?fail=files,media,system,console`
-(the panel's endpoints fail, to see error and Retry states) or `?compat` (the
-version banner). WebKit hides ICE candidates until a page captures media, so
+(the panel's endpoints fail, to see error and Retry states), `?net=degraded`
+(the controller's WebRTC stats report a long round trip and periodic freezes,
+for the connection indicator) or `?compat` (the version banner). WebKit hides ICE candidates until a page captures media, so
 there the stand-in asks for the microphone once. Fixture code lives in `dev/`
 and is loaded only in `--mode fixtures`; it is never part of `vite build` and
 proves nothing about device behavior.
@@ -40,23 +41,34 @@ is a copy of the admin's model and must stay identical (a test checks it);
 `src/lib/theme/store.ts` applies the theme and shares its storage keys with the
 admin, so on a relay a theme picked in either one applies to both.
 
-The whole page is the live video, which stays black in every theme. Two rules
-follow from that:
+The stage is the live video, which stays black in every theme, and nothing
+persistent sits on it. A slim control rail docks beside the stage (right edge
+in landscape windows, bottom edge in portrait ones) with the device actions,
+the tools, an overflow menu and the connection indicator; when the rail is too
+short, actions move into the menu by priority (`lib/railFit`). Panels open as
+a resizable split between the stage and the rail, so the device stays visible
+and usable beside Files, Console or the terminal. The stage shrinks for both,
+in one step, never animated; `ControlEngine` measures the stage's own rect
+(`lib/stageGeometry`), never the window, so input maps exactly. The rail can
+collapse to a hairline. Guests get the same rail with only what their grant
+allows, and a quiet access chip at the stage's top-left. Two rules follow from
+the video:
 
 - **Nothing blurs.** A backdrop filter over a playing video makes iPad Safari
   re-composite every frame. The materials in `src/index.css` (`glass`,
   `glass-panel`, `glass-bar`, `glass-pin`, `card-surface`) keep the admin's
   tint, hairline and shadow at a higher opacity and never set
   `backdrop-filter`.
-- **Chrome on the video wears `stage-pin`.** Status, the controls button, the
-  recording pill and banners sit directly on the picture, so they use the
-  stage material: a near-opaque dark fill that is the same in every theme.
-  Everything that opens above the stage (control center, sheets, menus,
-  popovers, confirmations, toasts) follows the chosen theme.
+- **Chrome on the video wears `stage-pin`.** The few things that sit on the
+  picture (the guest access chip, the compatibility banner) use the stage
+  material: a near-opaque dark fill that is the same in every theme. The rail
+  and the split panel sit beside the video and follow the chosen theme, as do
+  flyouts, menus, popovers, confirmations and toasts.
 
 | Need | Use |
 | --- | --- |
-| A task panel | `Sheet` (`components/Sheet`); it owns focus, Escape and stacking |
+| A task panel | `Sheet` (`components/Sheet`); docked in the split it is a labelled region, elsewhere a modal that owns focus, Escape and stacking |
+| A device action or tool | a `RailAction` (`components/rail/Rail`): a button, or a flyout |
 | Anything destructive | `ConfirmDialog` (`components/Sheet`) |
 | Buttons, icon buttons | `Button`, `IconButton` (`components/ui`) |
 | One choice among a few | `Segmented`; true tabs: `Tabs` |
@@ -65,6 +77,7 @@ follow from that:
 | Messages | `toast` from `lib/toast`; `Toaster` is mounted once per client |
 
 No global shortcuts: every keystroke belongs to the device or the terminal
-(`hooks/useControl` forwards keys unless focus is in local UI, and the toaster's
-focus hotkey is off). Motion animates only opacity and transform, enters with
+(`hooks/useControl` forwards keys unless focus is in local UI, marked by a
+dialog, menu or `data-local-ui` ancestor such as the docked panel; a tap on the
+screen gives keys back to the device; the toaster's focus hotkey is off). Motion animates only opacity and transform, enters with
 `animate-rise`/`animate-pop`, and stops under reduced motion.

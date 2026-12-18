@@ -22,14 +22,14 @@ browser getUserMedia
 
 `rctld` decodes each Opus packet once. `/v1/talk_route` selects `speaker`, `mic`,
 or `both`; the default after every daemon start is `speaker`, preserving the
-previous intercom behavior. The web control center exposes the same three modes.
+previous intercom behavior. The web client's Microphone flyout exposes the same three modes.
 The same endpoint reports non-content `clients`, `frames_pushed`, and
 `frames_broadcast` counters for runtime diagnosis.
 
 ## Browser Availability
 
 Talk is not relay-only. `micSupported()` checks for `AudioEncoder`, `AudioData`
-and `navigator.mediaDevices.getUserMedia`; the control center currently hides
+and `navigator.mediaDevices.getUserMedia`; the web client currently hides
 Talk when those APIs are unavailable. Ordinary LAN `http://<device-ip>:8080`
 is not a secure context, so microphone capture and WebCodecs encoding are not
 available there. Receiving device audio does not require browser microphone
@@ -89,7 +89,7 @@ ring; the consumer drops stale backlog to keep latency near 60 ms.
 - Each Talk attempt owns one channel generation. A closing old channel or a late
   encoder callback cannot stop or send audio into a newer attempt. Reconnection
   never silently resumes microphone capture.
-- The control center reports permission, unavailable input, 48 kHz context,
+- The Microphone flyout reports permission, unavailable input, 48 kHz context,
   suspended audio, Opus encoding, and channel failures instead of silently
   reverting the Talk button. Encoder failures and track removal stop capture.
 

@@ -11,19 +11,24 @@ import { selectTheme, setCustomThemes, setThemeMode, useTheme, type ThemeMode } 
 // Appearance and themes: the six built-in themes plus custom ones, which are
 // imported as the same theme files the relay admin exports. The choice is
 // kept in this browser (lib/theme/store.ts). It opens beside the control
-// center rather than over it where the window has room.
-export function ThemePicker({ trigger, anchor, side = 'left', align = 'start' }: {
-  trigger: ReactElement
-  /** The surface to open beside (the control center); the trigger by default. */
+// rail (or the guest's) rather than over it where the window has room.
+export function ThemePicker({ trigger, anchor, side = 'left', align = 'start', open, onOpenChange, beside: besideProp }: {
+  /** Omit to open it from elsewhere (a menu item) with `open` and `anchor`. */
+  trigger?: ReactElement
+  /** The surface to open beside; the trigger by default. */
   anchor?: RefObject<HTMLElement | null>
   side?: 'top' | 'bottom' | 'left' | 'right'
   align?: 'start' | 'center' | 'end'
+  open?: boolean
+  onOpenChange?: (open: boolean) => void
+  /** Force the side placement (the rail knows it has room beside it). */
+  beside?: boolean
 }) {
   const theme = useTheme()
   const file = useRef<HTMLInputElement>(null)
-  // Beside the control center only where the window has room for both; on a
-  // phone it drops below its button, over the control center.
-  const beside = typeof window !== 'undefined' && window.innerWidth >= 640
+  // Beside its anchor only where the window has room for both; on a phone
+  // it drops below its button.
+  const beside = besideProp ?? (typeof window !== 'undefined' && window.innerWidth >= 640)
 
   const importTheme = async (picked: File | undefined) => {
     if (!picked) return
@@ -89,12 +94,12 @@ export function ThemePicker({ trigger, anchor, side = 'left', align = 'start' }:
   )
 
   return (
-    <Popover>
-      <PopoverTrigger render={trigger} />
+    <Popover open={open} onOpenChange={onOpenChange ? (next) => onOpenChange(next) : undefined}>
+      {trigger && <PopoverTrigger render={trigger} />}
       <PopoverContent
         side={beside ? side : 'bottom'}
         align={beside ? align : 'end'}
-        anchor={beside ? anchor : undefined}
+        anchor={beside || !trigger ? anchor : undefined}
         className="w-[17.5rem]"
       >
         <div className="flex items-center justify-between gap-2">

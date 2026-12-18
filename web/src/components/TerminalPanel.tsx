@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useContext, useEffect, useRef, useState } from 'react'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
@@ -8,6 +8,7 @@ import { cn } from '../lib/cn'
 import { useTheme } from '../lib/theme/store'
 import { TERMINAL_FONT, terminalTheme } from '../lib/terminalTheme'
 import { IconButton } from './ui/icon-button'
+import { SheetDock } from './Sheet'
 
 // Root terminal: xterm.js backed by rctld's PTY bridge over a WebSocket. Wire
 // protocol (mirrors the vanilla page): client->device [1][utf8] = stdin,
@@ -55,6 +56,11 @@ export default function TerminalPanel({ onClose }: { onClose: () => void }) {
   const [touch] = useState(() => typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches)
   const { active: appTheme } = useTheme()
   const palette = terminalTheme(appTheme)
+  // Docked in the split view, the layout already follows the visual viewport
+  // (StageLayout), so the panel just fills its share of it.
+  const docked = useContext(SheetDock)
+  const dockedRef = useRef(docked)
+  dockedRef.current = docked
 
   const sendResize = (cols: number, rows: number) => {
     const ws = wsRef.current
@@ -152,7 +158,7 @@ export default function TerminalPanel({ onClose }: { onClose: () => void }) {
     // the terminal instead of covering the prompt, and refit to the new rows.
     const vv = window.visualViewport
     const applyVV = () => {
-      if (!vv || !wrapRef.current) return
+      if (!vv || !wrapRef.current || dockedRef.current) return
       wrapRef.current.style.height = vv.height + 'px'
       fitNow()
     }
@@ -189,10 +195,14 @@ export default function TerminalPanel({ onClose }: { onClose: () => void }) {
   return (
     <div
       ref={wrapRef}
-      className="animate-appear fixed inset-x-0 top-0 z-40 flex flex-col text-foreground"
-      style={{ height: '100dvh', paddingTop: 'env(safe-area-inset-top)', background: palette.background }}
+      data-local-ui
+      className={cn(
+        'flex flex-col text-foreground',
+        docked ? 'animate-appear h-full min-h-0 overflow-hidden rounded-2xl shadow-glass' : 'animate-appear fixed inset-x-0 top-0 z-40',
+      )}
+      style={docked ? { background: palette.background } : { height: '100dvh', paddingTop: 'env(safe-area-inset-top)', background: palette.background }}
     >
-      <div className="glass-bar flex h-13 shrink-0 items-center gap-2.5 border-b border-border pr-2.5 pl-4">
+      <div className={cn('glass-bar flex shrink-0 items-center gap-2.5 border-b border-border pr-2.5 pl-4', docked ? 'h-12' : 'h-13')}>
         <span className={cn('size-2 shrink-0 rounded-full', STATE_DOT[state])} />
         <div className="text-[15px] font-semibold tracking-[-0.015em]">Root terminal</div>
         <span role="status" className="mr-auto font-figure text-[11.5px] text-muted-foreground">{state}</span>
@@ -221,7 +231,7 @@ export default function TerminalPanel({ onClose }: { onClose: () => void }) {
       {touch && (
         <div
           className="glass-bar no-scrollbar flex shrink-0 gap-1 overflow-x-auto border-t border-border px-2 py-1.5"
-          style={{ paddingBottom: 'calc(env(safe-area-inset-bottom) + 6px)' }}
+          style={{ paddingBottom: docked ? 6 : 'calc(env(safe-area-inset-bottom) + 6px)' }}
         >
           {KEYS.map((k) => (
             <button

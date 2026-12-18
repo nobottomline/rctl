@@ -78,17 +78,18 @@ Unsupported operations remain disabled, existing selected rights remain removabl
 and polling cannot clear a form error or overwrite the pending selection. These
 controls do not alter the generated permission contract or server authority.
 
-The guest client shares the owner's theme tokens and sheet component. Screen
-access opens directly onto the device with a compact connection/deadline HUD
-and a bottom-right control button. Its control center includes only granted
-buttons and tool launchers. Screenless grants open their first permitted tool.
-Console, sound, camera, media, files, system and terminal have separate sheets;
-the horizontal tool navigation keeps the current item visible on small screens.
+The guest client shares the owner's theme tokens, control rail and split
+panel. Screen access opens directly onto the device with a quiet access chip
+(grant label and time left) at the stage's top-left; the rail holds only
+granted buttons and tools, with the connection indicator at its end.
+Screenless grants open their first permitted tool, with the clock in the panel
+title. Console, sound, camera, media, files, system and terminal open as
+separate panels from the rail or its overflow menu.
 The access sheet lists the exact granted rights and provides an end-session
 action. Dark and warm themes follow the existing control client preference.
 
 Switching or closing a sheet retains owned media, transfers and PTY state;
-active operations remain visible in the HUD. Relative pointer capture stops
+active operations remain visible beside the access chip. Relative pointer capture stops
 when its panel hides, and opening a sheet releases keyboard capture. Dialog
 focus is contained and restored; Escape closes the sheet without injecting a
 device key. Grant changes, expiry, revoke and transport teardown still retire

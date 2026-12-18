@@ -9,9 +9,7 @@
 // exposed via callbacks so those layers attach on top.
 
 import { WEBRTC_MODE, RELAY_MODE, GUEST_ACCESS, guestHas, guestButtonHas, api, signalWS } from './rctl'
-
-// UIInterfaceOrientation -> CSS rotation (deg) that makes content upright.
-const DEG: Record<number, number> = { 1: 0, 2: 180, 3: -90, 4: 90 }
+import { ORIENT_DEG as DEG, clientToNorm, fitScale, type StageRect } from './stageGeometry'
 const ROT = [1, 4, 2, 3] // DEG steps 0,90,180,270 (Rotate button order)
 const SYS: Record<string, number> = { home: 0x40, lock: 0x30, volup: 0xe9, voldn: 0xea }
 
@@ -305,7 +303,21 @@ export class ControlEngine {
     this.cb.onOrient?.(this.effOrient(), true)
   }
 
+  // The stage's client rect, cached between layout changes: pointer moves read
+  // it at up to 60 Hz and must not force a layout each time. applyOrient()
+  // runs on every stage resize (hooks/useControl observes it) and refreshes it.
+  private rect: StageRect | null = null
+  private stageRect(): StageRect {
+    if (!this.rect) {
+      const r = this.stage.getBoundingClientRect()
+      this.rect = { left: r.left, top: r.top, width: r.width || 1, height: r.height || 1 }
+    }
+    return this.rect
+  }
+
   applyOrient() {
+    this.rect = null
+    const { width, height } = this.stageRect()
     const deg = DEG[this.effOrient()] || 0
     const cw = this.canvas.width || 1
     const ch = this.canvas.height || 1
@@ -320,22 +332,20 @@ export class ControlEngine {
         el.style.position = ''
         el.style.left = ''
         el.style.top = ''
-        el.style.width = innerWidth + 'px'
-        el.style.height = innerHeight + 'px'
+        el.style.width = width + 'px'
+        el.style.height = height + 'px'
         el.style.transform = ''
       } else {
         el.style.position = 'absolute'
         el.style.left = '50%'
         el.style.top = '50%'
-        el.style.width = (r90 ? innerHeight : innerWidth) + 'px'
-        el.style.height = (r90 ? innerWidth : innerHeight) + 'px'
+        el.style.width = (r90 ? height : width) + 'px'
+        el.style.height = (r90 ? width : height) + 'px'
         el.style.transform = `translate(-50%,-50%) rotate(${deg}deg)`
       }
       return
     }
-    const bbW = r90 ? ch : cw
-    const bbH = r90 ? cw : ch
-    const sc = Math.min(innerWidth / bbW, innerHeight / bbH)
+    const sc = fitScale(this.stageRect(), r90 ? ch : cw, r90 ? cw : ch)
     // Absolute-center like the WebRTC <video> path (grid centering drifted the
     // large intrinsic-size canvas downward on some layouts).
     el.style.position = 'absolute'
@@ -347,19 +357,7 @@ export class ControlEngine {
   // Map a client (px) point on the displayed (rotated/scaled) surface back to
   // normalized framebuffer coordinates (the screen's fixed space).
   private clientToNorm(cx: number, cy: number): [number, number] {
-    const deg = DEG[this.effOrient()] || 0
-    const rad = (-deg * Math.PI) / 180
-    const cw = this.canvas.width || 1
-    const ch = this.canvas.height || 1
-    const r90 = deg === 90 || deg === -90
-    const bbW = r90 ? ch : cw
-    const bbH = r90 ? cw : ch
-    const sc = Math.min(innerWidth / bbW, innerHeight / bbH)
-    const dx = (cx - innerWidth / 2) / sc
-    const dy = (cy - innerHeight / 2) / sc
-    const rx = dx * Math.cos(rad) - dy * Math.sin(rad)
-    const ry = dx * Math.sin(rad) + dy * Math.cos(rad)
-    return [(rx + cw / 2) / cw, (ry + ch / 2) / ch]
+    return clientToNorm(cx, cy, this.stageRect(), DEG[this.effOrient()] || 0, this.canvas.width || 1, this.canvas.height || 1)
   }
 
   // ---- input --------------------------------------------------------------
@@ -372,6 +370,10 @@ export class ControlEngine {
   }
   // Touch phase 0=down 1=move 2=up; finger 0..10.
   sendTouchAt(p: number, cx: number, cy: number, finger: number) {
+    // A gesture starts with a fresh rect: the stage can move without resizing
+    // (the visual viewport scrolled under a soft keyboard), which no resize
+    // observer reports. One layout read per gesture, none per move.
+    if (p === 0) this.rect = null
     const [nx, ny] = this.clientToNorm(cx, cy)
     this.sendTouchNorm(p, GUEST_ACCESS ? Math.max(0, Math.min(1, nx)) : nx, GUEST_ACCESS ? Math.max(0, Math.min(1, ny)) : ny, finger)
   }
