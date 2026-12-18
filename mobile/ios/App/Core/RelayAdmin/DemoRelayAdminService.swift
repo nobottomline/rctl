@@ -299,10 +299,11 @@ final class DemoRelayAdminService: RelayAdminService {
         data.append(Data(repeating: 0x2E, count: 48 * 1024))
         try data.write(to: destination, options: [.atomic])
         let id = "enr_demo\(nextSerial())"
+        let expiry = request.ttlSeconds < 0 ? Date(timeIntervalSince1970: 4_102_444_800) : now().addingTimeInterval(TimeInterval(request.ttlSeconds))
         var row = RelayAdminEnrollment(id: id, status: .active)
         row.label = request.deviceName
         row.createdAt = seconds(now())
-        row.expiresAt = seconds(now().addingTimeInterval(TimeInterval(request.ttlSeconds)))
+        row.expiresAt = seconds(expiry)
         enrollments.insert(row, at: 0)
         record("admin_device_package_created", detail: ["architecture": architecture.rawValue, "enrollment_id": id])
         return RelayAdminDevicePackage(fileURL: destination, filename: "rctl-relay-device_\(Self.deviceTarget)_\(architecture.rawValue).deb",
