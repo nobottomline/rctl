@@ -11,4 +11,16 @@ public enum WireLimits {
     public static let opusPacketBytes = 4000
     public static let featuresCount = 128
     public static let featureUTF8Bytes = 96
+    public static let controllerRequestBytes = 49152
+    public static let controllerReplyBytes = 65536
+    public static let controllerInFlight = 6
+    public static let controllerRequestsPerSecond = 120
+    public static let controllerConfirmationSeconds = 30
+    public static let controllerTextBytes = 512
+    public static let controllerClipboardBytes = 32768
+    public static let controllerTransferHeaderBytes = 16
+    public static let controllerTransferReads = 4
+    public static let controllerTransferUploads = 1
+    public static let controllerTransferAckBytes = 1048576
+    public static let controllerTerminalFrameBytes = 16384
 }

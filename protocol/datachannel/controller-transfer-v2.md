@@ -1,0 +1,97 @@
+# Controller Transfer DataChannel v2
+
+Label: `controller-transfer`. Device feature: `controller.transfer_v2`.
+Transport: reliable, ordered, binary SCTP DataChannel on the screen
+PeerConnection of a scoped native controller session (see
+[controller operations v1](../controller-operations-v1.md)). It carries bulk
+bytes only; every transfer is opened, finished and cancelled by an operation.
+Golden frames are in
+[`fixtures/controller-transfer-v2.json`](../fixtures/controller-transfer-v2.json).
+
+This is the session-owned successor of [files v1](files-v1.md). It does not use
+the legacy process-global upload slot; v1 stays unchanged for browser sessions.
+
+## Frame
+
+Every message is one frame: a 16-byte big-endian header followed by at most
+`file_chunk_bytes` (65,536) payload bytes.
+
+```text
+offset size field
+0      1    version      2
+1      1    flags        bit 0 eof, bit 1 error, bit 2 ack; other bits zero
+2      4    transfer_num assigned by the device, never 0
+6      8    offset       byte offset of the payload in the object
+14     2    reserved     zero
+16     n    payload
+```
+
+A frame with another version, a reserved flag or reserved byte set, a header
+shorter than 16 bytes or a payload above the limit is `invalid_frame`. `error`
+cannot be combined with `eof` or `ack`; `ack` cannot be combined with `eof`.
+
+- **Data**: no `error`/`ack`. `offset` equals the transfer's next expected
+  offset; the payload advances it. `eof` marks the last frame, whose end must
+  equal the declared size; a zero-length `eof` frame is valid.
+- **Ack** (device to controller, uploads only): no payload; `offset` is the
+  number of bytes durably written. Sent at least every
+  `controller_transfer_ack_bytes` (1 MiB) and after the `eof` frame.
+- **Error**: payload is a UTF-8 code from `controller-operations.json`, at most
+  64 bytes. It ends the transfer. The device sends one for a read failure or a
+  frame it rejects; a controller may send one to abort an upload.
+
+A frame for transfer number 0, an unknown number, another session's number or a
+transfer that already ended is `unknown_transfer`. An out-of-order offset is
+`offset_mismatch`. Bytes beyond the declared size, or an `eof` before it, are
+`size_mismatch`. The device answers each rejected frame with an error frame for
+that number (when non-zero) and ends that transfer; other transfers continue.
+
+## Downloads
+
+1. An operation (`files.open`, `media.original`, `media.preview`,
+   `screen.snapshot`, `camera.snapshot`, `capture.download`) returns
+   `{transfer, transfer_num, size, name, etag}`.
+2. The device streams data frames from `offset` (0 unless the operation was
+   given one) to `size`, reading with `pread` under SCTP backpressure (a
+   256–512 KiB buffered high-water mark). It never assembles a file in memory.
+   It sends 16 KiB payloads so a chunk does not hold back the realtime
+   channels sharing the association; receivers accept up to 64 KiB.
+3. After the `eof` frame the controller calls `transfer.finish {transfer}` and
+   receives `{size, sha256}`. `sha256` is lowercase hex over the whole object,
+   bytes 0 to `size`, also when this transfer started at a later offset. The
+   controller verifies it against what it stored before exposing the file.
+4. `transfer.cancel {transfer}` stops and releases a transfer at any time.
+
+`etag` identifies the object version (device, inode, size and modification
+time). To resume after a lost session, open the same object again with
+`offset` and the previous `etag`; a changed object is `etag_mismatch`. A session
+holds at most `controller_transfer_reads` (4) open read transfers;
+`transfer_limit` refuses a fifth. Snapshot and recording exports are private
+descriptors, never shared temporary paths.
+
+## Uploads
+
+1. `files.upload.begin {path, size, overwrite}` returns
+   `{transfer, transfer_num, offset: 0}`. Overwrite requires a confirmation
+   token; without it the commit is atomic no-replace and an existing target is
+   `target_exists`. At most `controller_transfer_uploads` (1) upload per
+   session; `upload_in_progress` refuses another. Space below the declared size
+   plus a safety margin is `insufficient_space`.
+2. The controller sends data frames in order, the last with `eof`. The device
+   writes to a private temporary file next to the target.
+3. `files.upload.commit {transfer, sha256}` checks the exact declared size
+   (`size_mismatch`) and the digest (`integrity_mismatch`), fsyncs, and links
+   the file into place without replacing (or renames over the target with a
+   confirmed overwrite).
+4. `files.upload.cancel {transfer}`, an error frame, session end or revocation
+   delete the temporary file.
+
+`transfer.status {transfer}` reports `{offset, size, state}` so a controller can
+continue an upload after reopening its channel within the same session.
+
+## Lifecycle
+
+Handles belong to the session that opened them and carry the opening
+operation's scope. Session end, lease expiry, revocation or a terminal
+PeerConnection state close every descriptor and delete every temporary upload
+before the device confirms retirement.

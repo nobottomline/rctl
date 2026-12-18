@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/nobottomline/rctl/protocol/schemas/controller-transfer-fixtures.schema.json",
+  "title": "rctl controller-transfer v2 golden frames",
+  "description": "Frames are hex (header and payload) or objects whose payload_fill appends `count` copies of `byte`. `direction: both` frames name their sender. `expect.frame` is the zero-based index of the first rejected frame.",
+  "type": "object",
+  "required": ["version", "cases"],
+  "additionalProperties": false,
+  "properties": {
+    "version": { "const": 2 },
+    "cases": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["name", "direction", "transfers", "frames", "expect"],
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "direction": { "enum": ["device_to_controller", "controller_to_device", "both"] },
+          "transfers": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["transfer_num", "kind", "size"],
+              "additionalProperties": false,
+              "properties": {
+                "transfer_num": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+                "kind": { "enum": ["read", "write"] },
+                "size": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+                "offset": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+              }
+            }
+          },
+          "frames": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/frame" } },
+          "expect": { "$ref": "#/$defs/expect" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "hex": { "type": "string", "pattern": "^(?:[0-9a-f]{2})*$" },
+    "frame": {
+      "anyOf": [
+        { "$ref": "#/$defs/hex" },
+        {
+          "type": "object",
+          "required": ["hex"],
+          "additionalProperties": false,
+          "properties": {
+            "hex": { "$ref": "#/$defs/hex" },
+            "from": { "enum": ["device", "controller"] },
+            "payload_fill": {
+              "type": "object",
+              "required": ["byte", "count"],
+              "additionalProperties": false,
+              "properties": {
+                "byte": { "type": "integer", "minimum": 0, "maximum": 255 },
+                "count": { "type": "integer", "minimum": 1, "maximum": 1048576 }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "expect": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "valid": { "const": true },
+        "error": { "enum": ["invalid_frame", "unknown_transfer", "offset_mismatch", "size_mismatch"] },
+        "frame": { "type": "integer", "minimum": 0 }
+      },
+      "minProperties": 1
+    }
+  }
+}
