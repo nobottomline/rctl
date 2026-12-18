@@ -261,26 +261,28 @@ Three bases keep screens consistent:
 **Data.** `RelayAdminModel` (owned by `AppEnvironment`) has one store per
 area. A store keeps its last value when a refresh fails, and screens show it
 with a notice instead of an error page. Stores poll only while a visible
-screen holds a polling token and the scene is active, and reset when the
-relay identity changes or administration is lost. Mutations refresh the areas
-they affect; nothing is retried automatically. Requests go through
+screen holds a polling token and the scene is active, and reset when the relay
+identity changes or administration is lost. Mutations refresh the areas they
+affect; nothing is retried automatically. Requests go through
 `ControllerAppModel.authorizedRequest`: shared token refresh, one retry after
 401, and results discarded after a relay switch. Every action that confirms,
 asks for the device owner or holds a draft captures the relay first and runs
-through `RelayAdminModel.run(on:)`; after a switch both the stores and the live
-service drop it before anything is sent. A screen is busy from the first tap
-until the relay answers, and leaving it cancels a pending device-owner prompt. Showing the screens is only a UI gate: the
-relay checks the scope on every request, and `403 insufficient_scope` re-reads
-`/me` so the screens close at once.
+through `RelayAdminModel.run(on:)`; after a switch both the stores and the
+live service drop it before anything is sent. A screen is busy from the first
+tap until the relay answers, and leaving it cancels a pending device-owner
+prompt. Showing the screens is only a UI gate: the relay checks the scope on
+every request, and `403 insufficient_scope` re-reads `/me` so the screens
+close at once.
 
 **Device-owner authentication.** Face ID or the passcode is asked for right
 before an action that creates a secret or grants access: pairing codes,
 enrollment tokens and packages, guest links, permission changes, approving a
 device, local network access, respring, starting a device or relay update,
 turning on automatic relay updates, and moving their maintenance hour while
-they are on (a new hour can start an install within the minute). Revocation, deletion, signing out
-browser sessions, clearing history and renaming only confirm: an emergency
-removal is never slowed down, and none of them grants anything.
+they are on (a new hour can start an install within the minute). Revocation,
+deletion, signing out browser sessions, clearing history and renaming only
+confirm: an emergency removal is never slowed down, and none of them grants
+anything.
 
 **Secrets.** Pairing codes, enrollment tokens, guest links and packages are
 returned once and are presented by the screen that created them; they are
