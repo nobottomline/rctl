@@ -1,6 +1,7 @@
 import { X } from 'lucide-react'
 import { useEffect, useId, useRef, type ReactNode } from 'react'
 import { cn } from '../lib/cn'
+import { Button } from './ui/button'
 
 // Shared dialog plumbing: topmost-dialog Escape rule, a Tab focus trap
 // (including <summary> elements and native video controls), focus moved in on
@@ -153,11 +154,11 @@ export function DialogOverlay({
 }
 
 // Responsive overlay surface: a centered floating card on desktop, a full-height
-// bottom sheet on mobile. Themed chrome (bg-elevated / text-fg) so it follows the
-// light/dark toggle. Shared by Files (and Console) so the secondary panels are
-// consistent rather than ad-hoc fullscreen screens. Modal semantics follow the
-// guest panels: role="dialog" + focus trap on Tab, Escape closes, and focus
-// returns to the element that opened the sheet.
+// bottom sheet on mobile. Themed glass (lib/theme) so it follows the chosen
+// theme; it never blurs the video beneath (index.css). Shared by every panel so
+// they are consistent rather than ad-hoc fullscreen screens. Modal semantics
+// follow the guest panels: role="dialog" + focus trap on Tab, Escape closes, and
+// focus returns to the element that opened the sheet.
 export function Sheet({
   title,
   onClose,
@@ -187,7 +188,7 @@ export function Sheet({
         tabIndex={-1}
         aria-label="Close"
         onClick={onClose}
-        className={cn('absolute inset-0 cursor-default', dim ? 'bg-black/50 backdrop-blur-sm' : 'bg-transparent')}
+        className={cn('absolute inset-0 cursor-default', dim ? 'animate-appear bg-black/50' : 'bg-transparent')}
       />
       <div
         ref={dialog}
@@ -196,30 +197,72 @@ export function Sheet({
         aria-labelledby={active ? titleId : undefined}
         tabIndex={-1}
         className={cn(
-          'relative z-10 mt-auto flex h-[88dvh] w-full flex-col overflow-hidden rounded-t-2xl outline-none',
-          'bg-elevated text-fg shadow-2xl shadow-black/40 ring-1 ring-line-2',
-          'sm:mt-0 sm:h-auto sm:max-h-[min(85dvh,720px)] sm:rounded-2xl',
+          'glass-panel animate-rise relative z-10 mt-auto flex h-[88dvh] w-full flex-col overflow-hidden rounded-t-3xl text-popover-foreground outline-none',
+          'sm:mt-0 sm:h-auto sm:max-h-[min(85dvh,720px)] sm:rounded-3xl',
           wide ? 'sm:w-[46rem]' : 'sm:w-[28rem]',
         )}
       >
-        <header className="flex h-12 shrink-0 items-center gap-2 border-b border-line px-3.5">
-          <div id={titleId} data-sheet-title tabIndex={-1} className="mr-auto text-[13px] font-semibold outline-none">{title}</div>
-          <button
-            onClick={onClose}
-            aria-label="Close"
-            className="grid size-8 place-items-center rounded-lg bg-fg/8 text-fg-dim transition-colors hover:bg-fg/12 active:bg-fg/15"
-          >
-            <X className="size-4" />
-          </button>
+        <header className="flex h-13 shrink-0 items-center gap-2 pr-2.5 pl-4">
+          <div id={titleId} data-sheet-title tabIndex={-1} className="mr-auto min-w-0 truncate text-[15px] font-semibold tracking-[-0.015em] outline-none">{title}</div>
+          <Button variant="ghost" size="icon" onClick={onClose} aria-label="Close" className="text-muted-foreground hover:text-foreground">
+            <X />
+          </Button>
         </header>
-        {toolbar && <div className="shrink-0 border-b border-line px-3 py-2">{toolbar}</div>}
+        {toolbar && <div className="shrink-0 border-b border-border px-3 pb-2.5">{toolbar}</div>}
         <div
-          className="min-h-0 flex-1 overflow-y-auto"
+          className="min-h-0 flex-1 overflow-y-auto overscroll-contain"
           style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}
         >
           {children}
         </div>
       </div>
     </div>
+  )
+}
+
+// A confirmation stacked on a sheet: the question, what it does, and the two
+// answers. The destructive answer is tinted, never the default button; Escape
+// and the backdrop cancel unless the request is already running.
+export function ConfirmDialog({
+  title,
+  icon,
+  children,
+  error,
+  busy,
+  confirmLabel,
+  busyLabel,
+  onCancel,
+  onConfirm,
+  className,
+  'aria-label': ariaLabel,
+}: {
+  title: ReactNode
+  icon?: ReactNode
+  children: ReactNode
+  error?: string
+  busy: boolean
+  confirmLabel: string
+  busyLabel: string
+  onCancel: () => void
+  onConfirm: () => void
+  className?: string // stacking order above the sheet it belongs to
+  'aria-label': string
+}) {
+  return (
+    <DialogOverlay onClose={onCancel} guardClose={() => !busy} className={cn('fixed inset-0 z-[70] flex items-center justify-center p-5', className)} aria-label={ariaLabel}>
+      <button tabIndex={-1} className="animate-appear absolute inset-0 cursor-default bg-black/45" aria-label="Cancel" onClick={onCancel} />
+      <div className="glass-panel animate-pop relative z-10 w-full max-w-sm rounded-3xl p-5 text-popover-foreground">
+        <div className="flex items-center gap-2.5">
+          {icon && <span className="grid size-8 shrink-0 place-items-center rounded-full bg-destructive/12 text-destructive [&_svg]:size-4">{icon}</span>}
+          <h2 className="min-w-0 text-[16px] leading-tight font-semibold tracking-[-0.015em] [overflow-wrap:anywhere]">{title}</h2>
+        </div>
+        <div className="mt-2.5 text-[13px] leading-relaxed text-muted-foreground">{children}</div>
+        {error && <p role="alert" className="mt-3 font-figure text-[12px] text-destructive">{error}</p>}
+        <div className="mt-5 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+          <Button variant="secondary" onClick={onCancel} disabled={busy}>Cancel</Button>
+          <Button variant="destructive" onClick={onConfirm} disabled={busy}>{busy ? busyLabel : confirmLabel}</Button>
+        </div>
+      </div>
+    </DialogOverlay>
   )
 }

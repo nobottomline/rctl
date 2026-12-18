@@ -2,7 +2,8 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Pause, Play, Settings2, Square } from 'lucide-react'
 import { useControl } from './hooks/useControl'
 import { cn } from './lib/cn'
-import { applyTheme, getStoredTheme, type Theme } from './lib/theme'
+import { Toaster } from './components/ui/sonner'
+import { TooltipProvider } from './components/ui/tooltip'
 import ControlCenter from './components/ControlCenter'
 import TerminalPanel from './components/TerminalPanel'
 import FilesPanel from './components/FilesPanel'
@@ -18,15 +19,10 @@ export default function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const ctl = useControl(stageRef, canvasRef)
   const [view, setView] = useState<View>(null)
-  const [theme, setTheme] = useState<Theme>(() => getStoredTheme())
   useEffect(() => { if (ctl.pointer.mode === 'active') setView(null) }, [ctl.pointer.mode])
-  const toggleTheme = () => {
-    const next: Theme = theme === 'dark' ? 'warm' : 'dark'
-    applyTheme(next)
-    setTheme(next)
-  }
 
   return (
+    <TooltipProvider>
     <div className="fixed inset-0 select-none overflow-hidden bg-black text-white">
       <div
         ref={stageRef}
@@ -39,12 +35,13 @@ export default function App() {
         <canvas ref={canvasRef} className="origin-center" />
       </div>
 
-      {/* HUD / diagnostics — sits over the (always-dark) video, so it stays light */}
+      {/* HUD / diagnostics: sits on the video, so it wears the stage material
+          (dark in every theme) and never blurs what it covers. */}
       <button
         onClick={ctl.toggleStats}
         className={cn(
-          'fixed left-2 top-1.5 z-20 rounded-md px-1.5 py-0.5 font-mono text-[11px] transition-colors',
-          ctl.statsOn ? 'bg-white/10 text-white/80' : 'text-white/45',
+          'fixed top-[max(0.5rem,env(safe-area-inset-top))] left-[max(0.5rem,env(safe-area-inset-left))] z-20 rounded-full px-2 py-0.5 font-figure text-[11px] transition-colors',
+          ctl.statsOn ? 'stage-pin text-white/85' : 'text-white/50 hover:text-white/75',
         )}
       >
         {ctl.statsOn && ctl.stats ? `${ctl.stats.fps}fps · ${ctl.stats.res}` : ctl.status}
@@ -58,9 +55,10 @@ export default function App() {
         <button
           onClick={() => setView(view === 'cc' ? null : 'cc')}
           aria-label="controls"
+          aria-expanded={view === 'cc'}
           className={cn(
-            'fixed bottom-3 right-3 z-40 grid size-11 place-items-center rounded-full shadow-lg shadow-black/40 backdrop-blur-xl transition-colors',
-            view === 'cc' ? 'bg-signal text-on-signal' : 'bg-white/10 text-white active:bg-white/20',
+            'fixed right-3 bottom-[calc(0.75rem+env(safe-area-inset-bottom))] z-40 grid size-11 place-items-center rounded-full outline-none transition-[background-color,color,scale] duration-150 focus-visible:ring-3 focus-visible:ring-white/50 active:scale-95',
+            view === 'cc' ? 'bg-white text-black shadow-[0_8px_24px_-8px_rgb(0_0_0/0.6)]' : 'stage-pin hover:bg-[rgb(40_40_44/0.9)]',
           )}
         >
           <Settings2 className="size-5" />
@@ -70,8 +68,6 @@ export default function App() {
       {view === 'cc' && (
         <ControlCenter
           ctl={ctl}
-          theme={theme}
-          onTheme={toggleTheme}
           onTerminal={() => setView('terminal')}
           onFiles={() => setView('files')}
           onMedia={() => setView('media')}
@@ -91,7 +87,9 @@ export default function App() {
         />
       )}
       {view === 'system' && <SystemPanel onClose={() => setView(null)} />}
+      <Toaster />
     </div>
+    </TooltipProvider>
   )
 }
 
@@ -107,10 +105,10 @@ function StatsOverlay({ s }: { s: ReturnType<typeof useControl>['stats'] }) {
     ['ice', s.path],
   ]
   return (
-    <div className="pointer-events-none fixed left-2 top-9 z-20 rounded-lg bg-black/55 p-2 font-mono text-[10px] leading-tight text-white/75 ring-1 ring-white/10 backdrop-blur-md">
+    <div className="stage-pin pointer-events-none fixed top-[calc(max(0.5rem,env(safe-area-inset-top))+1.75rem)] left-[max(0.5rem,env(safe-area-inset-left))] z-20 rounded-xl px-2.5 py-2 font-figure text-[10.5px] leading-snug text-white/80">
       {rows.map(([k, v]) => (
-        <div key={k} className="flex justify-between gap-3">
-          <span className="text-white/45">{k}</span>
+        <div key={k} className="flex justify-between gap-4">
+          <span className="text-white/50">{k}</span>
           <span>{v}</span>
         </div>
       ))}
@@ -119,15 +117,15 @@ function StatsOverlay({ s }: { s: ReturnType<typeof useControl>['stats'] }) {
 }
 
 // Live record/play indicator over the video, with controls reachable from the
-// main screen (the Console modal mirrors the same state). Always light — it sits
-// on the dark stage.
+// main screen (the Console modal mirrors the same state). Stage material: it
+// sits on the video, so it is dark in every theme.
 function RecordHud({ record }: { record: ReturnType<typeof useControl>['record'] }) {
   const { mode } = record
   if (mode === 'idle') return null
   if (mode === 'playing') {
     return (
       <Pill>
-        <Play className="size-3.5 text-signal" />
+        <Play className="size-3.5 text-[#f0a07a]" />
         <span>Playing</span>
         <HudBtn onClick={record.stopPlay} title="Stop">
           <Square className="size-3.5" />
@@ -137,7 +135,7 @@ function RecordHud({ record }: { record: ReturnType<typeof useControl>['record']
   }
   return (
     <Pill>
-      <span className={cn('size-2.5 rounded-full bg-red-500', mode === 'recording' && 'animate-pulse')} />
+      <span className={cn('size-2 rounded-full bg-[#ff6b5e]', mode === 'recording' && 'animate-pulse')} />
       <span>{mode === 'paused' ? 'Paused' : 'Recording'}</span>
       {mode === 'recording' ? (
         <HudBtn onClick={record.pause} title="Pause">
@@ -157,7 +155,7 @@ function RecordHud({ record }: { record: ReturnType<typeof useControl>['record']
 
 function Pill({ children }: { children: ReactNode }) {
   return (
-    <div className="fixed left-1/2 top-2 z-30 flex -translate-x-1/2 items-center gap-2 rounded-full bg-black/65 px-3 py-1.5 text-[12px] font-medium text-white ring-1 ring-white/10 backdrop-blur-md">
+    <div className="stage-pin fixed top-[max(0.5rem,env(safe-area-inset-top))] left-1/2 z-30 flex -translate-x-1/2 items-center gap-2 rounded-full py-1 pr-1 pl-3 text-[12px] font-medium">
       {children}
     </div>
   )
@@ -169,7 +167,7 @@ function HudBtn({ onClick, title, children }: { onClick: () => void; title: stri
       onClick={onClick}
       title={title}
       aria-label={title}
-      className="grid size-6 place-items-center rounded-full bg-white/15 text-white transition-colors active:bg-white/30"
+      className="grid size-7 place-items-center rounded-full bg-white/12 text-white outline-none transition-colors hover:bg-white/20 focus-visible:ring-2 focus-visible:ring-white/50 active:bg-white/30"
     >
       {children}
     </button>

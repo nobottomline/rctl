@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
-import { Boxes, Camera, ChevronDown, Clock3, FolderOpen, House, Images, Keyboard, Lock, LogOut, Moon, RotateCw, Settings2, ShieldCheck, SlidersHorizontal, SquareTerminal, Sun, Volume1, Volume2, Wand2, Headphones } from 'lucide-react'
+import { Boxes, Camera, ChevronDown, Clock3, FolderOpen, House, Images, Keyboard, Lock, LogOut, Palette, RotateCw, Settings2, ShieldCheck, SlidersHorizontal, SquareTerminal, Volume1, Volume2, Wand2, Headphones } from 'lucide-react'
 import { Sheet } from './components/Sheet'
-import { applyTheme, getStoredTheme, type Theme } from './lib/theme'
+import { ThemePicker } from './components/ThemePicker'
+import { Toaster } from './components/ui/sonner'
 import { guestEndState, guestTime, guestTools, type GuestTool } from './lib/guestNavigation'
 import { ControlEngine, codeToUsage } from './lib/engine'
 import { GUEST_ACCESS, guestHas, guestButtonHas, type GuestAccess } from './lib/rctl'
@@ -35,7 +36,6 @@ export default function GuestControl() {
   const tools = guestTools(access.permissions)
   const [controlsExpanded, setControlsExpanded] = useState(false)
   const [view, setView] = useState<GuestTool | 'access' | null>(() => guestHas('screen.view') ? null : tools[0]?.id ?? 'access')
-  const [theme, setTheme] = useState<Theme>(getStoredTheme)
   const [activities, setActivities] = useState<string[]>([])
   const panel = useRef<HTMLDivElement>(null)
   const controlsButton = useRef<HTMLButtonElement>(null)
@@ -58,10 +58,6 @@ export default function GuestControl() {
   }, [view, ended])
 
   const show = (next: GuestTool | 'access') => { setView(next); setControlsExpanded(false) }
-  const toggleTheme = () => {
-    const next = theme === 'dark' ? 'warm' : 'dark'
-    applyTheme(next); setTheme(next)
-  }
 
 
   // Keep expiry presentation current after transport teardown without polling
@@ -259,7 +255,7 @@ export default function GuestControl() {
     {!ended && <>
       <button ref={controlsButton} className={`guest-controls-button${controlsExpanded ? ' is-active' : ''}`} aria-label="Controls" aria-expanded={controlsExpanded} aria-controls="guest-controls" onClick={() => { setView(null); setControlsExpanded(!controlsExpanded) }}><Settings2 size={20} /></button>
       <aside id="guest-controls" className="guest-control-center" hidden={!controlsExpanded} aria-label="Guest controls">
-        <header><strong>Control</strong><button className="guest-icon-button" onClick={toggleTheme} aria-label="Change theme">{theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}</button></header>
+        <header><strong>Control</strong><ThemePicker trigger={<button className="guest-icon-button" aria-label="Appearance"><Palette size={16} /></button>} /></header>
         {!inputBlocked && access.permissions.some(right => right.startsWith('input.button.')) && <section><h3>Device</h3><div className="guest-quick-grid">
           {(['home', 'lock', 'volup', 'voldn'] as const).filter(guestButtonHas).map(key => { const Icon = { home: House, lock: Lock, volup: Volume2, voldn: Volume1 }[key]; return <button key={key} onClick={() => engine.current?.sysPress(key)}><Icon size={15} />{({ home: 'Home', lock: 'Lock', volup: 'Volume +', voldn: 'Volume −' })[key]}</button> })}
           {guestHas('input.button.system_ui') && <><button onClick={() => engine.current?.springboard(1)}><SlidersHorizontal size={15} />Control Center</button><button onClick={() => engine.current?.springboard(2)}><ChevronDown size={15} />Notifications</button></>}
@@ -276,6 +272,7 @@ export default function GuestControl() {
         </Sheet>
       </div>
     </>}
+    <Toaster />
     {ended && <section className="guest-ended" aria-labelledby="guest-ended-title"><ShieldCheck size={28} /><p className="guest-eyebrow">Temporary access</p><h1 id="guest-ended-title">{seconds === 0 ? 'Access expired' : status === 'Access ended' ? 'Access ended' : status === 'Permissions changed' ? 'Permissions changed' : 'Connection closed'}</h1><p>{seconds === 0 || status === 'Access ended' ? 'Ask the owner for a new invitation to connect again.' : status === 'Permissions changed' ? 'The owner changed your permissions. Reconnect to continue with the updated access.' : 'Your screen and device tools have been disconnected. You can reconnect if the owner still allows access.'}</p>{error && seconds > 0 && <p className="guest-error" role="alert">{error}</p>}<div className="guest-ended-actions">{seconds > 0 && status !== 'Access ended' && <button className="guest-primary" onClick={() => window.location.reload()}>Reconnect</button>}{seconds > 0 && status !== 'Access ended' && <button disabled={leaving} onClick={() => void leave()}>{leaving ? 'Ending access…' : 'End my access'}</button>}</div></section>}
   </main>
 }

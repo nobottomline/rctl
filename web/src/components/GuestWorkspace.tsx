@@ -9,6 +9,8 @@ import { MicTalk } from '../lib/mic'
 import type { ControlEngine, MacroEvent } from '../lib/engine'
 import { CameraTransport } from '../lib/camera'
 import type { GuestTool } from '../lib/guestNavigation'
+import { getTheme, useTheme } from '../lib/theme/store'
+import { TERMINAL_FONT, terminalTheme } from '../lib/terminalTheme'
 
 function GuestPointer({ operations, onError, visible }: { operations: GuestOperations; onError: (message: string) => void; visible: boolean }) {
   const [active,setActive]=useState(false)
@@ -37,10 +39,16 @@ function GuestPointer({ operations, onError, visible }: { operations: GuestOpera
 
 function GuestTerminal({ operations, onError }: { operations: GuestOperations; onError: (message: string) => void }) {
   const container = useRef<HTMLDivElement>(null)
+  const xterm = useRef<Terminal | null>(null)
+  const { active } = useTheme()
+  const palette = terminalTheme(active)
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => { if (xterm.current) xterm.current.options.theme = palette }, [active])
   useEffect(() => {
     let alive = true
     let timer = 0
-    const terminal = new Terminal({ fontSize: 13, scrollback: 1000, theme: { background: '#080b10', foreground: '#e7eaf0' } })
+    const terminal = new Terminal({ fontSize: 13, fontFamily: TERMINAL_FONT, scrollback: 1000, theme: terminalTheme(getTheme().active) })
+    xterm.current = terminal
     const fit = new FitAddon(); terminal.loadAddon(fit); terminal.open(container.current!); fit.fit()
     const decoder = new TextDecoder()
     const size = () => ({ cols: Math.max(20, Math.min(500, terminal.cols)), rows: Math.max(5, Math.min(200, terminal.rows)) })
@@ -67,9 +75,9 @@ function GuestTerminal({ operations, onError }: { operations: GuestOperations; o
       if (!container.current?.clientWidth) return
       fit.fit(); void operations.call('terminal.resize', size()).catch(() => {})
     }); observer.observe(container.current!)
-    return () => { alive = false; clearTimeout(timer); observer.disconnect(); input.dispose(); terminal.clear(); terminal.dispose(); void operations.call('terminal.close').catch(() => {}) }
+    return () => { alive = false; xterm.current = null; clearTimeout(timer); observer.disconnect(); input.dispose(); terminal.clear(); terminal.dispose(); void operations.call('terminal.close').catch(() => {}) }
   }, [operations, onError])
-  return <div ref={container} className="guest-terminal" aria-label="Root terminal" />
+  return <div ref={container} className="guest-terminal" style={{ background: palette.background }} aria-label="Root terminal" />
 }
 
 function GuestCamera({ operations, ready, onLive }: { operations: GuestOperations; ready: boolean; onLive: (active: boolean) => void }) {

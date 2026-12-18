@@ -4,6 +4,9 @@ import { api, apiDo, apiJSON, destructivePost } from '../lib/rctl'
 import type { FileTransfer } from '../lib/files'
 import { Sheet, DialogOverlay } from './Sheet'
 import { OptionMenu } from './OptionMenu'
+import { Button } from './ui/button'
+import { IconButton } from './ui/icon-button'
+import { Input, Textarea } from './ui/input'
 import { copyText } from '../lib/clipboard'
 import { cn } from '../lib/cn'
 import { CameraTransport } from '../lib/camera'
@@ -44,8 +47,6 @@ type CameraStatus = {
 }
 
 const enc = encodeURIComponent
-const FIELD =
-  'h-9 w-full min-w-0 rounded-lg bg-fg/[0.06] px-2.5 text-[13px] text-fg outline-none ring-1 ring-line/70 transition placeholder:text-faint focus:ring-2 focus:ring-signal/70'
 
 export default function ConsolePanel({
   onClose,
@@ -60,7 +61,7 @@ export default function ConsolePanel({
 }) {
   return (
     <Sheet title="Console" onClose={onClose} wide>
-      <div className="space-y-2.5 p-3.5">
+      <div className="space-y-2.5 p-3">
         <DeviceCard />
         <OrientationCard />
         <DiagnosticsCard />
@@ -86,27 +87,21 @@ export default function ConsolePanel({
 // ── primitives ──────────────────────────────────────────────────────────────
 function Card({ title, action, children }: { title: string; action?: ReactNode; children: ReactNode }) {
   return (
-    <div className="rounded-xl bg-fg/[0.04] p-3 ring-1 ring-line/60">
-      <div className="mb-2.5 flex items-center gap-2">
-        <div className="text-[10px] font-semibold uppercase tracking-wider text-muted">{title}</div>
+    <section className="card-surface rounded-2xl p-3.5">
+      <div className="mb-3 flex min-h-7 items-center gap-2">
+        <h3 className="text-[13px] font-semibold">{title}</h3>
         {action && <div className="ml-auto">{action}</div>}
       </div>
       {children}
-    </div>
+    </section>
   )
 }
 
 function Btn({ onClick, children, primary }: { onClick: () => void; children: ReactNode; primary?: boolean }) {
   return (
-    <button
-      onClick={onClick}
-      className={cn(
-        'inline-flex h-9 shrink-0 items-center rounded-lg px-3 text-[12px] font-medium transition-colors',
-        primary ? 'bg-signal font-semibold text-on-signal hover:bg-signal-hi active:opacity-80' : 'bg-fg/8 text-fg hover:bg-fg/12 active:bg-fg/15',
-      )}
-    >
+    <Button variant={primary ? 'default' : 'secondary'} onClick={onClick}>
       {children}
-    </button>
+    </Button>
   )
 }
 
@@ -115,8 +110,8 @@ function KV({ k, v }: { k: string; v?: string | number }) {
   if (v === undefined || v === null || v === '') return null
   return (
     <div className="flex flex-col gap-0.5">
-      <span className="text-[9.5px] uppercase tracking-wide text-muted">{k}</span>
-      <span className="truncate text-[12.5px] text-fg">{String(v)}</span>
+      <span className="text-[11.5px] text-muted-foreground">{k}</span>
+      <span className="truncate text-[13px] text-foreground">{String(v)}</span>
     </div>
   )
 }
@@ -141,12 +136,12 @@ function CopyRow({ k, v }: { k: string; v?: string }) {
   }
   return (
     <div className="flex w-full items-center gap-2 text-left">
-      <span className="w-11 shrink-0 text-[9.5px] uppercase tracking-wide text-muted">{k}</span>
-      <span className="min-w-0 flex-1 select-text truncate font-mono text-[12px] text-fg-dim">{v}</span>
-      <button type="button" onClick={copy} aria-label={`Copy ${k}`} title={copied ? 'Copied' : failed ? 'Copy failed. Select the text to copy manually.' : `Copy ${k}`}
-        className="grid size-7 shrink-0 place-items-center rounded-md text-muted transition-colors hover:bg-fg/8 hover:text-fg active:bg-fg/12">
-        {copied ? <Check className="size-3.5 text-online" /> : <Copy className="size-3.5" />}
-      </button>
+      <span className="w-12 shrink-0 text-[11.5px] text-muted-foreground">{k}</span>
+      <span className="min-w-0 flex-1 select-text truncate font-figure text-[12px] text-text-2">{v}</span>
+      <Button variant="ghost" size="icon-sm" onClick={copy} aria-label={`Copy ${k}`} title={copied ? 'Copied' : failed ? 'Copy failed. Select the text to copy manually.' : `Copy ${k}`}
+        className="text-muted-foreground hover:text-foreground">
+        {copied ? <Check className="size-3.5 text-positive" /> : <Copy className="size-3.5" />}
+      </Button>
       <span role="status" className="sr-only">{copied ? `${k} copied` : failed ? `Could not copy ${k}. Select the text to copy manually.` : ''}</span>
     </div>
   )
@@ -167,7 +162,7 @@ function DeviceCard() {
   return (
     <Card title="Device" action={<Btn onClick={load}>Refresh</Btn>}>
       {!info ? (
-        <div className="text-[12px] text-muted">…</div>
+        <div className="text-[13px] text-muted-foreground">Loading…</div>
       ) : (
         <>
           <div className="grid grid-cols-2 gap-x-4 gap-y-2.5 sm:grid-cols-4">
@@ -184,7 +179,7 @@ function DeviceCard() {
             <KV k="Uptime" v={info.uptime} />
           </div>
           {(info.udid || info.serial || info.imei) && (
-            <div className="mt-3 space-y-1.5 border-t border-line/60 pt-2.5">
+            <div className="mt-3 space-y-1 border-t border-border pt-2.5">
               <CopyRow k="UDID" v={info.udid} />
               <CopyRow k="Serial" v={info.serial} />
               <CopyRow k="IMEI" v={info.imei} />
@@ -226,8 +221,8 @@ function OrientationCard() {
         } catch (e) { setError(e instanceof Error ? e.message : 'Request failed.') }
         finally { setBusy(false) }
       }} />
-    {!supported && <p className="mt-2 text-xs text-muted">Unavailable on this device.</p>}
-    {error && <p role="alert" className="mt-2 text-xs text-red-500">{error}</p>}
+    {!supported && <p className="mt-2 text-[12px] text-muted-foreground">Unavailable on this device.</p>}
+    {error && <p role="alert" className="mt-2 text-[12px] text-destructive">{error}</p>}
   </Card>
 }
 
@@ -243,17 +238,17 @@ function DiagnosticsCard() {
   return (
     <Card title="Diagnostics" action={<Btn onClick={run}>{loading ? '…' : data ? 'Refresh' : 'Run'}</Btn>}>
       {!data ? (
-        <div className="text-[12px] text-muted">Jailbreak · performance · storage · network status, gathered on demand.</div>
+        <div className="text-[13px] text-muted-foreground">Jailbreak, performance, storage and network status, gathered on demand.</div>
       ) : (
         <div className="grid grid-cols-1 gap-x-5 gap-y-3.5 sm:grid-cols-2">
           {data.categories.map((cat) => (
             <div key={cat.title}>
-              <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wide text-signal">{cat.title}</div>
+              <div className="mb-1.5 text-[12px] font-semibold text-foreground">{cat.title}</div>
               <div className="space-y-1">
                 {cat.fields.map((f) => (
-                  <div key={f.label} className="flex justify-between gap-3 text-[12px]">
-                    <span className="shrink-0 text-muted">{f.label}</span>
-                    <span className="truncate text-right font-mono text-fg-dim">{f.value}</span>
+                  <div key={f.label} className="flex justify-between gap-3 text-[12.5px]">
+                    <span className="shrink-0 text-muted-foreground">{f.label}</span>
+                    <span className="truncate text-right font-figure text-text-2">{f.value}</span>
                   </div>
                 ))}
               </div>
@@ -281,13 +276,13 @@ function TextAction({
   return (
     <Card title={title}>
       <div className="flex gap-1.5">
-        <input
+        <Input
           value={v}
           onChange={(e) => setV(e.target.value)}
           onKeyDown={(e) => e.key === 'Enter' && run(v)}
           placeholder={placeholder}
+          aria-label={title}
           spellCheck={false}
-          className={FIELD}
         />
         <Btn primary onClick={() => run(v)}>
           {button}
@@ -302,12 +297,13 @@ function FxCard() {
   const text = () => enc(t || 'Boo!')
   return (
     <Card title="FX / Pranks">
-      <input
+      <Input
         value={t}
         onChange={(e) => setT(e.target.value)}
-        placeholder="text to speak / show"
+        placeholder="Text to speak or show"
+        aria-label="FX text"
         spellCheck={false}
-        className={cn(FIELD, 'mb-2')}
+        className="mb-2"
       />
       <div className="flex flex-wrap gap-1.5">
         <Btn onClick={() => apiDo(`/v1/say?text=${text()}`)}>Speak</Btn>
@@ -336,14 +332,14 @@ function LaunchCard() {
   return (
     <Card title="Launch app">
       <div className="flex gap-1.5">
-        <input
+        <Input
           list="rctl-apps"
           value={v}
           onChange={(e) => setV(e.target.value)}
           onKeyDown={(e) => e.key === 'Enter' && launch()}
           placeholder="App name or bundle id"
+          aria-label="App to launch"
           spellCheck={false}
-          className={FIELD}
         />
         <datalist id="rctl-apps">
           {apps.map((a) => (
@@ -366,9 +362,9 @@ function AlertCard() {
   return (
     <Card title="Alert">
       <div className="space-y-1.5">
-        <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Title" className={FIELD} />
+        <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Title" aria-label="Alert title" />
         <div className="flex gap-1.5">
-          <input value={msg} onChange={(e) => setMsg(e.target.value)} placeholder="Message" className={FIELD} />
+          <Input value={msg} onChange={(e) => setMsg(e.target.value)} placeholder="Message" aria-label="Alert message" />
           <Btn primary onClick={() => apiDo(`/v1/alert?title=${enc(title)}&message=${enc(msg)}`)}>
             Show
           </Btn>
@@ -386,12 +382,12 @@ function ClipboardCard() {
   }
   return (
     <Card title="Clipboard">
-      <textarea
+      <Textarea
         value={v}
         onChange={(e) => setV(e.target.value)}
         rows={2}
-        placeholder="clipboard text"
-        className={cn(FIELD, 'h-auto resize-none py-2')}
+        placeholder="Clipboard text"
+        aria-label="Clipboard text"
       />
       <div className="mt-1.5 flex gap-1.5">
         <Btn onClick={get}>Get</Btn>
@@ -408,13 +404,14 @@ function ScriptCard() {
   const [error, setError] = useState('')
   return (
     <Card title="Script (JSON macro)">
-      <textarea
+      <Textarea
         value={v}
         onChange={(e) => setV(e.target.value)}
         rows={3}
         placeholder='{"actions":[{"type":"tap","x":0.5,"y":0.5}]}'
+        aria-label="Script JSON"
         spellCheck={false}
-        className={cn(FIELD, 'h-auto resize-none py-2 font-mono text-[12px]')}
+        className="font-figure sm:text-[12px]"
       />
       <div className="mt-1.5">
         <Btn primary onClick={async () => {
@@ -430,7 +427,7 @@ function ScriptCard() {
           Run
         </Btn>
       </div>
-      {error && <p role="alert" className="mt-2 text-xs text-red-500">{error}</p>}
+      {error && <p role="alert" className="mt-2 text-[12px] text-destructive">{error}</p>}
     </Card>
   )
 }
@@ -486,7 +483,7 @@ function CameraCard({ transfer }: { transfer: FileTransfer }) {
     <Card title="Camera">
       <div className="flex flex-wrap gap-1.5">
         <Btn primary onClick={() => setLivePosition('back')}>
-          <Camera className="mr-1.5 size-3.5" /> Live
+          <Camera /> Live
         </Btn>
         <Btn onClick={() => snap('back')}>Rear</Btn>
         <Btn onClick={() => snap('front')}>Front</Btn>
@@ -496,8 +493,8 @@ function CameraCard({ transfer }: { transfer: FileTransfer }) {
           </Btn>
         )}
       </div>
-      {info && <div className="mt-2 text-[12px] text-muted">{info}</div>}
-      {img && <img src={img} alt="camera" className="mt-2 w-full rounded-lg" />}
+      {info && <div role="status" className="mt-2 text-[12.5px] text-muted-foreground">{info}</div>}
+      {img && <img src={img} alt="camera" className="mt-2.5 w-full rounded-xl" />}
       {livePosition && (
         <CameraLiveView initialPosition={livePosition} transfer={transfer} onClose={() => setLivePosition(null)} />
       )}
@@ -639,32 +636,32 @@ function CameraLiveView({
 
   return (
     <DialogOverlay onClose={onClose} className="fixed inset-0 z-[70] flex flex-col bg-black text-white" aria-label="Live camera">
-      <div className="flex h-12 shrink-0 items-center gap-2 border-b border-white/10 px-3">
-        <Camera className="size-4" />
-        <span className="min-w-0 flex-1 truncate text-[13px] font-medium">{stateLabel}</span>
+      <div className="flex h-13 shrink-0 items-center gap-2.5 border-b border-white/8 bg-[rgb(14_14_16)] pr-2.5 pl-4">
+        <Camera className="size-4 shrink-0" />
+        <span className="min-w-0 flex-1 truncate text-[13.5px] font-medium">{stateLabel}</span>
         {status?.recording && (
-          <span className="flex items-center gap-1.5 font-mono text-[11px] text-red-300">
-            <span className="size-2 animate-pulse rounded-full bg-red-500" />
+          <span className="flex items-center gap-1.5 font-figure text-[11.5px] text-[#ff8a80]">
+            <span className="size-2 animate-pulse rounded-full bg-[#ff6b5e]" />
             {formatCameraDuration(status.record_ms)}
           </span>
         )}
-        <button onClick={onClose} title="Close" aria-label="Close camera" className="grid size-8 place-items-center rounded-lg bg-white/10 active:bg-white/20">
+        <button onClick={onClose} title="Close" aria-label="Close camera" className="grid size-8 place-items-center rounded-full text-white/80 outline-none transition-colors hover:bg-white/12 hover:text-white focus-visible:ring-2 focus-visible:ring-white/50 active:bg-white/20">
           <X className="size-4" />
         </button>
       </div>
       <div className="relative min-h-0 flex-1 bg-black">
         <video ref={videoRef} autoPlay playsInline muted className="size-full object-contain" />
         {status?.state !== 'live' && (
-          <div className="absolute inset-0 grid place-items-center px-6 text-center text-[13px] text-white/60">{stateLabel}</div>
+          <div className="absolute inset-0 grid place-items-center px-6 text-center text-[13.5px] text-white/60">{stateLabel}</div>
         )}
       </div>
-      <div className="flex min-h-16 shrink-0 items-center justify-center gap-3 border-t border-white/10 px-3 pb-[env(safe-area-inset-bottom)]">
+      <div className="flex min-h-18 shrink-0 items-center justify-center gap-4 border-t border-white/8 bg-[rgb(14_14_16)] px-3 pb-[env(safe-area-inset-bottom)]">
         <button
           onClick={switchPosition}
           disabled={busy}
           title="Switch camera"
           aria-label="Switch camera"
-          className="grid size-10 place-items-center rounded-full bg-white/12 disabled:opacity-40"
+          className="grid size-10 place-items-center rounded-full bg-white/12 outline-none transition-[background-color,scale] hover:bg-white/18 focus-visible:ring-2 focus-visible:ring-white/50 active:scale-95 disabled:opacity-40"
         >
           <SwitchCamera className="size-5" />
         </button>
@@ -674,18 +671,18 @@ function CameraLiveView({
           title={status?.recording ? 'Stop recording' : 'Start recording'}
           aria-label={status?.recording ? 'Stop recording' : 'Start recording'}
           className={cn(
-            'grid size-12 place-items-center rounded-full ring-2 ring-white/70 disabled:opacity-40',
-            status?.recording ? 'bg-red-500' : 'bg-white/10',
+            'grid size-12 place-items-center rounded-full ring-2 ring-white/70 outline-none transition-[background-color,scale] focus-visible:ring-white active:scale-95 disabled:opacity-40',
+            status?.recording ? 'bg-[#ff6b5e]' : 'bg-white/10',
           )}
         >
-          {status?.recording ? <span className="size-4 rounded-sm bg-white" /> : <Circle className="size-7 fill-red-500 text-red-500" />}
+          {status?.recording ? <span className="size-4 rounded-sm bg-white" /> : <Circle className="size-7 fill-[#ff6b5e] text-[#ff6b5e]" />}
         </button>
         <button
           onClick={saveRecording}
           disabled={busy || status?.recording || !status?.record_bytes}
           title="Save recording"
           aria-label="Save recording"
-          className="grid size-10 place-items-center rounded-full bg-white/12 disabled:opacity-30"
+          className="grid size-10 place-items-center rounded-full bg-white/12 outline-none transition-[background-color,scale] hover:bg-white/18 focus-visible:ring-2 focus-visible:ring-white/50 active:scale-95 disabled:opacity-30"
         >
           <Download className="size-5" />
         </button>
@@ -716,20 +713,20 @@ function RecordCard({ record }: { record: RecordApi }) {
             : 'no recording'
   const dot =
     mode === 'recording'
-      ? 'bg-red-500 animate-pulse'
+      ? 'bg-negative animate-pulse'
       : mode === 'paused'
-        ? 'bg-amber-400'
+        ? 'bg-warning'
         : mode === 'playing'
-          ? 'bg-signal animate-pulse'
-          : 'bg-faint'
+          ? 'bg-brand animate-pulse'
+          : 'bg-muted-foreground/50'
   return (
     <Card title="Record & play">
-      <div className="mb-2 flex items-center gap-2 font-mono text-[12px] text-fg-dim">
+      <div role="status" className="mb-2.5 flex items-center gap-2 text-[13px] text-text-2">
         <span className={cn('size-2 rounded-full', dot)} />
         {status}
       </div>
       <div className="flex flex-wrap gap-1.5">
-        {count > 0 && mode === 'idle' && <button onClick={record.exportScript} title="Export JSON script" aria-label="Export JSON script" className="grid size-9 place-items-center rounded-lg bg-fg/8"><Download className="size-4" /></button>}
+        {count > 0 && mode === 'idle' && <IconButton variant="secondary" label="Export JSON script" onClick={record.exportScript}><Download /></IconButton>}
         {mode === 'recording' && (
           <>
             <Btn onClick={record.pause}>Pause</Btn>
@@ -779,8 +776,8 @@ function ScreenshotCard({ onScreenshot }: { onScreenshot: () => Promise<Blob> })
   useEffect(() => () => { if (preview) URL.revokeObjectURL(preview) }, [preview])
   return (
     <Card title="Screenshot">
-      {preview && <img src={preview} alt="Captured screen" className="mb-2 max-h-80 w-full rounded-md object-contain" />}
-      {error && <div role="alert" className="mb-2 text-xs text-red-500">{error}</div>}
+      {preview && <img src={preview} alt="Captured screen" className="mb-2.5 max-h-80 w-full rounded-xl object-contain" />}
+      {error && <div role="alert" className="mb-2 text-[12px] text-destructive">{error}</div>}
       <div className="flex items-center gap-2">
       <Btn
         primary
@@ -800,7 +797,7 @@ function ScreenshotCard({ onScreenshot }: { onScreenshot: () => Promise<Blob> })
       >
         {busy ? 'Capturing…' : 'Capture'}
       </Btn>
-      {preview && <a href={preview} download={`rctl-${Date.now()}.png`} title="Save screenshot" aria-label="Save screenshot" className="grid size-9 place-items-center rounded-lg bg-fg/8 hover:bg-fg/15"><Download className="size-4" /></a>}
+      {preview && <a href={preview} download={`rctl-${Date.now()}.png`} title="Save screenshot" aria-label="Save screenshot" className="grid size-8 place-items-center rounded-full bg-wash text-foreground outline-none transition-colors hover:bg-wash-strong focus-visible:ring-3 focus-visible:ring-ring/40"><Download className="size-4" /></a>}
       </div>
     </Card>
   )
