@@ -8,6 +8,7 @@ final class RelayAdminDevicesUITests: XCTestCase {
         continueAfterFailure = false
     }
 
+    @MainActor
     private func launchDevices(appearance: String = "warm") -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments = ["--rctl-appearance=\(appearance)", "--rctl-demo", "--rctl-route=relay-admin",
@@ -16,10 +17,12 @@ final class RelayAdminDevicesUITests: XCTestCase {
         return app
     }
 
+    @MainActor
     private func toast(_ app: XCUIApplication, containing text: String) -> XCUIElement {
         app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
     }
 
+    @MainActor
     private func scrollTo(_ element: XCUIElement, in app: XCUIApplication, attempts: Int = 6) {
         var remaining = attempts
         while !element.isHittable, remaining > 0 {
