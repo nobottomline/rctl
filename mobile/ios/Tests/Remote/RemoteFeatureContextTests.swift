@@ -178,7 +178,8 @@ final class RemoteFeatureContextTests: XCTestCase {
                     XCTAssertEqual(nilScopeRelay.availability(of: capability), .unavailable(.missingScope(firstScope)))
                 }
 
-                // Relay with unknown device features behaves identically to LAN.
+                // On the relay the device list is the only answer: an unknown
+                // feature fails closed (docs/MOBILE.md), unlike on LAN.
                 let unknownFeaturesRelay = RemoteFeatureContext(
                     isLocal: false,
                     scopes: Self.allScopes,
@@ -186,7 +187,12 @@ final class RemoteFeatureContextTests: XCTestCase {
                     channels: Self.allChannelsOpen,
                     connected: true
                 )
-                XCTAssertEqual(unknownFeaturesRelay.availability(of: capability), .available)
+                if let feature = rule.deviceFeature {
+                    XCTAssertEqual(unknownFeaturesRelay.availability(of: capability), .unavailable(.deviceUnsupported(feature)),
+                                   "\(capability)")
+                } else {
+                    XCTAssertEqual(unknownFeaturesRelay.availability(of: capability), .available, "\(capability)")
+                }
 
                 // Relay with empty known device features blocks when deviceFeature required.
                 let emptyFeaturesRelay = RemoteFeatureContext(
