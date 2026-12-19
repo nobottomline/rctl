@@ -128,10 +128,16 @@ for (const testCase of corpus.cases) {
   }
 }
 
+// Same bound as `payload_fill.count` in the frame fixture schemas, enforced
+// here too so a malformed corpus cannot make the checker allocate without
+// limit.
+const maxPayloadFill = 1048576
 const frameBytes = (frame) => {
   const object = typeof frame === 'string' ? { hex: frame } : frame
   const bytes = Buffer.from(object.hex ?? '', 'hex')
-  const fill = object.payload_fill ? Buffer.alloc(object.payload_fill.count, object.payload_fill.byte) : Buffer.alloc(0)
+  const count = object.payload_fill?.count ?? 0
+  if (!Number.isInteger(count) || count < 0 || count > maxPayloadFill) throw new Error(`payload_fill.count ${count} is outside 0...${maxPayloadFill}`)
+  const fill = Buffer.alloc(count, object.payload_fill?.byte ?? 0)
   return Buffer.concat([bytes, fill])
 }
 // Returns null for a valid frame sequence or {error, frame}.
