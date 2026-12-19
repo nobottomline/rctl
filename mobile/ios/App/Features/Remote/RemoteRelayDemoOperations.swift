@@ -23,6 +23,8 @@ final class RemoteRelayDemoOperations: ControllerOperationsTransport, @unchecked
     private var recordingOwned = true
     private var cameraPosition = "back"
     private var cameraRecording = false
+    /// A stopped recording stays on the device, owned, until it is discarded.
+    private var cameraRecordingKept = false
 
     /// A client bound to a fresh demo device.
     static func makeClient() -> ControllerOperationsClient {
@@ -139,15 +141,18 @@ final class RemoteRelayDemoOperations: ControllerOperationsTransport, @unchecked
             return .success(cameraState)
         case "camera.record.start":
             cameraRecording = true
+            cameraRecordingKept = true
             return .success(cameraState)
         case "camera.record.stop":
             cameraRecording = false
             return .success(cameraState)
         case "camera.record.discard":
             cameraRecording = false
+            cameraRecordingKept = false
             return .success(["ok": true])
         case "camera.record.status":
-            return .success(["owned": true, "recording": cameraRecording, "record_ms": 0, "record_bytes": 0])
+            return .success(["owned": cameraRecordingKept, "recording": cameraRecording,
+                             "record_ms": cameraRecordingKept ? 4_000 : 0, "record_bytes": cameraRecordingKept ? 73_728 : 0])
         default:
             return .failure("operation_unavailable")
         }
@@ -179,8 +184,8 @@ final class RemoteRelayDemoOperations: ControllerOperationsTransport, @unchecked
     /// recording can be tried from the screen view.
     private var cameraState: [String: Any] {
         ["enabled": true, "state": "live", "position": cameraPosition, "fps": 10, "bitrate": 1_500_000,
-         "recording": cameraRecording, "record_ms": cameraRecording ? 4_000 : 0, "record_bytes": cameraRecording ? 73_728 : 0,
-         "controlled": true, "available": true, "recording_owned": cameraRecording]
+         "recording": cameraRecording, "record_ms": cameraRecordingKept ? 4_000 : 0, "record_bytes": cameraRecordingKept ? 73_728 : 0,
+         "controlled": true, "available": true, "recording_owned": cameraRecordingKept]
     }
 
     // MARK: Invented fixtures

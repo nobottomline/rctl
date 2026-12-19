@@ -11,8 +11,9 @@ final class RemoteRelayOperationsGatingTests: XCTestCase {
     private static let features: Set<String> = [
         "screen.webrtc", "camera.live", "audio.playback", "audio.room_mic", "audio.virtual_mic",
         "files.streaming", "media.library", "terminal.pty", "destructive.confirmation",
-        ControllerOperationsContract.operationsFeature,
+        ControllerOperationsContract.operationsFeature, RemoteFeatureContext.controllerIdentityFeature,
     ]
+    private static let relayFeatures: Set<String> = [RemoteFeatureContext.controllerIdentityFeature]
     private static let channels: [String: RctlRealtimeChannelState] = [
         "control": .open, "pointer": .open, "pointer-motion": .open, "audio": .open, "room-mic": .open,
         "mic-in": .open, "state": .open, ControllerOperationsContract.operationsChannel: .open,
@@ -21,9 +22,9 @@ final class RemoteRelayOperationsGatingTests: XCTestCase {
 
     private static func relay(scopes: Set<String> = scopes, features: Set<String>? = features,
                               channels: [String: RctlRealtimeChannelState] = channels,
-                              showsCamera: Bool = false) -> RemoteFeatureContext {
+                              showsCamera: Bool = false, relayFeatures: Set<String>? = relayFeatures) -> RemoteFeatureContext {
         RemoteFeatureContext(isLocal: false, scopes: scopes, deviceFeatures: features, channels: channels,
-                             connected: true, showsCamera: showsCamera)
+                             connected: true, showsCamera: showsCamera, relayFeatures: relayFeatures)
     }
 
     private static var operationCapabilities: [RemoteCapability] {
@@ -33,7 +34,7 @@ final class RemoteRelayOperationsGatingTests: XCTestCase {
     func testStageOneCapabilitiesAreTheOnesCarriedByOperations() {
         XCTAssertEqual(Set(Self.operationCapabilities), [
             .listen, .roomMicrophone, .talkRoute, .deviceSpeaker, .microphoneRecording, .cameraSwitch,
-            .deviceInfo, .console, .clipboard, .orientation, .brightness, .system, .quality,
+            .cameraRecording, .deviceInfo, .console, .clipboard, .orientation, .brightness, .system, .quality,
         ])
     }
 
@@ -112,17 +113,65 @@ final class RemoteRelayOperationsGatingTests: XCTestCase {
 
     func testDevicesWithCameraOperationsKeepOperationsWhileShowingTheCamera() {
         // The camera peer opened its own operations channel. It has no audio,
-        // room-mic or transfer channel: Talk routing, listening starts and
-        // recordings stay screen-only.
-        let screenOnly: Set<RemoteCapability> = [.talkRoute, .listen, .roomMicrophone, .microphoneRecording]
+        // room-mic or transfer channel: Talk routing and listening starts
+        // stay screen-only. With controller identity, recordings belong to
+        // the controller and work there too.
+        let screenOnly: Set<RemoteCapability> = [.talkRoute, .listen, .roomMicrophone]
         for capability in Self.operationCapabilities {
             let expected: RemoteFeatureAvailability = screenOnly.contains(capability) ? .unavailable(.screenViewOnly) : .available
             XCTAssertEqual(Self.relay(showsCamera: true).availability(of: capability), expected, "\(capability) on the camera peer")
         }
+        // Without identity a recording made there could never be exported.
+        let olderRelay = Self.relay(showsCamera: true, relayFeatures: [])
+        XCTAssertEqual(olderRelay.availability(of: .microphoneRecording), .unavailable(.screenViewOnly))
+        XCTAssertEqual(olderRelay.availability(of: .cameraRecording), .unavailable(.relayLater))
         // Older devices keep the screen-only rule.
         var channels = Self.channels
         channels.removeValue(forKey: ControllerOperationsContract.operationsChannel)
         XCTAssertEqual(Self.relay(channels: channels, showsCamera: true).availability(of: RemoteCapability.cameraSwitch), .unavailable(.screenViewOnly))
+    }
+
+    /// Camera recording over the relay needs the relay and the device to
+    /// agree on controller identity; each side's absence explains itself.
+    func testCameraRecordingNeedsControllerIdentityOnBothSides() {
+        for showsCamera in [false, true] {
+            XCTAssertEqual(Self.relay(showsCamera: showsCamera).availability(of: .cameraRecording), .available)
+            XCTAssertEqual(Self.relay(showsCamera: showsCamera, relayFeatures: []).availability(of: .cameraRecording), .unavailable(.relayLater))
+            XCTAssertEqual(Self.relay(showsCamera: showsCamera, relayFeatures: nil).availability(of: .cameraRecording), .unavailable(.relayLater),
+                           "Unknown relay features fail closed")
+            var olderDevice = Self.features
+            olderDevice.remove(RemoteFeatureContext.controllerIdentityFeature)
+            XCTAssertEqual(Self.relay(features: olderDevice, showsCamera: showsCamera).availability(of: .cameraRecording),
+                           .unavailable(.deviceUnsupported(RemoteFeatureContext.controllerIdentityFeature)))
+        }
+        XCTAssertTrue(Self.relay().sharesControllerResources)
+        XCTAssertFalse(Self.relay(relayFeatures: []).sharesControllerResources)
+        // Scope and channel still decide first and last.
+        XCTAssertEqual(Self.relay(scopes: Self.scopes.subtracting(["camera"])).availability(of: .cameraRecording),
+                       .unavailable(.missingScope("camera")))
+        var closed = Self.channels
+        closed[ControllerOperationsContract.operationsChannel] = .connecting
+        XCTAssertEqual(Self.relay(channels: closed).availability(of: .cameraRecording), .unavailable(.notConnected))
+        // Export waits for the app's transfer client; a direct connection is unaffected.
+        XCTAssertEqual(Self.relay().availability(of: .cameraRecordingExport), .unavailable(.relayLater))
+        let lan = RemoteFeatureContext(isLocal: true, scopes: nil, deviceFeatures: Self.features, channels: [:], connected: true,
+                                       relayFeatures: Self.relayFeatures)
+        XCTAssertEqual(lan.availability(of: .cameraRecording), .available)
+        XCTAssertFalse(lan.sharesControllerResources, "LAN has no relay principal")
+    }
+
+    func testScreenPeerOnlyOperations() {
+        for shared in [false, true] {
+            for operation in ["talk.route.set", "audio.playback.start", "audio.microphone.start", "capture.download", "files.open", "terminal.open"] {
+                XCTAssertTrue(RemoteFeatureContext.isScreenPeerOnly(operation, sharedPrincipal: shared), operation)
+            }
+            for operation in ["camera.live.position", "camera.live.status", "audio.playback.stop", "clipboard.read"] {
+                XCTAssertFalse(RemoteFeatureContext.isScreenPeerOnly(operation, sharedPrincipal: shared), operation)
+            }
+            for operation in ["camera.record.start", "camera.record.status", "audio.record.start", "audio.record.discard"] {
+                XCTAssertEqual(RemoteFeatureContext.isScreenPeerOnly(operation, sharedPrincipal: shared), !shared, operation)
+            }
+        }
     }
 
     func testRelayCameraLiveFailsClosedWhileTheDeviceFeaturesAreUnknown() {

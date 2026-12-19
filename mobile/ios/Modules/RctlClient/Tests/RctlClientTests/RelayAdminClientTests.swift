@@ -391,6 +391,34 @@ struct RelayAdminClientTests {
         #expect(String(decoding: request.body, as: UTF8.self) == #"{"expected_revision":8,"scopes":["screen.view","relay.admin","future.scope"]}"#)
     }
 
+    @Test("Revocation and permission edits report the device confirmation, and older relays report nothing")
+    func controllerDisconnectConfirmation() async throws {
+        let current = AdminRelay { request in
+            switch request.path {
+            case "/api/controller/admin/controllers/ctl_peer/revoke": .json(#"{"ok":true,"disconnect_confirmed":false}"#)
+            default: .json(#"{"ok":true,"scopes":["screen.view"],"authorization_revision":3,"changed":true,"disconnect_confirmed":true}"#)
+            }
+        }
+        #expect(try await current.client.revokeController(id: "ctl_peer").disconnectConfirmed == false)
+        #expect(try await current.client.updateControllerPermissions(id: "ctl_peer", scopes: ["screen.view"], expectedRevision: 2)
+            .disconnectConfirmed == true)
+        let older = AdminRelay { request in
+            switch request.path {
+            case "/api/controller/admin/controllers/ctl_peer/revoke": .json(#"{"ok":true}"#)
+            default: .json(#"{"ok":true,"scopes":["screen.view"],"authorization_revision":3,"changed":true}"#)
+            }
+        }
+        #expect(try await older.client.revokeController(id: "ctl_peer").disconnectConfirmed == nil)
+        #expect(try await older.client.updateControllerPermissions(id: "ctl_peer", scopes: ["screen.view"], expectedRevision: 2)
+            .disconnectConfirmed == nil)
+        let empty = AdminRelay { _ in .text("", status: 200) }
+        #expect(try await empty.client.revokeController(id: "ctl_peer").disconnectConfirmed == nil)
+        let malformed = AdminRelay { _ in .json(#"{"ok":true,"disconnect_confirmed":"yes"}"#) }
+        #expect(try await malformed.client.revokeController(id: "ctl_peer").disconnectConfirmed == nil)
+        let html = AdminRelay { _ in .text("<html></html>", status: 200) }
+        await #expect(throws: ControllerClientError.invalidResponse) { try await html.client.revokeController(id: "ctl_peer") }
+    }
+
     @Test("Pairing codes never describe their secret")
     func pairingPayloadIsRedacted() throws {
         let secret = String(repeating: "q", count: 40)

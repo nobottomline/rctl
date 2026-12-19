@@ -162,6 +162,24 @@ final class RelayAdminControllerViewStateTests: XCTestCase {
         XCTAssertEqual(clear.message, "1 revoked controller will be removed from this list. Authorized controllers and the activity history are not affected.")
         XCTAssertEqual(RelayAdminControllerCopy.historyCleared(count: 3).title, "Removed 3 revoked controllers")
         XCTAssertEqual(RelayAdminControllerCopy.revoked(name: "Field iPad").title, "Field iPad access revoked")
+        // The device's confirmation, as for guests; an older relay says nothing about it.
+        let confirmed = RelayAdminControllerCopy.revoked(name: "Field iPad", result: .init(disconnectConfirmed: true))
+        XCTAssertEqual(confirmed.title, "Field iPad access revoked")
+        XCTAssertEqual(RelayAdminControllerCopy.revoked(name: "Field iPad", result: .init(disconnectConfirmed: nil)).title, "Field iPad access revoked")
+        let unconfirmed = RelayAdminControllerCopy.revoked(name: "Field iPad", result: .init(disconnectConfirmed: false))
+        XCTAssertEqual(unconfirmed.title, "Access blocked")
+        XCTAssertEqual(unconfirmed.message, RelayAdminGuestCopy.disconnectUnconfirmed)
+        XCTAssertTrue(unconfirmed.tone == .warning)
+        let saved = { (confirmed: Bool?, changed: Bool) in
+            RelayAdminControllerCopy.permissionsSaved(.init(scopes: [.screenView], authorizationRevision: 2, changed: changed,
+                                                            disconnectConfirmed: confirmed))
+        }
+        XCTAssertEqual(saved(true, true).title, "Permissions saved")
+        XCTAssertEqual(saved(true, true).message, "Previous sessions closed.")
+        XCTAssertEqual(saved(false, true).title, "Access blocked")
+        XCTAssertTrue(saved(false, true).tone == .warning)
+        XCTAssertEqual(saved(nil, true).title, RelayAdminControllerCopy.permissionsSaved.title)
+        XCTAssertEqual(saved(true, false).title, RelayAdminGuestCopy.unchanged)
         XCTAssertEqual(RelayAdminControllerCopy.deleted(name: "Lost iPhone").title, "Lost iPhone removed from history")
         let disconnect = RelayAdminControllerCopy.disconnectConfirmation(name: "Demo iPhone")
         XCTAssertEqual(disconnect.title, "Disconnect this phone?")

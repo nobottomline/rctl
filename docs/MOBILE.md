@@ -449,10 +449,10 @@ the screen, decides what a tool may do:
 | Talk (phone microphone to iPad) | yes | `microphone.talk` (`mic-in`); the route is per session (`talk.route.*`) |
 | Live camera | yes, with front/back switch | `camera`; the track is the lease |
 | Listen (iPad playback), room microphone | yes | `audio.listen`: `audio.playback.*` / `audio.microphone.*` join shared capture, packets on `audio` / `room-mic` |
-| Microphone recording | yes, with download | `audio.listen`: start, stop, discard, status; download waits for the transfer channel |
+| Microphone recording | yes, with download | `audio.listen`: start, stop, discard, status, also while showing the camera when relay and device support controller identity; download waits for the transfer client |
 | iPad speaker | yes | `device.control` (`audio.output.*`) |
 | Camera switch | yes | `camera`; also while showing the camera on current devices |
-| Camera recording | yes, with download | not yet: a recording must be made on the screen peer, but the camera is live only while the app shows it |
+| Camera recording | yes, with download | `camera`: start, stop, discard, status while showing the camera, when the relay and the device both advertise `controller.identity_v1`; download waits for the transfer client |
 | Camera stills, full-resolution screenshot | yes | no (transfer channel) |
 | Console: device info, diagnostics | yes | `screen.view` |
 | Console: apps, URLs, typed text, alerts, effects, brightness | yes | `device.control`; typed text is US-ASCII only |
@@ -492,11 +492,21 @@ Invariants:
   capabilities, never the access path.
 - Operations use the current peer's channel, whatever it shows. Devices open
   `controller-operations` on the camera peer too (its own lease, no transfer,
-  terminal, `audio` or `room-mic` channel; `talk.route.set`, listening starts
-  and recordings answer `operation_unavailable` there); the channel
-  opening is the signal, no feature is advertised. Older devices open it only
-  on the screen peer: while a relay session shows the camera without that
-  channel, operation-backed capabilities report "Screen view only".
+  terminal, `audio` or `room-mic` channel; `talk.route.set` and listening
+  starts answer `operation_unavailable` there); the channel opening is the
+  signal, no feature is advertised. Older devices open it only on the screen
+  peer: while a relay session shows the camera without that channel,
+  operation-backed capabilities report "Screen view only".
+- Recordings work on the camera peer only when the relay (`/v1/capabilities`)
+  and the device (relay device list) both advertise `controller.identity_v1`:
+  the relay then names this controller to the device, and the recording
+  belongs to the controller across its screen and camera peers. Otherwise
+  camera recording over the relay says it is not on the relay yet (older
+  relay) or not supported (older device), and microphone recording stays on
+  the screen peer. The app shows one peer at a time, and the device releases a
+  controller's recording when its last peer closes, so leaving the camera
+  view discards an unexported camera recording until export arrives with the
+  transfer client.
 - The operations client mirrors the contract's limits (six outstanding, 120
   per second, request and reply size) and refuses locally instead of
   queueing. A timed-out or cancelled request keeps its slot until the late
