@@ -333,11 +333,14 @@ then tell each affected device `close` before the controller's 1008 close
 handshake (a phone that never answers it cannot delay the device). The relay
 waits up to two seconds for each session's `closed`, four in total, and answers
 `disconnect_confirmed: true` only when every device confirmed; no session to
-close counts as confirmed. A device answering `close` (cleanup pending) or not
+close, including one revoked before its open reached the device, counts as
+confirmed. A device answering `close` (cleanup pending) or not
 answering leaves it `false`: access is already denied at the relay and the
 lease ends the session within about 20 seconds. Unlike guests, a slow
 controller cleanup does not drop the device transport, which would cut every
-other session on it; only a failed `close` write does. Delete applies only to
+other session on it; only a failed `close` write does. The relay never writes
+to the device with the revoked session's context: a websocket write that sees a
+cancelled context closes the whole connection. Delete applies only to
 revoked controllers, whose sessions revocation already closed, so it reports
 nothing about them. Relays before this behavior omit the field; clients treat a
 missing field as unknown, not as confirmed.

@@ -96,7 +96,11 @@ as for guests below; the administrative response reports the result as
 [controller administration](controller-admin-v1.md)). A device that answers
 `close` (cleanup still pending, for example a package removal that finishes) or
 does not answer in time leaves the result unconfirmed; unlike a guest session,
-that does not disconnect the device transport. If delivery fails, the lease
+that does not disconnect the device transport. A session revoked before its
+`open` reached the device counts as confirmed: the device hears nothing about
+it. Every exit of a revoked session (including a renewal the current grant no
+longer covers) ends with 1008, and revocation never disconnects the device
+transport by itself: only a failed `close` write does. If delivery fails, the lease
 bounds continued P2P access without trusting the phone to disconnect. The iOS
 client refreshes `/me`, keeps its pairing, stops automatic retry on 1008, and
 requires a new session in View. General network failures may retry with fresh
@@ -176,7 +180,13 @@ input cleanup. Failed cleanup sends `close`, not `closed`; repeated close must
 retry the pending cleanup fence. So does a close that arrives while the device
 is still tearing that session down for another reason. Either way the device
 sends `closed` once the cleanup has finished, over the session's route, which it
-keeps until then; a dropped device transport removes it. The administrative result reports
+keeps until then; a dropped device transport removes it. A `close` the device
+sends on its own, before the relay's (it retired the session after a lease
+expiry or a failed PeerConnection), is its confirmation: the relay answers with
+its own `close` and keeps the device transport. An unanswered relay `close`, or
+one answered with `close`, still disconnects a guest's device transport. The
+relay's route for a session ends with the device's `close`, so a `closed`
+that follows it is not awaited. The administrative result reports
 `disconnect_confirmed` separately from persisted authorization denial. Device
 transport failure uses the bounded lease fallback and cannot claim instant
 cross-partition revocation. Native controller sessions follow the same device
