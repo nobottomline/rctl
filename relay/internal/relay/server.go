@@ -93,26 +93,38 @@ func (s *server) close() {
 }
 
 // Only plain filenames need a parent directory. SQLite owns URI parsing.
-// Resolve relative directories beneath the working directory and absolute
-// ones beneath their volume root, without following links out of that root.
+// Relative paths stay under the working directory. For an absolute path,
+// let the OS resolve the existing prefix (including mounted storage links)
+// and create only the missing suffix under that directory.
 func prepareDatabaseDirectory(path string) error {
 	if path == ":memory:" || strings.HasPrefix(path, "file:") {
 		return nil
 	}
-	base := "."
+	base, dir := ".", filepath.Dir(path)
 	if filepath.IsAbs(path) {
-		base = filepath.VolumeName(path) + string(filepath.Separator)
-		path = strings.TrimPrefix(path, base)
-	}
-	if !filepath.IsLocal(path) || filepath.Clean(path) == "." {
+		base = dir
+	} else if !filepath.IsLocal(path) || filepath.Clean(path) == "." {
 		return errors.New("invalid RCTL_RELAY_DB path")
 	}
-	root, err := os.OpenRoot(base)
-	if err != nil {
-		return err
+	for {
+		root, err := os.OpenRoot(base)
+		if err == nil {
+			defer root.Close()
+			if base == dir {
+				return nil
+			}
+			suffix, err := filepath.Rel(base, dir)
+			if err != nil {
+				return err
+			}
+			return root.MkdirAll(suffix, 0o700)
+		}
+		parent := filepath.Dir(base)
+		if parent == base || !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		base = parent
 	}
-	defer root.Close()
-	return root.MkdirAll(filepath.Dir(path), 0o700)
 }
 
 func packageLoadFailure(err error) string {
