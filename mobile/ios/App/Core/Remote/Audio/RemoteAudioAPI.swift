@@ -36,11 +36,14 @@ struct RemoteMicRecordingStatus: Equatable, Sendable {
     var bytes: Int64
     /// The device path of the recording, validated as data (never a local path).
     var path: String?
+    /// The relay exports the session's own recording without a path.
+    var exportableWithoutPath = false
 
     static let idle = RemoteMicRecordingStatus(recording: false, seconds: 0, bytes: 0, path: nil)
 
-    /// A finished recording that can be downloaded by its device path (LAN).
-    var hasFile: Bool { !recording && bytes > 0 && path != nil }
+    /// A finished recording that can be downloaded: by its device path (LAN)
+    /// or as this session's recording (relay).
+    var hasFile: Bool { !recording && bytes > 0 && (path != nil || exportableWithoutPath) }
     /// A finished recording exists on the device, downloadable or not.
     var hasArtifact: Bool { !recording && bytes > 0 }
 
@@ -89,8 +92,9 @@ protocol RemoteAudioAPI: AnyObject {
     func recordingStatus() async throws -> RemoteMicRecordingStatus
     func setRecording(_ on: Bool) async throws
     func discardRecording() async throws
-    /// Streams the device file at `path` into `destination`. Returns its size.
-    func downloadRecording(path: String, to destination: URL,
+    /// Streams the recording into `destination`. Returns its size. LAN
+    /// downloads the device file at `path`; the relay needs none.
+    func downloadRecording(path: String?, to destination: URL,
                            progress: (@Sendable (Int64, Int64?) -> Void)?) async throws -> Int64
     /// Fire-and-forget stop of device capture that must finish even while
     /// the session closes or the app moves to the background.
@@ -201,9 +205,9 @@ final class LiveRemoteAudioAPI: RemoteAudioAPI {
         try await http.perform(request("/v1/mic_record", [("discard", "1")]))
     }
 
-    func downloadRecording(path: String, to destination: URL,
+    func downloadRecording(path: String?, to destination: URL,
                            progress: (@Sendable (Int64, Int64?) -> Void)?) async throws -> Int64 {
-        guard let path = RemoteMicRecordingStatus.validatedPath(path) else { throw RemoteAudioAPIError.invalidRecording }
+        guard let path = path.flatMap(RemoteMicRecordingStatus.validatedPath) else { throw RemoteAudioAPIError.invalidRecording }
         let request = LocalDeviceRequest(.get, "/v1/pull_stream", query: [("path", path)],
                                          responseLimit: Int(RemoteMicRecordingStatus.maximumBytes), timeout: 30)
         return try await http.download(request, to: destination, progress: progress)

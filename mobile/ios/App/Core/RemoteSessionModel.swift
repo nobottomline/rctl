@@ -177,7 +177,8 @@ final class RemoteSessionModel: ObservableObject {
         deviceProtocol = relayProtocol
         let scopes: Set<String>? = http == nil ? Set((appModel.profile?.controller.scopes ?? []).map(\.rawValue)) : nil
         services = RemoteDeviceServices(
-            http: http, operations: http == nil ? session.controllerOperations : nil, realtime: session, deviceName: deviceName,
+            http: http, operations: http == nil ? session.controllerOperations : nil,
+            transfers: http == nil ? session.controllerTransfers : nil, realtime: session, deviceName: deviceName,
             featureContext: RemoteFeatureContext(isLocal: http != nil, scopes: scopes, deviceFeatures: relayFeatures,
                                                  channels: [:], connected: false)
         )

@@ -11,11 +11,17 @@ final class RemoteRelayOperationsGatingTests: XCTestCase {
     private static let features: Set<String> = [
         "screen.webrtc", "camera.live", "audio.playback", "audio.room_mic", "audio.virtual_mic",
         "files.streaming", "media.library", "terminal.pty", "destructive.confirmation",
-        ControllerOperationsContract.operationsFeature,
+        ControllerOperationsContract.operationsFeature, ControllerOperationsContract.transferFeature,
     ]
     private static let channels: [String: RctlRealtimeChannelState] = [
         "control": .open, "pointer": .open, "pointer-motion": .open, "audio": .open, "room-mic": .open,
         "mic-in": .open, "state": .open, ControllerOperationsContract.operationsChannel: .open,
+        ControllerOperationsContract.transferChannel: .open,
+    ]
+    /// Capabilities carried by operations of the transfer feature.
+    private static let transferCapabilities: Set<RemoteCapability> = [
+        .files, .filesWrite, .photos, .photosDelete, .cameraStill, .screenshotFull,
+        .microphoneRecordingExport, .cameraRecordingExport, .respring, .systemDestructive,
     ]
     private static let scopes = RemoteRelayTestContext.allScopes
 
@@ -30,25 +36,76 @@ final class RemoteRelayOperationsGatingTests: XCTestCase {
         RemoteCapability.allCases.filter { !RemoteFeatureContext.rule(for: $0).relayOperations.isEmpty }
     }
 
-    func testStageOneCapabilitiesAreTheOnesCarriedByOperations() {
-        XCTAssertEqual(Set(Self.operationCapabilities), [
+    func testCapabilitiesCarriedByOperations() {
+        XCTAssertEqual(Set(Self.operationCapabilities), Set<RemoteCapability>([
             .listen, .roomMicrophone, .talkRoute, .deviceSpeaker, .microphoneRecording, .cameraSwitch,
             .deviceInfo, .console, .clipboard, .orientation, .brightness, .system, .quality,
-        ])
+        ]).union(Self.transferCapabilities))
     }
 
-    func testEveryRelayOperationIsAStageOneTableEntry() {
+    func testEveryRelayOperationIsATableEntryWithAScope() {
+        let confirmed: Set<RemoteCapability> = [.filesWrite, .photosDelete, .respring, .systemDestructive]
         for capability in RemoteCapability.allCases {
-            for name in RemoteFeatureContext.rule(for: capability).relayOperations {
+            let rule = RemoteFeatureContext.rule(for: capability)
+            for name in rule.relayOperations {
                 let operation = ControllerOperationsContract.operation(named: name)
                 XCTAssertNotNil(operation, "\(name) is not in protocol/controller-operations.json")
-                // The app implements only the operations channel; transfer and
-                // terminal operations must not light up a capability.
-                XCTAssertEqual(operation?.feature, ControllerOperationsContract.operationsFeature, name)
-                XCTAssertNil(operation?.confirmation, "\(name) would need a confirmation flow")
-                XCTAssertNotNil(operation?.scope, name)
+                // The terminal lane is not part of these capabilities.
+                XCTAssertNotEqual(operation?.feature, ControllerOperationsContract.terminalFeature, name)
+                let transfer = operation?.feature == ControllerOperationsContract.transferFeature
+                XCTAssertEqual(transfer, Self.transferCapabilities.contains(capability), "\(capability) \(name)")
+                if operation?.confirmation != nil {
+                    XCTAssertTrue(confirmed.contains(capability), "\(name) is confirmed: \(capability) must ask first")
+                }
+                XCTAssertNotNil(operation.flatMap { ControllerOperationsContract.scope(of: $0, kind: rule.relayKind) }, name)
             }
         }
+    }
+
+    func testRecordingExportsTakeTheScopeOfTheirKind() {
+        XCTAssertEqual(Self.relay(scopes: Self.scopes.subtracting(["audio.listen"])).availability(of: .microphoneRecordingExport),
+                       .unavailable(.missingScope("audio.listen")))
+        XCTAssertEqual(Self.relay(scopes: Self.scopes.subtracting(["camera"])).availability(of: .cameraRecordingExport),
+                       .unavailable(.missingScope("camera")))
+        XCTAssertEqual(Self.relay(scopes: ["audio.listen"]).availability(of: .microphoneRecordingExport), .available)
+        XCTAssertEqual(Self.relay(scopes: ["camera"]).availability(of: .cameraRecordingExport), .available)
+    }
+
+    func testTransferCapabilitiesNeedTheFeatureAndTheOpenChannel() {
+        var olderDevice = Self.features
+        olderDevice.remove(ControllerOperationsContract.transferFeature)
+        var closed = Self.channels
+        closed[ControllerOperationsContract.transferChannel] = .connecting
+        var missing = Self.channels
+        missing.removeValue(forKey: ControllerOperationsContract.transferChannel)
+        for capability in Self.operationCapabilities {
+            let transfer = Self.transferCapabilities.contains(capability)
+            XCTAssertEqual(Self.relay(features: olderDevice).availability(of: capability),
+                           transfer ? .unavailable(.localNetworkOnly) : .available, "\(capability) on an older device")
+            XCTAssertEqual(Self.relay(channels: closed).availability(of: capability),
+                           transfer ? .unavailable(.notConnected) : .available, "\(capability) while the channel opens")
+            XCTAssertEqual(Self.relay(channels: missing).availability(of: capability),
+                           transfer ? .unavailable(.notConnected) : .available, "\(capability) without the channel")
+        }
+        for tool: RemoteTool in [.files, .photos] {
+            XCTAssertEqual(Self.relay(features: olderDevice).availability(of: tool), .unavailable(.localNetworkOnly))
+        }
+    }
+
+    func testFilesAndPhotosScopes() {
+        let readOnly = Self.relay(scopes: ["files.read"])
+        XCTAssertEqual(readOnly.availability(of: RemoteCapability.files), .available)
+        XCTAssertEqual(readOnly.availability(of: RemoteCapability.photos), .available)
+        XCTAssertEqual(readOnly.availability(of: .filesWrite), .unavailable(.missingScope("files.write")))
+        XCTAssertEqual(readOnly.availability(of: .photosDelete), .unavailable(.missingScope("files.write")))
+        XCTAssertEqual(Self.relay(scopes: ["files.write"]).availability(of: RemoteCapability.files),
+                       .unavailable(.missingScope("files.read")))
+        XCTAssertEqual(Self.relay(scopes: ["screen.view"]).availability(of: .screenshotFull), .available)
+        XCTAssertEqual(Self.relay(scopes: ["device.control"]).availability(of: .systemDestructive),
+                       .unavailable(.missingScope("system.destructive")))
+        XCTAssertEqual(Self.relay(scopes: ["device.control"]).availability(of: .respring),
+                       .unavailable(.missingScope("system.destructive")))
+        XCTAssertEqual(Self.relay(scopes: ["files.read"]).availability(of: RemoteTool.files), .available)
     }
 
     func testFullRelayOffersEveryOperationCapability() {
@@ -70,8 +127,10 @@ final class RemoteRelayOperationsGatingTests: XCTestCase {
 
     func testEachScopeFromTheGeneratedTableIsRequired() {
         for capability in Self.operationCapabilities {
-            let needed = Set(RemoteFeatureContext.rule(for: capability).relayOperations
-                .compactMap { ControllerOperationsContract.operation(named: $0)?.scope })
+            let rule = RemoteFeatureContext.rule(for: capability)
+            let needed = Set(rule.relayOperations.compactMap {
+                ControllerOperationsContract.operation(named: $0).flatMap { ControllerOperationsContract.scope(of: $0, kind: rule.relayKind) }
+            })
             XCTAssertFalse(needed.isEmpty)
             for scope in needed {
                 let context = Self.relay(scopes: Self.scopes.subtracting([scope]))
@@ -112,9 +171,10 @@ final class RemoteRelayOperationsGatingTests: XCTestCase {
 
     func testDevicesWithCameraOperationsKeepOperationsWhileShowingTheCamera() {
         // The camera peer opened its own operations channel. It has no audio,
-        // room-mic or transfer channel: Talk routing, listening starts and
-        // recordings stay screen-only.
-        let screenOnly: Set<RemoteCapability> = [.talkRoute, .listen, .roomMicrophone, .microphoneRecording]
+        // room-mic or transfer channel: Talk routing, listening starts,
+        // recordings and every transfer stay screen-only.
+        let screenOnly = Set<RemoteCapability>([.talkRoute, .listen, .roomMicrophone, .microphoneRecording])
+            .union(Self.transferCapabilities)
         for capability in Self.operationCapabilities {
             let expected: RemoteFeatureAvailability = screenOnly.contains(capability) ? .unavailable(.screenViewOnly) : .available
             XCTAssertEqual(Self.relay(showsCamera: true).availability(of: capability), expected, "\(capability) on the camera peer")
@@ -142,18 +202,14 @@ final class RemoteRelayOperationsGatingTests: XCTestCase {
         XCTAssertEqual(Self.relay(channels: channels).availability(of: .listen), .unavailable(.notConnected))
     }
 
-    func testStageTwoAndLANOnlyCapabilitiesStayOffTheRelay() {
+    func testLANOnlyCapabilitiesStayOffTheRelay() {
         let full = Self.relay()
-        for capability: RemoteCapability in [.files, .filesWrite, .photos, .photosDelete, .terminal, .automation,
-                                             .respring, .systemDestructive, .cameraStill, .screenshotFull] {
+        for capability: RemoteCapability in [.terminal, .automation] {
             XCTAssertEqual(full.availability(of: capability), .unavailable(.localNetworkOnly), "\(capability)")
         }
-        XCTAssertEqual(full.availability(of: .microphoneRecordingExport), .unavailable(.relayLater))
-        XCTAssertEqual(full.availability(of: .cameraRecordingExport), .unavailable(.relayLater))
-        for tool: RemoteTool in [.files, .photos, .terminal] {
-            XCTAssertEqual(full.availability(of: tool), .unavailable(.localNetworkOnly), "\(tool)")
-        }
-        for tool: RemoteTool in [.console, .system, .clipboard, .quality, .audio, .camera] {
+        XCTAssertEqual(full.availability(of: .cameraRecording), .unavailable(.relayLater))
+        XCTAssertEqual(full.availability(of: RemoteTool.terminal), .unavailable(.localNetworkOnly))
+        for tool: RemoteTool in [.console, .system, .clipboard, .quality, .audio, .camera, .files, .photos, .screenshot] {
             XCTAssertEqual(full.availability(of: tool), .available, "\(tool)")
         }
     }
@@ -169,7 +225,7 @@ final class RemoteRelayOperationsGatingTests: XCTestCase {
     }
 
     func testBlockCopyIsShortAndPlain() {
-        for block: RemoteFeatureBlock in [.relayLater, .screenViewOnly] {
+        for block: RemoteFeatureBlock in [.relayLater, .screenViewOnly, .localNetworkOnly] {
             XCTAssertFalse(block.message.contains("!"))
             XCTAssertLessThanOrEqual(block.shortLabel.count, 24)
         }

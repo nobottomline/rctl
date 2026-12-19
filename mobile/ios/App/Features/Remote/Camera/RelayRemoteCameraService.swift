@@ -5,13 +5,17 @@ import RctlRealtime
 /// `camera` scope). The camera PeerConnection's track is the live lease, so
 /// this service never starts or stops the camera: watching is a session
 /// media switch. Switching and recording take camera control for this
-/// session; another controller can still watch. Stills and recording
-/// downloads use the transfer channel and stay gated off.
+/// session; another controller can still watch. Stills (`camera.snapshot`)
+/// and the recording export (`capture.download`) stream on the screen
+/// peer's transfer channel; the recording is found by this session's
+/// ownership, never by a device path.
 final class RelayRemoteCameraService: RemoteCameraServicing {
     private let operations: ControllerOperationsClient
+    private let transfers: ControllerTransferClient?
 
-    init(operations: ControllerOperationsClient) {
+    init(operations: ControllerOperationsClient, transfers: ControllerTransferClient? = nil) {
         self.operations = operations
+        self.transfers = transfers
     }
 
     var startsLiveCapture: Bool { false }
@@ -36,12 +40,20 @@ final class RelayRemoteCameraService: RemoteCameraServicing {
     }
 
     func captureStill(position: DeviceCameraPosition) async throws -> Data {
-        throw RemoteCameraServiceError.unavailableOverRelay
+        guard let transfers else { throw RemoteCameraServiceError.unavailableOverRelay }
+        return try await RelayRemoteTransfers.data(.cameraSnapshot(position), transfers: transfers,
+                                                   maximumBytes: ControllerTransferBounds.cameraStillBytes)
     }
 
+    /// `remotePath` is ignored: the device exports the recording this
+    /// session owns.
     func downloadRecording(remotePath: String, to destination: URL,
                            progress: (@Sendable (Int64, Int64?) -> Void)?) async throws -> Int64 {
-        throw RemoteCameraServiceError.unavailableOverRelay
+        guard let transfers else { throw RemoteCameraServiceError.unavailableOverRelay }
+        let result = try await transfers.download(.capture(.camera), to: destination,
+                                                  maximumBytes: ControllerTransferBounds.cameraRecordingBytes,
+                                                  progress: RelayRemoteTransfers.progress(progress))
+        return Int64(clamping: result.size)
     }
 }
 

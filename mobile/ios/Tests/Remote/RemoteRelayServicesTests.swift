@@ -268,7 +268,8 @@ final class RemoteRelayServicesTests: XCTestCase {
                                        onSelectMedia: { selected.append($0) })
         XCTAssertTrue(vm.isLocalCameraControlAvailable)
         XCTAssertFalse(vm.controlsLiveCapture)
-        XCTAssertEqual(vm.recordingExportAvailability, .unavailable(.relayLater))
+        // This device does not advertise the transfer feature.
+        XCTAssertEqual(vm.recordingExportAvailability, .unavailable(.localNetworkOnly))
         XCTAssertEqual(vm.stillAvailability, .unavailable(.localNetworkOnly))
         vm.toggleLiveCamera()
         XCTAssertEqual(selected, [.camera])
