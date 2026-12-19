@@ -38,8 +38,10 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 The terminal (`Modules/RctlTerminal`) links libghostty-vt, the terminal
 emulation library from [Ghostty](https://github.com/ghostty-org/ghostty), built
 from tag `vt-1.1.0` (commit `58deb5fb92503433c9da25047f9e7932b0ef1a2c`) by
-`scripts/build-libghostty-vt.sh`. No Ghostty source is stored in this
-repository; the static library is compiled into the app.
+`scripts/build-libghostty-vt.sh`, with the one-file patch in
+`third_party/libghostty-vt/patches`. No other Ghostty source is stored in this
+repository; the static library is compiled into the app. The prebuilt archive
+published for that script carries this license as `GhosttyVt.LICENSE`.
 
 ```text
 MIT License
