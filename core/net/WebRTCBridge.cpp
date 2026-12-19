@@ -112,6 +112,11 @@ struct Session {
     // Drains in-flight media sends before retirement is acknowledged. Never
     // take this gate while holding g_mtx or while detaching callbacks.
     std::mutex sendGate;
+    // libdatachannel hands the offer out before setLocalDescription() has
+    // started ICE gathering, and libjuice must not take a remote description
+    // while gathering starts. The offer holds this until setLocalDescription()
+    // returns; the answer and candidates take it, whatever thread they arrive on.
+    std::mutex negotiation;
     std::shared_ptr<rctl::ControllerAuthorizationLease> lease;
     std::shared_ptr<rtc::PeerConnection> pc;
     std::shared_ptr<rtc::Track> track;
@@ -928,6 +933,35 @@ extern "C" size_t rctl_webrtc_controller_channel_buffered(const char *owner, int
     }
 }
 
+// The last step of start_session(). The lease is re-checked, the fully built
+// session replaces any stale one under the same id, and only then does the
+// device make its single offer, which also starts ICE gathering. So nothing of
+// a rejected session reaches the controller, and an answer that comes back at
+// once finds the session it belongs to.
+static void publish_and_offer(const std::string &id, const std::shared_ptr<Session> &sess) {
+    std::shared_ptr<Session> prior;
+    bool rejected = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        if (sess->lease && !sess->lease->authorized(authorization_now())) {
+            rejected = true;
+        } else {
+            auto it = g_sessions.find(id);
+            if (it != g_sessions.end()) { prior = it->second; ++g_operationsDestroying[id]; }
+            g_sessions[id] = sess;
+        }
+    }
+    if (rejected) {
+        destroy_session(sess);
+        return;
+    }
+    destroy_session(prior, true);   // safe teardown if a stale session reused this id
+    // A teardown that has already claimed the session leaves a closed
+    // PeerConnection, on which this is a no-op.
+    std::lock_guard<std::mutex> negotiation(sess->negotiation);
+    sess->pc->setLocalDescription(rtc::Description::Type::Offer);
+}
+
 static void start_session(const std::string &id, const json &ice, bool camera,
                           const rctl::WebRTCPermissions &permissions,
                           std::shared_ptr<rctl::ControllerAuthorizationLease> lease = nullptr) {
@@ -944,6 +978,12 @@ static void start_session(const std::string &id, const json &ice, bool camera,
     sess->camera = camera;
     rtc::Configuration config;
     add_ice_servers(config, ice);
+    // Otherwise libdatachannel offers, and starts gathering candidates, on the
+    // first createDataChannel() below: before the session is complete,
+    // authorized and published. publish_and_offer() makes the only offer. This
+    // also stops libdatachannel from answering a remote offer by itself; the
+    // device is always the offerer (rctl_webrtc_handle_signal()).
+    config.disableAutoNegotiation = true;
     if (permissions.guest) {
         std::lock_guard<std::mutex> lk(g_mtx);
         auto it=g_authorizations.find(id);
@@ -1194,24 +1234,7 @@ static void start_session(const std::string &id, const json &ice, bool camera,
     // proven unreliable with a second media SSRC on the screen connection; one
     // H.264 track per connection keeps native RTP/NACK/PLI without that failure.
     if (camera) {
-        std::shared_ptr<Session> prior;
-        bool rejected = false;
-        {
-            std::lock_guard<std::mutex> lk(g_mtx);
-            if (lease && !lease->authorized(authorization_now())) {
-                rejected = true;
-            } else {
-                auto it = g_sessions.find(id);
-                if (it != g_sessions.end()) { prior = it->second; ++g_operationsDestroying[id]; }
-                g_sessions[id] = sess;
-            }
-        }
-        if (rejected) {
-            destroy_session(sess);
-            return;
-        }
-        destroy_session(prior, true);
-        pc->setLocalDescription();
+        publish_and_offer(id, sess);
         return;
     }
 
@@ -1453,24 +1476,7 @@ static void start_session(const std::string &id, const json &ice, bool camera,
         micIn->onClosed([id]() { mic_teardown_owner(id); });
     }
 
-    std::shared_ptr<Session> prior;
-    bool rejected = false;
-    {
-        std::lock_guard<std::mutex> lk(g_mtx);
-        if (lease && !lease->authorized(authorization_now())) {
-            rejected = true;
-        } else {
-            auto it = g_sessions.find(id);
-            if (it != g_sessions.end()) { prior = it->second; ++g_operationsDestroying[id]; }
-            g_sessions[id] = sess;
-        }
-    }
-    if (rejected) {
-        destroy_session(sess);
-        return;
-    }
-    destroy_session(prior, true);   // safe teardown if a stale session reused this id
-    pc->setLocalDescription();  // device offers
+    publish_and_offer(id, sess);
 }
 
 extern "C" void rctl_webrtc_route_session(const char *id, void (*send)(void *ctx, const char *json), void *ctx) {
@@ -1917,20 +1923,25 @@ extern "C" void rctl_webrtc_handle_signal(const char *jsonStr) {
         return;
     }
 
-    std::shared_ptr<rtc::PeerConnection> pc;
+    std::shared_ptr<Session> session;
     {
         std::lock_guard<std::mutex> lk(g_mtx);
         auto it = g_sessions.find(id);
-        if (it != g_sessions.end()) pc = it->second->pc;
+        if (it != g_sessions.end()) session = it->second;
     }
-    if (!pc) return;
+    if (!session || !session->pc) return;
+    const auto &pc = session->pc;
 
     json p = m.contains("payload") ? m["payload"] : json::object();
     try {
-        if (kind == "answer" || kind == "offer") {
-            // The device offers, so the browser normally replies with "answer";
-            // accept "offer" too for robustness against a renegotiation.
+        std::lock_guard<std::mutex> negotiation(session->negotiation);
+        if (kind == "answer") {
             pc->setRemoteDescription(rtc::Description(p.value("sdp", std::string()), kind));
+        } else if (kind == "offer") {
+            // The device is the only offerer and nothing renegotiates. Applying
+            // a controller offer would roll back the device's own offer, and
+            // with auto-negotiation off nothing would answer it.
+            wlog("session " + id + " ignored a controller offer");
         } else if (kind == "candidate") {
             pc->addRemoteCandidate(
                 rtc::Candidate(p.value("candidate", std::string()), p.value("mid", std::string())));

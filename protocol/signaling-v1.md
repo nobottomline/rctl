@@ -20,11 +20,17 @@ controller opens WebSocket
   WebSocket close / failure -> generation teardown
 ```
 
-The device is the offerer. A controller queues remote candidates received before
-setting the remote offer. `ready` is optional in direct-LAN mode. Screen and
-camera use separate WebSockets and PeerConnections. A reconnect creates a new
-generation; callbacks and candidates from an older generation cannot mutate the
-new session.
+The device is the offerer and makes exactly one offer per session: only after
+the session's tracks and DataChannels exist, a lease-bound open has passed its
+final authorization check, and the session is registered to receive the answer.
+ICE gathering starts with that offer, so an open rejected during setup sends
+neither SDP nor candidates. Nothing renegotiates. Controllers never send
+`offer`: the relay closes a controller socket that does, and the device ignores
+one on direct LAN without touching the session. A controller queues remote
+candidates received before setting the remote offer. `ready` is optional in
+direct-LAN mode. Screen and camera use separate WebSockets and PeerConnections.
+A reconnect creates a new generation; callbacks and candidates from an older
+generation cannot mutate the new session.
 
 The relay treats SDP and ICE as opaque authenticated payloads. Both endpoints
 validate kind, shape, and size before handing data to WebRTC. Unknown kinds and
