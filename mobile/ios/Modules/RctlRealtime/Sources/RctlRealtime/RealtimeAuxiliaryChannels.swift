@@ -24,14 +24,15 @@ public protocol RctlPointerReplyReceiver: AnyObject, Sendable {
 /// The DataChannels whose payloads bypass the session queue. Audio packets
 /// arrive at 50 Hz per stream and Talk sends at the same rate, so routing them
 /// through the serial transport queue would make media latency depend on
-/// signaling and statistics work. Controller operations replies go straight
-/// to their client for the same reason. The registry holds only channels the
-/// current peer adopted; `reset()` detaches all of them synchronously, so a
-/// replaced peer can neither deliver nor accept a packet, and pending
-/// operations fail with it.
+/// signaling and statistics work. Controller operations replies and transfer
+/// frames go straight to their clients for the same reason. The registry
+/// holds only channels the current peer adopted; `reset()` detaches all of
+/// them synchronously, so a replaced peer can neither deliver nor accept a
+/// packet, pending operations fail with it and transfers stop receiving.
 final class RealtimeAuxiliaryChannels: @unchecked Sendable {
     static let operationsLabel = ControllerOperationsContract.operationsChannel
-    static let labels: Set<String> = ["audio", "room-mic", "mic-in", "pointer", "pointer-motion", operationsLabel]
+    static let transferLabel = ControllerOperationsContract.transferChannel
+    static let labels: Set<String> = ["audio", "room-mic", "mic-in", "pointer", "pointer-motion", operationsLabel, transferLabel]
 
     /// Talk is realtime: a backlog beyond ~160 ms of Opus is stale, so new
     /// frames are dropped instead of queued behind it.
@@ -43,6 +44,11 @@ final class RealtimeAuxiliaryChannels: @unchecked Sendable {
     /// Requests are at most 48 KiB; a few of them may wait in the buffer, a
     /// backlog beyond that means the peer stopped reading.
     static let maximumOperationsBufferedBytes: UInt64 = 256 * 1_024
+    /// Upload frames are paced by the transfer client well below this; it
+    /// only stops a runaway sender. The device drops transfer messages
+    /// above 1 MiB, so larger ones are never delivered either.
+    static let maximumTransferBufferedBytes: UInt64 = 1_024 * 1_024
+    static let maximumTransferMessageBytes = 1_024 * 1_024
 
     private let lock = NSLock()
     private var channels: [String: LKRTCDataChannel] = [:]
@@ -52,6 +58,7 @@ final class RealtimeAuxiliaryChannels: @unchecked Sendable {
     private weak var audioReceiver: (any RctlAudioPacketReceiver)?
     private weak var pointerReceiver: (any RctlPointerReplyReceiver)?
     private weak var operations: ControllerOperationsClient?
+    private weak var transfers: ControllerTransferClient?
 
     enum Adoption: Equatable {
         case adopted
@@ -86,8 +93,10 @@ final class RealtimeAuxiliaryChannels: @unchecked Sendable {
         let removed = channels[channel.label] === channel
         if removed { channels.removeValue(forKey: channel.label) }
         let operations = removed && channel.label == Self.operationsLabel ? operations : nil
+        let transfers = removed && channel.label == Self.transferLabel ? transfers : nil
         lock.unlock()
         operations?.transportDidClose()
+        transfers?.transportDidClose()
     }
 
     func reset() {
@@ -95,13 +104,37 @@ final class RealtimeAuxiliaryChannels: @unchecked Sendable {
         generation &+= 1
         channels.removeAll(keepingCapacity: false)
         let operations = operations
+        let transfers = transfers
         lock.unlock()
         operations?.transportDidClose()
+        transfers?.transportDidClose()
+    }
+
+    /// An adopted channel reached `open`.
+    func didOpen(_ channel: LKRTCDataChannel) {
+        lock.lock()
+        let transfers = channel.label == Self.transferLabel && channels[channel.label] === channel ? transfers : nil
+        lock.unlock()
+        transfers?.transportDidOpen()
+    }
+
+    /// The channel's send buffer changed. Only the transfer lane paces on it.
+    func bufferedAmountDidChange(_ channel: LKRTCDataChannel) {
+        guard channel.label == Self.transferLabel else { return }
+        lock.lock()
+        let transfers = channels[channel.label] === channel ? transfers : nil
+        lock.unlock()
+        transfers?.transportBufferedAmountDidChange()
     }
 
     func setOperationsClient(_ client: ControllerOperationsClient?) {
         lock.lock(); defer { lock.unlock() }
         operations = client
+    }
+
+    func setTransferClient(_ client: ControllerTransferClient?) {
+        lock.lock(); defer { lock.unlock() }
+        transfers = client
     }
 
     func setAudioReceiver(_ receiver: (any RctlAudioPacketReceiver)?) {
@@ -124,6 +157,7 @@ final class RealtimeAuxiliaryChannels: @unchecked Sendable {
         let audio = audioReceiver
         let pointer = pointerReceiver
         let operations = operations
+        let transfers = transfers
         lock.unlock()
         guard current else { return true }
         switch label {
@@ -142,6 +176,12 @@ final class RealtimeAuxiliaryChannels: @unchecked Sendable {
             // without decoding it.
             guard !buffer.isBinary, !buffer.data.isEmpty else { return true }
             operations?.receive(buffer.data)
+        case Self.transferLabel:
+            // Frames are binary. Malformed ones still reach the client, which
+            // applies the contract's rules to them.
+            guard buffer.isBinary, !buffer.data.isEmpty,
+                  buffer.data.count <= Self.maximumTransferMessageBytes else { return true }
+            transfers?.receive(buffer.data)
         default:
             break
         }
@@ -182,5 +222,23 @@ extension RealtimeAuxiliaryChannels: ControllerOperationsTransport {
     func sendControllerOperation(_ request: Data) -> ControllerOperationsSendResult {
         guard !request.isEmpty, request.count <= WireLimits.controllerRequestBytes else { return .closed }
         return sendResult(request, on: Self.operationsLabel, binary: false, limit: Self.maximumOperationsBufferedBytes)
+    }
+}
+
+extension RealtimeAuxiliaryChannels: ControllerTransferTransport {
+    func sendControllerTransferFrame(_ frame: Data) -> ControllerOperationsSendResult {
+        guard frame.count >= ControllerTransferFrame.headerBytes,
+              frame.count <= ControllerTransferFrame.headerBytes + ControllerTransferFrame.maximumPayloadBytes else {
+            return .closed
+        }
+        return sendResult(frame, on: Self.transferLabel, binary: true, limit: Self.maximumTransferBufferedBytes)
+    }
+
+    func controllerTransferBufferedAmount() -> UInt64? {
+        lock.lock()
+        let channel = channels[Self.transferLabel]
+        lock.unlock()
+        guard let channel, channel.readyState == .open else { return nil }
+        return channel.bufferedAmount
     }
 }

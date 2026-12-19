@@ -24,6 +24,11 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
     /// peers; requests fail with `channelClosed` until the device opens it,
     /// and every pending request fails when the peer stops or is replaced.
     public let controllerOperations: ControllerOperationsClient
+    /// Bulk bytes over the current peer's `controller-transfer` channel,
+    /// opened and finished through `controllerOperations`. Like it, the
+    /// channel exists only for scoped relay controllers on the screen peer;
+    /// transfers stop receiving the moment the peer stops or is replaced.
+    public let controllerTransfers: ControllerTransferClient
     private var controlTimer: DispatchSourceTimer?
     private var controlTimerRevision: UInt64 = 0
     private var pressedControl = PressedControlState()
@@ -67,8 +72,10 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
         self.urlSession = urlSession
         self.eventDelivery = RealtimeEventDelivery(handler: eventHandler)
         controllerOperations = ControllerOperationsClient(transport: auxiliary)
+        controllerTransfers = ControllerTransferClient(operations: controllerOperations, transport: auxiliary)
         super.init()
         auxiliary.setOperationsClient(controllerOperations)
+        auxiliary.setTransferClient(controllerTransfers)
     }
 
     deinit {
@@ -771,6 +778,7 @@ extension RctlRealtimeSession: LKRTCPeerConnectionDelegate {
                 return
             }
             self.emit(.channel(label: label, state: Self.channelState(dataChannel.readyState)))
+            if dataChannel.readyState == .open { self.auxiliary.didOpen(dataChannel) }
         }
     }
 
@@ -925,12 +933,19 @@ extension RctlRealtimeSession: LKRTCDataChannelDelegate {
         queue.async { [weak self] in
             guard let self, self.channels[dataChannel.label] === dataChannel else { return }
             self.emit(.channel(label: dataChannel.label, state: Self.channelState(dataChannel.readyState)))
+            if dataChannel.readyState == .open { self.auxiliary.didOpen(dataChannel) }
             if dataChannel.readyState == .closed {
                 dataChannel.delegate = nil
                 self.auxiliary.remove(dataChannel)
                 self.channels.removeValue(forKey: dataChannel.label)
             }
         }
+    }
+
+    /// Upload pacing follows the transfer channel's send buffer directly on
+    /// the WebRTC thread; other channels ignore it.
+    public func dataChannel(_ dataChannel: LKRTCDataChannel, didChangeBufferedAmount amount: UInt64) {
+        auxiliary.bufferedAmountDidChange(dataChannel)
     }
 
     public func dataChannel(_ dataChannel: LKRTCDataChannel, didReceiveMessageWith buffer: LKRTCDataBuffer) {

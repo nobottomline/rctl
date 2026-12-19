@@ -1,0 +1,142 @@
+import Foundation
+import RctlProtocol
+
+// Typed operations of the transfer feature that answer on
+// `controller-operations` itself: listings, metadata and the confirmed
+// destructive operations. Their bytes, when there are any, travel on
+// `controller-transfer` (`ControllerTransferClient`). Replies reuse the LAN
+// models and their bounds.
+
+/// One page of `files.list`.
+public struct ControllerFilePage: Equatable, Sendable {
+    public let entries: [DeviceFileEntry]
+    /// Cursor of the next page, or nil after the last one.
+    public let next: Int?
+    /// The directory holds more entries than the device lists.
+    public let truncated: Bool
+}
+
+/// `files.stat`.
+public struct ControllerFileStat: Equatable, Sendable, Decodable {
+    public let name: String
+    public let isDirectory: Bool
+    public let size: Int64
+    public let etag: String
+
+    private enum CodingKeys: String, CodingKey { case name, isDirectory = "directory", size, etag }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        name = try container.decode(String.self, forKey: .name)
+        isDirectory = try container.decode(Bool.self, forKey: .isDirectory)
+        size = try container.decode(Int64.self, forKey: .size)
+        etag = try container.decodeIfPresent(String.self, forKey: .etag) ?? ""
+        guard name == "/" || DeviceFilePath.isValidEntryName(name), size >= 0, etag.utf8.count <= 128 else {
+            throw DecodingError.dataCorruptedError(forKey: .name, in: container, debugDescription: "Out of range.")
+        }
+    }
+}
+
+/// `system.package_remove`: dpkg's verdict and its bounded output.
+public struct ControllerPackageRemoval: Equatable, Sendable, Decodable {
+    public let ok: Bool
+    public let output: String
+    public let truncated: Bool
+
+    private enum CodingKeys: String, CodingKey { case ok, output, truncated }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try container.decode(Bool.self, forKey: .ok)
+        output = String((try container.decodeIfPresent(String.self, forKey: .output) ?? "").prefix(64 * 1_024))
+        truncated = try container.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+    }
+}
+
+public extension ControllerOperationsClient {
+    // MARK: files.read
+
+    /// One page of a directory. Entries that are not valid names (the
+    /// device omits non-UTF-8 ones already) fail the page.
+    func listFiles(at path: String, cursor: Int = 0) async throws -> ControllerFilePage {
+        struct Wire: Decodable {
+            struct Item: Decodable {
+                let name: String
+                let directory: Bool
+                let size: Int64
+            }
+            let items: [Item]
+            let next: Int?
+            let truncated: Bool?
+        }
+        let wire = try await perform("files.list", ["path": .string(path), "cursor": .integer(Int64(max(0, cursor)))],
+                                     as: Wire.self, retryingBusy: true)
+        guard wire.items.count <= 1_000, (wire.next ?? 0) >= 0, (wire.next.map { $0 > cursor } ?? true) else {
+            throw ControllerOperationError.invalidReply
+        }
+        do {
+            let entries = try wire.items.map { try DeviceFileEntry(name: $0.name, isDirectory: $0.directory, size: max(0, $0.size)) }
+            return ControllerFilePage(entries: entries, next: wire.next, truncated: wire.truncated ?? false)
+        } catch {
+            throw ControllerOperationError.invalidReply
+        }
+    }
+
+    func fileStat(at path: String) async throws -> ControllerFileStat {
+        try await perform("files.stat", ["path": .string(path)], as: ControllerFileStat.self, retryingBusy: true)
+    }
+
+    /// One page of the Photos library (`media.browse`). The device has no
+    /// search here; callers filter by name.
+    func mediaPage(filter: DeviceMediaFilter, cursor: Int) async throws -> DeviceMediaPage {
+        do {
+            let page = try await perform("media.browse", ["type": .string(filter.rawValue), "cursor": .integer(Int64(max(0, cursor)))],
+                                         as: DeviceMediaPage.self, retryingBusy: true)
+            if let next = page.next, next <= cursor { throw ControllerOperationError.invalidReply }
+            return page
+        } catch let error as ControllerOperationError {
+            throw error
+        } catch {
+            throw ControllerOperationError.invalidReply
+        }
+    }
+
+    // MARK: files.write (confirmed)
+
+    /// Deletes one entry (a file, a link itself, or an empty folder) with a
+    /// token issued for exactly this path. Call only after the person
+    /// confirmed it.
+    func deleteFile(at path: String) async throws {
+        try await expectConfirmedOK("files.delete", ["path": .string(path)])
+    }
+
+    /// Moves a Photos asset to Recently Deleted.
+    func deleteMediaAsset(id: String) async throws {
+        try await expectConfirmedOK("media.delete", ["id": .string(id)])
+    }
+
+    // MARK: system.destructive (confirmed)
+
+    /// Enables or disables a tweak by its library name (the dylib's file
+    /// name without `.dylib`).
+    func setTweak(named name: String, enabled: Bool) async throws {
+        try await expectConfirmedOK("system.tweak_toggle", ["name": .string(name), "enabled": .bool(enabled)])
+    }
+
+    /// Runs dpkg's removal. A removal that started finishes even if access
+    /// ends; a dpkg failure is a result with `ok: false`.
+    func removePackage(id: String) async throws -> ControllerPackageRemoval {
+        try await performConfirmed("system.package_remove", ["id": .string(id)], timeout: 120)
+            .decode(ControllerPackageRemoval.self)
+    }
+
+    func respring() async throws {
+        try await expectConfirmedOK("system.respring", [:])
+    }
+
+    private func expectConfirmedOK(_ operation: String, _ arguments: ControllerOperationArguments) async throws {
+        struct OK: Decodable { let ok: Bool }
+        let reply = try await performConfirmed(operation, arguments).decode(OK.self)
+        guard reply.ok else { throw ControllerOperationError.invalidReply }
+    }
+}
