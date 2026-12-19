@@ -106,7 +106,7 @@ final class HeldDeviceOwnerAuthentication: DeviceOwnerAuthenticating {
 
     var isPrompting: Bool { pending != nil }
 
-    func authenticate(reason: String) async -> DeviceOwnerAuthenticationResult {
+    func authenticate(reason: String, requiringPasscode: Bool) async -> DeviceOwnerAuthenticationResult {
         reasons.append(reason)
         return await withTaskCancellationHandler {
             await withCheckedContinuation { pending = $0 }

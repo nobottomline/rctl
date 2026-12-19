@@ -128,7 +128,7 @@ final class RelayTerminalConnection: TerminalConnection {
     // MARK: Opening
 
     private func open(_ attempt: Int) async {
-        let result = await authentication.authenticate(reason: "open a root shell on “\(deviceName)”")
+        let result = await authentication.authenticate(reason: "open a root shell on “\(deviceName)”", requiringPasscode: true)
         guard attempt == generation else { return }
         switch result {
         case .authorized: break

@@ -116,9 +116,9 @@ undrained output beyond a bounded queue ends the session with a message
 instead of growing memory; the device already stops reading the PTY while
 its own send buffer is full.
 
-A relay open asks for Face ID, Touch ID or the passcode first (a phone
-without a passcode has nothing to ask, like the relay administration
-actions), then requests the token for exactly `{cols, rows}` and opens the
+A relay open asks for Face ID, Touch ID or the passcode first. Unlike the
+relay administration actions, a phone without a passcode is refused: a root
+shell must not open on a phone anyone can pick up. Then the app requests the token for exactly `{cols, rows}` and opens the
 shell with it. The app attaches to the channel before `terminal.open`, so
 output the shell prints before the reply is kept, and waits for its previous
 `terminal.close` reply first: the device sends the earlier shell's exit
