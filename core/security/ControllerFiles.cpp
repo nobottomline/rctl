@@ -59,22 +59,72 @@ bool protectedTarget(const std::string &path) {
 
 std::vector<std::string> userAreaRoots = {"/var/mobile", "/private/var/mobile"};
 
-// True when `entry` (whose parent is already resolved) and every link it leads
-// through, also a dangling one, stay inside the user area.
-bool staysInsideUserArea(const std::string &entry, int depth) {
-    if (depth > kLinkDepth || !insideUserArea(entry)) return false;
-    struct stat own {};
-    if (lstat(entry.c_str(), &own) != 0 || !S_ISLNK(own.st_mode)) return true;
-    char target[PATH_MAX];
-    const ssize_t length = readlink(entry.c_str(), target, sizeof target - 1);
-    if (length < 0) return false;
-    target[length] = 0;
-    const std::string next = lexical(target[0] == '/' ? std::string(target) : join(parentOf(entry), target));
-    if (next.empty() || !insideUserArea(next)) return false;
-    char parent[PATH_MAX];
-    if (!realpath(parentOf(next).c_str(), parent)) return true;   // dangles inside the user area
-    return staysInsideUserArea(join(parent, baseName(next)), depth + 1);
+// Where a write target really lands. The path is resolved component by
+// component like the kernel does, following every link (also a final or a
+// dangling one) and keeping components below a missing one lexically. Each
+// link, the path it names and the result are checked against protectedTarget().
+// A component that cannot be inspected for any reason other than not existing,
+// or more than kLinkDepth links, leaves the walk unresolved: callers fail closed.
+struct WriteWalk {
+    std::string resolved;
+    bool protectedHop = false, unresolved = false;
+};
+WriteWalk walkWrite(const std::string &normalized) {
+    WriteWalk walk;
+    std::vector<std::string> pending;   // components still to resolve; back() is next
+    auto push = [&](const std::string &path) {
+        std::vector<std::string> parts;
+        for (size_t start = 0; start <= path.size();) {
+            size_t end = path.find('/', start);
+            if (end == std::string::npos) end = path.size();
+            if (end > start) parts.push_back(path.substr(start, end - start));
+            start = end + 1;
+        }
+        pending.insert(pending.end(), parts.rbegin(), parts.rend());
+    };
+    auto stop = [&](const std::string &at) {
+        // The rest of the path, as named, still must not be protected.
+        std::string rest = at;
+        for (auto it = pending.rbegin(); it != pending.rend(); ++it) rest = join(rest, *it);
+        walk.unresolved = true;
+        walk.resolved = lexical(rest);
+        walk.protectedHop = walk.protectedHop || walk.resolved.empty() || protectedTarget(walk.resolved);
+        return walk;
+    };
+    push(normalized);
+    std::string current = "/";
+    bool belowMissing = false;
+    int links = 0;
+    while (!pending.empty()) {
+        const std::string name = pending.back();
+        pending.pop_back();
+        if (name == ".") continue;
+        if (name == "..") { current = parentOf(current); continue; }
+        const std::string next = join(current, name);
+        if (belowMissing) { current = next; continue; }
+        struct stat own {};
+        if (lstat(next.c_str(), &own) != 0) {
+            if (errno != ENOENT) return stop(next);
+            belowMissing = true;
+            current = next;
+            continue;
+        }
+        if (!S_ISLNK(own.st_mode)) { current = next; continue; }
+        char target[PATH_MAX];
+        const ssize_t length = ++links > kLinkDepth ? -1 : readlink(next.c_str(), target, sizeof target - 1);
+        if (length <= 0) return stop(next);
+        target[length] = 0;
+        const std::string named = lexical(target[0] == '/' ? std::string(target) : join(current, target));
+        if (named.empty()) return stop(next);
+        if (protectedTarget(next) || protectedTarget(named)) walk.protectedHop = true;
+        if (target[0] == '/') current = "/";
+        push(target);
+    }
+    walk.resolved = current;
+    if (protectedTarget(current)) walk.protectedHop = true;
+    return walk;
 }
+bool landsInsideUserArea(const WriteWalk &walk) { return !walk.unresolved && insideUserArea(walk.resolved); }
 
 // The relay credential is refused by path, and also by identity, so a hard
 // link or a swapped path still cannot reach it.
@@ -191,16 +241,9 @@ const char *classifyWrite(const std::string &path, bool &outside) {
     const std::string normalized = lexical(path);
     if (normalized.empty()) return "invalid_argument";
     if (protectedTarget(normalized)) return "protected_path";
-    outside = !insideUserArea(normalized);
-    char parent[PATH_MAX];
-    if (!realpath(parentOf(normalized).c_str(), parent)) return nullptr;
-    const std::string entry = join(parent, baseName(normalized));
-    if (protectedTarget(entry)) return "protected_path";
-    char target[PATH_MAX];
-    struct stat own {};
-    if (lstat(entry.c_str(), &own) == 0 && S_ISLNK(own.st_mode) && realpath(entry.c_str(), target) && protectedTarget(target))
-        return "protected_path";
-    outside = outside || !staysInsideUserArea(entry, 0);
+    const WriteWalk walk = walkWrite(normalized);
+    if (walk.protectedHop) return "protected_path";
+    outside = !insideUserArea(normalized) || !landsInsideUserArea(walk);
     return nullptr;
 }
 
@@ -307,7 +350,9 @@ const char *prepareUpload(const std::string &path, uint64_t size, bool overwrite
     if (!realpath(parentOf(normalized).c_str(), parent)) return missing(errno);
     const std::string entry = join(parent, name);
     if (!writeAllowed(entry)) return "protected_path";
-    if (!allowSystem && !staysInsideUserArea(entry, 0)) return "outside_user_area";
+    const WriteWalk walk = walkWrite(entry);
+    if (walk.protectedHop) return "protected_path";
+    if (!allowSystem && !landsInsideUserArea(walk)) return "outside_user_area";
     Descriptor directory(open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     if (directory.fd < 0) return missing(errno);
     std::string actual;
@@ -317,6 +362,7 @@ const char *prepareUpload(const std::string &path, uint64_t size, bool overwrite
     if (fstatat(directory.fd, name.c_str(), &existing, AT_SYMLINK_NOFOLLOW) == 0) {
         if (!overwrite) return "target_exists";
         if (!S_ISREG(existing.st_mode)) return "file_unavailable";
+        if (credentialObject(existing)) return "protected_path";   // a hard link to the relay credential
     } else if (errno != ENOENT) {
         return "file_unavailable";
     }
@@ -360,9 +406,11 @@ const char *remove(const std::string &path, bool allowSystem) {
         // Removing a link does not touch its target, but a link into a
         // protected path, or out of the user area, is refused like the LAN
         // delete: fail safe.
+        // A dangling link counts too: every link it leads through is checked.
         char target[PATH_MAX];
-        if (realpath(entry.c_str(), target) && !writeAllowed(target)) return "protected_path";
-        if (!allowSystem && !staysInsideUserArea(entry, 0)) return "outside_user_area";
+        const WriteWalk walk = walkWrite(entry);
+        if (walk.protectedHop || (realpath(entry.c_str(), target) && !writeAllowed(target))) return "protected_path";
+        if (!allowSystem && !landsInsideUserArea(walk)) return "outside_user_area";
     } else if (credentialObject(own)) {
         return "protected_path";
     }
