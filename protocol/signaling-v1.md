@@ -6,7 +6,11 @@ Browser-admin relay endpoints are `/signal/devices/{id}` for screen and
 `/signal/devices/{id}?media=camera` for camera. Native controllers use the
 proof-authenticated `/api/controller/devices/{id}/signal` endpoint with the same
 optional `media=camera` query. Direct LAN uses `/ws/signal` and the same
-controller-facing envelopes. Messages match
+controller-facing envelopes; the local socket opens and closes its own
+owner-trust session, and of the browser's messages it forwards only `answer`
+and `candidate`. Scoped, guest, controller-identity and authorization messages
+are accepted only on a route the device's relay client installed, never on a
+local one. Messages match
 `schemas/signaling.schema.json` and stay below `signaling_json_bytes` in
 `limits.json`.
 
