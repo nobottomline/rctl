@@ -67,6 +67,13 @@ final class FakeTransferDevice: ControllerOperationsTransport, ControllerTransfe
     /// Opening replies wait for `releaseReplies()`.
     var holdOpeningReplies = false
     var openingReplyOverride: String?
+    /// `transfer.cancel` replies wait for `releaseCancels()`.
+    var holdCancels = false
+    private var heldCancels: [@Sendable () -> Void] = []
+    /// Every read opening gets this transfer number.
+    var forcedNumber: UInt32?
+    /// Openings ignore the client's etag and report this one.
+    var etagOverride: String?
     var commitedPaths: [String] = []
 
     func setObject(_ data: Data, for key: String, etag: String = "e1") {
@@ -110,6 +117,15 @@ final class FakeTransferDevice: ControllerOperationsTransport, ControllerTransfe
     func openChannel() {
         lock.withLock { channelOpen = true }
         transfers?.transportDidOpen()
+    }
+
+    func releaseCancels() {
+        let pending = lock.withLock { () -> [@Sendable () -> Void] in
+            holdCancels = false
+            defer { heldCancels.removeAll() }
+            return heldCancels
+        }
+        queue.async { pending.forEach { $0() } }
     }
 
     func releaseReplies() {
@@ -215,8 +231,17 @@ final class FakeTransferDevice: ControllerOperationsTransport, ControllerTransfe
             reply(id, result ?? #""error":"unknown_transfer""#)
         case "transfer.cancel":
             let handle = args["transfer"] as? String ?? ""
-            lock.withLock { _ = reads.removeValue(forKey: handle) }
-            reply(id, #""result":{"ok":true}"#)
+            let answer: @Sendable () -> Void = { [weak self] in
+                guard let self else { return }
+                self.lock.withLock { _ = self.reads.removeValue(forKey: handle) }
+                self.reply(id, #""result":{"ok":true}"#)
+            }
+            let hold = lock.withLock { () -> Bool in
+                guard holdCancels else { return false }
+                heldCancels.append(answer)
+                return true
+            }
+            if !hold { answer() }
         case "files.upload.begin":
             let path = args["path"] as? String ?? ""
             let size = (args["size"] as? NSNumber)?.uint64Value ?? 0
@@ -282,11 +307,12 @@ final class FakeTransferDevice: ControllerOperationsTransport, ControllerTransfe
         let etag = args["etag"] as? String
         let opened = lock.withLock { () -> (String, UInt32, UInt64, String)? in
             guard let data = objects[key] else { return nil }
-            let current = etags[key] ?? "e1"
-            if let etag, etag != current { return ("etag_mismatch", 0, 0, "") }
-            let number = nextNumber
+            let current = etagOverride ?? etags[key] ?? "e1"
+            if etagOverride == nil, let etag, etag != current { return ("etag_mismatch", 0, 0, "") }
+            let serial = nextNumber
+            let number = forcedNumber ?? serial
             nextNumber += 1
-            let handle = "t\(number)"
+            let handle = "t\(serial)"
             reads[handle] = ReadState(number: number, key: key, size: UInt64(data.count), sent: offset)
             return (handle, number, UInt64(data.count), current)
         }

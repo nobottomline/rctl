@@ -37,6 +37,12 @@ public struct ControllerOperationResult: Sendable {
     }
 }
 
+/// Receives the result of a request whose caller stopped waiting (it timed
+/// out or was cancelled) when the device answers after all: the device
+/// executed it, so the caller may need to undo its effect (cancel a transfer
+/// the reply opened). Called on the transport's thread; must return quickly.
+public typealias ControllerOperationLateResult = @Sendable (ControllerOperationResult) -> Void
+
 /// A single-use confirmation token for one destructive operation and its
 /// exact arguments (`confirmation.issue`).
 public struct ControllerOperationConfirmation: Equatable, Sendable {
@@ -89,11 +95,19 @@ public final class ControllerOperationsClient: @unchecked Sendable {
     private var starting: [UInt64: Bool] = [:]
     /// Abandoned requests and the time their slot is released.
     private var abandoned: [UInt64: TimeInterval] = [:]
+    /// Late-result handlers of abandoned requests, oldest first. Kept past
+    /// the slot's grace period (a reply can come later still) until the
+    /// reply, the channel's end, or eviction beyond `maximumLateHandlers`.
+    private var lateHandlers: [UInt64: ControllerOperationLateResult] = [:]
+    private var lateOrder: [UInt64] = []
     private var sendTimes: [TimeInterval] = []
+
+    static let maximumLateHandlers = 64
 
     private struct Pending {
         let continuation: CheckedContinuation<ControllerOperationResult, Error>
         let timeout: DispatchWorkItem
+        let lateResult: ControllerOperationLateResult?
     }
 
     public init(transport: any ControllerOperationsTransport, limits: Limits = Limits(),
@@ -117,12 +131,15 @@ public final class ControllerOperationsClient: @unchecked Sendable {
     ///
     /// - Parameter retryingBusy: retry a `busy` answer after a short pause.
     ///   Use it only for reads; an action is never repeated implicitly.
+    /// - Parameter lateResult: receives the result if the device answers
+    ///   after this call already failed with `timedOut` or was cancelled.
     public func perform(_ operation: String, _ arguments: ControllerOperationArguments = [:],
-                        timeout: TimeInterval? = nil, retryingBusy: Bool = false) async throws -> ControllerOperationResult {
+                        timeout: TimeInterval? = nil, retryingBusy: Bool = false,
+                        lateResult: ControllerOperationLateResult? = nil) async throws -> ControllerOperationResult {
         var attempt = 0
         while true {
             do {
-                return try await performOnce(operation, arguments, timeout: timeout ?? limits.timeout)
+                return try await performOnce(operation, arguments, timeout: timeout ?? limits.timeout, lateResult: lateResult)
             } catch ControllerOperationError.refused(.busy) where retryingBusy && attempt < limits.busyRetryDelays.count {
                 let delay = limits.busyRetryDelays[attempt]
                 attempt += 1
@@ -134,12 +151,14 @@ public final class ControllerOperationsClient: @unchecked Sendable {
     /// `perform` followed by decoding `result` as `T`.
     public func perform<T: Decodable>(_ operation: String, _ arguments: ControllerOperationArguments = [:],
                                       as type: T.Type, timeout: TimeInterval? = nil,
-                                      retryingBusy: Bool = false) async throws -> T {
-        try await perform(operation, arguments, timeout: timeout, retryingBusy: retryingBusy).decode(type)
+                                      retryingBusy: Bool = false,
+                                      lateResult: ControllerOperationLateResult? = nil) async throws -> T {
+        try await perform(operation, arguments, timeout: timeout, retryingBusy: retryingBusy, lateResult: lateResult).decode(type)
     }
 
     private func performOnce(_ operation: String, _ arguments: ControllerOperationArguments,
-                             timeout: TimeInterval) async throws -> ControllerOperationResult {
+                             timeout: TimeInterval,
+                             lateResult: ControllerOperationLateResult?) async throws -> ControllerOperationResult {
         try Task.checkCancellation()
         guard operation.utf8.count <= Self.maximumOperationBytes,
               ControllerOperationsContract.operation(named: operation) != nil else {
@@ -151,7 +170,7 @@ public final class ControllerOperationsClient: @unchecked Sendable {
         let (id, body) = try makeRequest(operation, arguments)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<ControllerOperationResult, Error>) in
-                start(id: id, body: body, timeout: timeout, continuation: continuation)
+                start(id: id, body: body, timeout: timeout, lateResult: lateResult, continuation: continuation)
             }
         } onCancel: {
             cancel(id)
@@ -185,7 +204,7 @@ public final class ControllerOperationsClient: @unchecked Sendable {
         }
     }
 
-    private func start(id: UInt64, body: Data, timeout: TimeInterval,
+    private func start(id: UInt64, body: Data, timeout: TimeInterval, lateResult: ControllerOperationLateResult?,
                        continuation: CheckedContinuation<ControllerOperationResult, Error>) {
         lock.lock()
         let cancelled = starting.removeValue(forKey: id) ?? true
@@ -201,7 +220,7 @@ public final class ControllerOperationsClient: @unchecked Sendable {
             return
         }
         let expiry = DispatchWorkItem { [weak self] in self?.expire(id) }
-        pending[id] = Pending(continuation: continuation, timeout: expiry)
+        pending[id] = Pending(continuation: continuation, timeout: expiry, lateResult: lateResult)
         recordSendLocked(time)
         lock.unlock()
 
@@ -221,7 +240,7 @@ public final class ControllerOperationsClient: @unchecked Sendable {
     private func cancel(_ id: UInt64) {
         lock.lock()
         if let entry = pending.removeValue(forKey: id) {
-            abandoned[id] = now() + limits.abandonedGrace
+            abandonLocked(id, entry)
             lock.unlock()
             entry.timeout.cancel()
             entry.continuation.resume(throwing: CancellationError())
@@ -237,9 +256,20 @@ public final class ControllerOperationsClient: @unchecked Sendable {
             lock.unlock()
             return
         }
-        abandoned[id] = now() + limits.abandonedGrace
+        abandonLocked(id, entry)
         lock.unlock()
         entry.continuation.resume(throwing: ControllerOperationError.timedOut)
+    }
+
+    /// The caller stopped waiting; the device still runs the request.
+    private func abandonLocked(_ id: UInt64, _ entry: Pending) {
+        abandoned[id] = now() + limits.abandonedGrace
+        guard let handler = entry.lateResult else { return }
+        lateHandlers[id] = handler
+        lateOrder.append(id)
+        while lateOrder.count > Self.maximumLateHandlers {
+            lateHandlers.removeValue(forKey: lateOrder.removeFirst())
+        }
     }
 
     // MARK: Replies and channel state
@@ -267,8 +297,15 @@ public final class ControllerOperationsClient: @unchecked Sendable {
             return
         }
         lock.lock()
-        if abandoned.removeValue(forKey: id) != nil {
+        let late = lateHandlers.removeValue(forKey: id)
+        if late != nil { lateOrder.removeAll { $0 == id } }
+        if abandoned.removeValue(forKey: id) != nil || late != nil {
             lock.unlock()
+            // Only a well-formed result reaches the handler: it describes an
+            // effect that happened.
+            if let late, !malformed, case .result? = try? JSONDecoder().decode(ReplyOutcome.self, from: message) {
+                late(ControllerOperationResult(id: id, reply: message))
+            }
             return
         }
         guard let entry = pending.removeValue(forKey: id) else {
@@ -340,6 +377,9 @@ public final class ControllerOperationsClient: @unchecked Sendable {
         let entries = pending
         pending.removeAll()
         abandoned.removeAll()
+        // The device session that would answer them is gone with its effects.
+        lateHandlers.removeAll()
+        lateOrder.removeAll()
         lock.unlock()
         for entry in entries.values {
             entry.timeout.cancel()
