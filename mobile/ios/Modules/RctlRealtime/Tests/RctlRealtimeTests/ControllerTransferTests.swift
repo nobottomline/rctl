@@ -156,6 +156,41 @@ final class ControllerTransferTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
     }
 
+    func testCancellingFinishReleasesTheRemoteRead() async throws {
+        let (client, device) = makeTransferClient()
+        device.withholdFinish = true
+        device.setObject(randomData(128), for: "/var/mobile/finish")
+        let destination = file()
+        let task = Task { try await client.download(.file(path: "/var/mobile/finish"), to: destination) }
+        try await device.waitFor { device.operationNames.contains("transfer.finish") }
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("Cancelled finish succeeded")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+        try await device.waitFor { device.lastReadHandle == nil }
+        XCTAssertEqual(device.operationNames, ["files.open", "transfer.finish", "transfer.cancel"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+    }
+
+    func testFinishTimeoutReleasesTheRemoteRead() async throws {
+        var limits = ControllerTransferClient.Limits()
+        limits.finishTimeout = 0.05
+        let (client, device) = makeTransferClient(limits: limits)
+        device.withholdFinish = true
+        device.setObject(randomData(128), for: "/var/mobile/timeout")
+        do {
+            _ = try await client.download(.file(path: "/var/mobile/timeout"), to: file())
+            XCTFail("Missing finish succeeded")
+        } catch {
+            XCTAssertEqual(error as? ControllerTransferError, .operation(.timedOut))
+        }
+        try await device.waitFor { device.lastReadHandle == nil }
+        XCTAssertEqual(device.operationNames.last, "transfer.cancel")
+    }
+
     func testAFrameAfterEOFIsRefusedWithoutTouchingTheFile() async throws {
         let (client, device) = makeTransferClient()
         device.extraFrameAfterEOF = true

@@ -55,6 +55,7 @@ final class FakeTransferDevice: ControllerOperationsTransport, ControllerTransfe
     var framesBeforeReply = false
     /// Stream only this many bytes of each download, then stop.
     var pauseAfterBytes: UInt64?
+    var withholdFinish = false
     var finishDigestOverride: String?
     var extraFrameAfterEOF = false
     /// The first download skips this many bytes once (an offset gap).
@@ -222,6 +223,7 @@ final class FakeTransferDevice: ControllerOperationsTransport, ControllerTransfe
         case "files.open", "media.original", "media.preview", "screen.snapshot", "camera.snapshot", "capture.download":
             openRead(id: id, op: op, args: args)
         case "transfer.finish":
+            if withholdFinish { return }
             let handle = args["transfer"] as? String ?? ""
             let result = lock.withLock { () -> String? in
                 guard let read = reads.removeValue(forKey: handle), let data = objects[read.key] else { return nil }

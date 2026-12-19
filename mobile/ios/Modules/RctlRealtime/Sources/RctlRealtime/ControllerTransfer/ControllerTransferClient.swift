@@ -305,11 +305,14 @@ public final class ControllerTransferClient: @unchecked Sendable {
 
     private func verify(_ ticket: ControllerTransferTicket, sink: ControllerDownloadSink,
                         etag: String?) async throws -> ControllerDownloadResult {
-        let local = await onWriteQueue { (sink.stored, sink.failed, sink.digest) }
-        guard !local.1 else {
-            cancelQuietly(ticket.transfer, upload: false)
-            throw ControllerTransferError.localFile
+        // EOF leaves the read slot on the device until finish is acknowledged.
+        var finished = false
+        defer {
+            if !finished { cancelQuietly(ticket.transfer, upload: false) }
         }
+        let local = await onWriteQueue { (sink.stored, sink.failed, sink.digest) }
+        try Task.checkCancellation()
+        guard !local.1 else { throw ControllerTransferError.localFile }
         struct Finish: Decodable {
             let size: UInt64
             let sha256: String
@@ -322,6 +325,7 @@ public final class ControllerTransferClient: @unchecked Sendable {
             if case let .refused(code) = error { throw ControllerTransferError.refused(code) }
             throw ControllerTransferError.operation(error)
         }
+        finished = true
         guard finish.size == ticket.size, local.0 == ticket.size, finish.sha256.lowercased() == local.2 else {
             throw ControllerTransferError.integrityMismatch
         }
@@ -872,7 +876,6 @@ public final class ControllerTransferClient: @unchecked Sendable {
             self.backlog -= count
             self.queuedWrites -= 1
             if failed {
-                self.receiver.end(download.number)
                 self.finishLocked(download, .failed(.localFile, retryable: false), &actions)
             } else if eof {
                 self.finishLocked(download, .complete, &actions)
