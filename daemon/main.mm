@@ -41,6 +41,7 @@
 #import <stdlib.h>
 #import <mach-o/dyld.h>
 #import "net/HttpStreamServer.h"
+#include "net/AtomicFileWrite.h"
 #import "net/RelayClient.h"
 #import "config/LocalAccess.h"
 #import "config/RelayInstall.h"
@@ -2025,32 +2026,16 @@ static char *rest_handler(void *ctx, const char *method, const char *content_typ
         if (!get_param(query, "path", raw, sizeof raw)) { *status = 400; return strdup("{\"error\":\"path required\"}"); }
         url_decode(raw, dir, sizeof dir);
         return list_dir(dir, status);
-    } else if (!strcmp(path, "/v1/pull")) {       // download a file -> raw bytes
+    } else if (!strcmp(path, "/v1/pull")) {       // GET /v1/pull streams in HttpStreamServer.mm
+        *status = 405; return strdup("{\"error\":\"use_get\"}");
+    } else if (!strcmp(path, "/v1/push")) {       // upload: POST body bytes -> atomic file write
         char raw[1024], file[1024];
         if (!get_param(query, "path", raw, sizeof raw)) { *status = 400; return strdup("{\"error\":\"path required\"}"); }
+        if (strstr(raw, "%00")) { *status = 400; return strdup("{\"error\":\"invalid path\"}"); }
         url_decode(raw, file, sizeof file);
-        struct stat st;
-        if (stat(file, &st) != 0) { *status = 404; return strdup("{\"error\":\"not found\"}"); }
-        if (S_ISDIR(st.st_mode))  { *status = 400; return strdup("{\"error\":\"is a directory\"}"); }
-        if (st.st_size > (64 << 20)) { *status = 400; return strdup("{\"error\":\"too large (>64MB)\"}"); }
-        FILE *f = fopen(file, "rb");
-        if (!f) { *status = 500; return strdup("{\"error\":\"cannot open\"}"); }
-        long sz = st.st_size; char *buf = (char *)malloc(sz > 0 ? (size_t)sz : 1);
-        if (!buf) { fclose(f); *status = 500; return strdup("{\"error\":\"out_of_memory\"}"); }
-        size_t rd = fread(buf, 1, (size_t)sz, f); fclose(f);
-        *out_len = (int)rd; *out_ctype = "application/octet-stream";
-        return buf;
-    } else if (!strcmp(path, "/v1/push")) {       // upload: POST body bytes -> file
-        char raw[1024], file[1024];
-        if (!get_param(query, "path", raw, sizeof raw)) { *status = 400; return strdup("{\"error\":\"path required\"}"); }
-        url_decode(raw, file, sizeof file);
-        FILE *f = fopen(file, "wb");
-        if (!f) { *status = 500; return strdup("{\"error\":\"cannot write\"}"); }
-        bool write_ok = true;
-        if (body_len > 0) {
-            write_ok = (fwrite(body, 1, (size_t)body_len, f) == (size_t)body_len) && (ferror(f) == 0);
-        }
-        if (fclose(f) != 0 || !write_ok) { *status = 500; return strdup("{\"error\":\"write failed\"}"); }
+        const auto rc = rctl::fs::atomicWriteFile(file, body, body_len > 0 ? (size_t)body_len : 0);
+        if (rc == rctl::fs::AtomicWriteStatus::CannotOpen) { *status = 500; return strdup("{\"error\":\"cannot write\"}"); }
+        if (rc != rctl::fs::AtomicWriteStatus::Ok) { *status = 500; return strdup("{\"error\":\"write failed\"}"); }
         char out[96]; snprintf(out, sizeof out, "{\"ok\":true,\"bytes\":%d}", body_len);
         return strdup(out);
     } else if (!strcmp(path, "/v1/rm")) {
