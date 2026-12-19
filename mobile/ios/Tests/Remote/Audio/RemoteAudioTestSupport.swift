@@ -39,6 +39,8 @@ final class FakeRemoteAudioAPI: RemoteAudioAPI {
     var failSpeaker = false
     var status = RemoteMicRecordingStatus.idle
     var download: Data?
+    var downloadGate: AudioTestGate?
+    private(set) var downloadCancelled = false
     /// Appended to by the shared hardware fake, so order across both is visible.
     var log: AudioEventLog?
 
@@ -97,6 +99,11 @@ final class FakeRemoteAudioAPI: RemoteAudioAPI {
     func downloadRecording(path: String?, to destination: URL,
                            progress: (@Sendable (Int64, Int64?) -> Void)?) async throws -> Int64 {
         calls.append("download \(path ?? "")")
+        if let downloadGate {
+            await downloadGate.wait()
+            downloadCancelled = Task.isCancelled
+            try Task.checkCancellation()
+        }
         let data = download ?? Data()
         let handle = try FileHandle(forWritingTo: destination)
         handle.write(data)

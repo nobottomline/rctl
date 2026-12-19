@@ -71,7 +71,7 @@ final class RelayTerminalConnection: TerminalConnection {
          authentication: DeviceOwnerAuthenticating, deviceName: String,
          isAvailable: @escaping @MainActor () -> Bool,
          socket: TerminalSocket = TerminalSocket(),
-         attachmentLimits: ControllerTerminalAttachment.Limits = .init()) {
+         attachmentLimits: ControllerTerminalAttachment.Limits = RelayTerminalTransport.defaultLimits) {
         self.operations = operations
         self.channel = channel
         self.authentication = authentication

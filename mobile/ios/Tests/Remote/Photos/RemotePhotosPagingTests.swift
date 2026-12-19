@@ -30,6 +30,34 @@ final class RemotePhotosPagingTests: XCTestCase {
 
     // MARK: Paging
 
+    func testSearchCanContinueAfterAnEmptyBatch() async throws {
+        let service = ScriptedPhotosService()
+        service.pages = [0: .page(ids: [], next: 60), 60: .page(ids: ["match"], next: nil)]
+        let model = RemotePhotosModel(services: makeServices(), service: service)
+        let controller = RemotePhotosViewController(model: model)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        controller.beginAppearanceTransition(true, animated: false)
+        controller.endAppearanceTransition()
+        _ = await wait { model.phase == .loaded }
+        model.setSearchQuery("match", debounceNanoseconds: 0)
+        func action() -> RCButton? {
+            subviews(of: RCButton.self, in: controller.view).first {
+                $0.accessibilityIdentifier == "photos-continue-search"
+            }
+        }
+        let offered = await wait { model.phase == .loaded && model.hasMore && action() != nil }
+        XCTAssertTrue(offered)
+        let button = try XCTUnwrap(action())
+        button.onTap?()
+        let found = await wait { model.items.map(\.id) == ["match"] }
+        XCTAssertTrue(found)
+        XCTAssertEqual(service.requestedCursors.last, 60)
+        XCTAssertFalse(model.hasMore)
+    }
+
     func testCursorThatDoesNotAdvanceEndsPaging() async {
         let service = ScriptedPhotosService()
         service.pages = [0: .page(ids: ["a", "b"], next: 2), 2: .page(ids: ["c"], next: 2)]

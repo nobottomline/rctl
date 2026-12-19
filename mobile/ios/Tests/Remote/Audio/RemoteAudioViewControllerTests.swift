@@ -43,6 +43,30 @@ final class RemoteAudioViewControllerTests: XCTestCase {
         }
     }
 
+    func testClosingAudioCancelsExportAndRemovesThePartialFile() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("rctl-audio-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = TemporaryShareFiles(root: root)
+        let api = FakeRemoteAudioAPI()
+        let gate = AudioTestGate()
+        api.downloadGate = gate
+        api.status = RemoteMicRecordingStatus(recording: false, seconds: 8, bytes: 64_000,
+                                              path: "/var/mobile/rctl/mic-recording.m4a")
+        let controller = makeController(AudioTestContext.lan, api: api)
+        let sheet = RemoteAudioViewController(controller: controller, shareFiles: files)
+        sheet.loadViewIfNeeded()
+        controller.setVisible(true)
+        await waitForAudio("recording") { controller.recording?.hasFile == true }
+        let row = try XCTUnwrap(allSubviews(of: sheet.view).compactMap { $0 as? RemoteAudioRecordingView }.first)
+        row.onAction?(.save)
+        await waitForAudio("download") { api.calls.contains { $0.hasPrefix("download ") } }
+        sheet.cancelExport()
+        gate.open()
+        await waitForAudio("export released") { !controller.exportingRecording }
+        XCTAssertTrue(api.downloadCancelled)
+        XCTAssertEqual(files.outstandingCount, 0)
+    }
+
     func testCancelledTalkPressNeverLatchesTheMicrophone() async {
         let controller = makeController(AudioTestContext.lan, api: FakeRemoteAudioAPI())
         let sheet = RemoteAudioViewController(controller: controller,

@@ -8,7 +8,9 @@ extension RemoteToolCoordinator {
         let controller = RemoteAudioController.controller(for: services)
         (host as? RemoteAudioStageHosting)?.attachAudioIndicator(controller)
         let sheet = RemoteAudioViewController(controller: controller, shareFiles: RemoteAudioShareFiles.shared)
-        presentSheet(sheet, detents: [.fitting, .large])
+        presentSheet(sheet, detents: [.fitting, .large], onDismiss: { [weak sheet] in
+            sheet?.cancelExport()
+        })
     }
 }
 

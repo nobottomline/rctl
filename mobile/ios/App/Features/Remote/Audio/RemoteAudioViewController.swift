@@ -78,6 +78,10 @@ final class RemoteAudioViewController: UIViewController, RCSheetScrollable {
     }
 
     @objc private func applicationDidEnterBackground() {
+        cancelExport()
+    }
+
+    func cancelExport() {
         shareTask?.cancel()
     }
 
@@ -104,6 +108,7 @@ final class RemoteAudioViewController: UIViewController, RCSheetScrollable {
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
+        if isBeingDismissed { cancelExport() }
         controller.setVisible(false)
         updateMeterLink()
     }
@@ -439,7 +444,8 @@ struct RemoteAudioPresentation: Equatable {
         let status = controller.recording
         // Without a way to save it, a finished recording still exists and
         // can be deleted; it is never hidden behind an idle row.
-        let canSave = controller.availability(of: .microphoneRecordingExport).isAvailable
+        let exportBlock = controller.availability(of: .microphoneRecordingExport).block
+        let canSave = exportBlock == nil
         let ready = canSave ? status?.hasFile == true : status?.hasArtifact == true
         let busyAction: RemoteAudioRecordingView.Action? = controller.exportingRecording ? .save
             : (controller.recordingBusy ? (status?.recording == true ? .stop : (ready ? .delete : .record)) : nil)
@@ -451,7 +457,7 @@ struct RemoteAudioPresentation: Equatable {
                               live: true, actions: [.stop], busy: busyAction, isEnabled: true)
         } else if let status, ready {
             recording = .init(title: "Recording ready",
-                              detail: Self.recordingSummary(status) + (canSave ? Self.readyRecordingSuffix : Self.unsavableRecordingSuffix),
+                              detail: Self.recordingSummary(status) + (exportBlock.map { ". " + $0.message } ?? Self.readyRecordingSuffix),
                               glyph: .fileAudio, live: false, actions: canSave ? [.save, .delete] : [.delete],
                               busy: busyAction, isEnabled: true)
         } else {
@@ -463,7 +469,7 @@ struct RemoteAudioPresentation: Equatable {
 
     static let idleRecordingDetail = "Records the device microphone to a file on the device. It keeps recording if you leave."
     static let readyRecordingSuffix = ". Delete it to record again."
-    static let unsavableRecordingSuffix = ". Saving over the relay comes in a later update."
+    static let unsavableRecordingSuffix = ". " + RemoteFeatureBlock.localNetworkOnly.message
 
     /// Worst-case texts of each recording state, for a fixed card height.
     static let recordingTexts: [(title: String, detail: String)] = [

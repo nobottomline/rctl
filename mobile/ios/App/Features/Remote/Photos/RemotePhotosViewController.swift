@@ -37,6 +37,12 @@ final class RemotePhotosViewController: RCViewController, UICollectionViewDelega
         button.onTap = { [weak self] in self?.model.retry() }
         return button
     }()
+    private lazy var continueSearchButton: RCButton = {
+        let button = RCButton(title: "Continue search", icon: .search, variant: .secondary, size: .medium)
+        button.accessibilityIdentifier = "photos-continue-search"
+        button.onTap = { [weak self] in self?.model.retryLoadMore() }
+        return button
+    }()
     private lazy var clearSearchButton: RCButton = {
         let button = RCButton(title: "Clear search", icon: .x, variant: .secondary, size: .medium)
         button.accessibilityIdentifier = "photos-clear-search"
@@ -357,7 +363,12 @@ final class RemotePhotosViewController: RCViewController, UICollectionViewDelega
             if model.items.isEmpty {
                 emptyState.isHidden = false
                 let hasSearch = !model.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                if hasSearch {
+                if hasSearch && model.hasMore {
+                    emptyState.icon = .search
+                    emptyState.update(title: "No matches yet", message: "There are more items to search.")
+                    continueSearchButton.isLoading = model.isLoadingMore
+                    emptyState.setActions([continueSearchButton, clearSearchButton])
+                } else if hasSearch {
                     emptyState.icon = .search
                     emptyState.update(title: "No matching items", message: "Nothing in the library matches \"\(model.searchQuery)\".")
                     emptyState.setActions([clearSearchButton])

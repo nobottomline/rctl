@@ -434,8 +434,8 @@ private final class RemoteCameraContentView: RCView {
                 exportStatusLabel.text = exportText
                 exportStatusLabel.color = RCColor.accentText
                 exportStatusLabel.isHidden = false
-            } else if hasFinished, !isRecording, exportBlock != nil {
-                exportStatusLabel.text = "Saving recordings over the relay comes in a later update."
+            } else if hasFinished, !isRecording, let exportBlock {
+                exportStatusLabel.text = exportBlock.message
                 exportStatusLabel.color = RCColor.textSecondary
                 exportStatusLabel.isHidden = false
             } else {

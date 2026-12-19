@@ -24,6 +24,12 @@ final class FakeTerminalChannel: RemoteTerminalChannel, ControllerTerminalLane, 
         return recorded
     }
 
+    private var outputLimit = 0
+    var attachedOutputLimit: Int {
+        lock.lock(); defer { lock.unlock() }
+        return outputLimit
+    }
+
     var attaches: Int {
         lock.lock(); defer { lock.unlock() }
         return attachCount
@@ -38,6 +44,7 @@ final class FakeTerminalChannel: RemoteTerminalChannel, ControllerTerminalLane, 
         }
         epoch &+= 1
         attachCount += 1
+        outputLimit = limits.pendingOutputBytes
         let next = ControllerTerminalAttachment(lane: self, epoch: epoch, limits: limits, events: events)
         current = next
         lock.unlock()
@@ -291,6 +298,20 @@ final class RelayTerminalConnectionTests: XCTestCase {
         try await waitUntil("failed") { connection.state == .failed(.connectionLost) }
         XCTAssertEqual(connection.failureDetail, "The terminal channel closed. Reconnect the session and try again.")
         try await waitUntil("terminal.close") { peer.operations.last == "terminal.close" }
+    }
+
+    func testDefaultConnectionAllowsEightMiBOfPendingOutput() async throws {
+        let (client, peer) = RemoteFakeOperationsPeer.makeClient { request in
+            request.op == "confirmation.issue" ? issuedToken : #"{"ok":true}"#
+        }
+        let channel = FakeTerminalChannel()
+        let connection = RelayTerminalConnection(operations: client, channel: channel,
+                                                 authentication: StubDeviceOwnerAuthentication(result: .authorized),
+                                                 deviceName: "Lab iPad", isAvailable: { true })
+        defer { connection.close() }
+        try await open(connection)
+        XCTAssertEqual(peer.operations.last, "terminal.open")
+        XCTAssertEqual(channel.attachedOutputLimit, 8 * 1_024 * 1_024)
     }
 
     func testOutputBeyondTheBoundFailsInsteadOfGrowing() async throws {
