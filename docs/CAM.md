@@ -134,8 +134,10 @@ the device both support controller identity
 names the controller in each session's protected open, and the controller's
 screen and camera PeerConnections share one owner for its grant. It can record
 while it watches the camera and export the file on the screen PeerConnection,
-the only one with a controller-transfer channel; control and the recording are
-released when its last session ends. Without an identity each session owns
+the only one with a controller-transfer channel. Camera control ends with its
+last camera session, so after it switches back to the screen another
+controller can take the camera; the recording stays until its last session
+ends. Without an identity each session owns
 them alone, so `camera.record.*` answers `operation_unavailable` on the camera
 PeerConnection: a recording made there could never leave the device. Turning
 the camera off, which the last camera viewer leaving does, finalizes a running

@@ -24,7 +24,7 @@ static std::string ctl_principal(const char *owner) { return std::string("contro
 // Who owns the session's camera control and recordings: its relay-attested
 // controller principal, or the session alone.
 static std::string ctl_owner(const char *owner) {
-    char principal[128];
+    char principal[192];
     return rctl_webrtc_controller_principal(owner, principal, sizeof principal) ? std::string(principal) : ctl_principal(owner);
 }
 static void ctl_current(const char *owner) {
@@ -519,8 +519,14 @@ static char *ctl_session_end(const char *owner) {
         std::lock_guard<std::mutex> lock(guestResourcesMutex);
         // Decided under the capture lock: a sibling that acquires resources
         // takes it too, and is live (lease-current) while it does.
-        const std::string releasing = rctl_webrtc_controller_principal_last(owner) ? ctl_owner(owner) : std::string();
-        auto retired = gCaptureRegistry.retire(principal, releasing, audio_capture_desired(), rctl_mic_listen_wanted());
+        const bool last = rctl_webrtc_controller_principal_last(owner);
+        const std::string owning = ctl_owner(owner);
+        auto retired = gCaptureRegistry.retire(principal, last ? owning : std::string(), audio_capture_desired(), rctl_mic_listen_wanted());
+        // The principal's other sessions keep its recordings, but camera
+        // control lasts only while one of them still shows the camera: after
+        // switching back to the screen, another controller may take it.
+        if (!last && !rctl_webrtc_controller_principal_camera_live(owner))
+            gCaptureRegistry.release(rctl::ExclusiveCapture::CameraControl, owning);
         if (retired.stopPlayback) audio_capture_set(false, nullptr, 0);
         if (retired.stopRoomMic) rctl_mic_set_listen(false);
         if (retired.micRecord) rctl_mic_set_record(false, true);

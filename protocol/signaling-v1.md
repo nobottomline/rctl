@@ -123,15 +123,17 @@ the controller supplies. It exists only on a revision-bearing native open; a
 device rejects an open that carries it anywhere else (browser-admin, guest,
 legacy scoped) or malformed, instead of falling back to another mode.
 
-The device derives a controller principal from the id and the grant revision.
-The screen and camera sessions one controller opens under one grant share it;
-a changed grant is a different principal, so it never inherits what the
-previous grant acquired. The principal owns camera control and the camera and
-microphone recordings
+The device derives a controller principal from the id, the grant revision and
+the relay connection that delivered the open. The screen and camera sessions
+one controller opens under one grant through one relay share it; a changed
+grant, or the same pair from another relay connection, is a different
+principal, so it never inherits what another one acquired. The principal owns
+camera control and the camera and microphone recordings
 ([controller operations](controller-operations-v1.md#camera)); listening, Talk,
-stills, transfers and the terminal stay per session. The principal releases its
-resources when its last session ends — closed, expired, revoked or failed —
-before that session's `closed`. Without the id (an older relay, or a device
+stills, transfers and the terminal stay per session. Camera control ends when
+the principal's last camera session ends, even while its screen session
+continues; the recordings stay until its last session ends — closed, expired,
+revoked or failed — and are released before that session's `closed`. Without the id (an older relay, or a device
 without the feature, which ignores it) every session is its own principal, as
 before. A controller app enables behavior that needs a shared principal only
 when both the relay and the device advertise the feature.

@@ -264,10 +264,12 @@ queued for the previous destination.
 The camera PeerConnection's track remains the live lease; these operations do
 not start the camera. Switching and recording are exclusive per owner: the
 first owner to switch or record takes camera control, and another controller
-can watch but receives `resource_in_use` for both until that owner's last
-session ends. The owner is the controller principal when the relay attested the
-controller's identity, so the controller's screen and camera sessions share
-camera control and the recording; otherwise it is the session, and control
+can watch but receives `resource_in_use` for both until that owner lets go.
+The owner is the controller principal when the relay attested the controller's
+identity, so the controller's screen and camera sessions share camera control
+and the recording; camera control then ends with the principal's last camera
+session (switching back to the screen frees it for others), the recording with
+its last session. Otherwise the owner is the session, and control
 taken on the camera PeerConnection makes the same controller's screen
 PeerConnection receive `resource_in_use` until the camera session ends.
 `camera_not_live` means no camera is running; a switch never restarts a camera
@@ -360,9 +362,10 @@ admitted work, closes descriptors, deletes temporary uploads, stops this
 session's listening, restores a speaker it muted, closes the PTY and releases
 this session's held input only. Unexported recordings and camera control are
 deleted and released with their owner: at once for a session that owns them
-alone, and for a controller principal when its last live session ends, so a
-camera session that closes leaves them to the same controller's live screen
-session.
+alone; for a controller principal, camera control when its last live camera
+session ends and recordings when its last live session ends, so a camera
+session that closes leaves the recording to the same controller's live screen
+session but frees camera control.
 The device answers the relay's `close` with `closed` only after that cleanup is
 confirmed and the PeerConnection is closed; an unconfirmed step keeps
 retirement pending and is retried, and `close` is answered with `close` until

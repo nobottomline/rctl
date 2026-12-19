@@ -311,8 +311,10 @@ static void testControllerPrincipals() {
     auto screen = openIdentified("principal-screen", &owner, "ctl_phone", false);
     auto camera = openIdentified("principal-camera", &owner, "ctl_phone", true);
     assert(screen && camera && screen->controllerOperations && camera->controllerOperations);
-    const std::string phone = "controller-id:ctl_phone/4";
-    assert(principalOf("principal-screen") == phone && principalOf("principal-camera") == phone);
+    // Principals are scoped to the relay connection that attested them.
+    const std::string phone = principalOf("principal-screen");
+    assert(phone.rfind("relay-", 0) == 0 && phone.size() > 26 && phone.compare(phone.size() - 26, 26, "/controller-id:ctl_phone/4") == 0);
+    assert(principalOf("principal-camera") == phone);
     char tiny[8];
     assert(!rctl_webrtc_controller_principal("principal-screen", tiny, sizeof tiny));   // refused, never truncated
     assert(!rctl_webrtc_controller_principal_last("principal-screen") && !rctl_webrtc_controller_principal_last("principal-camera"));
@@ -322,7 +324,9 @@ static void testControllerPrincipals() {
     auto regranted = openIdentified("principal-regranted", &owner, "ctl_phone", false, 5);
     auto plain = openController("principal-plain", &owner, R"(["screen.view"])");
     assert(other && regranted && plain);
-    assert(principalOf("principal-other") == "controller-id:ctl_tablet/4" && principalOf("principal-regranted") == "controller-id:ctl_phone/5");
+    const std::string relayScope = phone.substr(0, phone.find('/') + 1);
+    assert(principalOf("principal-other") == relayScope + "controller-id:ctl_tablet/4" &&
+           principalOf("principal-regranted") == relayScope + "controller-id:ctl_phone/5");
     assert(principalOf("principal-plain").empty() && rctl_webrtc_controller_principal_last("principal-plain"));
     assert(rctl_webrtc_controller_principal_last("principal-other") && rctl_webrtc_controller_principal_last("principal-regranted"));
 
@@ -1509,7 +1513,7 @@ static void testControllerOfferIgnored() {
     puts("a controller offer neither rolls back the device's offer nor renegotiates a connected session");
 }
 
-// --- Stage 2 review: local signaling ----------------------------------------------
+// --- Stage 2 review: local signaling, principals per relay, camera control --------
 
 // S2-D1: a local /ws/signal route carries only the LAN session its socket
 // opened. The browser's close, a scoped or identified open, an authorization
@@ -1559,6 +1563,36 @@ static void testLocalSignalingIsLanOnly() {
     puts("local /ws/signal: only answer and candidate pass; relay envelopes are refused on local routes");
 }
 
+// S2-D2: the same controller id and revision from two relay connections are
+// two principals; within one relay a controller's screen and camera share one,
+// and camera control follows its live camera session (S2-D7).
+static void testPrincipalsPerRelay() {
+    int relayA, relayB;
+    rctl_webrtc_set_controller_operations(controllerRequest, controllerEnd);
+    auto aScreen = openIdentified("d2-a-screen", &relayA, "ctl_phone", false);
+    auto bCamera = openIdentified("d2-b-camera", &relayB, "ctl_phone", true);
+    assert(aScreen && bCamera);
+    const std::string a = principalOf("d2-a-screen"), b = principalOf("d2-b-camera");
+    assert(!a.empty() && !b.empty() && a != b);
+    assert(rctl_webrtc_controller_principal_last("d2-a-screen") && rctl_webrtc_controller_principal_last("d2-b-camera"));
+    assert(!rctl_webrtc_controller_principal_camera_live("d2-a-screen"));   // relay B's camera is not A's
+    auto aCamera = openIdentified("d2-a-camera", &relayA, "ctl_phone", true);
+    assert(aCamera && principalOf("d2-a-camera") == a);
+    assert(!rctl_webrtc_controller_principal_last("d2-a-screen") && rctl_webrtc_controller_principal_camera_live("d2-a-screen"));
+    assert(!rctl_webrtc_controller_principal_camera_live("d2-a-camera"));   // its sibling shows the screen
+    closeSignal("d2-a-camera");
+    rctl_webrtc_unroute_session("d2-a-camera");
+    assert(!rctl_webrtc_controller_principal_camera_live("d2-a-screen"));   // camera control may go
+    // Relay A disconnects; its owner number is never reused, also at the same
+    // address, so a session from the reconnected client is a new principal.
+    rctl_webrtc_close_owner(&relayA);
+    auto again = openIdentified("d2-a-again", &relayA, "ctl_phone", false);
+    assert(again && !principalOf("d2-a-again").empty() && principalOf("d2-a-again") != a && principalOf("d2-a-again") != b);
+    rctl_webrtc_close_owner(&relayA);
+    rctl_webrtc_close_owner(&relayB);
+    puts("controller principals: scoped to the relay connection, shared by its screen and camera sessions, camera presence tracked");
+}
+
 int main() {
     testControllerOperations();
     testControllerChannels();
@@ -1570,6 +1604,7 @@ int main() {
     testExpiryClaimsBothSessions();
     testGuestLossClaimsAllSessions();
     testLocalSignalingIsLanOnly();
+    testPrincipalsPerRelay();
     testGuestOperationsRetirement();
     testOwnerOverridePreemptsWithoutClosingGuest();
     testVideoPacketBudget();

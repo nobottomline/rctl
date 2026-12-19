@@ -236,6 +236,21 @@ extern "C" bool rctl_webrtc_controller_principal_last(const char *owner) {
     }
     return true;
 }
+// Another live session of this session's principal is a camera session: the
+// principal still watches the camera it may control.
+extern "C" bool rctl_webrtc_controller_principal_camera_live(const char *owner) {
+    std::lock_guard<std::mutex> lock(g_mtx);
+    auto it = g_controllerPrincipals.find(owner ? owner : "");
+    if (it == g_controllerPrincipals.end()) return false;
+    const double now = authorization_now();
+    for (const auto &entry : g_sessions) {
+        const Session &other = *entry.second;
+        if (entry.first != it->first && other.camera && other.controllerPrincipal == it->second && other.lease &&
+            other.lease->authorized(now))
+            return true;
+    }
+    return false;
+}
 static double g_ownerInputBusyUntil = 0;
 static std::set<int> g_ownerContacts;
 static std::set<std::pair<int,int>> g_ownerKeys;
@@ -1964,6 +1979,11 @@ extern "C" void rctl_webrtc_handle_signal(const char *jsonStr) {
             }
             {
                 std::lock_guard<std::mutex> lk(g_mtx);
+                // A principal is the relay connection's: the same controller
+                // id and revision from another relay is another principal.
+                const uint64_t routeOwner = relay_route_owner_locked(id);
+                if (!routeOwner) return;
+                if (!principal.empty()) principal = "relay-" + std::to_string(routeOwner) + "/" + principal;
                 if (!g_session_send.count(id) || g_authorizations.count(id) || g_sessions.count(id) || g_guestRetiring.count(id) ||
                     g_guestOperationsRetiring.count(id) || g_controllerOperationsRetiring.count(id) ||
                     g_operationsDestroying.count(id) || g_closedOwed.count(id) ||
