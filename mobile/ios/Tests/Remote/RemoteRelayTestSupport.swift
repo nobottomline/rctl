@@ -53,14 +53,12 @@ final class RemoteFakeOperationsPeer: ControllerOperationsTransport, @unchecked 
         return .sent
     }
 
-    @discardableResult
-    func waitForRequests(_ count: Int, timeout: TimeInterval = 2) async throws -> [Request] {
+    func waitForRequests(_ count: Int, timeout: TimeInterval = 2) async throws {
         let deadline = Date().addingTimeInterval(timeout)
         while requests.count < count {
             guard Date() < deadline else { throw CocoaError(.userCancelled) }
             try await Task.sleep(nanoseconds: 2_000_000)
         }
-        return requests
     }
 }
 

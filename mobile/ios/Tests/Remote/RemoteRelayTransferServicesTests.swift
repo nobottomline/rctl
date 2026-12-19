@@ -12,12 +12,12 @@ final class RemoteRelayTransferServicesTests: XCTestCase {
     private static let withoutTerminal = RemoteRelayTestContext.allScopes.subtracting(["terminal"])
     private var directory: URL!
 
-    override func setUpWithError() throws {
+    override func setUp() async throws {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("rctl-relay-transfer-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
 
-    override func tearDownWithError() throws {
+    override func tearDown() async throws {
         try? FileManager.default.removeItem(at: directory)
     }
 
