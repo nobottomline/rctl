@@ -47,9 +47,22 @@ final class RelayTerminalTransport: TerminalTransport {
     /// Why the attachment ended, once its end reached this transport.
     private(set) var ending: ControllerTerminalEvent?
 
+    /// Output the attachment holds while the main actor cannot drain it.
+    /// The channel has no flow control toward the app (the device paces to
+    /// the network only), so this bound is what absorbs a stalled UI before
+    /// the terminal ends with `overflow`. TerminalSocket and the emulator are
+    /// main-actor state, so there is no off-main consumer to drain into.
+    static let pendingOutputBytes = 8 * 1_024 * 1_024
+
+    static var defaultLimits: ControllerTerminalAttachment.Limits {
+        var limits = ControllerTerminalAttachment.Limits()
+        limits.pendingOutputBytes = pendingOutputBytes
+        return limits
+    }
+
     /// Attaches to `channel`; nil when it is not open.
     static func attach(to channel: RemoteTerminalChannel,
-                       limits: ControllerTerminalAttachment.Limits = .init()) -> RelayTerminalTransport? {
+                       limits: ControllerTerminalAttachment.Limits = defaultLimits) -> RelayTerminalTransport? {
         let link = Link()
         let attachment = channel.attachControllerTerminal(limits: limits) { event in
             DispatchQueue.main.async {
