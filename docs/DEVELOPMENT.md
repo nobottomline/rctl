@@ -51,7 +51,11 @@ only the Xcode 27 libc++ deployment-target `#warning` from an error; see
 
 After changing contract inputs, run `node protocol/generate.mjs` and commit the
 generated sources with the contract change. Do not hand-edit generated output.
-CI also runs vulnerability scans, workflow linting, cross-builds, and container
+CI runs only the jobs affected by changed paths (classified by
+[ci_changed_jobs.py](../scripts/ci_changed_jobs.py), failing closed to a full
+run on workflow/classifier edits, ambiguous git history, or unknown paths; add
+the `ci:full` PR label or trigger `workflow_dispatch` for an explicit full run).
+It also runs vulnerability scans, workflow linting, cross-builds, and container
 checks; see the [workflow](../.github/workflows/ci.yml) for the exact commands
 and tool versions instead of maintaining another set of pins here.
 

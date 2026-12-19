@@ -257,6 +257,9 @@ jobs:
           THEOS_COMMIT: 5280bd038207e14f8bd76f5417aa2fe641c03228
           THEOS_SDKS_COMMIT: 0222fd5413cf4b9af096f37b4621afa2688572f7
           VERSION: ${{ needs.validate.outputs.version }}
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_ENV_HINTS: "1"
         run: |
           brew install cmake ninja dpkg ldid make opus openssl@3
           git clone --filter=blob:none --no-checkout https://github.com/theos/theos.git "$RUNNER_TEMP/theos"
@@ -272,7 +275,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/rctl-venv"
           . "$RUNNER_TEMP/rctl-venv/bin/activate"
           pip install --disable-pip-version-check jsonschema jinja2
-          make deps
+          third_party/webrtc/build-ios.sh
           bash third_party/webrtc/test-ice-role.sh
           bash scripts/test-webrtc-ownership.sh
           scripts/build-packages.sh --version "$VERSION"

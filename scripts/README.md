@@ -28,3 +28,8 @@ SSH deploy key must remain scoped to the public distribution repository.
 
 `bash scripts/test_release_scripts.sh` exercises these scripts offline, using
 a temporary repository and a fake host.
+
+`ci_changed_jobs.py` maps changed repository paths to affected GitHub Actions CI
+jobs (failing closed to all jobs on unknown files or ambiguous diffs); run
+`python3 scripts/test_ci_changed_jobs.py` after updating path rules or adding a
+new top-level component.
