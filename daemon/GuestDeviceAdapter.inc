@@ -30,6 +30,12 @@ static std::string guest_text(const GuestJSON &args,const char *key,size_t limit
 static bool guest_bool(const GuestJSON &args,const char *key) {
     if(!args.contains(key)||!args[key].is_boolean())throw std::runtime_error("boolean_required");return args[key].get<bool>();
 }
+static bool guest_camera_recording() {
+    std::unique_ptr<char,decltype(&free)> status(rctl_camera_status_json(),free);
+    if(!status)return false;
+    const auto parsed=GuestJSON::parse(status.get(),nullptr,false);
+    return parsed.is_object()&&parsed.value("recording",false);
+}
 static void guest_current(const char *owner,double deadline) {
     if(guest_clock()>=deadline || !rctl_webrtc_guest_operations_current(owner))throw std::runtime_error("access_ended");
 }
@@ -344,9 +350,11 @@ static char *guest_device_action_body(const char *owner,double deadline,const ch
             }
             if(!on&&it==guestResources.end())return strdup("{\"ok\":true}");
             // A second start while this guest records keeps the recording and
-            // its five-minute limit: unlinking the file under the writer would
-            // lose it, and a fresh deadline would lift the limit.
-            const bool continuing=resource=="mic-record"&&on&&rctl_mic_record_wanted();
+            // its five-minute limit: unlinking the file under the writer, or
+            // reopening the camera recorder, would lose it, and a fresh
+            // deadline would lift the limit.
+            const bool continuing=on&&it!=guestResources.end()&&
+                ((resource=="mic-record"&&rctl_mic_record_wanted())||(resource=="camera-record"&&guest_camera_recording()));
             try {
             if(resource=="playback") {char error[128]={};if(!audio_capture_set(on,error,sizeof error,owner,deadline))throw std::runtime_error("capture_failed");}
             if(resource=="microphone"){if(!rctl_mic_set_listen(on)&&on)throw std::runtime_error("microphone_unavailable");}
@@ -363,7 +371,7 @@ static char *guest_device_action_body(const char *owner,double deadline,const ch
                 if(on)guestCameraGenerations[owner].insert(generation);
             }
             if(resource=="camera-record") {
-                if(on){auto camera=guestResources.find("camera");if(camera==guestResources.end()||camera->second!=owner||!rctl_camera_record_start())throw std::runtime_error("start_owned_camera_first");}
+                if(on){if(!continuing){auto camera=guestResources.find("camera");if(camera==guestResources.end()||camera->second!=owner||!rctl_camera_record_start())throw std::runtime_error("start_owned_camera_first");}}
                 else rctl_camera_record_stop();
             }
             if(resource=="mic-record"||resource=="camera-record") {if(on){if(!continuing)guestRecordingDeadlines[resource]=guest_clock()+300;}else guestRecordingDeadlines.erase(resource);update_guest_recording_timer_locked();}
