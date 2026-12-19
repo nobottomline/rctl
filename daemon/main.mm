@@ -54,6 +54,7 @@
 #import "net/ControllerDispatcher.h"
 #include "net/CaptureResources.h"
 #include "net/ControllerTransfer.h"
+#include "net/QueryDecode.h"
 #include "security/ControllerFiles.h"
 #include "protocol/ControllerOperations.generated.h"
 #include <streambuf>
@@ -1076,13 +1077,18 @@ static void pump_audio_frames_fd(int fd) {
     }
 }
 
+// Lenient decoding for text parameters (typed text, alerts, URLs, read-only
+// listings). A '%' without two hex digits stays literal instead of becoming
+// a NUL that silently cuts the value; file writes use rctl::net::queryValue.
 static void url_decode(const char *in, char *out, size_t outsz) {
     size_t o = 0;
     for (size_t i = 0; in[i] && o + 1 < outsz; i++) {
         char c = in[i];
         if (c == '+') out[o++] = ' ';
-        else if (c == '%' && in[i+1] && in[i+2]) {
-            char h[3] = { in[i+1], in[i+2], 0 }; out[o++] = (char)strtol(h, NULL, 16); i += 2;
+        else if (c == '%' && rctl::net::hexNibble((unsigned char)in[i+1]) >= 0 && rctl::net::hexNibble((unsigned char)in[i+2]) >= 0) {
+            const char decoded = (char)((rctl::net::hexNibble((unsigned char)in[i+1]) << 4) | rctl::net::hexNibble((unsigned char)in[i+2]));
+            if (!decoded) break;   // an encoded NUL ends the value, as it always did
+            out[o++] = decoded; i += 2;
         } else out[o++] = c;
     }
     out[o] = 0;
@@ -2029,10 +2035,15 @@ static char *rest_handler(void *ctx, const char *method, const char *content_typ
     } else if (!strcmp(path, "/v1/pull")) {       // GET /v1/pull streams in HttpStreamServer.mm
         *status = 405; return strdup("{\"error\":\"use_get\"}");
     } else if (!strcmp(path, "/v1/push")) {       // upload: POST body bytes -> atomic file write
-        char raw[1024], file[1024];
-        if (!get_param(query, "path", raw, sizeof raw)) { *status = 400; return strdup("{\"error\":\"path required\"}"); }
-        if (strstr(raw, "%00")) { *status = 400; return strdup("{\"error\":\"invalid path\"}"); }
-        url_decode(raw, file, sizeof file);
+        if (strcmp(method, "POST")) { *status = 405; return strdup("{\"error\":\"use_post\"}"); }
+        // Strict decoding shared with /v1/pull: an invalid escape, a NUL or a
+        // value that does not fit is refused instead of naming another file.
+        char file[1024];
+        switch (rctl::net::queryValue(query, "path", file, sizeof file)) {
+        case rctl::net::QueryValue::Missing: *status = 400; return strdup("{\"error\":\"path required\"}");
+        case rctl::net::QueryValue::Invalid: *status = 400; return strdup("{\"error\":\"invalid path\"}");
+        case rctl::net::QueryValue::Found: break;
+        }
         const auto rc = rctl::fs::atomicWriteFile(file, body, body_len > 0 ? (size_t)body_len : 0);
         if (rc == rctl::fs::AtomicWriteStatus::CannotOpen) { *status = 500; return strdup("{\"error\":\"cannot write\"}"); }
         if (rc != rctl::fs::AtomicWriteStatus::Ok) { *status = 500; return strdup("{\"error\":\"write failed\"}"); }

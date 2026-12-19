@@ -8,6 +8,7 @@
 
 #import "net/HttpStreamServer.h"
 #import "net/HttpHeaders.h"
+#include "net/QueryDecode.h"
 #import "platform/Paths.h"
 #import "net/Term.h"
 #import <pthread.h>
@@ -264,33 +265,9 @@ static const char kSecurityHeadersFmt[] =
     "base-uri 'none'; form-action 'self'\r\n"
     "Connection: close\r\n\r\n";
 
-static int hex_nibble(unsigned char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
+// The same strict decoder as /v1/push (net/QueryDecode.h).
 static bool decode_query_value(const char *source, size_t source_len, char *out, size_t out_cap) {
-    if (!out_cap) return false;
-    size_t oi = 0;
-    for (size_t i = 0; i < source_len; i++) {
-        unsigned char value = (unsigned char)source[i];
-        if (value == '%') {
-            if (i + 2 >= source_len) return false;
-            int hi = hex_nibble((unsigned char)source[i + 1]);
-            int lo = hex_nibble((unsigned char)source[i + 2]);
-            if (hi < 0 || lo < 0) return false;
-            int decoded = (hi << 4) | lo;
-            if (decoded <= 0 || decoded > 255) return false;
-            value = (unsigned char)decoded;
-            i += 2;
-        }
-        if (oi + 1 >= out_cap) return false;
-        out[oi++] = (char)value;
-    }
-    out[oi] = 0;
-    return oi > 0;
+    return rctl::net::decodeQueryValue(source, source_len, out, out_cap);
 }
 
 enum class PullPathStatus {

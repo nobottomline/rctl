@@ -312,6 +312,25 @@ test-local-access:
 		-framework Foundation -o /tmp/rctl-local-access-test-bin
 	@/tmp/rctl-local-access-test-bin
 
+.PHONY: test-daemon-rest
+test: test-daemon-rest
+# daemon/main.mm's REST handler on the host; the WebRTC bridge and the relay
+# client are iOS builds and are replaced by inert definitions in the test.
+RCTL_DAEMON_HOST_SOURCES = core/config/LocalAccess.mm core/config/RelayInstall.mm core/protocol/Capabilities.mm \
+	core/security/DestructiveActions.mm core/update/UpdateLauncher.mm core/net/HttpStreamServer.mm \
+	core/net/LocalDiscovery.mm core/net/Term.mm core/net/GuestDispatcher.mm core/net/ControllerDispatcher.cpp \
+	core/net/ControllerTransfer.cpp core/net/ControllerTerminal.cpp core/net/RootShell.cpp \
+	core/security/ControllerFiles.cpp core/net/WebRTCPermissions.cpp core/net/CameraIngest.mm \
+	core/net/MpegTsRecorder.cpp core/net/MediaLibrary.mm core/net/VirtualMicServer.mm
+test-daemon-rest:
+	@xcrun --sdk macosx clang -std=c11 -Icore -c core/ipc/Ipc.c -o /tmp/rctl-daemon-rest-ipc.o
+	@xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -Wno-deprecated-declarations -Icore -Idaemon \
+		-Ithird_party/webrtc/.lib/libdatachannel/deps/json/single_include \
+		tests/DaemonRestHandlerTest.mm $(RCTL_DAEMON_HOST_SOURCES) /tmp/rctl-daemon-rest-ipc.o -lsqlite3 \
+		-framework Foundation -framework IOKit -framework AudioToolbox -framework AVFoundation \
+		-framework ImageIO -framework CoreGraphics -framework CoreMedia -o /tmp/rctl-daemon-rest-test
+	@/tmp/rctl-daemon-rest-test
+
 .PHONY: test-daemon-regression bench-daemon
 test: test-daemon-regression
 test-daemon-regression:
