@@ -7,6 +7,7 @@
 #undef NDEBUG   // assertions carry the checks and their side effects
 #include "net/ControllerOperations.h"
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <set>
@@ -18,12 +19,23 @@ static std::set<std::string> currentOwners;
 // Owners whose lease answers "current" this many more times, then retires:
 // the bridge retiring a lease between two checks of one request.
 static std::map<std::string, int> retiringAfter;
+// Optional deterministic test hooks invoked outside currentMutex.
+static std::function<void(const char *)> onOperationsCurrentHook;
+static std::function<void(const char *)> onChannelsSnapshotHook;
 extern "C" bool rctl_webrtc_controller_operations_current(const char *owner) {
-    std::lock_guard<std::mutex> lock(currentMutex);
-    if (!owner) return false;
-    auto flip = retiringAfter.find(owner);
-    if (flip != retiringAfter.end()) return flip->second-- > 0;
-    return currentOwners.count(owner) != 0;
+    std::function<void(const char *)> hook;
+    bool result = false;
+    {
+        std::lock_guard<std::mutex> lock(currentMutex);
+        hook = onOperationsCurrentHook;
+        if (owner) {
+            auto flip = retiringAfter.find(owner);
+            if (flip != retiringAfter.end()) result = flip->second-- > 0;
+            else result = currentOwners.count(owner) != 0;
+        }
+    }
+    if (hook && owner) hook(owner);
+    return result;
 }
 static rctl_controller_request installedRequest = nullptr;
 static bool (*installedEnd)(const char *) = nullptr;
@@ -65,14 +77,25 @@ extern "C" size_t rctl_webrtc_controller_channel_buffered(const char *owner, int
 // Sessions opened on a camera PeerConnection have the operations channel only;
 // screen sessions carry every channel.
 static std::set<std::string> cameraOwners;
-// Owners whose controller-transfer the controller closed before the
-// dispatcher saw the session: the bridge leaves it out of the mask.
+// Owners whose controller-transfer or controller-terminal the controller closed
+// before the dispatcher saw the session: the bridge leaves it out of the mask.
 static std::set<std::string> transferClosedOwners;
+static std::set<std::string> terminalClosedOwners;
 extern "C" unsigned rctl_webrtc_controller_channels(const char *owner) {
-    std::lock_guard<std::mutex> lock(currentMutex);
-    if (!owner || cameraOwners.count(owner)) return 0;
-    unsigned mask = (1u << RCTL_CONTROLLER_TRANSFER) | (1u << RCTL_CONTROLLER_TERMINAL) | (1u << RCTL_CONTROLLER_AUDIO) | (1u << RCTL_CONTROLLER_ROOM_MIC);
-    if (transferClosedOwners.count(owner)) mask &= ~(1u << RCTL_CONTROLLER_TRANSFER);
+    std::function<void(const char *)> hook;
+    unsigned mask = 0;
+    {
+        std::lock_guard<std::mutex> lock(currentMutex);
+        hook = onChannelsSnapshotHook;
+        if (owner && !cameraOwners.count(owner)) {
+            mask = (1u << RCTL_CONTROLLER_TRANSFER) | (1u << RCTL_CONTROLLER_TERMINAL) | (1u << RCTL_CONTROLLER_AUDIO) | (1u << RCTL_CONTROLLER_ROOM_MIC);
+            if (transferClosedOwners.count(owner)) mask &= ~(1u << RCTL_CONTROLLER_TRANSFER);
+            if (terminalClosedOwners.count(owner)) mask &= ~(1u << RCTL_CONTROLLER_TERMINAL);
+        }
+    }
+    // Fire after capturing `mask` so a test hook can simulate a close racing
+    // between this snapshot and sessionFor() insertion.
+    if (hook && owner) hook(owner);
     return mask;
 }
 
@@ -1169,6 +1192,203 @@ void testTerminalChannelClosed() {
     std::cout << "controller-terminal closed: the shell is hung up and reaped at once, never reopened; a racing session end is safe\n";
 }
 
+// Regression: channel close racing between the bridge channels snapshot and
+// sessionFor() insertion, for both first and concurrent requests, and early
+// closes before any operations request.
+void testChannelCloseCreationRaces() {
+    enableFeatures({spec::Feature::OperationsV1, spec::Feature::TransferV2, spec::Feature::TerminalV1});
+    const json scopes = {"files.read", "files.write", "screen.view", "terminal"};
+
+    // 1. Transfer channel closes between snapshot and sessionFor() insertion
+    // (notification arrives while sessions has no entry yet; snapshot is stale).
+    {
+        const std::string owner = "race-transfer-notify";
+        setCurrent(owner, true);
+        handedOut.clear();
+        bool fired = false;
+        {
+            std::lock_guard<std::mutex> lock(currentMutex);
+            onChannelsSnapshotHook = [&](const char *id) {
+                if (owner != id || fired) return;
+                fired = true;
+                installedClosed(id, RCTL_CONTROLLER_TRANSFER);
+                std::lock_guard<std::mutex> lk(currentMutex);
+                transferClosedOwners.insert(owner);
+            };
+        }
+        auto reply = call(owner, scopes, "files.open", {{"path", "/var/mobile/Media/x.bin"}});
+        {
+            std::lock_guard<std::mutex> lock(currentMutex);
+            onChannelsSnapshotHook = nullptr;
+            transferClosedOwners.erase(owner);
+        }
+        assert(fired && reply["error"] == "operation_unavailable");
+        assert(deviceCalls(owner) == 0 && handedOut.empty());
+        assert(sessionOf(owner) && !sessionOf(owner)->carries(RCTL_CONTROLLER_TRANSFER));
+        assert(call(owner, scopes, "device.info", json::object()).contains("result"));
+        finish(owner);
+    }
+
+    // 2. Terminal channel closes between snapshot and sessionFor() insertion:
+    // no Terminal object is created and terminal operations are refused.
+    {
+        const std::string owner = "race-terminal-notify";
+        setCurrent(owner, true);
+        bool fired = false;
+        {
+            std::lock_guard<std::mutex> lock(currentMutex);
+            onChannelsSnapshotHook = [&](const char *id) {
+                if (owner != id || fired) return;
+                fired = true;
+                installedClosed(id, RCTL_CONTROLLER_TERMINAL);
+                std::lock_guard<std::mutex> lk(currentMutex);
+                terminalClosedOwners.insert(owner);
+            };
+        }
+        auto reply = call(owner, scopes, "terminal.status", json::object());
+        {
+            std::lock_guard<std::mutex> lock(currentMutex);
+            onChannelsSnapshotHook = nullptr;
+            terminalClosedOwners.erase(owner);
+        }
+        assert(fired && reply["error"] == "operation_unavailable");
+        assert(sessionOf(owner) && !sessionOf(owner)->terminal && !sessionOf(owner)->carries(RCTL_CONTROLLER_TERMINAL));
+        finish(owner);
+    }
+
+    // 3. Bridge mask drops transfer/terminal after snapshot WITHOUT
+    // channelClosed having acquired sessionsMutex yet, while a CONCURRENT
+    // request arrives right after sessionFor() inserts the session and before
+    // the creator finishes post-insertion verification. Neither the first nor
+    // the concurrent request may use the stale channel.
+    {
+        const std::string owner = "race-concurrent-stale";
+        setCurrent(owner, true);
+        handedOut.clear();
+        std::mutex syncMutex;
+        std::condition_variable syncCv;
+        std::thread::id creatorThread;
+        unsigned creatorChecks = 0;
+        bool flipped = false, creatorParked = false, releaseCreator = false;
+        {
+            std::lock_guard<std::mutex> lock(currentMutex);
+            onChannelsSnapshotHook = [&](const char *id) {
+                if (owner != id) return;
+                std::lock_guard<std::mutex> lock(syncMutex);
+                if (flipped) return;
+                flipped = true;
+                std::lock_guard<std::mutex> lk(currentMutex);
+                transferClosedOwners.insert(owner);
+                terminalClosedOwners.insert(owner);
+            };
+            onOperationsCurrentHook = [&](const char *id) {
+                if (owner != id) return;
+                std::unique_lock<std::mutex> lock(syncMutex);
+                if (std::this_thread::get_id() != creatorThread) return;
+                if (++creatorChecks == 2) {
+                    // Creator already inserted the session in sessionFor() and
+                    // is in its post-insertion verification check; park it so
+                    // the concurrent request runs before the creator finishes.
+                    creatorParked = true;
+                    syncCv.notify_all();
+                    syncCv.wait(lock, [&] { return releaseCreator; });
+                }
+            };
+        }
+        json firstReply, secondReply;
+        std::thread t1([&] {
+            {
+                std::lock_guard<std::mutex> lock(syncMutex);
+                creatorThread = std::this_thread::get_id();
+                syncCv.notify_all();
+            }
+            firstReply = call(owner, scopes, "files.open", {{"path", "/var/mobile/Media/x.bin"}}, 41);
+        });
+        {
+            std::unique_lock<std::mutex> lock(syncMutex);
+            syncCv.wait(lock, [&] { return creatorParked; });
+        }
+        // Session is published in `sessions` with the stale snapshot, and
+        // creator is still parked before applyClosedChannels().
+        assert(sessionOf(owner) != nullptr);
+        secondReply = call(owner, scopes, "files.open", {{"path", "/var/mobile/Media/x.bin"}}, 42);
+        auto thirdReply = call(owner, scopes, "terminal.status", json::object(), 43);
+        {
+            std::lock_guard<std::mutex> lock(syncMutex);
+            releaseCreator = true;
+            syncCv.notify_all();
+        }
+        t1.join();
+        {
+            std::lock_guard<std::mutex> lock(currentMutex);
+            onChannelsSnapshotHook = nullptr;
+            onOperationsCurrentHook = nullptr;
+            transferClosedOwners.erase(owner);
+            terminalClosedOwners.erase(owner);
+        }
+        assert(firstReply["id"] == 41 && firstReply["error"] == "operation_unavailable");
+        assert(secondReply["id"] == 42 && secondReply["error"] == "operation_unavailable");
+        assert(thirdReply["id"] == 43 && thirdReply["error"] == "operation_unavailable");
+        assert(deviceCalls(owner) == 0 && handedOut.empty());
+        assert(sessionOf(owner) && !sessionOf(owner)->carries(RCTL_CONTROLLER_TRANSFER) &&
+               !sessionOf(owner)->carries(RCTL_CONTROLLER_TERMINAL));
+        // Terminal constructed from the stale mask must also be retired.
+        assert(waitUntil([&] {
+            auto s = sessionOf(owner);
+            return s && (!s->terminal || !strcmp(s->terminal->open(80, 24), "operation_unavailable"));
+        }));
+        finish(owner);
+    }
+
+    // 4. Early channelClosed before any request is preserved even if the fake
+    // bridge mask was not updated, and end() without requests clears it cleanly.
+    {
+        const std::string cbOnly = "race-early-cb-only";
+        setCurrent(cbOnly, true);
+        installedClosed(cbOnly.c_str(), RCTL_CONTROLLER_TRANSFER);
+        assert(call(cbOnly, scopes, "files.open", {{"path", "/var/mobile/Media/x.bin"}})["error"] == "operation_unavailable");
+        assert(deviceCalls(cbOnly) == 0);
+        assert(call(cbOnly, scopes, "device.info", json::object()).contains("result"));
+        finish(cbOnly);
+
+        const std::string neverUsed = "race-early-never-used";
+        installedClosed(neverUsed.c_str(), RCTL_CONTROLLER_TRANSFER);
+        installedClosed(neverUsed.c_str(), RCTL_CONTROLLER_TERMINAL);
+        {
+            std::lock_guard<std::mutex> lock(sessionsMutex);
+            assert(closedBeforeSession.count(neverUsed) == 1);
+        }
+        assert(installedEnd(neverUsed.c_str()));
+        {
+            std::lock_guard<std::mutex> lock(sessionsMutex);
+            assert(closedBeforeSession.count(neverUsed) == 0);
+        }
+    }
+
+    // 5. Transfer channel closes while files.open is in flight inside the
+    // device adapter: descriptor is closed immediately instead of opening a
+    // transfer on the dead channel.
+    {
+        const std::string owner = "race-close-mid-device";
+        setCurrent(owner, true);
+        configureChannel(owner, RCTL_CONTROLLER_TRANSFER, true);
+        handedOut.clear();
+        setBlocking(true);
+        PendingReply reply;
+        sendAsync(owner, scopes, json{{"id", 51}, {"op", "files.open"}, {"args", {{"path", "/var/mobile/Media/x.bin"}}}}.dump(), reply);
+        waitBlocked(1);
+        installedClosed(owner.c_str(), RCTL_CONTROLLER_TRANSFER);
+        setBlocking(false);
+        auto result = reply.wait();
+        assert(result["id"] == 51 && result["error"] == "operation_unavailable");
+        assert(handedOut.size() == 1 && fcntl(handedOut[0], F_GETFD) == -1 && errno == EBADF);
+        assert(sessionOf(owner)->transfers.openDescriptors() == 0);
+        finish(owner);
+    }
+
+    std::cout << "channel-close creation races: first, concurrent, early-callback and mid-device closes never use a stale channel\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1204,6 +1424,7 @@ int main(int argc, char **argv) {
     testStrangerFloodBound();
     testTransferChannelClosed();
     testTerminalChannelClosed();
+    testChannelCloseCreationRaces();
     (void)system(("rm -rf '" + sandbox + "'").c_str());
     std::cout << "controller dispatcher tests passed\n";
     return 0;

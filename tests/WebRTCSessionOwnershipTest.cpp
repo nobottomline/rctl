@@ -882,10 +882,10 @@ static void testCloseRacingTeardown() {
     { std::lock_guard<std::mutex> lk(g_mtx); session->lease->expiresAt = authorization_now() - 1; }
     authorization_tick(authorization_now());
     assert(racingEnds == 1 && racedCloseReply == "close");
-    // The raced close's answer, the expiry's own close, then the owed
-    // acknowledgement once teardown ended.
+    // The raced close's pending answer, then the owed acknowledgement once
+    // teardown ended (no spurious second unsolicited close).
     auto kinds = signalsFor(id);
-    assert(kinds == std::vector<std::string>({"close", "close", "closed"}));
+    assert(kinds == std::vector<std::string>({"close", "closed"}));
     assert(session->pc->state() == rtc::PeerConnection::State::Closed && !g_closedOwed.count(id));
     rctl_webrtc_unroute_session(id);
     assert(!g_session_send.count(id));
@@ -1056,7 +1056,7 @@ static void testExpiryClaimsBothSessions() {
     authorization_tick(authorization_now());
     assert(claimedEnds == 2);                        // each session's end ran once
     assert(claimedReply == "close" && claimedSecondOpen);
-    assert(signalsFor(claimedSecondId) == std::vector<std::string>({"close", "close", "closed"}));
+    assert(signalsFor(claimedSecondId) == std::vector<std::string>({"close", "closed"}));
     assert(claimedSecond->pc->state() == rtc::PeerConnection::State::Closed && !g_closedOwed.count(claimedSecondId));
     assert(signalsFor(claimedFirstId) == std::vector<std::string>({"close"}));   // the relay has not asked yet
     rctl_webrtc_close_owner(&owner);
@@ -1077,9 +1077,9 @@ static void testGuestLossClaimsAllSessions() {
     rctl_webrtc_guest_input_unavailable();
     assert(claimedEnds == 2 && claimedReply == "close" && claimedSecondOpen);
     assert(claimedSecond->pc->state() == rtc::PeerConnection::State::Closed);
-    assert(signalsFor(claimedSecondId) == std::vector<std::string>({"close", "close"}) && g_closedOwed.count(claimedSecondId));
+    assert(signalsFor(claimedSecondId) == std::vector<std::string>({"close"}) && g_closedOwed.count(claimedSecondId));
     authorization_tick(authorization_now());          // the owed acknowledgement, after teardown
-    assert(signalsFor(claimedSecondId).back() == "closed" && !g_closedOwed.count(claimedSecondId));
+    assert(signalsFor(claimedSecondId) == std::vector<std::string>({"close", "closed"}) && !g_closedOwed.count(claimedSecondId));
     rctl_webrtc_close_owner(&owner);
     claimedSecond.reset();
     rctl_webrtc_set_guest_operations(nullptr, nullptr, nullptr);
@@ -1622,12 +1622,376 @@ static void testPrincipalsPerRelay() {
     puts("controller principals: scoped to the relay connection, shared by its screen and camera sessions, camera presence tracked");
 }
 
+// Regression (Finding 1): onError on a controller DataChannel does not set
+// libdatachannel's DataChannel::isClosed(). The bridge must still drop the
+// channel from rctl_webrtc_controller_channels(), fence sends/bufferedAmount,
+// notify the dispatcher once (deduplicating a later real close), and never
+// take g_mtx inside the SCTP callback path.
+static void testControllerChannelOnErrorCoverage() {
+    int owner;
+    controllerDrained = true;
+    rctl_webrtc_set_controller_operations(controllerRequest, controllerEnd);
+    rctl_webrtc_set_controller_channels(recordChannelMessage, recordChannelWritable, 0);
+    rctl_webrtc_set_controller_channel_closed(recordChannelClosed);
+
+    LoopbackController peer;
+    loopback = &peer;
+    peer.id = "channels-onerror";
+    peer.pc = std::make_shared<rtc::PeerConnection>(rtc::Configuration());
+    peer.attachAnswerSignaling();
+    peer.pc->onDataChannel([&](std::shared_ptr<rtc::DataChannel> channel) {
+        const auto label = channel->label();
+        channel->onOpen([&, label] { std::lock_guard<std::mutex> lock(peer.mutex); peer.open.insert(label); peer.changed.notify_all(); });
+        std::lock_guard<std::mutex> lock(peer.mutex);
+        peer.channels[label] = channel;
+        if (channel->isOpen()) peer.open.insert(label);
+        peer.changed.notify_all();
+    });
+
+    rctl_webrtc_route_relay_session(peer.id.c_str(), loopbackSignal, &owner);
+    rctl_webrtc_handle_signal(json{{"id", peer.id}, {"kind", "open"}, {"payload", {{"role", "screen"},
+        {"scopes", {"files.read", "screen.view", "terminal"}}, {"authorization_revision", 4}, {"ice", json::array()}}}}.dump().c_str());
+    assert(waitLoopback([&] { return !peer.nonce.empty(); }));
+    rctl_webrtc_handle_signal(json{{"id", peer.id}, {"kind", "authorization_renew"}, {"payload", {{"nonce", peer.nonce}, {"authorization_revision", 4}}}}.dump().c_str());
+    assert(waitLoopback([&] { return peer.open.count("controller-transfer") && peer.open.count("controller-terminal") && peer.open.count("controller-operations"); }, 20));
+
+    auto session = g_sessions.at(peer.id);
+    const char *id = peer.id.c_str();
+    for (int i = 0; i < 500 && (!session->controllerTransfer->isOpen() || !session->controllerTerminal->isOpen()); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    assert(!session->controllerTransfer->isClosed() && session->controllerTransfer->isOpen());
+    assert(!session->controllerTerminal->isClosed() && session->controllerTerminal->isOpen());
+    assert((rctl_webrtc_controller_channels(id) & ((1u << RCTL_CONTROLLER_TRANSFER) | (1u << RCTL_CONTROLLER_TERMINAL))) ==
+           ((1u << RCTL_CONTROLLER_TRANSFER) | (1u << RCTL_CONTROLLER_TERMINAL)));
+
+    // Run the onError path while g_mtx is held to prove it is lock-free wrt
+    // g_mtx and covers channels whose libdatachannel isClosed() is still false.
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        controller_channel_closed(session, peer.id, RCTL_CONTROLLER_TRANSFER);
+    }
+    assert(!session->controllerTransfer->isClosed());
+    assert(closedEventsFor(peer.id, RCTL_CONTROLLER_TRANSFER) == 1);
+    assert((rctl_webrtc_controller_channels(id) & (1u << RCTL_CONTROLLER_TRANSFER)) == 0);
+    assert((rctl_webrtc_controller_channels(id) & (1u << RCTL_CONTROLLER_TERMINAL)) != 0);
+    assert(!rctl_webrtc_controller_channel_send(id, RCTL_CONTROLLER_TRANSFER, "x", 1, true));
+    assert(rctl_webrtc_controller_channel_buffered(id, RCTL_CONTROLLER_TRANSFER) == SIZE_MAX);
+    // Repeated error or subsequent real SCTP close must not notify twice.
+    controller_channel_closed(session, peer.id, RCTL_CONTROLLER_TRANSFER);
+    {
+        std::shared_ptr<rtc::DataChannel> transfer;
+        { std::lock_guard<std::mutex> lock(peer.mutex); transfer = peer.channels["controller-transfer"]; }
+        transfer->close();
+    }
+    for (int i = 0; i < 500 && !session->controllerTransfer->isClosed(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    assert(session->controllerTransfer->isClosed());
+    assert(closedEventsFor(peer.id, RCTL_CONTROLLER_TRANSFER) == 1);
+    // Terminal channel stays usable until it errors/closes too.
+    assert(rctl_webrtc_controller_channel_buffered(id, RCTL_CONTROLLER_TERMINAL) != SIZE_MAX);
+    controller_channel_closed(session, peer.id, RCTL_CONTROLLER_TERMINAL);
+    assert(closedEventsFor(peer.id, RCTL_CONTROLLER_TERMINAL) == 1);
+    assert(rctl_webrtc_controller_channels(id) == 0);
+    assert(!rctl_webrtc_controller_channel_send(id, RCTL_CONTROLLER_TERMINAL, "x", 1, false));
+    assert(rctl_webrtc_controller_channel_buffered(id, RCTL_CONTROLLER_TERMINAL) == SIZE_MAX);
+
+    rctl_webrtc_handle_signal(json{{"id", peer.id}, {"kind", "close"}}.dump().c_str());
+    rctl_webrtc_unroute_session(id);
+    peer.pc->resetCallbacks();
+    peer.pc->close();
+    loopback = nullptr;
+    rctl_webrtc_set_controller_channel_closed(nullptr);
+    rctl_webrtc_set_controller_channels(nullptr, nullptr, 64 * 1024);
+    rctl_webrtc_set_controller_operations(nullptr, nullptr);
+    puts("controller channel onError: excluded from channels mask, fenced for send/buffered, lock-free wrt g_mtx, deduplicated with onClosed");
+}
+
+// Regression (Finding 2): the relay treats a device-initiated `close` as
+// confirmed cleanup. authorization_tick() and rctl_webrtc_guest_input_unavailable()
+// must withhold unsolicited `close` until teardown, operations cleanup and any
+// SpringBoard guest-input fence succeed, while preserving explicit `closed`
+// ACKs, retries, bounded retirement, other peers and transport loss.
+static std::set<std::string> pendingGuestOpsIds;
+static bool selectiveGuestOpsEnd(const char *id) { return !pendingGuestOpsIds.count(id ? id : ""); }
+
+static void testUnsolicitedCloseWaitsForConfirmedCleanup() {
+    int relayA, relayB, local;
+    auto openInteractiveGuest = [&](const char *id, void *owner, const std::vector<std::string> &permissions) {
+        rctl_webrtc_route_relay_session(id, recordSignal, owner);
+        rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "open"}, {"payload", {
+            {"access_mode", "guest-v1"}, {"allow_direct", true}, {"role", "screen"},
+            {"authorization_revision", 1}, {"permissions", permissions}, {"ice", json::array()}
+        }}}.dump().c_str());
+        rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "authorization_renew"}, {"payload", {
+            {"nonce", getChallengeNonce()}, {"authorization_revision", 1}, {"remaining_ms", 20000}
+        }}}.dump().c_str());
+        return g_sessions.at(id);
+    };
+
+    // 1. Controller lease expiry with pending operations cleanup: withhold
+    // unsolicited `close` across retries, keep principal & reopen block, then
+    // emit unsolicited `close` once confirmed and answer relay `close` with `closed`.
+    rctl_webrtc_set_controller_operations(controllerRequest, controllerEnd);
+    controllerDrained = false;
+    {
+        const char *id = "uns-ctl-expire";
+        rctl_webrtc_route_relay_session(id, recordSignal, &relayA);
+        rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "open"}, {"payload", {
+            {"role", "screen"}, {"scopes", {"screen.view"}}, {"authorization_revision", 4},
+            {"controller_id", "ctl_exp"}, {"ice", json::array()}
+        }}}.dump().c_str());
+        rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "authorization_renew"}, {"payload", {
+            {"nonce", getChallengeNonce()}, {"authorization_revision", 4}
+        }}}.dump().c_str());
+        auto session = g_sessions.at(id);
+        const unsigned endsBefore = controllerEnds;
+        { std::lock_guard<std::mutex> lk(g_mtx); session->lease->expiresAt = authorization_now() - 1; }
+        authorization_tick(authorization_now());
+        assert(!g_sessions.count(id) && !g_authorizations.count(id));
+        assert(session->pc->state() == rtc::PeerConnection::State::Closed);
+        assert(controllerEnds == endsBefore + 1);   // tried once in destroy_session, not doubled
+        assert(g_controllerOperationsRetiring.count(id) && g_closePending.count(id) && !g_closedOwed.count(id));
+        assert(signalsFor(id).empty());            // MUST NOT send unsolicited `close` yet
+        assert(!principalOf(id).empty());
+        // Cannot reopen the same id while retirement is pending.
+        rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "open"}, {"payload", {
+            {"role", "screen"}, {"scopes", {"screen.view"}}, {"authorization_revision", 5}, {"ice", json::array()}
+        }}}.dump().c_str());
+        assert(!g_authorizations.count(id));
+        // Retry tick while still pending: retries controllerEnd, still emits nothing.
+        authorization_tick(authorization_now());
+        assert(controllerEnds == endsBefore + 2 && signalsFor(id).empty() && g_closePending.count(id));
+        // Cleanup confirms: emits unsolicited `close` once, forgets principal, keeps route.
+        controllerDrained = true;
+        authorization_tick(authorization_now());
+        assert(controllerEnds == endsBefore + 3);
+        assert(signalsFor(id) == std::vector<std::string>({"close"}));
+        assert(!g_controllerOperationsRetiring.count(id) && !g_closePending.count(id) && principalOf(id).empty());
+        assert(g_session_send.count(id));
+        // Relay answers with its own `close`; device replies `closed` and unroutes.
+        rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "close"}}.dump().c_str());
+        assert(signalsFor(id) == std::vector<std::string>({"close", "closed"}));
+        rctl_webrtc_unroute_session(id);
+        assert(!g_session_send.count(id));
+    }
+
+    // 2. Controller expiry (unconfirmed) followed by relay `close` BEFORE
+    // cleanup finishes: device answers `close` (unconfirmed), moves to
+    // g_closedOwed, keeps route across unroute, then sends explicit `closed`.
+    {
+        controllerDrained = false;
+        const char *id = "uns-ctl-relay-close";
+        auto session = openRecorded(id, &relayA, false);
+        { std::lock_guard<std::mutex> lk(g_mtx); session->lease->expiresAt = authorization_now() - 1; }
+        authorization_tick(authorization_now());
+        assert(signalsFor(id).empty() && g_closePending.count(id) && g_controllerOperationsRetiring.count(id));
+        rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "close"}}.dump().c_str());
+        assert(signalsFor(id) == std::vector<std::string>({"close"}));
+        assert(!g_closePending.count(id) && g_closedOwed.count(id));
+        rctl_webrtc_unroute_session(id);
+        assert(g_session_send.count(id) && g_unrouteAfterClosed.count(id));
+        controllerDrained = true;
+        authorization_tick(authorization_now());
+        assert(signalsFor(id) == std::vector<std::string>({"close", "closed"}));
+        assert(!g_closedOwed.count(id) && !g_closePending.count(id) && !g_session_send.count(id));
+    }
+
+    // 3. Controller terminal PeerConnection state with pending ops cleanup:
+    // unsolicited `close` waits for controllerEnd confirmation.
+    {
+        controllerDrained = false;
+        const char *id = "uns-ctl-pc-closed";
+        auto session = openRecorded(id, &relayA, false);
+        session->pc->close();
+        for (int i = 0; i < 100; ++i) {
+            { std::lock_guard<std::mutex> lk(g_mtx); if (session->lease->retired) break; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        { std::lock_guard<std::mutex> lk(g_mtx); assert(session->lease->retired); }
+        authorization_tick(authorization_now());
+        assert(!g_sessions.count(id) && signalsFor(id).empty() && g_closePending.count(id));
+        controllerDrained = true;
+        authorization_tick(authorization_now());
+        assert(signalsFor(id) == std::vector<std::string>({"close"}) && !g_closePending.count(id));
+        rctl_webrtc_unroute_session(id);
+    }
+
+    // 4. Interactive guest expiry: unsolicited `close` waits for BOTH
+    // guestOperations cleanup AND guest_input_fence() confirmation.
+    endConfirmed = true;   // allow preflight on open
+    operationsConfirmed = true;
+    rctl_webrtc_set_guest_input_cb(nullptr, guestEnd);
+    rctl_webrtc_set_guest_operations(nullptr, operationsEnd, nullptr);
+    {
+        const char *id = "uns-guest-expire-fence";
+        auto session = openInteractiveGuest(id, &relayA, {"screen.view", "input.keyboard", "files.list"});
+        operationsConfirmed = false;
+        endConfirmed = false;
+        { std::lock_guard<std::mutex> lk(g_mtx); session->lease->expiresAt = authorization_now() - 1; }
+        authorization_tick(authorization_now());
+        assert(!g_sessions.count(id) && session->pc->state() == rtc::PeerConnection::State::Closed);
+        assert(g_guestOperationsRetiring.count(id) && g_guestRetiring.count(id) && g_closePending.count(id));
+        assert(signalsFor(id).empty());
+        // Operations finish, but guest_input_fence still fails: MUST still withhold `close`.
+        operationsConfirmed = true;
+        authorization_tick(authorization_now());
+        assert(!g_guestOperationsRetiring.count(id) && g_guestRetiring.count(id) && g_closePending.count(id));
+        assert(signalsFor(id).empty());
+        // SpringBoard input fence confirms: now unsolicited `close` goes out once.
+        endConfirmed = true;
+        authorization_tick(authorization_now());
+        assert(!g_guestRetiring.count(id) && !g_closePending.count(id));
+        assert(signalsFor(id) == std::vector<std::string>({"close"}));
+        rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "close"}}.dump().c_str());
+        assert(signalsFor(id) == std::vector<std::string>({"close", "closed"}));
+        rctl_webrtc_unroute_session(id);
+    }
+
+    // 5. Two interactive guests both waiting on guest_input_fence(): a single
+    // successful fence clears g_guestRetiring for both, and BOTH emit `close`.
+    {
+        endConfirmed = true;
+        operationsConfirmed = true;
+        auto g1 = openInteractiveGuest("uns-batch-a", &relayA, {"screen.view", "input.touch"});
+        auto g2 = openInteractiveGuest("uns-batch-b", &relayA, {"screen.view", "input.keyboard"});
+        endConfirmed = false;
+        {
+            std::lock_guard<std::mutex> lk(g_mtx);
+            g1->lease->expiresAt = g2->lease->expiresAt = authorization_now() - 1;
+        }
+        authorization_tick(authorization_now());
+        assert(signalsFor("uns-batch-a").empty() && signalsFor("uns-batch-b").empty());
+        assert(g_guestRetiring.count("uns-batch-a") && g_guestRetiring.count("uns-batch-b"));
+        assert(g_closePending.count("uns-batch-a") && g_closePending.count("uns-batch-b"));
+        endConfirmed = true;
+        authorization_tick(authorization_now());
+        assert(signalsFor("uns-batch-a") == std::vector<std::string>({"close"}));
+        assert(signalsFor("uns-batch-b") == std::vector<std::string>({"close"}));
+        assert(g_guestRetiring.empty() && g_closePending.empty());
+        rctl_webrtc_unroute_session("uns-batch-a");
+        rctl_webrtc_unroute_session("uns-batch-b");
+    }
+
+    // 6. rctl_webrtc_guest_input_unavailable() (SpringBoard disconnect):
+    //   - interactive guest withholds unsolicited `close` (input fence unconfirmed)
+    //   - guest with pending operations withholds unsolicited `close`
+    //   - view-only guest with confirmed cleanup emits unsolicited `close`
+    //   - live controller on the same relay and live LAN peer stay alive
+    {
+        endConfirmed = true;
+        pendingGuestOpsIds.clear();
+        rctl_webrtc_set_guest_operations(nullptr, selectiveGuestOpsEnd, nullptr);
+        auto interactive = openInteractiveGuest("uns-sb-interactive", &relayA, {"screen.view", "input.touch"});
+        auto opsPending = openInteractiveGuest("uns-sb-ops", &relayA, {"screen.view", "files.list"});
+        auto viewOnly = openInteractiveGuest("uns-sb-view", &relayA, {"screen.view"});
+        auto ctlLive = openRecorded("uns-sb-ctl", &relayA, false);
+        auto lanLive = add("uns-sb-lan", &local);
+        pendingGuestOpsIds.insert("uns-sb-ops");
+        endConfirmed = false;
+
+        rctl_webrtc_guest_input_unavailable();
+
+        assert(!g_sessions.count("uns-sb-interactive") && interactive->pc->state() == rtc::PeerConnection::State::Closed);
+        assert(!g_sessions.count("uns-sb-ops") && opsPending->pc->state() == rtc::PeerConnection::State::Closed);
+        assert(!g_sessions.count("uns-sb-view") && viewOnly->pc->state() == rtc::PeerConnection::State::Closed);
+        // Unconfirmed guests MUST NOT send unsolicited `close`.
+        assert(signalsFor("uns-sb-interactive").empty() && g_guestRetiring.count("uns-sb-interactive") && g_closePending.count("uns-sb-interactive"));
+        assert(signalsFor("uns-sb-ops").empty() && g_guestOperationsRetiring.count("uns-sb-ops") && g_closePending.count("uns-sb-ops"));
+        // Confirmed view-only guest DOES send unsolicited `close`.
+        assert(signalsFor("uns-sb-view") == std::vector<std::string>({"close"}) && !g_closePending.count("uns-sb-view"));
+        // Other peers survive untouched.
+        assert(g_sessions.count("uns-sb-ctl") && ctlLive->pc->state() != rtc::PeerConnection::State::Closed);
+        assert(g_sessions.count("uns-sb-lan") && lanLive->state() != rtc::PeerConnection::State::Closed);
+
+        // Relay sends `close` for the interactive guest while SB is still down:
+        // device answers `close` (unconfirmed -> relay drops guest transport)
+        // and keeps route for the later explicit `closed` ACK.
+        rctl_webrtc_handle_signal(json{{"id", "uns-sb-interactive"}, {"kind", "close"}}.dump().c_str());
+        assert(signalsFor("uns-sb-interactive") == std::vector<std::string>({"close"}));
+        assert(!g_closePending.count("uns-sb-interactive") && g_closedOwed.count("uns-sb-interactive"));
+        rctl_webrtc_unroute_session("uns-sb-interactive");
+        assert(g_session_send.count("uns-sb-interactive"));
+
+        // SpringBoard reconnects and operations drain:
+        // interactive gets explicit `closed` ACK; ops-pending gets unsolicited `close`.
+        endConfirmed = true;
+        pendingGuestOpsIds.clear();
+        authorization_tick(authorization_now());
+        assert(signalsFor("uns-sb-interactive") == std::vector<std::string>({"close", "closed"}));
+        assert(!g_session_send.count("uns-sb-interactive") && !g_closedOwed.count("uns-sb-interactive"));
+        assert(signalsFor("uns-sb-ops") == std::vector<std::string>({"close"}));
+        assert(!g_closePending.count("uns-sb-ops") && g_session_send.count("uns-sb-ops"));
+        assert(g_sessions.count("uns-sb-ctl") && g_sessions.count("uns-sb-lan"));
+
+        rctl_webrtc_close_owner(&relayA);
+        rctl_webrtc_close_owner(&local);
+    }
+
+    // 7. Transport loss (rctl_webrtc_close_owner) while unsolicited `close` is
+    // pending drops the route and g_closePending, preserves other relays and
+    // LAN, and still finishes local device cleanup silently.
+    {
+        controllerDrained = false;
+        auto dying = openRecorded("uns-loss-a", &relayA, false);
+        auto survivingRelay = openRecorded("uns-loss-b", &relayB, false);
+        auto survivingLan = add("uns-loss-lan", &local);
+        { std::lock_guard<std::mutex> lk(g_mtx); dying->lease->expiresAt = authorization_now() - 1; }
+        authorization_tick(authorization_now());
+        assert(signalsFor("uns-loss-a").empty() && g_controllerOperationsRetiring.count("uns-loss-a") && g_closePending.count("uns-loss-a"));
+
+        rctl_webrtc_close_owner(&relayA);
+        assert(!g_session_send.count("uns-loss-a") && !g_closePending.count("uns-loss-a") && !g_closedOwed.count("uns-loss-a"));
+        assert(g_controllerOperationsRetiring.count("uns-loss-a"));   // local cleanup still pending
+        assert(g_sessions.count("uns-loss-b") && survivingRelay->pc->state() != rtc::PeerConnection::State::Closed);
+        assert(g_sessions.count("uns-loss-lan") && survivingLan->state() != rtc::PeerConnection::State::Closed);
+
+        controllerDrained = true;
+        authorization_tick(authorization_now());
+        assert(!g_controllerOperationsRetiring.count("uns-loss-a"));
+        assert(signalsFor("uns-loss-a").empty());                     // nothing emitted after transport loss
+        assert(g_sessions.count("uns-loss-b") && g_sessions.count("uns-loss-lan"));
+        rctl_webrtc_close_owner(&relayB);
+        rctl_webrtc_close_owner(&local);
+    }
+
+    // 8. Preflight setup failure in authorization_renew emits one clean `close`
+    // (no bogus `closed`) and unroutes.
+    {
+        endConfirmed = false;
+        const char *id = "uns-preflight-fail";
+        rctl_webrtc_route_relay_session(id, recordSignal, &relayA);
+        rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "open"}, {"payload", {
+            {"access_mode", "guest-v1"}, {"allow_direct", true}, {"role", "screen"},
+            {"authorization_revision", 1}, {"permissions", {"screen.view", "input.keyboard"}}, {"ice", json::array()}
+        }}}.dump().c_str());
+        rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "authorization_renew"}, {"payload", {
+            {"nonce", getChallengeNonce()}, {"authorization_revision", 1}, {"remaining_ms", 20000}
+        }}}.dump().c_str());
+        assert(!g_sessions.count(id) && !g_authorizations.count(id) && !g_session_send.count(id));
+        assert(signalsFor(id) == std::vector<std::string>({"close"}));
+    }
+
+    rctl_webrtc_set_guest_input_cb(nullptr, nullptr);
+    rctl_webrtc_set_guest_operations(nullptr, nullptr, nullptr);
+    rctl_webrtc_set_controller_operations(nullptr, nullptr);
+    fencedEnds = 0;
+    endConfirmed = true;
+    operationsConfirmed = false;
+    controllerDrained = true;
+    assert(g_sessions.empty() && g_authorizations.empty() && g_guestRetiring.empty() &&
+           g_guestOperationsRetiring.empty() && g_controllerOperationsRetiring.empty() &&
+           g_closedOwed.empty() && g_closePending.empty() && g_unrouteAfterClosed.empty() && g_session_send.empty());
+    puts("unsolicited close waits for confirmed operations and guest-input cleanup; explicit closed ack, retries, other peers and transport loss passed");
+}
+
 int main() {
     testControllerOperations();
     testControllerChannels();
+    testControllerChannelOnErrorCoverage();
     testClosedAfterTeardown();
     testCloseRacingTeardown();
     testRouteKeptUntilClosed();
+    testUnsolicitedCloseWaitsForConfirmedCleanup();
     testCameraOperationsLoopback();
     testNoOperationsBeforeDispatcher();
     testExpiryClaimsBothSessions();
