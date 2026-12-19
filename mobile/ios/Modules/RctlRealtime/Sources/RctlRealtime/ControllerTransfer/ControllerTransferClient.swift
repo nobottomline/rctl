@@ -57,6 +57,11 @@ public final class ControllerTransferClient: @unchecked Sendable {
         public var openTimeout: TimeInterval = 20
         /// `files.upload.commit` retries while bytes are still in flight.
         public var commitAttempts = 5
+        /// Pauses before a cancel is sent again after a timeout, a full send
+        /// buffer or a busy or rate-limited refusal. The device keeps counting
+        /// an uncancelled read against its four, so a cancel is not dropped
+        /// after one try; the read slot stays taken while it retries.
+        public var cancelRetryDelays: [TimeInterval] = [0.5, 1, 2, 4, 8]
 
         public init() {}
     }
@@ -87,6 +92,8 @@ public final class ControllerTransferClient: @unchecked Sendable {
     private var readsInUse = 0
     /// Reads cancelled locally whose `transfer.cancel` is still on its way.
     private var unconfirmedReadCancels = 0
+    private var openingTasks: [UInt64: Task<ControllerTransferTicket, Error>] = [:]
+    private var cancellations: [UInt64: Task<Void, Never>] = [:]
     /// Writes handed to the write queue and not run yet. Tests and diagnostics.
     private var queuedWrites = 0
     private var readWaiters: [(id: UInt64, continuation: CheckedContinuation<Void, Error>)] = []
@@ -187,6 +194,10 @@ public final class ControllerTransferClient: @unchecked Sendable {
         var actions = Actions()
         lock.lock()
         closes &+= 1
+        let pendingOpens = openingTasks
+        openingTasks.removeAll()
+        let pendingCancels = cancellations
+        cancellations.removeAll()
         receiver.reset()
         early.removeAll()
         earlyBytes = 0
@@ -197,6 +208,10 @@ public final class ControllerTransferClient: @unchecked Sendable {
         uploads.removeAll()
         notifyLocked(&actions)
         lock.unlock()
+        // The device retires all handles with this channel. Never wait out
+        // backoff or send a pending retry on the replacement connection.
+        pendingOpens.values.forEach { $0.cancel() }
+        pendingCancels.values.forEach { $0.cancel() }
         actions.run()
     }
 
@@ -264,7 +279,7 @@ public final class ControllerTransferClient: @unchecked Sendable {
                     throw ControllerTransferError.localFile
                 }
             }
-            let attempt: (download: Download, ticket: ControllerTransferTicket)
+            let attempt: (download: Download, ticket: ControllerTransferTicket, generation: UInt64)
             do {
                 attempt = try await openDownload(source, offset: offset, etag: source.resumable ? etag : nil, sink: sink,
                                                  maximumBytes: maximumBytes, expectedSize: size, expectedEtag: etag,
@@ -280,14 +295,15 @@ public final class ControllerTransferClient: @unchecked Sendable {
             let outcome = await waitForEnd(attempt.download)
             switch outcome {
             case .complete:
-                return try await verify(ticket, sink: sink, etag: etag)
+                return try await verify(ticket, sink: sink, etag: etag, generation: attempt.generation)
             case .cancelled:
-                cancelQuietly(ticket.transfer, upload: false)
+                cancelQuietly(ticket.transfer, upload: false, generation: attempt.generation)
                 try checkEpoch(epoch)
                 throw CancellationError()
             case .channelClosed:
-                // A device session that survived would keep the read slot.
-                cancelQuietly(ticket.transfer, upload: false)
+                // The transport can report unavailable before its close callback.
+                // Only the original generation may still own this handle.
+                cancelQuietly(ticket.transfer, upload: false, generation: attempt.generation)
                 guard source.resumable || source.restartable, reopens < limits.resumeAttempts else {
                     throw ControllerTransferError.channelClosed
                 }
@@ -296,7 +312,7 @@ public final class ControllerTransferClient: @unchecked Sendable {
                 resumeDeadline = deadline
                 try await waitForReopen(epoch: epoch, deadline: deadline)
             case let .failed(error, retryable):
-                cancelQuietly(ticket.transfer, upload: false)
+                cancelQuietly(ticket.transfer, upload: false, generation: attempt.generation)
                 guard retryable, source.resumable || source.restartable, reopens < limits.resumeAttempts else { throw error }
                 reopens += 1
             }
@@ -304,11 +320,11 @@ public final class ControllerTransferClient: @unchecked Sendable {
     }
 
     private func verify(_ ticket: ControllerTransferTicket, sink: ControllerDownloadSink,
-                        etag: String?) async throws -> ControllerDownloadResult {
+                        etag: String?, generation: UInt64) async throws -> ControllerDownloadResult {
         // EOF leaves the read slot on the device until finish is acknowledged.
         var finished = false
         defer {
-            if !finished { cancelQuietly(ticket.transfer, upload: false) }
+            if !finished { cancelQuietly(ticket.transfer, upload: false, generation: generation) }
         }
         let local = await onWriteQueue { (sink.stored, sink.failed, sink.digest) }
         try Task.checkCancellation()
@@ -337,14 +353,14 @@ public final class ControllerTransferClient: @unchecked Sendable {
     /// streaming into this client.
     private func openDownload(_ source: ControllerTransferSource, offset: UInt64, etag: String?, sink: ControllerDownloadSink,
                               maximumBytes: UInt64, expectedSize: UInt64?, expectedEtag: String?, epoch: UInt64,
-                              reporter: ProgressReporter?) async throws -> (download: Download, ticket: ControllerTransferTicket) {
+                              reporter: ProgressReporter?) async throws -> (download: Download, ticket: ControllerTransferTicket, generation: UInt64) {
         let closeMark = lock.withLock {
             opening += 1
             return closes
         }
         let ticket: ControllerTransferTicket
         do {
-            ticket = try await openTicket(source.operation, source.arguments(offset: offset, etag: etag), upload: false)
+            ticket = try await openTicket(source.operation, source.arguments(offset: offset, etag: etag), upload: false, generation: closeMark)
         } catch {
             lock.withLock { openingFinishedLocked() }
             throw error
@@ -359,10 +375,10 @@ public final class ControllerTransferClient: @unchecked Sendable {
         let download = Download(number: ticket.number, sink: sink, size: ticket.size, epoch: epoch,
                                 reporter: reporter, lastActivity: now())
         if let refusal = register(download, offset: offset, refusal: refusal, closeMark: closeMark, open: isOpen) {
-            cancelQuietly(ticket.transfer, upload: false)
+            cancelQuietly(ticket.transfer, upload: false, generation: closeMark)
             throw refusal
         }
-        return (download, ticket)
+        return (download, ticket, closeMark)
     }
 
     /// Registers an opened download, or returns why it must not stream.
@@ -458,14 +474,16 @@ public final class ControllerTransferClient: @unchecked Sendable {
         let digest = try await Self.detached { try source.sha256(cancelled: { Task.isCancelled }) }
         var arguments = Self.uploadArguments(path: path, size: size, overwrite: overwrite)
         if let token { arguments["token"] = .string(token) }
-        let ticket = try await openTicket("files.upload.begin", arguments, upload: true)
+        let generation = channelGeneration
+        let ticket = try await openTicket("files.upload.begin", arguments, upload: true, generation: generation)
         guard ticket.size == size, ticket.offset == 0 else {
-            cancelQuietly(ticket.transfer, upload: true)
+            cancelQuietly(ticket.transfer, upload: true, generation: generation)
             throw ControllerTransferError.operation(.invalidReply)
         }
         let upload = Upload(number: ticket.number, size: size, handle: ticket.transfer, epoch: epoch, lastActivity: now())
         let admission = lock.withLock { () -> Error? in
             guard epoch == self.epoch else { return CancellationError() }
+            guard generation == closes else { return ControllerTransferError.channelClosed }
             // A number already in use belongs to the earlier transfer.
             if downloads[upload.number] != nil || uploads[upload.number] != nil {
                 return ControllerTransferError.operation(.invalidReply)
@@ -475,7 +493,7 @@ public final class ControllerTransferClient: @unchecked Sendable {
             return nil
         }
         if let admission {
-            cancelQuietly(ticket.transfer, upload: true)
+            cancelQuietly(ticket.transfer, upload: true, generation: generation)
             throw admission
         }
         let reporter = progress.map { ProgressReporter($0, now: now) }
@@ -486,8 +504,7 @@ public final class ControllerTransferClient: @unchecked Sendable {
             reporter?.finish(size, size)
             return result
         } catch {
-            unregister(upload)
-            abort(upload)
+            if let generation = unregister(upload) { abort(upload, generation: generation) }
             if error is CancellationError { throw error }
             if let error = error as? ControllerTransferError { throw error }
             if let error = error as? ControllerOperationError { throw Self.transferError(error) }
@@ -683,57 +700,77 @@ public final class ControllerTransferClient: @unchecked Sendable {
         }
     }
 
-    private func unregister(_ upload: Upload) {
+    @discardableResult
+    private func unregister(_ upload: Upload) -> UInt64? {
         lock.lock()
-        if uploads[upload.number] === upload {
-            uploads.removeValue(forKey: upload.number)
-            receiver.end(upload.number)
-            rememberEndedLocked(upload.number)
-        }
-        lock.unlock()
+        defer { lock.unlock() }
+        guard uploads[upload.number] === upload else { return nil }
+        uploads.removeValue(forKey: upload.number)
+        receiver.end(upload.number)
+        rememberEndedLocked(upload.number)
+        return closes
     }
 
     /// Stops the device writing at once (an error frame) and deletes its
     /// temporary file (`files.upload.cancel`), best effort on both lanes.
-    private func abort(_ upload: Upload) {
+    private func abort(_ upload: Upload, generation: UInt64) {
+        guard channelGeneration == generation else { return }
         if transport.controllerTransferBufferedAmount() != nil {
             let frame = ControllerTransferFrame.error(.accessEnded, number: upload.number, offset: acked(upload))
             _ = transport.sendControllerTransferFrame(frame.encoded())
         }
-        cancelQuietly(upload.handle, upload: true)
+        cancelQuietly(upload.handle, upload: true, generation: generation)
     }
 
     // MARK: Operations
 
-    /// Sends a transfer-opening operation. The device request is not
-    /// abandoned when the calling task is cancelled, and a reply that arrives
-    /// after the caller left (cancelled, or the open timed out) is cancelled
-    /// on the device right away, so an open never leaves a transfer
-    /// streaming or a slot held.
+    /// Busy replies have no side effects. Retry only on the same peer.
+    /// The operations client routes late successes to cleanup even if the
+    /// caller cancels while an opening request is in flight.
     private func openTicket(_ operation: String, _ arguments: ControllerOperationArguments,
-                            upload: Bool) async throws -> ControllerTransferTicket {
-        let box = TicketBox { [weak self] ticket in self?.discardLate(ticket, upload: upload) }
+                            upload: Bool, generation: UInt64) async throws -> ControllerTransferTicket {
         let operations = operations
         let timeout = limits.openTimeout
         let late: ControllerOperationLateResult = { [weak self] result in
             guard let ticket = try? result.decode(ControllerTransferTicket.self) else { return }
-            self?.discardLate(ticket, upload: upload)
+            self?.discardLate(ticket, upload: upload, generation: generation)
         }
-        Task.detached {
-            do {
-                // `busy` means the request was not admitted, so retrying never repeats an effect.
-                box.deliver(.success(try await operations.perform(operation, arguments, as: ControllerTransferTicket.self,
-                                                                  timeout: timeout, retryingBusy: true, lateResult: late)))
-            } catch {
-                box.deliver(.failure(error))
+        let id = allocateWaiter()
+        let task = try lock.withLock { () throws -> Task<ControllerTransferTicket, Error> in
+            guard generation == closes else { throw ControllerTransferError.channelClosed }
+            let task = Task.detached { [weak self] in
+                var delays = operations.limits.busyRetryDelays.makeIterator()
+                while true {
+                    try Task.checkCancellation()
+                    guard self?.isOpen == true, self?.channelGeneration == generation else {
+                        throw ControllerTransferError.channelClosed
+                    }
+                    do {
+                        return try await operations.perform(operation, arguments, as: ControllerTransferTicket.self,
+                                                            timeout: timeout, lateResult: late)
+                    } catch ControllerOperationError.refused(.busy) {
+                        guard let delay = delays.next(), delay.isFinite else { throw ControllerOperationError.refused(.busy) }
+                        try await Task.sleep(nanoseconds: UInt64(min(60, max(0, delay)) * 1_000_000_000))
+                    }
+                }
             }
+            openingTasks[id] = task
+            return task
         }
+        defer { lock.withLock { openingTasks[id] = nil } }
         do {
-            return try await withTaskCancellationHandler {
-                try await box.value()
+            let ticket = try await withTaskCancellationHandler {
+                try await task.value
             } onCancel: {
-                box.cancel()
+                task.cancel()
             }
+            if Task.isCancelled {
+                discardLate(ticket, upload: upload, generation: generation)
+                throw CancellationError()
+            }
+            return ticket
+        } catch is CancellationError where !Task.isCancelled {
+            throw ControllerTransferError.channelClosed
         } catch let error as ControllerOperationError {
             throw Self.transferError(error)
         }
@@ -743,45 +780,71 @@ public final class ControllerTransferClient: @unchecked Sendable {
         .operation(error)
     }
 
-    private func discardLate(_ ticket: ControllerTransferTicket, upload: Bool) {
+    private func discardLate(_ ticket: ControllerTransferTicket, upload: Bool, generation: UInt64) {
         lock.lock()
+        guard generation == closes else { lock.unlock(); return }
         rememberEndedLocked(ticket.number)
         if let held = early.removeValue(forKey: ticket.number) {
             earlyBytes -= Self.earlyCost(held)
         }
         lock.unlock()
-        cancelQuietly(ticket.transfer, upload: upload)
+        cancelQuietly(ticket.transfer, upload: upload, generation: generation)
     }
 
-    /// Cancels a handle on the device, best effort, retried once when the
-    /// request timed out or could not be sent. Until a read's cancel is
-    /// answered (or given up), the device still counts that read, so its
-    /// local slot stays taken and the next open cannot hit `transfer_limit`.
-    private func cancelQuietly(_ handle: String, upload: Bool) {
+    /// Cleanup outlives its caller, but belongs to one transfer channel.
+    /// Count the read until cleanup succeeds, stops retrying or loses its peer.
+    private func cancelQuietly(_ handle: String, upload: Bool, generation: UInt64) {
         let operations = operations
-        if !upload { lock.withLock { unconfirmedReadCancels += 1 } }
-        Task.detached { [weak self] in
+        let delays = limits.cancelRetryDelays
+        let id = allocateWaiter()
+        lock.lock()
+        guard generation == closes else { lock.unlock(); return }
+        if !upload { unconfirmedReadCancels += 1 }
+        cancellations[id] = Task.detached { [weak self] in
+            defer { self?.cancelResolved(id, upload: upload) }
             let operation = upload ? "files.upload.cancel" : "transfer.cancel"
-            for attempt in 0..<2 {
+            var timeouts = 0
+            var retries = delays.makeIterator()
+            while !Task.isCancelled, self?.channelGeneration == generation {
                 do {
-                    _ = try await operations.perform(operation, ["transfer": .string(handle)], timeout: 10, retryingBusy: true)
-                    break
-                } catch let error as ControllerOperationError
-                            where attempt == 0 && (error == .timedOut || error == .congested) {
-                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    // Own the full retry budget here, including busy replies.
+                    _ = try await operations.perform(operation, ["transfer": .string(handle)])
+                    return
+                } catch let error as ControllerOperationError where Self.cancelIsWorthRetrying(error) {
+                    if error == .timedOut {
+                        timeouts += 1
+                        if timeouts == 2 { return }
+                    }
+                    guard let delay = retries.next(), delay.isFinite else { return }
+                    let seconds = min(60, max(0, delay))
+                    do { try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) }
+                    catch { return }
                 } catch {
-                    break
+                    return
                 }
             }
-            if !upload { self?.readCancelResolved() }
+        }
+        lock.unlock()
+    }
+
+    private var channelGeneration: UInt64 { lock.withLock { closes } }
+
+    private static func cancelIsWorthRetrying(_ error: ControllerOperationError) -> Bool {
+        switch error {
+        case .timedOut, .congested, .refused(.busy), .refused(.rateLimited): true
+        default: false
         }
     }
 
-    private func readCancelResolved() {
-        var wakeups: [CheckedContinuation<Void, Error>] = []
+    private func cancelResolved(_ id: UInt64, upload: Bool) {
         lock.lock()
+        cancellations.removeValue(forKey: id)
+        if upload {
+            lock.unlock()
+            return
+        }
         unconfirmedReadCancels = max(0, unconfirmedReadCancels - 1)
-        wakeups = admitReadersLocked()
+        let wakeups = admitReadersLocked()
         lock.unlock()
         wakeups.forEach { $0.resume() }
     }
@@ -1127,66 +1190,6 @@ private struct Actions {
     func run() {
         for (continuation, outcome) in outcomes { continuation.resume(returning: outcome) }
         for continuation in wakeups { continuation.resume() }
-    }
-}
-
-/// Delivers an opening reply to its caller, or hands it to `discard` when
-/// the caller stopped waiting first.
-private final class TicketBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var result: Result<ControllerTransferTicket, Error>?
-    private var continuation: CheckedContinuation<ControllerTransferTicket, Error>?
-    private var abandoned = false
-    private let discard: @Sendable (ControllerTransferTicket) -> Void
-
-    init(discard: @escaping @Sendable (ControllerTransferTicket) -> Void) {
-        self.discard = discard
-    }
-
-    func value() async throws -> ControllerTransferTicket {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<ControllerTransferTicket, Error>) in
-            lock.lock()
-            if let result {
-                self.result = nil
-                lock.unlock()
-                continuation.resume(with: result)
-            } else if abandoned {
-                lock.unlock()
-                continuation.resume(throwing: CancellationError())
-            } else {
-                self.continuation = continuation
-                lock.unlock()
-            }
-        }
-    }
-
-    func deliver(_ result: Result<ControllerTransferTicket, Error>) {
-        lock.lock()
-        if abandoned {
-            lock.unlock()
-            if case let .success(ticket) = result { discard(ticket) }
-            return
-        }
-        if let continuation {
-            self.continuation = nil
-            lock.unlock()
-            continuation.resume(with: result)
-            return
-        }
-        self.result = result
-        lock.unlock()
-    }
-
-    func cancel() {
-        lock.lock()
-        abandoned = true
-        let waiting = continuation
-        continuation = nil
-        let stored = result
-        result = nil
-        lock.unlock()
-        waiting?.resume(throwing: CancellationError())
-        if case let .success(ticket)? = stored { discard(ticket) }
     }
 }
 

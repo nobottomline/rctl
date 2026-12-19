@@ -554,9 +554,14 @@ Invariants:
   stop (the device drops them under load), and commit with the digest. At
   most four downloads run at once, like the device's limit. An opening the
   device answers after the caller left (cancelled, or timed out) is cancelled
-  on the device as soon as the reply arrives, and a read's slot stays taken
-  until its `transfer.cancel` is answered, so the next opening does not meet
-  `transfer_limit`.
+  on the device as soon as the reply arrives. A cancelled read keeps its
+  slot while cleanup is pending. For both reads and uploads, a full send
+  buffer, a busy or rate-limited response, or a timeout can trigger up to
+  five retries after 0.5, 1, 2, 4 and 8 seconds. A second timeout, a
+  permanent refusal or channel closure ends retries. The client releases
+  the slot when cleanup succeeds or stops. Closing the channel stops
+  pending cancellations and busy retries of opening requests before
+  they can reach a replacement peer.
 - When the transfer channel closes (the peer is replaced), a file or Photos
   original reopens at the bytes already stored with its first `etag`, a
   preview or recording export restarts, and a snapshot fails rather than
