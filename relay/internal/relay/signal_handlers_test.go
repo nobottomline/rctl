@@ -152,8 +152,7 @@ func confirmingSignal(cancel context.CancelFunc) *signalConnection {
 	connection := &signalConnection{done: make(chan struct{})}
 	connection.cancel = func() {
 		cancel()
-		connection.confirmed = true
-		connection.finish()
+		connection.finish(true)
 	}
 	return connection
 }
