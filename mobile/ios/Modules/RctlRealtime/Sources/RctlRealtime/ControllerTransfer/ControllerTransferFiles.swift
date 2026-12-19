@@ -12,9 +12,12 @@ final class ControllerDownloadSink: @unchecked Sendable {
     private var hasher = SHA256()
     private(set) var stored: UInt64 = 0
     private(set) var failed = false
+    /// Tests: writes fail once this many bytes are stored.
+    private let failAfterBytes: UInt64?
 
-    init(url: URL) throws {
+    init(url: URL, failAfterBytes: UInt64? = nil) throws {
         self.url = url
+        self.failAfterBytes = failAfterBytes
         // O_NOFOLLOW: a link planted at the destination is never written through.
         descriptor = open(url.path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard descriptor >= 0 else { throw ControllerTransferError.localFile }
@@ -27,6 +30,10 @@ final class ControllerDownloadSink: @unchecked Sendable {
 
     func write(_ payload: Data) {
         guard !failed, descriptor >= 0 else { return }
+        if let failAfterBytes, stored + UInt64(payload.count) > failAfterBytes {
+            failed = true
+            return
+        }
         let complete = payload.withUnsafeBytes { buffer -> Bool in
             guard var base = buffer.baseAddress else { return true }
             var left = buffer.count

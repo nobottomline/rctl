@@ -27,9 +27,10 @@ public enum ControllerTerminalEvent: Equatable, Sendable {
     /// The device sent a frame the contract forbids (an oversized output
     /// frame). Ends the attachment; queued output is dropped.
     case protocolViolation
-    /// More output arrived than the bounded queue holds. The device stops
-    /// reading the PTY when its own buffer fills, so this only happens when
-    /// this side stopped draining. Ends the attachment; queued output is dropped.
+    /// More output arrived than the bounded queue holds. The device paces
+    /// output to the network, not to this app (the channel has no flow
+    /// control toward it), so this happens when output keeps arriving while
+    /// the app does not drain. Ends the attachment; queued output is dropped.
     case overflow
     /// The channel closed, the peer stopped or was replaced, or another
     /// attachment took the channel. Queued output stays drainable.

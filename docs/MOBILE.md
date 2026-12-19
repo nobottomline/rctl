@@ -494,7 +494,11 @@ peer has none: "Screen view only"). Its operations still travel on
 Each open runs LocalAuthentication (`.deviceOwnerAuthentication`) at the
 point of use, then `confirmation.issue` for `terminal.open {cols, rows}`
 and `terminal.open` with that token; cancelling the prompt sends nothing.
-`TerminalSocket` runs the unchanged LAN framing over the channel. Closing
+`TerminalSocket` runs the unchanged LAN framing over the channel. Output
+waits in the attachment, up to 8 MiB, until the screen draws it; the channel
+has no flow control toward the app (the device paces to the network only), so
+output that keeps arriving while the app cannot draw ends the terminal
+instead of growing memory. Closing
 the screen, backgrounding and session end detach from the channel at once
 and send `terminal.close`; reconnecting is an explicit tap with a new prompt
 and token.
@@ -525,9 +529,13 @@ Invariants:
   relay) or not supported (older device), and microphone recording stays on
   the screen peer. The device releases a controller's recording when its last
   peer closes, so switching between screen and camera connects the new peer
-  before the old one is stopped (make before break); the old peer is kept no
-  longer than the switch and the new one is released if it fails. The
-  recording is exported with `capture.download` on the screen peer.
+  before the old one is stopped (make before break). Only a connected peer is
+  kept, at most one and never past the switch (25 s at most); a second switch
+  before the first connected keeps it, and a failed switch releases it. The
+  kept peer closes its `controller-transfer` and `controller-terminal`
+  channels at once, so the device stops streaming into it; the device
+  releases their descriptors and the shell with that session. The recording
+  is exported with `capture.download` on the screen peer.
 - `ControllerTransferClient` (RctlRealtime) moves the bytes. Downloads go
   straight to an owner-only temporary file through one serial write queue
   with a bounded backlog (a transfer that outruns the disk fails instead of
@@ -535,12 +543,19 @@ Invariants:
   `transfer.finish` before a tool sees it. Frames follow the device's
   receiver rules; anything after a download's eof is refused without
   touching it. Frames that arrive before their opening reply are held in a
-  bounded buffer. Uploads hash the staged file first, send 16 KiB frames
-  while the channel buffers less than 256 KiB and the device has acknowledged
-  all but 4 MiB, read `transfer.status` when acks stop (the device drops them
-  under load), and commit with the digest. At most four downloads run at
-  once, like the device's limit; a cancelled opening that is answered late is
-  cancelled on the device at once.
+  bounded buffer; held frames and queued writes are charged a per-frame
+  overhead, so empty frames are bounded too, and an empty frame that does not
+  end the object is neither a write nor progress for the stall watchdog. A
+  transfer number already in use, or a resumed opening whose `etag` differs,
+  is refused before anything is registered. Uploads hash the staged file
+  first, send 16 KiB frames while the channel buffers less than 256 KiB and
+  the device has acknowledged all but 4 MiB, read `transfer.status` when acks
+  stop (the device drops them under load), and commit with the digest. At
+  most four downloads run at once, like the device's limit. An opening the
+  device answers after the caller left (cancelled, or timed out) is cancelled
+  on the device as soon as the reply arrives, and a read's slot stays taken
+  until its `transfer.cancel` is answered, so the next opening does not meet
+  `transfer_limit`.
 - When the transfer channel closes (the peer is replaced), a file or Photos
   original reopens at the bytes already stored with its first `etag`, a
   preview or recording export restarts, and a snapshot fails rather than

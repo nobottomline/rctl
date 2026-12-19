@@ -50,6 +50,17 @@ cap of root shells, but only controller opens are refused by it, with
 `terminal_already_open` refuses a second open in the same session. `terminal.close`, session end, lease expiry,
 revocation and a terminal PeerConnection state send `SIGHUP` to the exact
 process group of that shell, then reap it. Processes are never signalled by
-name or by a reused PID. Output is bounded and nonblocking; when the controller
-stops reading, the device stops reading the PTY instead of buffering without
-bound. Commands and terminal bytes are not logged.
+name or by a reused PID. Commands and terminal bytes are not logged.
+
+## Flow control
+
+The device reads the PTY only while nothing is queued on the channel above the
+transport's own SCTP send buffer, so its memory stays bounded and output is
+paced to what the network delivers; while the channel is congested or closed
+the kernel buffer fills and the shell blocks. The channel has no
+application-level flow control: a controller's WebRTC stack accepts output as
+fast as it arrives, whether or not the app consumes it, so the device does not
+slow down for a controller that stopped draining. A controller bounds what it
+holds and ends the terminal when the bound is exceeded instead of growing
+memory; the iOS app holds up to 8 MiB of output not yet shown. Lossless
+pacing to the app would need a credit message in a later channel version.
