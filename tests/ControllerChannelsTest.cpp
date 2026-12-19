@@ -443,6 +443,12 @@ void testUploads() {
     assert(engine.commit(upload["transfer"], sha256("new"), noop)["ok"] == true);
     assert(readFile(directory + "/large.bin") == "new" && temporaries(directory) == 0);
     assert(stat((directory + "/large.bin").c_str(), &st) == 0 && (st.st_mode & 07777) == 0600);
+    // ...but never its setuid, setgid or sticky bits.
+    assert(chmod((directory + "/large.bin").c_str(), 04755) == 0);
+    upload = beginUpload(engine, directory, "large.bin", 3, true);
+    feed(engine, sink, data(upload["transfer_num"], 0, "set", true));
+    assert(engine.commit(upload["transfer"], sha256("set"), noop)["ok"] == true);
+    assert(stat((directory + "/large.bin").c_str(), &st) == 0 && (st.st_mode & 07777) == 0755);
 
     // A failing lease check before the link changes nothing on disk; the
     // session end then removes the temporary file.
@@ -584,7 +590,9 @@ void testFilePolicy() {
     assert(!strcmp(files::prepareUpload(links + "/.rctl-upload-x.part", 1, true, true, destination), "protected_path"));
     assert(!strcmp(files::prepareUpload(sandbox + "/absent/file", 1, false, true, destination), "not_found"));
     assert(!strcmp(files::prepareUpload(links + "/plain.txt", 1, false, true, destination), "target_exists"));
-    assert(!strcmp(files::prepareUpload(links + "/etcdir", 1, true, true, destination), "file_unavailable"));   // a link, not a file
+    // A link is not a file; one into a protected tree is refused as such.
+    assert(!strcmp(files::prepareUpload(links + "/etcdir", 1, true, true, destination), "protected_path"));
+    assert(!strcmp(files::prepareUpload(links + "/alias", 1, true, true, destination), "file_unavailable"));
     assert(!strcmp(files::prepareUpload(sandbox + "/many", 1, true, true, destination), "file_unavailable"));
     assert(!strcmp(files::prepareUpload(links + "/new.txt", 1ULL << 60, false, true, destination), "insufficient_space"));
     assert(files::prepareUpload(links + "/new.txt", 4, false, true, destination) == nullptr && destination.directory >= 0);
@@ -788,10 +796,40 @@ void testWriteArea() {
     catch (const transfer::Failure &e) { assert(std::string(e.what()) == "outside_user_area"); }
     json prepared = files::perform("files.upload.begin", {{"path", root + "/x"}, {"size", 1}, {"_system_write", true}});
     close(prepared["_dir_fd"].get<int>());
+
+    // Round 2: a dangling link into a protected path is refused like a
+    // resolving one, for every session; a component that cannot be inspected
+    // (no search permission) fails closed instead of counting as inside.
+    symlink("/usr/local/bin/absent-tool", (mobile + "/Documents/protected-dangling").c_str());
+    symlink((mobile + "/Documents/protected-dangling").c_str(), (mobile + "/Documents/protected-chain").c_str());
+    for (const char *name : {"/Documents/protected-dangling", "/Documents/protected-chain"}) {
+        assert(!strcmp(classify(mobile + name, outside), "protected_path"));
+        assert(!strcmp(files::remove(mobile + name, true), "protected_path") && exists(mobile + name));
+    }
+    assert(!strcmp(classify(mobile + "/Documents/protected-dangling/x", outside), "protected_path"));
+    mkdir((mobile + "/Documents/locked").c_str(), 0700);
+    mkdir((mobile + "/Documents/locked/inner").c_str(), 0700);
+    chmod((mobile + "/Documents/locked").c_str(), 0);
+    if (access((mobile + "/Documents/locked/inner").c_str(), F_OK) != 0) {   // not running as root
+        assert(classify(mobile + "/Documents/locked/inner/new.txt", outside) == nullptr && outside);
+        assert(!strcmp(files::prepareUpload(mobile + "/Documents/locked/new.txt", 4, false, false, destination), "outside_user_area"));
+    }
+    chmod((mobile + "/Documents/locked").c_str(), 0700);
+    // An overwrite never replaces a hard link to the relay credential. Its
+    // device path is fixed; a placeholder (never a real credential) is used
+    // only when nothing exists there on this host.
+    const std::string preserve = "/tmp/com.greatlove.rctl.relay.plist.rctl-preserve";
+    if (!exists(preserve)) {
+        writeFile(preserve, "placeholder");
+        assert(link(preserve.c_str(), (mobile + "/Documents/credential-link").c_str()) == 0);
+        assert(!strcmp(files::prepareUpload(mobile + "/Documents/credential-link", 4, true, false, destination), "protected_path"));
+        ::unlink((mobile + "/Documents/credential-link").c_str());
+        ::unlink(preserve.c_str());
+    }
     files::setUserAreaRootsForTesting({"/var/mobile", "/private/var/mobile"});
     assert(files::insideUserArea("/var/mobile/Media/a.jpg") && files::insideUserArea("/private/var/mobile/Documents") &&
            !files::insideUserArea("/var/mobile") && !files::insideUserArea("/var/mobilex/a") && !files::insideUserArea("/var/root/a"));
-    std::cout << "files.write user area: lexical, resolved parent, final and dangling links, chains, descriptors and the terminal marker passed\n";
+    std::cout << "files.write user area: lexical, resolved parent, final and dangling links, chains, protected dangling links, unreadable components, credential links, descriptors and the terminal marker passed\n";
 }
 
 // Rootless ElleKit links DynamicLibraries to TweakInject; only that alias, or

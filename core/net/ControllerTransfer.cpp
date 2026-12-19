@@ -464,11 +464,12 @@ nlohmann::json Engine::commit(const std::string &handle, const std::string &sha2
     if (exists && !S_ISREG(existing.st_mode)) abandon("file_unavailable");
     // The lease is checked before the private temporary file is opened up.
     beforeEffect();
-    // A confirmed overwrite keeps the replaced file's mode and owner; a new
-    // file gets the LAN upload's 0644.
+    // A confirmed overwrite keeps the replaced file's owner and permission
+    // bits, never setuid, setgid or sticky; a new file gets the LAN upload's
+    // 0644. The owner changes first: chown would clear set-id bits anyway.
     if (exists) {
-        (void)fchmod(transfer->fd, existing.st_mode & 07777);
         (void)fchown(transfer->fd, existing.st_uid, existing.st_gid);
+        (void)fchmod(transfer->fd, existing.st_mode & 0777);
     } else {
         (void)fchmod(transfer->fd, 0644);
     }

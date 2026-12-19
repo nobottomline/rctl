@@ -257,6 +257,8 @@ static void testControllerOperations() {
     auto session = openController(id, &owner, R"(["audio.listen","microphone.talk","relay.admin","screen.view"])");
     assert(session->controllerOperations && !session->guestOperations && session->audioDc && session->micIn);
     assert(session->controllerScopes == R"(["audio.listen","microphone.talk","screen.view"])");
+    // Media channels follow the scopes; transfer/terminal are not served yet.
+    assert(rctl_webrtc_controller_channels(id) == ((1u << RCTL_CONTROLLER_AUDIO) | (1u << RCTL_CONTROLLER_ROOM_MIC)));
     assert(rctl_webrtc_controller_operations_current(id) && !rctl_webrtc_guest_operations_current(id));
 
     // Talk route belongs to this session and is validated.
@@ -318,8 +320,9 @@ static void testControllerOperations() {
 
     // Lease-bound scoped sessions get the channel, on the camera PeerConnection
     // too (its own lease), but without transfer or terminal channels.
-    auto camera = openController("controller-camera", &owner, R"(["camera","screen.view"])", true);
+    auto camera = openController("controller-camera", &owner, R"(["audio.listen","camera","screen.view"])", true);
     assert(camera->controllerOperations && !camera->controllerTransfer && !camera->controllerTerminal);
+    assert(!camera->audioDc && !camera->roomMic && rctl_webrtc_controller_channels("controller-camera") == 0);
     assert(rctl_webrtc_controller_operations_current("controller-camera"));
     assert(!rctl_webrtc_controller_talk_route("controller-camera", RCTL_TALK_SPEAKER));   // no mic-in there
     rctl_webrtc_route_session("controller-legacy", discard, &owner);
@@ -405,10 +408,8 @@ static void testControllerChannels() {
     // session still has controller-operations.
     auto camera = openController("channels-camera", &owner, R"(["camera","screen.view","terminal"])", true);
     assert(camera->controllerOperations && !camera->controllerTransfer && !camera->controllerTerminal);
-    assert(!rctl_webrtc_controller_has_channel("channels-camera", RCTL_CONTROLLER_TRANSFER) &&
-           !rctl_webrtc_controller_has_channel("channels-camera", RCTL_CONTROLLER_TERMINAL));
-    assert(rctl_webrtc_controller_has_channel("channels-viewer", RCTL_CONTROLLER_TRANSFER) &&
-           !rctl_webrtc_controller_has_channel("channels-viewer", RCTL_CONTROLLER_TERMINAL));
+    assert(rctl_webrtc_controller_channels("channels-camera") == 0);
+    assert(rctl_webrtc_controller_channels("channels-viewer") == 1u << RCTL_CONTROLLER_TRANSFER);
     rctl_webrtc_route_session("channels-legacy", discard, &owner);
     rctl_webrtc_handle_signal(R"({"id":"channels-legacy","kind":"open","payload":{"role":"screen","scopes":["screen.view","terminal"],"ice":[]}})");
     assert(!g_sessions.at("channels-legacy")->controllerTransfer && !g_sessions.at("channels-legacy")->controllerTerminal);
@@ -777,6 +778,81 @@ static void testNoOperationsBeforeDispatcher() {
     puts("no controller channels before the dispatcher is installed");
 }
 
+// --- Review round 2: the teardown claim is taken with the removal ---------------
+
+// Two sessions expire in one tick. While the first one's end still runs, the
+// relay's close for the second arrives. The second was unpublished and claimed
+// together, so the device answers `close` and acknowledges `closed` only after
+// the second's own teardown (review finding: it answered `closed` at once).
+static std::shared_ptr<Session> claimedSecond;
+static std::string claimedFirstId, claimedSecondId, claimedReply;
+static bool claimedSecondOpen = false;
+static unsigned claimedEnds = 0;
+static void closeSecondDuringFirst(const char *id) {
+    if (claimedFirstId != id) return;
+    rctl_webrtc_handle_signal(json{{"id", claimedSecondId}, {"kind", "close"}}.dump().c_str());
+    auto kinds = signalsFor(claimedSecondId);
+    claimedReply = kinds.empty() ? "none" : kinds.back();
+    claimedSecondOpen = claimedSecond->pc->state() != rtc::PeerConnection::State::Closed;
+}
+static bool controllerEndClosingSecond(const char *id) { ++claimedEnds; closeSecondDuringFirst(id); return true; }
+static bool guestEndClosingSecond(const char *id) { ++claimedEnds; closeSecondDuringFirst(id); return true; }
+static std::shared_ptr<Session> openRecorded(const std::string &id, void *owner, bool guest) {
+    rctl_webrtc_route_session(id.c_str(), recordSignal, owner);
+    json payload = guest ? json{{"access_mode", "guest-v1"}, {"allow_direct", true}, {"role", "screen"}, {"authorization_revision", 1},
+                                {"permissions", {"screen.view"}}, {"ice", json::array()}}
+                         : json{{"role", "screen"}, {"scopes", {"screen.view"}}, {"authorization_revision", 4}, {"ice", json::array()}};
+    rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "open"}, {"payload", payload}}.dump().c_str());
+    json renew = {{"nonce", challengeNonce}, {"authorization_revision", guest ? 1 : 4}};
+    if (guest) renew["remaining_ms"] = 20000;
+    rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "authorization_renew"}, {"payload", renew}}.dump().c_str());
+    return g_sessions.at(id);
+}
+static void testExpiryClaimsBothSessions() {
+    int owner;
+    rctl_webrtc_set_controller_operations(controllerRequest, controllerEndClosingSecond);
+    claimedFirstId = "tick-claim-a";
+    claimedSecondId = "tick-claim-b";
+    claimedEnds = 0;
+    auto first = openRecorded(claimedFirstId, &owner, false);
+    claimedSecond = openRecorded(claimedSecondId, &owner, false);
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        first->lease->expiresAt = claimedSecond->lease->expiresAt = authorization_now() - 1;
+    }
+    authorization_tick(authorization_now());
+    assert(claimedEnds == 2);                        // each session's end ran once
+    assert(claimedReply == "close" && claimedSecondOpen);
+    assert(signalsFor(claimedSecondId) == std::vector<std::string>({"close", "close", "closed"}));
+    assert(claimedSecond->pc->state() == rtc::PeerConnection::State::Closed && !g_closedOwed.count(claimedSecondId));
+    assert(signalsFor(claimedFirstId) == std::vector<std::string>({"close"}));   // the relay has not asked yet
+    rctl_webrtc_close_owner(&owner);
+    claimedSecond.reset();
+    rctl_webrtc_set_controller_operations(nullptr, nullptr);
+    puts("two sessions expiring in one tick: a close for the second during the first's end is answered close, then closed after its teardown");
+}
+// SpringBoard loss ends every guest at once: the same window, for guests.
+static void testGuestLossClaimsAllSessions() {
+    int owner;
+    rctl_webrtc_set_guest_operations(nullptr, guestEndClosingSecond, nullptr);
+    claimedFirstId = "loss-claim-a";
+    claimedSecondId = "loss-claim-b";
+    claimedEnds = 0;
+    claimedReply.clear();
+    openRecorded(claimedFirstId, &owner, true);
+    claimedSecond = openRecorded(claimedSecondId, &owner, true);
+    rctl_webrtc_guest_input_unavailable();
+    assert(claimedEnds == 2 && claimedReply == "close" && claimedSecondOpen);
+    assert(claimedSecond->pc->state() == rtc::PeerConnection::State::Closed);
+    assert(signalsFor(claimedSecondId) == std::vector<std::string>({"close", "close"}) && g_closedOwed.count(claimedSecondId));
+    authorization_tick(authorization_now());          // the owed acknowledgement, after teardown
+    assert(signalsFor(claimedSecondId).back() == "closed" && !g_closedOwed.count(claimedSecondId));
+    rctl_webrtc_close_owner(&owner);
+    claimedSecond.reset();
+    rctl_webrtc_set_guest_operations(nullptr, nullptr, nullptr);
+    puts("guest input loss: a close racing the shared teardown is answered close, closed only after it");
+}
+
 int main() {
     testControllerOperations();
     testControllerChannels();
@@ -785,6 +861,8 @@ int main() {
     testRouteKeptUntilClosed();
     testCameraOperationsLoopback();
     testNoOperationsBeforeDispatcher();
+    testExpiryClaimsBothSessions();
+    testGuestLossClaimsAllSessions();
     testGuestOperationsRetirement();
     testVideoPacketBudget();
     testLeaseClock();

@@ -44,8 +44,14 @@ public:
         return listeners(resource).count(principal) != 0;
     }
     size_t listenerCount(SharedCapture resource) const { return listeners(resource).size(); }
-    // An idle stop ends the capture for everyone; listeners must start again.
+    // Removes every listener (tests and full resets).
     void clear(SharedCapture resource) { listeners(resource).clear(); }
+    // No screen or camera viewer is left. The LAN owner listens through its
+    // viewer, so its listen ends; a controller session keeps listening until
+    // it stops or ends (its track may open later or recover from a transient
+    // disconnect). True when the caller must stop a running capture because
+    // nobody listens any more.
+    bool releaseIdle(SharedCapture resource, bool running) { return unlisten(resource, lanPrincipal, running); }
 
     // False when another principal holds the reservation. Idempotent for the holder.
     bool reserve(ExclusiveCapture resource, const std::string &principal) {

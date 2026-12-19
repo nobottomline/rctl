@@ -143,9 +143,14 @@ const knownControllerScopes = ['screen.view', 'device.control', 'audio.listen', 
   if (c.version !== 1) fail('version must be 1')
   if (!Array.isArray(c.scopes) || c.scopes.length === 0 || new Set(c.scopes).size !== c.scopes.length ||
       c.scopes.some(scope => !knownControllerScopes.includes(scope))) fail('scopes must be unique native device scopes')
+  // Each channel names the PeerConnection roles that carry it and, when the
+  // session must hold more than the role's own media scope, that scope.
+  const roles = ['screen', 'camera']
   if (!Array.isArray(c.channels) || c.channels.map(ch => ch.feature).join() !== controllerFeatures.join() ||
-      c.channels.some(ch => !/^controller-[a-z]+$/.test(ch.label) || !c.scopes.includes(ch.scope))) {
-    fail('channels must list operations, transfer and terminal with a label and a creating scope')
+      c.channels.some(ch => !/^controller-[a-z]+$/.test(ch.label) || !Array.isArray(ch.roles) || ch.roles.length === 0 ||
+        new Set(ch.roles).size !== ch.roles.length || ch.roles.some(role => !roles.includes(role)) ||
+        (ch.scope !== undefined && !c.scopes.includes(ch.scope)))) {
+    fail('channels must list operations, transfer and terminal with a label, their roles and an optional extra scope')
   }
   if (!Array.isArray(c.errors) || new Set(c.errors).size !== c.errors.length || c.errors.some(e => !/^[a-z]+(?:_[a-z]+)*$/.test(e))) {
     fail('errors must be unique snake_case codes')

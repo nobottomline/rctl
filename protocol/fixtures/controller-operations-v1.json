@@ -129,6 +129,15 @@
      "setup": "a symlink /var/mobile/Documents/rootlink points at /var/root",
      "steps": [
        {"request": {"id": 64, "op": "files.upload.begin", "args": {"path": "/var/mobile/Documents/rootlink/notes.txt", "size": 4}}, "expect": {"id": 64, "error": "outside_user_area"}, "device_calls": 0},
-       {"request": {"id": 65, "op": "files.delete", "args": {"path": "/var/mobile/Documents/rootlink"}}, "expect": {"id": 65, "error": "outside_user_area"}, "device_calls": 0}]}
+       {"request": {"id": 65, "op": "files.delete", "args": {"path": "/var/mobile/Documents/rootlink"}}, "expect": {"id": 65, "error": "outside_user_area"}, "device_calls": 0}]},
+    {"name": "camera-peer-serves-operations-without-channels", "scopes": ["audio.listen", "camera", "files.read", "screen.view"], "features": ["controller.operations_v1", "controller.transfer_v2"], "executor": "dispatcher", "peer": "camera",
+     "steps": [
+       {"request": {"id": 66, "op": "camera.live.status", "args": {}}, "expect": {"id": 66, "result": true}, "device_calls": 1},
+       {"request": {"id": 67, "op": "audio.playback.start", "args": {}}, "expect": {"id": 67, "error": "operation_unavailable"}, "device_calls": 1},
+       {"request": {"id": 68, "op": "audio.microphone.start", "args": {}}, "expect": {"id": 68, "error": "operation_unavailable"}, "device_calls": 1},
+       {"request": {"id": 69, "op": "audio.record.start", "args": {}}, "expect": {"id": 69, "error": "operation_unavailable"}, "device_calls": 1},
+       {"request": {"id": 70, "op": "camera.record.start", "args": {}}, "expect": {"id": 70, "error": "operation_unavailable"}, "device_calls": 1},
+       {"request": {"id": 71, "op": "files.list", "args": {"path": "/var/mobile"}}, "expect": {"id": 71, "error": "operation_unavailable"}, "device_calls": 1},
+       {"request": {"id": 72, "op": "audio.playback.stop", "args": {}}, "expect": {"id": 72, "result": true}, "device_calls": 2}]}
   ]
 }

@@ -62,6 +62,21 @@ int main() {
     assert(registry.listenerCount(SharedCapture::Playback) == 0 && !registry.reserved(ExclusiveCapture::MicRecord));
     assert(registry.reserve(ExclusiveCapture::CameraControl, b));          // free again after retirement
 
+    // Idle release (no viewer left) ends only the LAN owner's listen: a
+    // controller that still listens keeps the capture running.
+    CaptureRegistry idle;
+    idle.listen(SharedCapture::Playback, lan, false);
+    idle.listen(SharedCapture::Playback, a, true);
+    assert(!idle.releaseIdle(SharedCapture::Playback, true));             // a still listens
+    assert(!idle.listening(SharedCapture::Playback, lan) && idle.listening(SharedCapture::Playback, a));
+    assert(idle.unlisten(SharedCapture::Playback, a, true));               // the last listener stops it
+    idle.listen(SharedCapture::Playback, lan, false);
+    assert(idle.releaseIdle(SharedCapture::Playback, true));              // LAN only: stop
+    assert(idle.releaseIdle(SharedCapture::Playback, true));              // nobody listens, still running: stop
+    assert(!idle.releaseIdle(SharedCapture::Playback, false));            // nothing running
+    idle.listen(SharedCapture::Playback, b, true);
+    assert(!idle.releaseIdle(SharedCapture::Playback, true) && idle.listenerCount(SharedCapture::Playback) == 1);
+
     // Starting a recording: a second start by the holder while it records
     // keeps that recording; others are refused while it runs or its artifact
     // is unexported; the holder may record again after stopping.
@@ -79,6 +94,6 @@ int main() {
     assert(recorder.startRecording(ExclusiveCapture::CameraRecord, b, true, true) == RecordStart::AlreadyRecording);
     assert(recorder.startRecording(ExclusiveCapture::CameraRecord, a, false, true) == RecordStart::Refused);
 
-    std::cout << "capture registry reference counting, exclusivity, retirement and idempotent recording start passed\n";
+    std::cout << "capture registry reference counting, exclusivity, retirement, idle release and idempotent recording start passed\n";
     return 0;
 }

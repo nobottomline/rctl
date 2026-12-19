@@ -646,8 +646,8 @@ static void apply_active(void) {
     else AFTER(4.0, ^{
         if (gen == gSessionGen) {
             send_media_state(false, false);
-            // Clearing listeners takes the capture reservation mutex, which a
-            // guest may hold while waiting on gAuto; never wait for it here.
+            // Releasing the idle listen takes the capture reservation mutex,
+            // which a guest may hold while waiting on gAuto; never wait here.
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ release_idle_playback(gen); });
         }
     });
@@ -2322,15 +2322,16 @@ static char *rest_handler(void *ctx, const char *method, const char *content_typ
 
 // Runs after apply_active found no viewer for `generation`. A viewer that
 // arrived since, or a guest's exclusive playback reservation, keeps the
-// capture. Checked under the reservation mutex, then on gAuto (the existing
-// lock order), so a capture started in between is never torn down.
+// capture. Only the LAN owner's listen ends; a controller that still listens
+// keeps it (registry releaseIdle). Checked under the reservation mutex, then
+// on gAuto (the existing lock order), so a capture started in between is never
+// torn down.
 static void release_idle_playback(int generation) {
     std::lock_guard<std::mutex> lock(guestResourcesMutex);
     __block bool idle = false;
     dispatch_sync(gAuto, ^{ idle = generation == gSessionGen; });
     if (!idle || guestResources.count("playback")) return;
-    gCaptureRegistry.clear(rctl::SharedCapture::Playback);
-    audio_capture_set(false, NULL, 0);
+    if (gCaptureRegistry.releaseIdle(rctl::SharedCapture::Playback, audio_capture_desired())) audio_capture_set(false, NULL, 0);
 }
 
 

@@ -60,11 +60,13 @@ extern "C" size_t rctl_webrtc_controller_channel_buffered(const char *owner, int
     std::lock_guard<std::mutex> lock(channelMutex);
     return fakeChannels[{owner, channel}].queued;
 }
-// Sessions opened on a camera PeerConnection have the operations channel only.
+// Sessions opened on a camera PeerConnection have the operations channel only;
+// screen sessions carry every channel.
 static std::set<std::string> cameraOwners;
-extern "C" bool rctl_webrtc_controller_has_channel(const char *owner, int) {
+extern "C" unsigned rctl_webrtc_controller_channels(const char *owner) {
     std::lock_guard<std::mutex> lock(currentMutex);
-    return owner && !cameraOwners.count(owner);
+    if (!owner || cameraOwners.count(owner)) return 0;
+    return (1u << RCTL_CONTROLLER_TRANSFER) | (1u << RCTL_CONTROLLER_TERMINAL) | (1u << RCTL_CONTROLLER_AUDIO) | (1u << RCTL_CONTROLLER_ROOM_MIC);
 }
 
 #include "../core/net/ControllerDispatcher.cpp"
@@ -593,6 +595,11 @@ void testGoldenCases(const char *path) {
             for (size_t i = 0; i < std::size(spec::featureNames); ++i)
                 if (spec::featureNames[i] == feature.get<std::string>()) featureMask |= 1u << i;
         const std::string first = "golden-" + testCase["name"].get<std::string>(), second = first + "-second";
+        if (testCase.value("peer", std::string("screen")) == "camera") {
+            std::lock_guard<std::mutex> lock(currentMutex);
+            cameraOwners.insert(first);
+            cameraOwners.insert(second);
+        }
         setCurrent(first, true);
         setCurrent(second, true);
         std::string token;
@@ -960,18 +967,25 @@ void testCameraSession() {
     const std::string owner = "camera-pc";
     { std::lock_guard<std::mutex> lock(currentMutex); cameraOwners.insert(owner); }
     setCurrent(owner, true);
-    const json scopes = {"camera", "files.read", "screen.view", "terminal"};
+    const json scopes = {"audio.listen", "camera", "files.read", "screen.view", "terminal"};
     assert(call(owner, scopes, "camera.live.status", json::object()).contains("result"));
+    assert(call(owner, scopes, "camera.live.position", {{"position", "front"}}).contains("result"));
     assert(call(owner, scopes, "device.info", json::object()).contains("result"));
+    // No audio/room-mic channel to deliver packets, no transfer channel to
+    // export a recording: those starts are unavailable here, stops are not.
+    for (const char *op : {"audio.playback.start", "audio.microphone.start", "audio.record.start", "audio.record.status",
+                           "camera.record.start", "camera.record.stop", "camera.record.discard", "camera.record.status"})
+        assert(call(owner, scopes, op, json::object())["error"] == "operation_unavailable");
+    assert(call(owner, scopes, "audio.playback.stop", json::object()).contains("result"));
     assert(call(owner, scopes, "files.open", {{"path", "/var/mobile/Media/a.jpg"}})["error"] == "operation_unavailable");
     assert(call(owner, scopes, "camera.snapshot", json::object())["error"] == "operation_unavailable");
     assert(call(owner, scopes, "transfer.status", {{"transfer", "x"}})["error"] == "operation_unavailable");
     assert(call(owner, scopes, "terminal.status", json::object())["error"] == "operation_unavailable");
     assert(call(owner, scopes, "confirmation.issue", {{"operation", "terminal.open"}, {"args", {{"cols", 80}, {"rows", 24}}}})["error"] == "operation_unavailable");
-    assert(!sessionOf(owner)->terminal && deviceCalls(owner) == 2);
+    assert(!sessionOf(owner)->terminal && deviceCalls(owner) == 4);
     finish(owner);
     { std::lock_guard<std::mutex> lock(currentMutex); cameraOwners.erase(owner); }
-    std::cout << "camera session: operations served, transfer and terminal unavailable\n";
+    std::cout << "camera session: operations served; transfer, terminal, listen starts and recordings unavailable\n";
 }
 
 // Frames for a session without transfers are answered only while the peer reads.
