@@ -74,7 +74,8 @@ final class AppEnvironment {
                                sceneActive: lifecycle.$isActive.eraseToAnyPublisher())
     }
 
-    private static func makeDeviceOwnerAuthentication() -> DeviceOwnerAuthenticating {
+    /// Remote tools build their own (a fresh context per prompt either way).
+    static func makeDeviceOwnerAuthentication() -> DeviceOwnerAuthenticating {
 #if DEBUG
         switch DebugLaunch.argument("rctl-device-auth") {
         case "allow": return StubDeviceOwnerAuthentication(result: .authorized)

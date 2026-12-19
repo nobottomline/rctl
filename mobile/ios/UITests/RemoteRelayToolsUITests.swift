@@ -38,7 +38,7 @@ final class RemoteRelayToolsUITests: RctlUITestCase {
                        "/v1/script is never exposed to relay controllers")
         let respring = app.buttons["console-respring"]
         scroll(to: respring, in: app)
-        XCTAssertFalse(respring.isEnabled, "Respring waits for the confirmed transfer stage")
+        XCTAssertTrue(respring.isEnabled, "Respring is the confirmed system.respring with system.destructive")
     }
 
     func testRelayClipboardFetchesAndSends() {

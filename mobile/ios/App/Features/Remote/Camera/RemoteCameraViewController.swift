@@ -135,6 +135,9 @@ final class RemoteCameraViewController: UIViewController, RCSheetScrollable {
     }
 
     @objc private func handleDidEnterBackground() {
+        // Downloads in flight (LAN or the relay's transfer channel) stop with the app.
+        exportActionTask?.cancel()
+        stillActionTask?.cancel()
         viewModel.setAppActive(false)
     }
 
@@ -471,7 +474,10 @@ private final class RemoteCameraContentView: RCView {
             rearStillButton.isLoading = vm.capturingStillPosition == .back
             frontStillButton.isLoading = vm.capturingStillPosition == .front
             if vm.isLiveActive {
-                stillNoteLabel.text = "Stop live camera before taking a still photo."
+                // Over the relay this controller cannot stop a camera another viewer keeps live.
+                stillNoteLabel.text = vm.controlsLiveCapture
+                    ? "Stop live camera before taking a still photo."
+                    : "The camera is live. A still works once no one is watching it."
                 stillNoteLabel.isHidden = false
             } else {
                 stillNoteLabel.text = "Captures a full-resolution JPEG from the active foreground app."

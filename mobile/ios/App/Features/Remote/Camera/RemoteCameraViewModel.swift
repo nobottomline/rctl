@@ -145,7 +145,15 @@ final class RemoteCameraViewModel: ObservableObject {
     /// downloadable on this path; it can still be discarded.
     var hasFinishedRecording: Bool {
         guard let status, !status.recording else { return false }
-        return recordingExportAvailability.isAvailable ? status.hasDownloadableRecording : status.recordBytes > 0
+        return recordingExportAvailability.isAvailable ? isDownloadable(status) : status.recordBytes > 0
+    }
+
+    /// LAN downloads a finished recording by its device path; the relay
+    /// exports this controller's recording, which has none.
+    private func isDownloadable(_ status: DeviceCameraStatus) -> Bool {
+        cameraService?.exportsRecordingByOwnership == true
+            ? !status.recording && status.recordBytes > 0
+            : status.hasDownloadableRecording
     }
 
     var isLiveActive: Bool {
@@ -177,6 +185,9 @@ final class RemoteCameraViewModel: ObservableObject {
         isAppActive = active
         if !active {
             stopRecordingPoll()
+            // A download in flight stops with the app (LAN and relay); its
+            // partial files are deleted by the export task.
+            exportTask?.cancel()
         } else if isVisible {
             if isLocalCameraControlAvailable { refreshStatus() }
             updateRecordingPoll()
@@ -366,7 +377,9 @@ final class RemoteCameraViewModel: ObservableObject {
     func prepareRecordingExport() async -> ExportedCameraRecording? {
         guard !isCleanedUp, recordingAvailability.isAvailable, recordingExportAvailability.isAvailable,
               let cameraService else { return nil }
-        guard let status, status.hasDownloadableRecording, let remotePath = status.recordPath else {
+        let byOwnership = cameraService.exportsRecordingByOwnership
+        guard let status, isDownloadable(status),
+              let remotePath = status.recordPath ?? (byOwnership ? "" : nil) else {
             errorMessage = "No finished recording is available on the device."
             return nil
         }
@@ -473,7 +486,12 @@ final class RemoteCameraViewModel: ObservableObject {
             }
         }
         exportTask = task
-        return await task.value
+        // The export ends with its caller (closing the sheet, backgrounding).
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     func captureStill(position: DeviceCameraPosition) async -> (payload: CapturedImagePayload, image: UIImage)? {

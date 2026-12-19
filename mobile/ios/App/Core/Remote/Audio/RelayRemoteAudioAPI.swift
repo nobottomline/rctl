@@ -11,9 +11,11 @@ import RctlRealtime
 @MainActor
 final class RelayRemoteAudioAPI: RemoteAudioAPI {
     private let operations: ControllerOperationsClient
+    private let transfers: ControllerTransferClient?
 
-    init(operations: ControllerOperationsClient) {
+    init(operations: ControllerOperationsClient, transfers: ControllerTransferClient? = nil) {
         self.operations = operations
+        self.transfers = transfers
     }
 
     func setListen(_ on: Bool) async throws {
@@ -53,7 +55,7 @@ final class RelayRemoteAudioAPI: RemoteAudioAPI {
     }
 
     func recordingStatus() async throws -> RemoteMicRecordingStatus {
-        RemoteMicRecordingStatus(try await operations.microphoneRecordingStatus())
+        RemoteMicRecordingStatus(try await operations.microphoneRecordingStatus(), exportable: transfers != nil)
     }
 
     func setRecording(_ on: Bool) async throws {
@@ -64,11 +66,15 @@ final class RelayRemoteAudioAPI: RemoteAudioAPI {
         try await operations.discardMicrophoneRecording()
     }
 
-    /// `capture.download` needs the transfer channel, which this build does
-    /// not use yet. The capability gate keeps the control disabled.
-    func downloadRecording(path: String, to destination: URL,
+    /// `capture.download` streams this session's recording on the transfer
+    /// channel; `path` is nil over the relay and never used.
+    func downloadRecording(path: String?, to destination: URL,
                            progress: (@Sendable (Int64, Int64?) -> Void)?) async throws -> Int64 {
-        throw RemoteAudioAPIError.invalidRecording
+        guard let transfers else { throw RemoteAudioAPIError.invalidRecording }
+        let result = try await transfers.download(.capture(.microphone), to: destination,
+                                                  maximumBytes: UInt64(RemoteMicRecordingStatus.maximumBytes),
+                                                  progress: RelayRemoteTransfers.progress(progress))
+        return Int64(clamping: result.size)
     }
 
     func releaseCapture(listen: Bool, roomMicrophone: Bool) {
@@ -83,8 +89,9 @@ final class RelayRemoteAudioAPI: RemoteAudioAPI {
 
 extension RemoteMicRecordingStatus {
     /// A relay status names no device path: the file is downloaded by
-    /// handle over the transfer channel, never by path.
-    init(_ status: ControllerRecordingStatus) {
-        self.init(recording: status.recording, seconds: status.seconds, bytes: status.bytes, path: nil)
+    /// ownership over the transfer channel (`exportable`), never by path.
+    init(_ status: ControllerRecordingStatus, exportable: Bool = false) {
+        self.init(recording: status.recording, seconds: status.seconds, bytes: status.bytes, path: nil,
+                  exportableWithoutPath: exportable)
     }
 }

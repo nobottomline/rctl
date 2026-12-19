@@ -5,11 +5,15 @@ enum RemoteSystemError: LocalizedError, Equatable {
     case unavailable(RemoteFeatureBlock)
     /// The device answered but reported that the tweak did not change.
     case tweakNotChanged(String)
+    /// The relay names tweaks by a restricted file name; this one is outside it.
+    case unsupportedTweakName(String)
 
     var errorDescription: String? {
         switch self {
         case let .unavailable(block): block.message
         case let .tweakNotChanged(name): "The device did not change \(name). The list shows its current state."
+        case let .unsupportedTweakName(name):
+            "\(name) cannot be changed over the relay because of its file name. It works on a local network connection."
         }
     }
 }

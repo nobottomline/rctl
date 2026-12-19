@@ -8,6 +8,11 @@ enum RemoteFilesError: LocalizedError, Equatable, Sendable {
     case alreadyExists
     case directoryNotEmpty
     case targetIsDirectory(String)
+    /// A relay controller without `terminal` writes only inside /var/mobile.
+    case outsideUserArea
+    case protectedPath
+    /// Biometrics or passcode did not confirm a root-equivalent write.
+    case authentication(String)
     case device(String)
 
     var errorDescription: String? {
@@ -18,6 +23,9 @@ enum RemoteFilesError: LocalizedError, Equatable, Sendable {
         case .alreadyExists: "An item with that name already exists."
         case .directoryNotEmpty: "Only empty folders can be deleted."
         case let .targetIsDirectory(name): "A folder named \"\(name)\" is already there, so the file can't replace it."
+        case .outsideUserArea: "Over the relay, this controller can change files only inside /var/mobile. Changes elsewhere need terminal access."
+        case .protectedPath: "This location is protected on the device."
+        case let .authentication(message): message
         case let .device(message): message
         }
     }
@@ -39,7 +47,29 @@ protocol RemoteFilesService: Sendable {
         to remotePath: String,
         progress: (@Sendable (Int64, Int64?) -> Void)?
     ) async throws -> DeviceFileUploadResult
+    /// `replacing`: the person confirmed replacing an existing file. The
+    /// relay needs it to ask for the overwrite confirmation; the LAN upload
+    /// replaces either way.
+    @discardableResult
+    func uploadFile(
+        from localFile: URL,
+        to remotePath: String,
+        replacing: Bool,
+        progress: (@Sendable (Int64, Int64?) -> Void)?
+    ) async throws -> DeviceFileUploadResult
     func deleteFile(at path: String) async throws
+}
+
+extension RemoteFilesService {
+    @discardableResult
+    func uploadFile(
+        from localFile: URL,
+        to remotePath: String,
+        replacing: Bool,
+        progress: (@Sendable (Int64, Int64?) -> Void)?
+    ) async throws -> DeviceFileUploadResult {
+        try await uploadFile(from: localFile, to: remotePath, progress: progress)
+    }
 }
 
 /// Live LAN implementation backed by `RemoteDeviceServices.http(for:)`.

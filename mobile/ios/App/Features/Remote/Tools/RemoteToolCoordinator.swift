@@ -67,6 +67,7 @@ final class RemoteToolCoordinator {
     /// The session's device APIs for tools, picked by access path.
     var serviceFactory: RemoteToolServiceFactory {
         var factory = RemoteToolServiceFactory(services: services)
+        factory.ownerAuthentication = authentication
 #if DEBUG
         if services.isDemo, let sessionHost = host as? RemoteSessionViewController {
             factory.demo = .init(camera: sessionHost.demoCameraService, clipboard: sessionHost.demoClipboardService,

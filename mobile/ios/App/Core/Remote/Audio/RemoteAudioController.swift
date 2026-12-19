@@ -441,7 +441,7 @@ final class RemoteAudioController: ObservableObject {
     func exportRecording(into files: TemporaryShareFiles,
                          progress: (@Sendable (Int64, Int64?) -> Void)? = nil) async throws -> TemporaryShareFile {
         guard !exportingRecording, !recordingBusy, let api,
-              let status = recording, status.hasFile, let path = status.path else {
+              let status = recording, status.hasFile else {
             throw RemoteAudioAPIError.invalidRecording
         }
         if case .unavailable = availability(of: .microphoneRecording) { throw RemoteAudioAPIError.invalidRecording }
@@ -450,7 +450,7 @@ final class RemoteAudioController: ObservableObject {
         defer { exportingRecording = false }
         let file = try files.makeFile(named: "Microphone Recording.m4a")
         do {
-            let bytes = try await api.downloadRecording(path: path, to: file.url, progress: progress)
+            let bytes = try await api.downloadRecording(path: status.path, to: file.url, progress: progress)
             guard bytes > 0, Self.looksLikeMPEG4(file.url) else { throw RemoteAudioAPIError.invalidRecording }
             return file
         } catch {

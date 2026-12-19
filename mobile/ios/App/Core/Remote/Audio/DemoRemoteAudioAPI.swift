@@ -94,7 +94,7 @@ final class DemoRemoteAudioAPI: RemoteAudioAPI {
         hasRecording = false
     }
 
-    func downloadRecording(path: String, to destination: URL,
+    func downloadRecording(path: String?, to destination: URL,
                            progress: (@Sendable (Int64, Int64?) -> Void)?) async throws -> Int64 {
         await pause(700)
         // A minimal ISO media header; enough for the share sheet in the demo.

@@ -39,8 +39,8 @@ final class RemoteCameraCaptureUITests: RctlUITestCase {
 
     /// The relay demo's device keeps its camera running (as if another
     /// viewer watched it), so switching travels as `camera.live.position`.
-    /// Watching stays a media switch; stills need the local network.
-    func testCameraRelayDemoSwitchesOverOperationsAndKeepsStillsLocal() {
+    /// Watching stays a media switch; stills are `camera.snapshot` transfers.
+    func testCameraRelayDemoSwitchesOverOperationsAndOffersStills() {
         let app = launch([
             "--rctl-route=remote",
             "--rctl-remote-demo=live",
@@ -49,8 +49,8 @@ final class RemoteCameraCaptureUITests: RctlUITestCase {
         ])
         XCTAssertTrue(app.staticTexts["Camera"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["Watch camera"].waitForExistence(timeout: 5))
-        let lanOnly = app.staticTexts["Local network only"]
-        XCTAssertTrue(lanOnly.waitForExistence(timeout: 5), "Stills need the transfer channel")
+        let stillNote = app.staticTexts["The camera is live. A still works once no one is watching it."]
+        XCTAssertTrue(stillNote.waitForExistence(timeout: 5), "Stills travel on the transfer channel")
         let live = NSPredicate(format: "label CONTAINS %@", "Live")
         XCTAssertTrue(app.descendants(matching: .any).matching(live).firstMatch.waitForExistence(timeout: 5),
                       "camera.live.status answers over the relay")
@@ -72,7 +72,7 @@ final class RemoteCameraCaptureUITests: RctlUITestCase {
         XCTAssertTrue(app.buttons["Saved to Photos"].waitForExistence(timeout: 5))
     }
 
-    func testScreenshotRelayDemoCapturesDecodedFrame() {
+    func testScreenshotRelayDemoCapturesFullResolution() {
         let app = launch([
             "--rctl-route=remote",
             "--rctl-remote-demo=live",
@@ -81,7 +81,9 @@ final class RemoteCameraCaptureUITests: RctlUITestCase {
         ])
         XCTAssertTrue(app.staticTexts["Screenshot"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["Save to Photos"].waitForExistence(timeout: 8))
-        XCTAssertTrue(app.staticTexts["Captured from the live video stream."].waitForExistence(timeout: 5))
+        let full = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Full resolution")).firstMatch
+        XCTAssertTrue(full.waitForExistence(timeout: 5), "screen.snapshot streams on the transfer channel")
+        XCTAssertFalse(app.staticTexts["Captured from the live video stream."].exists)
     }
 
     func testClipboardDemoLoadsAndSendsText() {

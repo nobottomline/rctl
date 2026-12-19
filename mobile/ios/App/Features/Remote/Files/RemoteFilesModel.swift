@@ -101,13 +101,7 @@ final class RemoteFilesModel: ObservableObject {
     ) {
         self.services = services
         self.fileStore = fileStore
-        if let service {
-            self.service = service
-        } else if services.isDemo {
-            self.service = DemoRemoteFilesService()
-        } else {
-            self.service = LiveRemoteFilesService(services: services)
-        }
+        self.service = service ?? RemoteToolServiceFactory(services: services).files()
         self.currentPath = DeviceFilePath.normalize(initialPath) ?? "/"
         self.canWrite = services.availability(of: .filesWrite).isAvailable
 
@@ -345,6 +339,7 @@ final class RemoteFilesModel: ObservableObject {
             do {
                 let listing = try await service.listDirectory(at: target)
                 guard !Task.isCancelled, self.transferToken == token else { return }
+                var replacing = false
                 if let existing = listing.entries.first(where: { $0.name == filename }) {
                     if existing.isDirectory { throw RemoteFilesError.targetIsDirectory(filename) }
                     let decision = OneShotDecision()
@@ -357,6 +352,7 @@ final class RemoteFilesModel: ObservableObject {
                         onFinish(.declined)
                         return
                     }
+                    replacing = true
                 }
 
                 let localSize = (try? FileManager.default.attributesOfItem(atPath: staged.url.path)[.size] as? NSNumber)?.int64Value
@@ -380,7 +376,8 @@ final class RemoteFilesModel: ObservableObject {
                         )
                     }
                 }
-                let reply = try await service.uploadFile(from: staged.url, to: destination, progress: onProgress)
+                let reply = try await service.uploadFile(from: staged.url, to: destination, replacing: replacing,
+                                                         progress: onProgress)
                 guard !Task.isCancelled, !self.isEnded, self.transferToken == token else { return }
                 self.finishTransfer(token)
                 onFinish(.uploaded(name: filename, bytes: reply.bytes))

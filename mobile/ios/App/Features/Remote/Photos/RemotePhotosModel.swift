@@ -60,13 +60,7 @@ final class RemotePhotosModel: ObservableObject {
         photoSaver: any RemotePhotoLibrarySaving = SystemRemotePhotoLibrarySaver.shared
     ) {
         self.services = services
-        if let service {
-            self.service = service
-        } else if services.isDemo {
-            self.service = DemoRemotePhotosService()
-        } else {
-            self.service = LiveRemotePhotosService(services: services)
-        }
+        self.service = service ?? RemoteToolServiceFactory(services: services).photos()
         self.thumbnailCache = thumbnailCache
         self.fileStore = fileStore
         self.photoSaver = photoSaver

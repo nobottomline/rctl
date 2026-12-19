@@ -94,9 +94,9 @@ final class FakeRemoteAudioAPI: RemoteAudioAPI {
         status = .idle
     }
 
-    func downloadRecording(path: String, to destination: URL,
+    func downloadRecording(path: String?, to destination: URL,
                            progress: (@Sendable (Int64, Int64?) -> Void)?) async throws -> Int64 {
-        calls.append("download \(path)")
+        calls.append("download \(path ?? "")")
         let data = download ?? Data()
         let handle = try FileHandle(forWritingTo: destination)
         handle.write(data)

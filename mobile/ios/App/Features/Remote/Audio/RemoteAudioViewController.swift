@@ -71,6 +71,14 @@ final class RemoteAudioViewController: UIViewController, RCSheetScrollable {
         renderer.observe(controller)
         lastMessage = controller.message
         renderer.renderNow()
+        // A recording download (LAN or the relay's transfer channel) stops
+        // with the app; its partial file is deleted.
+        NotificationCenter.default.addObserver(self, selector: #selector(applicationDidEnterBackground),
+                                               name: UIApplication.didEnterBackgroundNotification, object: nil)
+    }
+
+    @objc private func applicationDidEnterBackground() {
+        shareTask?.cancel()
     }
 
     override func viewWillAppear(_ animated: Bool) {

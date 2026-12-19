@@ -18,6 +18,21 @@ final class LiveRemoteScreenshotService: RemoteScreenshotServicing {
     }
 }
 
+/// `screen.snapshot` over the relay: the same full-resolution PNG, streamed
+/// on the screen peer's transfer channel within the LAN size bound.
+final class RelayRemoteScreenshotService: RemoteScreenshotServicing {
+    private let transfers: ControllerTransferClient
+
+    init(transfers: ControllerTransferClient) {
+        self.transfers = transfers
+    }
+
+    func captureFullResolutionPNG() async throws -> Data {
+        try await RelayRemoteTransfers.data(.screenSnapshot, transfers: transfers,
+                                            maximumBytes: ControllerTransferBounds.screenshotBytes)
+    }
+}
+
 final class DemoRemoteScreenshotService: RemoteScreenshotServicing {
     func captureFullResolutionPNG() async throws -> Data {
         await MainActor.run {
@@ -141,10 +156,11 @@ enum RemoteScreenshotCaptureError: LocalizedError, Equatable, Sendable {
 }
 
 /// Orchestrates screenshot capture respecting `.screenshotFull` and `.screenshotFrame`:
-/// - LAN (`.screenshotFull` available): tries `/v1/screenshot` first, rotates upright
-///   with `deviceOrientation`; on failure falls back to the latest decoded frame when
-///   `.screenshotFrame` is available.
-/// - Relay (only `.screenshotFrame` available): captures the latest decoded frame directly.
+/// - `.screenshotFull` available (LAN `/v1/screenshot`, or `screen.snapshot`
+///   on the relay's transfer channel): full resolution first, rotated upright
+///   with `deviceOrientation`; on failure it falls back to the latest decoded
+///   frame when `.screenshotFrame` is available.
+/// - Otherwise (an older relay device): the latest decoded frame directly.
 @MainActor
 final class RemoteScreenshotCapturer {
     private let services: RemoteDeviceServices

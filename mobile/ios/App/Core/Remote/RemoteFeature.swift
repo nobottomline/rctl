@@ -38,7 +38,8 @@ enum RemoteCapability: String, CaseIterable, Sendable {
     case respring
     case system
     case systemDestructive
-    /// Full-resolution PNG from the device capture surface (LAN).
+    /// Full-resolution PNG from the device capture surface (LAN, or
+    /// `screen.snapshot` over the relay's transfer channel).
     case screenshotFull
     /// The latest decoded video frame, on any path that shows video.
     case screenshotFrame
@@ -56,8 +57,8 @@ enum RemoteFeatureBlock: Equatable, Sendable {
     /// The relay offers native controllers no route for this feature; it
     /// works over a direct local connection.
     case localNetworkOnly
-    /// The relay will carry this once the transfer channel ships in the app;
-    /// until then it works over a direct local connection.
+    /// The relay does not carry this yet; it works over a direct local
+    /// connection.
     case relayLater
     /// Relay operations travel on the screen connection; the session shows
     /// the camera instead.
@@ -159,7 +160,7 @@ struct RemoteFeatureContext: Equatable, Sendable {
         if !isLocal {
             if rule.relayLater { return .unavailable(.relayLater) }
             if !rule.relayOperations.isEmpty {
-                if let block = relayOperationsGrantBlock(rule.relayOperations) { return .unavailable(block) }
+                if let block = relayOperationsGrantBlock(rule.relayOperations, kind: rule.relayKind) { return .unavailable(block) }
                 if rule.relayNeedsControllerIdentity, let block = controllerIdentityBlock { return .unavailable(block) }
                 if let block = relayOperationsChannelBlock(rule.relayOperations) { return .unavailable(block) }
                 if let channel = rule.relayChannel, !open(channel) { return .unavailable(.notConnected) }
@@ -227,15 +228,17 @@ struct RemoteFeatureContext: Equatable, Sendable {
     // A relay capability carried by controller operations exists only when
     // the device advertises every operation's feature in the relay device
     // list, the controller holds every operation's scope (both from the
-    // generated table), and this peer has the operations channel open.
-    // There is no fallback to any other route.
+    // generated table; `kind` picks the scope of `capture.download`), and
+    // this peer has the operations channel open, plus the transfer channel
+    // for operations of the transfer feature. There is no fallback to any
+    // other route.
 
     /// The device serves every operation and the grant holds every scope.
-    private func relayOperationsGrantBlock(_ names: [String]) -> RemoteFeatureBlock? {
+    private func relayOperationsGrantBlock(_ names: [String], kind: String?) -> RemoteFeatureBlock? {
         let operations = names.compactMap(ControllerOperationsContract.operation(named:))
         guard operations.count == names.count else { return .localNetworkOnly }
         // Every operation travels on `controller-operations`, whatever
-        // feature carries its effect (the terminal's bytes, for one).
+        // feature carries its effect (a transfer's bytes, the terminal's).
         guard deviceFeatures?.contains(ControllerOperationsContract.operationsFeature) ?? false else {
             return .localNetworkOnly
         }
@@ -243,28 +246,34 @@ struct RemoteFeatureContext: Equatable, Sendable {
             return .localNetworkOnly
         }
         for operation in operations {
-            guard let scope = ControllerOperationsContract.scope(of: operation) else { return .localNetworkOnly }
+            guard let scope = ControllerOperationsContract.scope(of: operation, kind: kind) else { return .localNetworkOnly }
             if !(scopes?.contains(scope) ?? false) { return .missingScope(scope) }
         }
         return nil
     }
 
-    /// This peer has the operations channel open and may carry them.
+    /// This peer has the operations channel open and may carry them, plus
+    /// the transfer channel for operations of the transfer feature.
     private func relayOperationsChannelBlock(_ names: [String]) -> RemoteFeatureBlock? {
         let channelOpen = open(ControllerOperationsContract.operationsChannel)
+        let needsTransfer = names.contains {
+            ControllerOperationsContract.operation(named: $0)?.feature == ControllerOperationsContract.transferFeature
+        }
         if showsCamera {
             // Current devices also open the channel on the camera peer (no
             // feature is advertised: the open channel is the signal); older
             // ones do not. That peer has no audio, room-mic or transfer
-            // channel, so Talk routing and listening starts stay on the
-            // screen peer, and recordings too unless the relay names this
-            // controller to the device.
+            // channel, so Talk routing, listening starts and every transfer
+            // stay on the screen peer, and recordings too unless the relay
+            // names this controller to the device.
             let shared = sharesControllerResources
             if !channelOpen || names.contains(where: { Self.isScreenPeerOnly($0, sharedPrincipal: shared) }) {
                 return .screenViewOnly
             }
         }
-        return channelOpen ? nil : .notConnected
+        guard channelOpen else { return .notConnected }
+        if needsTransfer, !open(ControllerOperationsContract.transferChannel) { return .notConnected }
+        return nil
     }
 
     struct Rule {
@@ -280,10 +289,12 @@ struct RemoteFeatureContext: Equatable, Sendable {
         /// by their names in `protocol/controller-operations.json`. Their
         /// scopes and device features come from the generated table.
         var relayOperations: [String] = []
+        /// The `kind` argument of a kind-scoped operation (`capture.download`).
+        var relayKind: String?
         /// A DataChannel besides `controller-operations` that must be open on
         /// the relay (the terminal's byte stream). Ignored on LAN.
         var relayChannel: String?
-        /// Planned for the relay's transfer channel; not offered there yet.
+        /// Not offered over the relay yet.
         var relayLater = false
         /// Over the relay, offered only when the relay and the device both
         /// support controller identity.
@@ -311,9 +322,10 @@ struct RemoteFeatureContext: Equatable, Sendable {
 
         init(relay: Bool = false, scope: String? = nil, extraScope: String? = nil,
              deviceFeature: String? = nil, channel: String? = nil, extraChannel: String? = nil,
-             requiresPeer: Bool = false, relayOperations: [String] = [], relayChannel: String? = nil,
-             relayLater: Bool = false, relayNeedsControllerIdentity: Bool = false) {
+             requiresPeer: Bool = false, relayOperations: [String] = [], relayKind: String? = nil,
+             relayChannel: String? = nil, relayLater: Bool = false, relayNeedsControllerIdentity: Bool = false) {
             self.relayOperations = relayOperations
+            self.relayKind = relayKind
             self.relayChannel = relayChannel
             self.relayLater = relayLater
             self.relayNeedsControllerIdentity = relayNeedsControllerIdentity
@@ -352,8 +364,9 @@ struct RemoteFeatureContext: Equatable, Sendable {
         case .microphoneRecording:
             Rule(deviceFeature: "audio.room_mic",
                  relayOperations: ["audio.record.start", "audio.record.stop", "audio.record.discard", "audio.record.status"])
-        // `capture.download` needs the transfer channel (Stage 2).
-        case .microphoneRecordingExport: Rule(deviceFeature: "audio.room_mic", relayLater: true)
+        // `capture.download` streams the session's recording on the transfer channel.
+        case .microphoneRecordingExport:
+            Rule(deviceFeature: "audio.room_mic", relayOperations: ["capture.download"], relayKind: "microphone")
         // Opening the camera track is itself the capture lease, so relay
         // controllers can watch the last selected camera without HTTP.
         case .cameraLive: Rule(relay: true, scope: "camera", deviceFeature: "camera.live")
@@ -368,15 +381,22 @@ struct RemoteFeatureContext: Equatable, Sendable {
                  relayOperations: ["camera.record.start", "camera.record.stop", "camera.record.discard", "camera.record.status"],
                  relayNeedsControllerIdentity: true)
         // `capture.download` on the screen peer's controller-transfer
-        // channel, once the app has a transfer client. It needs controller
-        // identity too: a recording made on the camera peer is the
-        // controller's, and the screen peer is the only one that can export it.
-        case .cameraRecordingExport: Rule(deviceFeature: "camera.live", relayLater: true)
-        case .cameraStill: Rule(deviceFeature: "camera.live")
-        case .files: Rule(deviceFeature: "files.streaming")
-        case .filesWrite: Rule(deviceFeature: "files.streaming")
-        case .photos: Rule(deviceFeature: "media.library")
-        case .photosDelete: Rule(deviceFeature: "media.library")
+        // channel. It needs controller identity too: a recording made on the
+        // camera peer is the controller's, and the screen peer is the only
+        // one that can export it.
+        case .cameraRecordingExport:
+            Rule(deviceFeature: "camera.live", relayOperations: ["capture.download"], relayKind: "camera",
+                 relayNeedsControllerIdentity: true)
+        // A private still through the foreground app, on the screen peer.
+        case .cameraStill: Rule(deviceFeature: "camera.live", relayOperations: ["camera.snapshot"])
+        // Reads see the whole filesystem except protected paths; writes stay
+        // inside /var/mobile unless the controller also holds `terminal`.
+        case .files: Rule(deviceFeature: "files.streaming", relayOperations: ["files.list", "files.stat", "files.open"])
+        case .filesWrite:
+            Rule(deviceFeature: "files.streaming",
+                 relayOperations: ["files.upload.begin", "files.upload.commit", "files.upload.cancel", "files.delete"])
+        case .photos: Rule(deviceFeature: "media.library", relayOperations: ["media.browse", "media.preview", "media.original"])
+        case .photosDelete: Rule(deviceFeature: "media.library", relayOperations: ["media.delete"])
         // The shell opens with a confirmed `terminal.open` (the app asks for
         // Face ID or the passcode first); its bytes need the terminal channel,
         // which the device opens on the screen peer only.
@@ -394,8 +414,12 @@ struct RemoteFeatureContext: Equatable, Sendable {
         case .system: Rule(relayOperations: ["system.inventory", "system.pkg_meta", "system.pkg_files", "system.owner"])
         case .quality: Rule(relayOperations: ["screen.quality.get", "screen.quality.set"])
         // `/v1/script` is never exposed to relay controllers.
-        case .automation, .screenshotFull: Rule()
-        case .respring, .systemDestructive: Rule(deviceFeature: "destructive.confirmation")
+        case .automation: Rule()
+        case .screenshotFull: Rule(relayOperations: ["screen.snapshot"])
+        // Confirmed operations: a single-use device token per action.
+        case .respring: Rule(deviceFeature: "destructive.confirmation", relayOperations: ["system.respring"])
+        case .systemDestructive:
+            Rule(deviceFeature: "destructive.confirmation", relayOperations: ["system.tweak_toggle", "system.package_remove"])
         case .screenshotFrame: Rule(relay: true, scope: "screen.view", requiresPeer: true)
         case .pointer: Rule(relay: true, scope: "device.control", channel: "pointer", extraChannel: "pointer-motion")
         case .macros, .hardwareButtons, .keyboard: Rule(relay: true, scope: "device.control", channel: "control")

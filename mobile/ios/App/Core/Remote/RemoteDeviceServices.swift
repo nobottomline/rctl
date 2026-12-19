@@ -11,6 +11,8 @@ import RctlRealtime
 /// - `operations` exists only for relay sessions: typed, scope-checked
 ///   requests on the screen peer's `controller-operations` channel
 ///   (protocol/controller-operations-v1.md). Never set for LAN.
+/// - `transfers` exists only for relay sessions: file bytes on the screen
+///   peer's `controller-transfer` channel, opened through `operations`.
 /// - `realtime` is the screen peer. Media lanes (audio, Talk, pointer) attach
 ///   to it and stop with it.
 ///
@@ -21,6 +23,7 @@ import RctlRealtime
 final class RemoteDeviceServices {
     let http: LocalDeviceHTTP?
     let operations: ControllerOperationsClient?
+    let transfers: ControllerTransferClient?
     let realtime: RctlRealtimeSession
     let deviceName: String
     /// Debug demo (`--rctl-remote-demo`): no device, no network. Tools use
@@ -37,11 +40,13 @@ final class RemoteDeviceServices {
 
     private var cleanups: [() -> Void] = []
 
-    init(http: LocalDeviceHTTP?, operations: ControllerOperationsClient? = nil, realtime: RctlRealtimeSession,
+    init(http: LocalDeviceHTTP?, operations: ControllerOperationsClient? = nil,
+         transfers: ControllerTransferClient? = nil, realtime: RctlRealtimeSession,
          deviceName: String, featureContext: RemoteFeatureContext, isDemo: Bool = false) {
         self.http = http
-        // A LAN session never talks to the relay operations channel.
+        // A LAN session never talks to the relay controller channels.
         self.operations = http == nil ? operations : nil
+        self.transfers = http == nil && operations != nil ? transfers : nil
         self.isDemo = isDemo
         self.realtime = realtime
         self.deviceName = deviceName
@@ -90,6 +95,7 @@ final class RemoteDeviceServices {
         cleanups.removeAll()
         pending.reversed().forEach { $0() }
         http?.invalidate()
+        transfers?.cancelAll()
         operations?.transportDidClose()
     }
 }

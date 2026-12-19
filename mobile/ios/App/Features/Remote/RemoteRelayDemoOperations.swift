@@ -5,7 +5,8 @@ import RctlRealtime
 /// An in-memory device behind the `controller-operations` channel, for the
 /// relay demo (`--rctl-remote-demo-path=relay`) and UI tests. It answers the
 /// Stage 1 operations with invented data after a short delay, like a device
-/// across the relay. No network, no real identifiers.
+/// across the relay, and hands transfer operations to its
+/// `controller-transfer` side. No network, no real identifiers.
 final class RemoteRelayDemoOperations: ControllerOperationsTransport, @unchecked Sendable {
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "com.greatlove.rctl.demo-operations")
@@ -28,12 +29,25 @@ final class RemoteRelayDemoOperations: ControllerOperationsTransport, @unchecked
     /// A stopped recording stays on the device, owned, until it is discarded.
     private var cameraRecordingKept = false
 
-    /// A client bound to a fresh demo device, and that device's terminal channel.
-    static func makeDevice() -> (client: ControllerOperationsClient, terminal: RemoteRelayDemoTerminal) {
+    /// The transfer side: files, Photos, snapshots, recordings and the
+    /// confirmed destructive operations.
+    private let transfers = RemoteRelayDemoTransfers()
+
+    /// A client bound to a fresh demo device.
+    static func makeClient() -> ControllerOperationsClient {
+        makeDevice().client
+    }
+
+    /// Operations and transfer clients bound to one fresh demo device, and
+    /// that device's terminal channel.
+    static func makeDevice() -> (client: ControllerOperationsClient, transfers: ControllerTransferClient,
+                                 terminal: RemoteRelayDemoTerminal) {
         let peer = RemoteRelayDemoOperations()
         let client = ControllerOperationsClient(transport: peer)
         peer.client = client
-        return (client, peer.terminal)
+        let transfers = ControllerTransferClient(operations: client, transport: peer.transfers)
+        peer.transfers.client = transfers
+        return (client, transfers, peer.terminal)
     }
 
     func sendControllerOperation(_ request: Data) -> ControllerOperationsSendResult {
@@ -41,6 +55,13 @@ final class RemoteRelayDemoOperations: ControllerOperationsTransport, @unchecked
               let id = (object["id"] as? NSNumber)?.uint64Value,
               let op = object["op"] as? String,
               let args = object["args"] as? [String: Any] else { return .closed }
+        // The terminal answers its own confirmation (`terminal.open`); the
+        // transfer side every other confirmed or transfer operation.
+        let terminalConfirmation = op == "confirmation.issue" && args["operation"] as? String == "terminal.open"
+        if !terminalConfirmation, RemoteRelayDemoTransfers.operations.contains(op) {
+            transfers.handle(id: id, op, args) { [weak self] reply in self?.client?.receive(reply) }
+            return .sent
+        }
         lock.lock()
         let reply: Reply = switch terminal.answer(op, args) {
         case let .success(result)?: .success(result)

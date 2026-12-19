@@ -449,36 +449,43 @@ the screen, decides what a tool may do:
 | Talk (phone microphone to iPad) | yes | `microphone.talk` (`mic-in`); the route is per session (`talk.route.*`) |
 | Live camera | yes, with front/back switch | `camera`; the track is the lease |
 | Listen (iPad playback), room microphone | yes | `audio.listen`: `audio.playback.*` / `audio.microphone.*` join shared capture, packets on `audio` / `room-mic` |
-| Microphone recording | yes, with download | `audio.listen`: start, stop, discard, status, also while showing the camera when relay and device support controller identity; download waits for the transfer client |
+| Microphone recording | yes, with download | `audio.listen`: start, stop, discard, status, also while showing the camera when relay and device support controller identity; saving is `capture.download` on the screen peer's transfer channel |
 | iPad speaker | yes | `device.control` (`audio.output.*`) |
 | Camera switch | yes | `camera`; also while showing the camera on current devices |
-| Camera recording | yes, with download | `camera`: start, stop, discard, status while showing the camera, when the relay and the device both advertise `controller.identity_v1`; download waits for the transfer client |
-| Camera stills, full-resolution screenshot | yes | no (transfer channel) |
+| Camera recording | yes, with download | `camera`: start, stop, discard, status while showing the camera, when the relay and the device both advertise `controller.identity_v1`; saving is `capture.download` on the screen peer's transfer channel |
+| Camera stills | yes | `camera`: `camera.snapshot` on the transfer channel; refused while the camera is live |
 | Console: device info, diagnostics | yes | `screen.view` |
 | Console: apps, URLs, typed text, alerts, effects, brightness | yes | `device.control`; typed text is US-ASCII only |
 | Console scripts (`/v1/script`) | yes | never |
 | Clipboard, orientation, pasted Unicode text | yes | `device.control`; clipboard text up to 32 KiB |
 | Quality | yes | `screen.view`; refused while a LAN `/stream` viewer is connected |
 | System inventory (packages, tweaks, libraries, owners) | yes | `device.control`, read-only |
-| Tweak toggle, package removal, respring | yes | no (confirmed operations of the transfer stage) |
-| Files, Photos | yes | no (transfer channel) |
+| Tweak toggle, package removal, respring | yes | `system.destructive`: confirmed operations, one single-use token each; rctl and protected packages are refused |
+| Files: browse, download | yes | `files.read`: the whole filesystem except protected paths |
+| Files: upload, replace, delete | yes | `files.write`, inside /var/mobile; replace and delete need a token. Outside /var/mobile also `terminal`, then Face ID or the passcode (a phone passcode is required) before the token |
+| Photos | yes | `files.read`: browse, thumbnails, previews, originals; search matches names on the phone. `files.write`: delete with a token |
 | Terminal | yes (`/ws/term`) | `terminal` on `controller-terminal`; every open needs Face ID, Touch ID or the passcode, then a single-use token |
-| Screenshot | full-resolution PNG | latest decoded frame |
+| Screenshot | full-resolution PNG | full-resolution PNG (`screen.snapshot`); the latest decoded frame on devices without the transfer channel |
 
 Relay controllers have no generic device tunnel (see
 [CONTROLLER-AUTH.md](CONTROLLER-AUTH.md#relay-administration)); `/proxy`,
 `/stream` and `/term` stay browser-only. The relay rows above travel on the
 current peer's `controller-operations` channel (the screen, or the camera on
 current devices)
-([controller operations v1](../protocol/controller-operations-v1.md)). A relay
+([controller operations v1](../protocol/controller-operations-v1.md)). Rows
+that move bytes (files, Photos, stills, screenshots, recording exports) and
+the confirmed system actions also need the screen peer's
+`controller-transfer` channel
+([transfer v2](../protocol/datachannel/controller-transfer-v2.md)). A relay
 capability is offered only when the relay device list advertises
-`controller.operations_v1`, the channel is open on the current peer and the
-controller holds the scope the generated operation table names for each of
-its operations; otherwise it stays "Local network only", and there is no
-fallback route. Rows marked "no" are shown as unavailable with that reason;
-recording downloads say they are not on the relay yet. The device already
-offers the `controller-transfer` channel for those rows; a row changes only
-once the app uses it and that device path is physically qualified.
+`controller.operations_v1` (and `controller.transfer_v2` for those rows), the
+channels are open on the current peer and the controller holds the scope the
+generated operation table names for each of its operations
+(`capture.download` takes the scope of its `kind`); otherwise it stays "Local
+network only", and there is no fallback route. Rows marked "no" are shown as
+unavailable with that reason. The transfer rows are implemented in the app
+and host-tested against an in-memory device; they are not yet qualified on a
+physical iPad over a real relay.
 
 The relay terminal also needs `controller.terminal_v1` in the device list
 and the `controller-terminal` channel open on the screen peer (the camera
@@ -504,21 +511,52 @@ Invariants:
   capabilities, never the access path.
 - Operations use the current peer's channel, whatever it shows. Devices open
   `controller-operations` on the camera peer too (its own lease, no transfer,
-  terminal, `audio` or `room-mic` channel; `talk.route.set` and listening
-  starts answer `operation_unavailable` there); the channel opening is the
-  signal, no feature is advertised. Older devices open it only on the screen
-  peer: while a relay session shows the camera without that channel,
-  operation-backed capabilities report "Screen view only".
+  terminal, `audio` or `room-mic` channel; `talk.route.set`, listening starts
+  and every transfer and terminal operation answer `operation_unavailable`
+  there); the channel opening is the signal, no feature is advertised. Older
+  devices open it only on the screen peer: while a relay session shows the
+  camera without that channel, operation-backed capabilities report "Screen
+  view only", and transfer rows report it on every device.
 - Recordings work on the camera peer only when the relay (`/v1/capabilities`)
   and the device (relay device list) both advertise `controller.identity_v1`:
   the relay then names this controller to the device, and the recording
   belongs to the controller across its screen and camera peers. Otherwise
   camera recording over the relay says it is not on the relay yet (older
   relay) or not supported (older device), and microphone recording stays on
-  the screen peer. The app shows one peer at a time, and the device releases a
-  controller's recording when its last peer closes, so leaving the camera
-  view discards an unexported camera recording until export arrives with the
-  transfer client.
+  the screen peer. The device releases a controller's recording when its last
+  peer closes, so switching between screen and camera connects the new peer
+  before the old one is stopped (make before break); the old peer is kept no
+  longer than the switch and the new one is released if it fails. The
+  recording is exported with `capture.download` on the screen peer.
+- `ControllerTransferClient` (RctlRealtime) moves the bytes. Downloads go
+  straight to an owner-only temporary file through one serial write queue
+  with a bounded backlog (a transfer that outruns the disk fails instead of
+  growing memory), and the file's SHA-256 is checked against
+  `transfer.finish` before a tool sees it. Frames follow the device's
+  receiver rules; anything after a download's eof is refused without
+  touching it. Frames that arrive before their opening reply are held in a
+  bounded buffer. Uploads hash the staged file first, send 16 KiB frames
+  while the channel buffers less than 256 KiB and the device has acknowledged
+  all but 4 MiB, read `transfer.status` when acks stop (the device drops them
+  under load), and commit with the digest. At most four downloads run at
+  once, like the device's limit; a cancelled opening that is answered late is
+  cancelled on the device at once.
+- When the transfer channel closes (the peer is replaced), a file or Photos
+  original reopens at the bytes already stored with its first `etag`, a
+  preview or recording export restarts, and a snapshot fails rather than
+  being taken again. An upload continues only if the device session still
+  knows it (`transfer.status`); after a new session it fails and is retried by
+  the person. Resume state lives in the running call only, never on disk.
+  Closing the tool, backgrounding and the session's end cancel transfers on
+  the device and delete their files.
+- Relay file writes stay inside /var/mobile. A controller without `terminal`
+  is told so before anything is sent (the device also refuses links out of
+  the area). With `terminal`, every write that needs a token (replace,
+  delete, outside /var/mobile) asks for Face ID, Touch ID or the passcode
+  first, and refuses a phone without a passcode, because only the device can
+  tell whether a link makes a path inside /var/mobile a system path; an
+  upload the device answers with `confirmation_required` asks then and
+  retries with a token.
 - The operations client mirrors the contract's limits (six outstanding, 120
   per second, request and reply size) and refuses locally instead of
   queueing. A timed-out or cancelled request keeps its slot until the late

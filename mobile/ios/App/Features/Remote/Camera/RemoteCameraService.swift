@@ -10,6 +10,10 @@ protocol RemoteCameraServicing: Sendable {
     /// the relay, where the camera track itself is the lease and watching
     /// is a session media switch.
     var startsLiveCapture: Bool { get }
+    /// The recording is exported as this controller's own (`capture.download`
+    /// over the relay), so a status without a device path is still
+    /// downloadable. False on LAN, which downloads by path.
+    var exportsRecordingByOwnership: Bool { get }
     func status(renewLease: Bool) async throws -> DeviceCameraStatus
     func setLive(enabled: Bool, position: DeviceCameraPosition, fps: Int, bitrate: Int) async throws -> DeviceCameraStatus
     func setRecording(_ enabled: Bool) async throws -> DeviceCameraStatus
@@ -24,6 +28,7 @@ protocol RemoteCameraServicing: Sendable {
 
 extension RemoteCameraServicing {
     var startsLiveCapture: Bool { true }
+    var exportsRecordingByOwnership: Bool { false }
 }
 
 /// Live LAN camera client backed by `LocalDeviceHTTP`.

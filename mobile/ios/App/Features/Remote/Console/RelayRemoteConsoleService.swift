@@ -2,9 +2,9 @@ import Foundation
 import RctlRealtime
 
 /// Console over the relay's controller operations. Device information and
-/// diagnostics need `screen.view`; actions need `device.control`. Scripts
-/// (`/v1/script`) are never exposed to relay controllers, and respring needs
-/// the confirmed transfer-stage operation, so both stay unavailable here.
+/// diagnostics need `screen.view`; actions need `device.control`; respring
+/// is the confirmed `system.respring` (`system.destructive`). Scripts
+/// (`/v1/script`) are never exposed to relay controllers.
 @MainActor
 final class RelayRemoteConsoleService: RemoteConsoleServicing {
     private let services: RemoteDeviceServices
@@ -88,7 +88,6 @@ final class RelayRemoteConsoleService: RemoteConsoleServicing {
     }
 
     func respring() async throws {
-        _ = try client(for: .respring)
-        throw RemoteConsoleError.unavailable(.localNetworkOnly)
+        try await client(for: .respring).respring()
     }
 }
