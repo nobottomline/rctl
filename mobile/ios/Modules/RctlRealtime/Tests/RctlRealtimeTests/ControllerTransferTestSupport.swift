@@ -68,6 +68,11 @@ final class FakeTransferDevice: ControllerOperationsTransport, ControllerTransfe
     /// Opening replies wait for `releaseReplies()`.
     var holdOpeningReplies = false
     var openingReplyOverride: String?
+    /// Scripted responses apply to both cancellation operations in order.
+    enum CancelResponse: Sendable {
+        case congested, closed, noReply, refusal(String)
+    }
+    var cancelResponses: [CancelResponse] = []
     /// `transfer.cancel` replies wait for `releaseCancels()`.
     var holdCancels = false
     private var heldCancels: [@Sendable () -> Void] = []
@@ -208,7 +213,20 @@ final class FakeTransferDevice: ControllerOperationsTransport, ControllerTransfe
               let id = (object["id"] as? NSNumber)?.uint64Value,
               let op = object["op"] as? String,
               let args = object["args"] as? [String: Any] else { return .closed }
-        lock.withLock { recorded.append(Request(op: op, args: args)) }
+        let response: CancelResponse? = lock.withLock {
+            recorded.append(Request(op: op, args: args))
+            guard op == "transfer.cancel" || op == "files.upload.cancel", !cancelResponses.isEmpty else { return nil }
+            return cancelResponses.removeFirst()
+        }
+        switch response {
+        case .congested: return .congested
+        case .closed: return .closed
+        case .noReply: return .sent
+        case .refusal(let code):
+            queue.async { [weak self] in self?.reply(id, #""error":"\#(code)""#) }
+            return .sent
+        case nil: break
+        }
         let arguments = UncheckedArguments(value: args)
         queue.async { [weak self] in self?.answer(id: id, op: op, args: arguments.value) }
         return .sent
@@ -403,10 +421,11 @@ func randomData(_ count: Int) -> Data {
 }
 
 func makeTransferClient(limits: ControllerTransferClient.Limits = .init(),
+                        operationLimits: ControllerOperationsClient.Limits = .init(),
                         writeQueue: DispatchQueue? = nil) -> (ControllerTransferClient, FakeTransferDevice) {
     let device = FakeTransferDevice()
     // The transfer client keeps the operations client alive.
-    let operations = ControllerOperationsClient(transport: device)
+    let operations = ControllerOperationsClient(transport: device, limits: operationLimits)
     let client: ControllerTransferClient = if let writeQueue {
         ControllerTransferClient(operations: operations, transport: device, limits: limits, writeQueue: writeQueue)
     } else {
