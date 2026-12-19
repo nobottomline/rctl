@@ -144,6 +144,7 @@ struct RemoteFeatureContext: Equatable, Sendable {
             if rule.relayLater { return .unavailable(.relayLater) }
             if !rule.relayOperations.isEmpty {
                 if let block = relayOperationsBlock(rule.relayOperations) { return .unavailable(block) }
+                if let channel = rule.relayChannel, !open(channel) { return .unavailable(.notConnected) }
             } else {
                 guard rule.relay else { return .unavailable(.localNetworkOnly) }
                 if let scope = rule.scope, scopes?.contains(scope) != true {
@@ -184,12 +185,18 @@ struct RemoteFeatureContext: Equatable, Sendable {
     static func isScreenPeerOnly(_ operation: String) -> Bool {
         operation == "talk.route.set" || operation == "audio.playback.start" ||
             operation == "audio.microphone.start" ||
-            operation.hasPrefix("audio.record.") || operation.hasPrefix("camera.record.")
+            operation.hasPrefix("audio.record.") || operation.hasPrefix("camera.record.") ||
+            operation.hasPrefix("terminal.")
     }
 
     private func relayOperationsBlock(_ names: [String]) -> RemoteFeatureBlock? {
         let operations = names.compactMap(ControllerOperationsContract.operation(named:))
         guard operations.count == names.count else { return .localNetworkOnly }
+        // Every operation travels on `controller-operations`, whatever
+        // feature carries its effect (the terminal's bytes, for one).
+        guard deviceFeatures?.contains(ControllerOperationsContract.operationsFeature) ?? false else {
+            return .localNetworkOnly
+        }
         for operation in operations where !(deviceFeatures?.contains(operation.feature) ?? false) {
             return .localNetworkOnly
         }
@@ -201,9 +208,9 @@ struct RemoteFeatureContext: Equatable, Sendable {
         if showsCamera {
             // Current devices also open the channel on the camera peer (no
             // feature is advertised: the open channel is the signal); older
-            // ones do not. That peer has no audio, room-mic or transfer
-            // channel, so Talk routing, listening starts and recordings stay
-            // on the screen peer.
+            // ones do not. That peer has no audio, room-mic, transfer or
+            // terminal channel, so Talk routing, listening starts, recordings
+            // and the terminal stay on the screen peer.
             if !channelOpen || names.contains(where: Self.isScreenPeerOnly) { return .screenViewOnly }
         }
         return channelOpen ? nil : .notConnected
@@ -222,6 +229,9 @@ struct RemoteFeatureContext: Equatable, Sendable {
         /// by their names in `protocol/controller-operations.json`. Their
         /// scopes and device features come from the generated table.
         var relayOperations: [String] = []
+        /// A DataChannel besides `controller-operations` that must be open on
+        /// the relay (the terminal's byte stream). Ignored on LAN.
+        var relayChannel: String?
         /// Planned for the relay's transfer channel; not offered there yet.
         var relayLater = false
         /// Needs the screen peer connected (not only the device HTTP API).
@@ -247,8 +257,10 @@ struct RemoteFeatureContext: Equatable, Sendable {
 
         init(relay: Bool = false, scope: String? = nil, extraScope: String? = nil,
              deviceFeature: String? = nil, channel: String? = nil, extraChannel: String? = nil,
-             requiresPeer: Bool = false, relayOperations: [String] = [], relayLater: Bool = false) {
+             requiresPeer: Bool = false, relayOperations: [String] = [], relayChannel: String? = nil,
+             relayLater: Bool = false) {
             self.relayOperations = relayOperations
+            self.relayChannel = relayChannel
             self.relayLater = relayLater
             self.relay = relay
             self.scope = scope
@@ -303,7 +315,13 @@ struct RemoteFeatureContext: Equatable, Sendable {
         case .filesWrite: Rule(deviceFeature: "files.streaming")
         case .photos: Rule(deviceFeature: "media.library")
         case .photosDelete: Rule(deviceFeature: "media.library")
-        case .terminal: Rule(deviceFeature: "terminal.pty")
+        // The shell opens with a confirmed `terminal.open` (the app asks for
+        // Face ID or the passcode first); its bytes need the terminal channel,
+        // which the device opens on the screen peer only.
+        case .terminal:
+            Rule(deviceFeature: "terminal.pty",
+                 relayOperations: ["terminal.open", "terminal.resize", "terminal.close", "terminal.status"],
+                 relayChannel: ControllerOperationsContract.terminalChannel)
         case .deviceInfo: Rule(relayOperations: ["device.info", "device.diagnostics"])
         case .console:
             Rule(relayOperations: ["apps.list", "apps.launch", "apps.open_url", "input.text",

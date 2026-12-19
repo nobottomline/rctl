@@ -461,7 +461,8 @@ the screen, decides what a tool may do:
 | Quality | yes | `screen.view`; refused while a LAN `/stream` viewer is connected |
 | System inventory (packages, tweaks, libraries, owners) | yes | `device.control`, read-only |
 | Tweak toggle, package removal, respring | yes | no (confirmed operations of the transfer stage) |
-| Files, Photos, Terminal | yes | no (transfer and terminal channels) |
+| Files, Photos | yes | no (transfer channel) |
+| Terminal | yes (`/ws/term`) | `terminal` on `controller-terminal`; every open needs Face ID, Touch ID or the passcode, then a single-use token |
 | Screenshot | full-resolution PNG | latest decoded frame |
 
 Relay controllers have no generic device tunnel (see
@@ -476,9 +477,20 @@ controller holds the scope the generated operation table names for each of
 its operations; otherwise it stays "Local network only", and there is no
 fallback route. Rows marked "no" are shown as unavailable with that reason;
 recording downloads say they are not on the relay yet. The device already
-offers the `controller-transfer` and `controller-terminal` channels for those
-rows; a row changes only once the app uses them and that device path is
-physically qualified.
+offers the `controller-transfer` channel for those rows; a row changes only
+once the app uses it and that device path is physically qualified.
+
+The relay terminal also needs `controller.terminal_v1` in the device list
+and the `controller-terminal` channel open on the screen peer (the camera
+peer has none: "Screen view only"). Its operations still travel on
+`controller-operations`, so `controller.operations_v1` is required as well.
+Each open runs LocalAuthentication (`.deviceOwnerAuthentication`) at the
+point of use, then `confirmation.issue` for `terminal.open {cols, rows}`
+and `terminal.open` with that token; cancelling the prompt sends nothing.
+`TerminalSocket` runs the unchanged LAN framing over the channel. Closing
+the screen, backgrounding and session end detach from the channel at once
+and send `terminal.close`; reconnecting is an explicit tap with a new prompt
+and token.
 
 Invariants:
 
@@ -545,8 +557,9 @@ PhotoKit transaction on the controlled device.
 
 Use an established terminal emulator component after a license, maintenance and
 malformed-sequence review. A terminal is not a styled text view. Keep the PTY
-WebSocket protocol unchanged and require biometric confirmation before opening
-an unrestricted root terminal when the user enables that policy.
+framing unchanged on every transport. Over the relay, every root shell open
+requires Face ID, Touch ID or the passcode before the app asks the device for
+its confirmation token; a direct LAN session keeps the trusted-LAN contract.
 
 ## Product UI
 

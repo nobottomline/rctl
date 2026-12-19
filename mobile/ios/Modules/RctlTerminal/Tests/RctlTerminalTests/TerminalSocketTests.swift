@@ -197,6 +197,28 @@ final class TerminalSocketTests: XCTestCase {
         XCTAssertEqual(socket.state, .failed(.connectionLost))
     }
 
+    func testAnInjectedTransportGetsTheSameFramingAndReplacesTheCurrentOne() {
+        let socket = makeSocket()
+        socket.connect(request, size: TerminalGridSize(columns: 80, rows: 24))
+        let lan = transports[0]
+        let relay = FakeTransport()
+        socket.connect(using: relay, size: TerminalGridSize(columns: 100, rows: 30))
+        XCTAssertTrue(lan.cancelled, "the previous connection ends")
+        XCTAssertEqual(transports.count, 1, "no WebSocket is made for an injected transport")
+        lan.emit(.opened)
+        XCTAssertEqual(socket.state, .connecting, "a replaced transport cannot open the socket")
+        relay.emit(.opened)
+        XCTAssertEqual(socket.state, .open)
+        XCTAssertEqual(relay.sent, [Data([2, 0, 100, 0, 30])])
+        relay.completeSend()
+        XCTAssertTrue(socket.send(input: Array("ls\r".utf8)))
+        XCTAssertEqual(relay.sent.last, Data([1]) + Data("ls\r".utf8))
+        relay.deliver(Data("out".utf8))
+        XCTAssertEqual(socket.drainInbound(maxBytes: 100), [Data("out".utf8)])
+        socket.close()
+        XCTAssertTrue(relay.cancelled)
+    }
+
     func testReleasingTheSocketDropsItsTransport() {
         weak var released: TerminalSocket?
         do {

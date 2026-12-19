@@ -9,10 +9,12 @@ import UIKit
 /// one draw per display frame. With nothing to do the link is paused.
 ///
 /// Lifecycle: the shell connects when the screen first appears and only
-/// while the `.terminal` capability is available (direct LAN; the relay has
-/// no route for app controllers). Leaving the screen, the app moving to the
-/// background and the session ending close the socket, which hangs up the
-/// shell; reconnecting takes an explicit tap. Leaving the screen or the
+/// while the `.terminal` capability is available: `/ws/term` on a direct LAN
+/// session, or the `controller-terminal` channel on the relay, where every
+/// open first asks for Face ID, Touch ID or the passcode. Leaving the
+/// screen, the app moving to the background and the session ending close
+/// the connection, which hangs up the shell; reconnecting takes an explicit
+/// tap (and, on the relay, a new confirmation). Leaving the screen or the
 /// session ending also frees the engine.
 @MainActor
 final class TerminalViewController: RCViewController, UIScrollViewDelegate, TerminalViewDelegate {
@@ -63,13 +65,22 @@ final class TerminalViewController: RCViewController, UIScrollViewDelegate, Term
         NotificationCenter.default.removeObserver(self)
     }
 
-    /// The live device shell for a LAN session, or the demo shell.
-    static func make(services: RemoteDeviceServices) -> TerminalViewController {
-        TerminalViewController(services: services) { [weak services] in
+    /// The device shell for the session's access path, picked when the
+    /// screen connects: `/ws/term` on LAN, the terminal channel on the relay
+    /// (`relayChannel`: the screen peer, or the relay demo's device), or the
+    /// LAN demo shell.
+    static func make(services: RemoteDeviceServices, authentication: DeviceOwnerAuthenticating,
+                     relayChannel: RemoteTerminalChannel?) -> TerminalViewController {
+        TerminalViewController(services: services) { [weak services, weak relayChannel] in
             guard let services else { return nil }
-            if services.isDemo { return DemoTerminalConnection() }
-            guard let http = services.http(for: .terminal) else { return nil }
-            return LiveTerminalConnection(http: http)
+            if services.isDemo, services.featureContext.isLocal { return DemoTerminalConnection() }
+            if let http = services.http(for: .terminal) { return LiveTerminalConnection(http: http) }
+            guard let operations = services.operations(for: .terminal), let relayChannel else { return nil }
+            return RelayTerminalConnection(
+                operations: operations, channel: relayChannel, authentication: authentication,
+                deviceName: services.deviceName,
+                isAvailable: { [weak services] in services?.availability(of: RemoteCapability.terminal).isAvailable == true }
+            )
         }
     }
 
@@ -231,7 +242,7 @@ final class TerminalViewController: RCViewController, UIScrollViewDelegate, Term
             scheduleFrame()
         case let .failed(failure):
             pendingCloseReason = nil
-            apply(.failed(failure.message))
+            apply(.failed(connection?.failureDetail ?? failure.message))
             resetLatches()
             terminalView.resignFirstResponder()
             scheduleFrame()

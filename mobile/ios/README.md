@@ -47,8 +47,9 @@ The app consumes four local Swift packages:
 - `Modules/RctlRealtime`: vendor-isolated signaling, PeerConnection lifecycle,
   bounded DataChannels, and hardware-accelerated video rendering backed by an
   exact, checksum-verified XCFramework.
-- `Modules/RctlTerminal`: the LAN terminal's VT engine (a wrapper over
-  libghostty-vt, built by `make deps-mobile`) and its bounded PTY WebSocket.
+- `Modules/RctlTerminal`: the terminal's VT engine (a wrapper over
+  libghostty-vt, built by `make deps-mobile`) and its bounded PTY connection,
+  over the LAN WebSocket or the relay's `controller-terminal` channel.
 
 Ordinary contributors need Xcode and the repository only. The sole generated
 media dependency is fetched at an exact revision as a checksum-verified

@@ -107,13 +107,28 @@ transport, as they always have on LAN.
 
 ## Native iOS client
 
-The iOS controller's Terminal tool speaks the same `/ws/term` protocol over a
-direct LAN session. The relay has no route to `/ws/term` for app controllers;
-over the relay the tool will use the `controller-terminal` channel described
-above once the app implements it, and until then it is shown as local network
-only instead of being tunnelled. Leaving the screen, the app moving to
-the background, or the session ending closes the socket and so hangs up the
-shell; reconnecting is an explicit tap.
+The iOS controller's Terminal tool speaks the same framing on both paths:
+`/ws/term` over a direct LAN session, and the `controller-terminal` channel
+over the relay, never a tunnel to `/ws/term`. `TerminalSocket` owns the
+framing, bounded queues and one-frame-at-a-time sends; only its transport
+differs. On the relay the channel cannot be paused from the phone, so
+undrained output beyond a bounded queue ends the session with a message
+instead of growing memory; the device already stops reading the PTY while
+its own send buffer is full.
+
+A relay open asks for Face ID, Touch ID or the passcode first (a phone
+without a passcode has nothing to ask, like the relay administration
+actions), then requests the token for exactly `{cols, rows}` and opens the
+shell with it. The app attaches to the channel before `terminal.open`, so
+output the shell prints before the reply is kept, and waits for its previous
+`terminal.close` reply first: the device sends the earlier shell's exit
+message before that reply, so it does not end the new session. `terminal_already_open` means this session's earlier
+shell is still alive: the app hangs it up and asks the person to try again.
+
+Leaving the screen, the app moving to the background, or the session ending
+closes the connection and so hangs up the shell (on the relay with
+`terminal.close`); reconnecting is an explicit tap, and on the relay a new
+confirmation and token.
 
 ### VT engine: libghostty-vt
 
