@@ -41,13 +41,17 @@ public:
     Terminal &operator=(const Terminal &) = delete;
     ~Terminal();
 
-    // nullptr, "terminal_already_open", "terminal_limit" or "operation_failed".
+    // nullptr, "terminal_already_open", "terminal_limit", "operation_failed",
+    // or "operation_unavailable" once the terminal is retired.
     const char *open(uint16_t cols, uint16_t rows);
     // nullptr or "terminal_not_open".
     const char *resize(uint16_t cols, uint16_t rows);
     // SIGHUP to the shell's process group, then reap it. Returns once the
     // shell is gone; idempotent.
     void close();
+    // close(), and no shell may be opened again: the controller-terminal
+    // channel is gone for good. Idempotent, also racing an open.
+    void retire();
     nlohmann::json status();
     // One controller message. Text and frames before open are dropped.
     void input(const uint8_t *bytes, size_t length, bool binary);
@@ -65,6 +69,7 @@ private:
     std::thread worker;
     int wakePipe[2] = {-1, -1};
     bool running = false, stopping = false, exited = false;
+    bool retired = false;               // under lifecycle
     int exitStatus = -1;                // -1: none or ended by a signal
     int master = -1;
     pid_t child = -1;

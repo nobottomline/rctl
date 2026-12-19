@@ -297,7 +297,7 @@ void Engine::reject(Sink &sink, uint32_t number, const char *code) {
 nlohmann::json Engine::openRead(int fd, const std::string &name, const std::string &scope, uint64_t offset, const std::string &etag) {
     Descriptor guard{fd};
     std::lock_guard<std::mutex> lock(mutex);
-    if (closed) throw Failure("access_ended");
+    if (closed) throw Failure(closedCode);
     struct stat st {};
     if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) throw Failure("file_unavailable");
     const auto tag = etagFor(st);
@@ -328,7 +328,7 @@ nlohmann::json Engine::openRead(int fd, const std::string &name, const std::stri
 nlohmann::json Engine::openWrite(UploadTarget target, uint64_t size, const std::string &scope) {
     Descriptor guard{target.directory};
     std::lock_guard<std::mutex> lock(mutex);
-    if (closed) throw Failure("access_ended");
+    if (closed) throw Failure(closedCode);
     if (holding(Kind::Write) >= maxUploads) throw Failure("upload_in_progress");
     if (target.directory < 0 || target.name.empty()) throw Failure("operation_failed");
     auto transfer = std::make_shared<Transfer>();
@@ -368,7 +368,7 @@ std::string Engine::scopeOf(const std::string &handle) {
 
 nlohmann::json Engine::status(const std::string &handle) {
     std::lock_guard<std::mutex> lock(mutex);
-    if (closed) throw Failure("access_ended");
+    if (closed) throw Failure(closedCode);
     auto transfer = find(handle);
     const char *state = transfer->state == State::Active ? "active" : transfer->state == State::Complete ? "complete" : "failed";
     nlohmann::json result = {{"offset", transfer->offset}, {"size", transfer->size}, {"state", state}};
@@ -382,7 +382,7 @@ nlohmann::json Engine::finish(const std::string &handle, const std::function<boo
     std::string sha;
     {
         std::lock_guard<std::mutex> lock(mutex);
-        if (closed) throw Failure("access_ended");
+        if (closed) throw Failure(closedCode);
         transfer = find(handle);
         if (transfer->kind != Kind::Read) throw Failure("invalid_argument");
         if (transfer->state == State::Failed) {
@@ -406,9 +406,9 @@ nlohmann::json Engine::finish(const std::string &handle, const std::function<boo
             // Poll every 1 MiB: session end, lease loss and closeAll stop a
             // multi-gigabyte rehash promptly.
             if (offset % (1u << 20) == 0) {
-                bool stop = cancelled && cancelled();
-                if (!stop) { std::lock_guard<std::mutex> lock(mutex); stop = closed; }
-                if (stop) throw Failure("access_ended");
+                const char *stop = cancelled && cancelled() ? "access_ended" : nullptr;
+                if (!stop) { std::lock_guard<std::mutex> lock(mutex); if (closed) stop = closedCode; }
+                if (stop) throw Failure(stop);
             }
             size_t want = (size_t)std::min<uint64_t>(sizeof buffer, transfer->size - offset);
             ssize_t got;
@@ -422,7 +422,7 @@ nlohmann::json Engine::finish(const std::string &handle, const std::function<boo
     struct stat now {};
     const bool unchanged = fstat(copy.fd, &now) == 0 && sameObject(now, transfer->identity);
     std::lock_guard<std::mutex> lock(mutex);
-    if (closed) throw Failure("access_ended");
+    if (closed) throw Failure(closedCode);
     auto current = handles.find(handle);
     if (current == handles.end() || current->second != transfer) throw Failure("unknown_transfer");
     // An object that changed while it was read would verify against torn bytes.
@@ -435,7 +435,7 @@ nlohmann::json Engine::finish(const std::string &handle, const std::function<boo
 
 nlohmann::json Engine::cancel(const std::string &handle, bool uploadOnly) {
     std::lock_guard<std::mutex> lock(mutex);
-    if (closed) throw Failure("access_ended");
+    if (closed) throw Failure(closedCode);
     auto transfer = find(handle);
     if (uploadOnly && transfer->kind != Kind::Write) throw Failure("unknown_transfer");
     erase(transfer);
@@ -444,7 +444,7 @@ nlohmann::json Engine::cancel(const std::string &handle, bool uploadOnly) {
 
 nlohmann::json Engine::commit(const std::string &handle, const std::string &sha256, const std::function<void()> &beforeEffect) {
     std::lock_guard<std::mutex> lock(mutex);
-    if (closed) throw Failure("access_ended");
+    if (closed) throw Failure(closedCode);
     auto transfer = find(handle);
     if (transfer->kind != Kind::Write) throw Failure("unknown_transfer");
     auto abandon = [&](const char *code) { fail(transfer, code); erase(transfer); throw Failure(code); };
@@ -568,8 +568,9 @@ void Engine::receive(const uint8_t *bytes, size_t length, Sink &sink) {
     }
 }
 
-bool Engine::closeAll() {
+bool Engine::closeAll(const char *code) {
     std::lock_guard<std::mutex> lock(mutex);
+    if (!closed) closedCode = code;
     closed = true;
     for (auto &entry : handles) release(entry.second);
     handles.clear();

@@ -47,6 +47,7 @@ void rctl_webrtc_route_session(const char *, void (*)(void *, const char *), voi
 void rctl_webrtc_set_camera_keyframe_cb(void (*)(void)) {}
 void rctl_webrtc_set_camera_viewer_cb(void (*)(bool)) {}
 void rctl_webrtc_set_controller_channels(rctl_controller_channel_message, rctl_controller_channel_writable, size_t) {}
+void rctl_webrtc_set_controller_channel_closed(rctl_controller_channel_closed) {}
 void rctl_webrtc_set_controller_operations(rctl_controller_request, bool (*)(const char *)) {}
 void rctl_webrtc_set_files_cb(void (*)(const uint8_t *, size_t, int, void *)) {}
 void rctl_webrtc_set_guest_input_cb(void (*)(const char *, double, int, int, int, int, double, double), bool (*)(const char *, bool)) {}

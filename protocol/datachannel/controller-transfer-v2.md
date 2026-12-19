@@ -123,3 +123,13 @@ operation's scope. Session end, lease expiry, revocation or a terminal
 PeerConnection state close every descriptor and delete every temporary upload
 before the device confirms retirement. A temporary upload interrupted by a
 device restart is deleted when the device starts again.
+
+When the controller closes this channel, the device releases what it carried
+at once instead of when the PeerConnection ends: it cancels every read and
+upload of the session as `transfer.cancel` would, closing their descriptors,
+freeing their slots and deleting partial uploads. The channel is not reopened
+within the session: the device creates it as the offerer and never
+renegotiates. From then on the session's transfer-opening operations and the
+handle operations (`transfer.*`, `files.upload.commit`, `files.upload.cancel`)
+answer `operation_unavailable`; a controller that needs transfers again opens a
+new session, which has its own channel and slots.

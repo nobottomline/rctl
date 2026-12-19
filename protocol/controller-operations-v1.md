@@ -285,7 +285,9 @@ camera reservation refuses control.
 ### `files.read`, `files.write`, `system.destructive`, `terminal`
 
 A device that does not advertise their feature answers `operation_unavailable`,
-and so does the camera PeerConnection for the transfer and terminal operations.
+and so does the camera PeerConnection for the transfer and terminal operations,
+as well as a session whose controller-transfer or controller-terminal channel
+the controller has closed (see their channel contracts).
 
 | Operation | Scope | Arguments | Result |
 | --- | --- | --- | --- |

@@ -52,6 +52,13 @@ revocation and a terminal PeerConnection state send `SIGHUP` to the exact
 process group of that shell, then reap it. Processes are never signalled by
 name or by a reused PID. Commands and terminal bytes are not logged.
 
+When the controller closes this channel, the device hangs up and reaps the
+session's shell in the same way at once, instead of when the PeerConnection
+ends. The channel is not reopened within the session (the device creates it
+as the offerer and never renegotiates): from then on the session's terminal
+operations, and a confirmation for `terminal.open`, answer
+`operation_unavailable`. A new session has its own channel.
+
 ## Flow control
 
 The device reads the PTY only while nothing is queued on the channel above the

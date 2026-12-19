@@ -123,9 +123,11 @@ public:
     void pump(Sink &sink);
     // One controller-to-device frame.
     void receive(const uint8_t *bytes, size_t length, Sink &sink);
-    // Ends the session: closes every descriptor and deletes temporary uploads.
-    // False while a temporary file could not be removed; a retry continues.
-    bool closeAll();
+    // Ends the session, or its controller-transfer channel: closes every
+    // descriptor and deletes temporary uploads, and from then on every
+    // operation fails with `code`. Idempotent; false while a temporary file
+    // could not be removed, and a later call retries it.
+    bool closeAll(const char *code = "access_ended");
 
     // Diagnostics for tests.
     size_t openDescriptors();
@@ -159,6 +161,7 @@ private:
 
     std::mutex mutex;
     bool closed = false;
+    const char *closedCode = "access_ended";   // what operations answer once closed
     uint32_t nextNumber = 1, lastServed = 0;
     Receiver receiver;
     std::map<std::string, Pointer> handles;

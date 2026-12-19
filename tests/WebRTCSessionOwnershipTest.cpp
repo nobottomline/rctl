@@ -566,6 +566,15 @@ static void recordChannelWritable(const char *owner, int channel) {
     std::lock_guard<std::mutex> lock(channelEventsMutex);
     ++channelWritable[{owner, channel}];
 }
+static std::vector<std::pair<std::string, int>> channelClosedEvents;
+static void recordChannelClosed(const char *owner, int channel) {
+    std::lock_guard<std::mutex> lock(channelEventsMutex);
+    channelClosedEvents.emplace_back(owner, channel);
+}
+static size_t closedEventsFor(const std::string &owner, int channel) {
+    std::lock_guard<std::mutex> lock(channelEventsMutex);
+    return std::count(channelClosedEvents.begin(), channelClosedEvents.end(), std::make_pair(owner, channel));
+}
 static void loopbackSignal(void *, const char *raw) {
     auto message = json::parse(raw);
     const auto kind = message.value("kind", std::string());
@@ -748,6 +757,21 @@ static void testControllerChannels() {
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     { std::lock_guard<std::mutex> lock(channelEventsMutex); assert(channelMessages.size() == 2); }
     { std::lock_guard<std::mutex> lk(g_mtx); session->lease->expiresAt = expiry; }
+    // The controller closes both channels (an iOS handover keeps the peer but
+    // drops them): the dispatcher hears of each once, at once, and the
+    // session's channel mask leaves them out.
+    rctl_webrtc_set_controller_channel_closed(recordChannelClosed);
+    {
+        std::shared_ptr<rtc::DataChannel> transfer, terminal;
+        { std::lock_guard<std::mutex> lock(peer.mutex); transfer = peer.channels["controller-transfer"]; terminal = peer.channels["controller-terminal"]; }
+        terminal->close();
+        transfer->close();
+    }
+    for (int i = 0; i < 500 && (closedEventsFor(peer.id, RCTL_CONTROLLER_TRANSFER) == 0 || closedEventsFor(peer.id, RCTL_CONTROLLER_TERMINAL) == 0); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    assert(closedEventsFor(peer.id, RCTL_CONTROLLER_TRANSFER) == 1 && closedEventsFor(peer.id, RCTL_CONTROLLER_TERMINAL) == 1);
+    assert(rctl_webrtc_controller_channels(id) == 0 && g_sessions.count(peer.id));
+    assert(!rctl_webrtc_controller_channel_send(id, RCTL_CONTROLLER_TRANSFER, "x", 1, true));
     // Close: callbacks are detached before the dispatcher's end runs.
     const unsigned endsBefore = controllerEnds;
     controllerDrained = true;
@@ -757,9 +781,14 @@ static void testControllerChannels() {
     rctl_webrtc_unroute_session(id);
     peer.pc->close();
     loopback = nullptr;
+    // Teardown closed the session's channels without telling the dispatcher
+    // again: its callbacks were detached first.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    assert(closedEventsFor(peer.id, RCTL_CONTROLLER_TRANSFER) == 1 && closedEventsFor(peer.id, RCTL_CONTROLLER_TERMINAL) == 1);
+    rctl_webrtc_set_controller_channel_closed(nullptr);
     rctl_webrtc_set_controller_channels(nullptr, nullptr, 64 * 1024);
     rctl_webrtc_set_controller_operations(nullptr, nullptr);
-    puts("Controller transfer/terminal channels: scoped creation, real open, both directions, low-water callback and lease fence passed");
+    puts("Controller transfer/terminal channels: scoped creation, real open, both directions, low-water callback, lease fence and controller-side close passed");
 }
 
 

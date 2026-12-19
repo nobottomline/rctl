@@ -75,6 +75,7 @@ void Terminal::wake() {
 
 const char *Terminal::open(uint16_t cols, uint16_t rows) {
     std::lock_guard<std::mutex> serial(lifecycle);
+    if (retired) return "operation_unavailable";
     {
         std::lock_guard<std::mutex> lock(mutex);
         if (running) return "terminal_already_open";
@@ -107,6 +108,14 @@ const char *Terminal::resize(uint16_t cols, uint16_t rows) {
     if (!running || master < 0) return "terminal_not_open";
     setSize(master, cols, rows);
     return nullptr;
+}
+
+void Terminal::retire() {
+    {
+        std::lock_guard<std::mutex> serial(lifecycle);
+        retired = true;
+    }
+    close();
 }
 
 void Terminal::close() {

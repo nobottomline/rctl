@@ -90,6 +90,10 @@ extern "C" void rctl_webrtc_set_controller_operations(rctl_controller_request re
 }
 static std::atomic<rctl_controller_channel_message> g_controller_channel_message{nullptr};
 static std::atomic<rctl_controller_channel_writable> g_controller_channel_writable{nullptr};
+static std::atomic<rctl_controller_channel_closed> g_controller_channel_closed{nullptr};
+extern "C" void rctl_webrtc_set_controller_channel_closed(rctl_controller_channel_closed closed) {
+    g_controller_channel_closed.store(closed, std::memory_order_release);
+}
 static std::atomic<size_t> g_controller_channel_low_water{64 * 1024};
 extern "C" void rctl_webrtc_set_controller_channels(rctl_controller_channel_message message,
     rctl_controller_channel_writable writable, size_t low_water) {
@@ -971,8 +975,10 @@ extern "C" unsigned rctl_webrtc_controller_channels(const char *owner) {
     auto it = g_sessions.find(owner ? owner : "");
     if (it == g_sessions.end() || it->second->guest) return 0;
     const Session &session = *it->second;
-    return (session.controllerTransfer ? 1u << RCTL_CONTROLLER_TRANSFER : 0) |
-           (session.controllerTerminal ? 1u << RCTL_CONTROLLER_TERMINAL : 0) |
+    // A channel the controller already closed is not reported: a session the
+    // dispatcher creates after that close must not start what it would carry.
+    return (session.controllerTransfer && !session.controllerTransfer->isClosed() ? 1u << RCTL_CONTROLLER_TRANSFER : 0) |
+           (session.controllerTerminal && !session.controllerTerminal->isClosed() ? 1u << RCTL_CONTROLLER_TERMINAL : 0) |
            (session.audioDc ? 1u << RCTL_CONTROLLER_AUDIO : 0) | (session.roomMic ? 1u << RCTL_CONTROLLER_ROOM_MIC : 0);
 }
 extern "C" bool rctl_webrtc_controller_channel_send(const char *owner, int which, const void *data, size_t len, bool binary) {
@@ -1275,6 +1281,17 @@ static void start_session(const std::string &id, const json &ice, bool camera,
                 };
                 channel->onOpen(writable);
                 channel->onBufferedAmountLow(writable);
+                // The controller closed the channel (an SCTP stream reset, on
+                // a transport thread, possibly under its locks): the
+                // dispatcher frees what the channel carried without waiting
+                // for the PeerConnection to end. destroy_session() detaches
+                // this before it closes the PeerConnection, so teardown never
+                // reaches it. An error is handled the same way.
+                auto closed = [id, which]() {
+                    if (auto closedCb = g_controller_channel_closed.load(std::memory_order_acquire)) closedCb(id.c_str(), which);
+                };
+                channel->onClosed(closed);
+                channel->onError([closed](std::string) { closed(); });
                 return channel;
             };
             sess->controllerTransfer = open(rctl::controller::transferChannel, RCTL_CONTROLLER_TRANSFER);
