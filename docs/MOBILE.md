@@ -533,8 +533,9 @@ Invariants:
   kept, at most one and never past the switch (25 s at most); a second switch
   before the first connected keeps it, and a failed switch releases it. The
   kept peer closes its `controller-transfer` and `controller-terminal`
-  channels at once, so the device stops streaming into it; the device
-  releases their descriptors and the shell with that session. The recording
+  channels at once. The device releases file descriptors, removes partial
+  uploads and hangs up the shell on channel closure. A new peer is required
+  to use these channels again, even if the switch fails. The recording
   is exported with `capture.download` on the screen peer.
 - `ControllerTransferClient` (RctlRealtime) moves the bytes. Downloads go
   straight to an owner-only temporary file through one serial write queue

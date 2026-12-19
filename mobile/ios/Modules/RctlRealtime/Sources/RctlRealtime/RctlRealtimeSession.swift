@@ -638,10 +638,8 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
         // Detached before teardown, so stopResources closes none of them.
         kept.forEach { $0.delegate = nil }
         channels.removeAll(keepingCapacity: false)
-        // The device stops streaming a channel that is not open: bulk bytes
-        // and terminal output end now rather than flowing into a detached
-        // peer for the rest of the switch. It releases their descriptors and
-        // the shell with the session, when this peer is released.
+        // Closing these channels releases transfers and the shell on the
+        // device. The detached peer only preserves recording ownership.
         let bulk: Set<String> = [RealtimeAuxiliaryChannels.transferLabel, RealtimeAuxiliaryChannels.terminalLabel]
         kept.filter { bulk.contains($0.label) }.forEach { $0.close() }
         peer?.delegate = nil
