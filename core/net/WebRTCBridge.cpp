@@ -52,8 +52,18 @@ static std::atomic<void (*)(const char *)> g_send{nullptr};
 // Per-session outbound signaling override: local /ws/signal sessions route their
 // offer/ICE to their own WebSocket via (fn,ctx) instead of the global relay
 // sender g_send. Guarded by g_mtx.
-struct SessionSender { void (*fn)(void *ctx, const char *json); void *ctx; };
+// `relay` marks a route a relay client installed for its protected
+// envelopes. Local /ws/signal routes carry only owner-trust LAN sessions:
+// scoped, guest, controller-identity and authorization messages are refused
+// on them, so a local peer can never hold a leased session or a principal.
+struct SessionSender { void (*fn)(void *ctx, const char *json); void *ctx; bool relay = false; };
 static std::map<std::string, SessionSender> g_session_send;
+// An opaque number per live route owner (a relay client), so a controller
+// principal is scoped to the relay connection that attested it: two relays
+// that happen to use the same controller id and revision never share. A
+// number is never reused, also when a new owner gets a freed address.
+static std::map<void *, uint64_t> g_routeOwners;
+static uint64_t g_nextRouteOwner = 1;
 static std::atomic<void (*)(bool)> g_viewer_cb{nullptr};
 static std::atomic<void (*)(bool)> g_camera_viewer_cb{nullptr};
 static std::atomic<void (*)(void)> g_keyframe_cb{nullptr};
@@ -225,6 +235,21 @@ extern "C" bool rctl_webrtc_controller_principal_last(const char *owner) {
             return false;
     }
     return true;
+}
+// Another live session of this session's principal is a camera session: the
+// principal still watches the camera it may control.
+extern "C" bool rctl_webrtc_controller_principal_camera_live(const char *owner) {
+    std::lock_guard<std::mutex> lock(g_mtx);
+    auto it = g_controllerPrincipals.find(owner ? owner : "");
+    if (it == g_controllerPrincipals.end()) return false;
+    const double now = authorization_now();
+    for (const auto &entry : g_sessions) {
+        const Session &other = *entry.second;
+        if (entry.first != it->first && other.camera && other.controllerPrincipal == it->second && other.lease &&
+            other.lease->authorized(now))
+            return true;
+    }
+    return false;
 }
 static double g_ownerInputBusyUntil = 0;
 static std::set<int> g_ownerContacts;
@@ -606,6 +631,9 @@ static void destroy_session(std::shared_ptr<Session> dead, bool claimed = false)
     { std::lock_guard<std::mutex> audioDrain(dead->audioGate); }  // in-flight audio sends finish
     {
         std::lock_guard<std::mutex> drain(dead->sendGate);
+        // An offer being made (publish_and_offer) finishes first, then sees
+        // the retired session and makes none afterwards.
+        std::lock_guard<std::mutex> negotiation(dead->negotiation);
         if (dead->pc) dead->pc->close();  // revoke even while another worker holds a shared_ptr
     }
     destroyingGuard.finish();
@@ -1000,9 +1028,10 @@ static void publish_and_offer(const std::string &id, const std::shared_ptr<Sessi
         return;
     }
     destroy_session(prior, true);   // safe teardown if a stale session reused this id
-    // A teardown that has already claimed the session leaves a closed
-    // PeerConnection, on which this is a no-op.
+    // A teardown that has claimed the session meanwhile (retired lease,
+    // retired media) gets no offer, and so no ICE gathering or candidates.
     std::lock_guard<std::mutex> negotiation(sess->negotiation);
+    if (sess->mediaRetired.load() || !authorized(sess->lease)) return;
     sess->pc->setLocalDescription(rtc::Description::Type::Offer);
 }
 
@@ -1037,11 +1066,12 @@ static void start_session(const std::string &id, const json &ice, bool camera,
     auto pc = std::make_shared<rtc::PeerConnection>(config);
     sess->pc = pc;
 
-    pc->onLocalDescription([id](rtc::Description d) {
-        send_signal(id, d.typeString(), json{{"sdp", std::string(d)}});
+    // Nothing of a retired or expired session reaches the controller.
+    pc->onLocalDescription([id, lease](rtc::Description d) {
+        if (authorized(lease)) send_signal(id, d.typeString(), json{{"sdp", std::string(d)}});
     });
-    pc->onLocalCandidate([id](rtc::Candidate c) {
-        send_signal(id, "candidate", json{{"candidate", std::string(c)}, {"mid", c.mid()}});
+    pc->onLocalCandidate([id, lease](rtc::Candidate c) {
+        if (authorized(lease)) send_signal(id, "candidate", json{{"candidate", std::string(c)}, {"mid", c.mid()}});
     });
     pc->onStateChange([id](rtc::PeerConnection::State s) {
         wlog("session " + id + " state " + std::to_string((int)s));
@@ -1528,10 +1558,24 @@ static void start_session(const std::string &id, const json &ice, bool camera,
     publish_and_offer(id, sess);
 }
 
-extern "C" void rctl_webrtc_route_session(const char *id, void (*send)(void *ctx, const char *json), void *ctx) {
+static void route_session(const char *id, void (*send)(void *ctx, const char *json), void *ctx, bool relay) {
     if (!id || !send) return;
     std::lock_guard<std::mutex> lk(g_mtx);
-    g_session_send[std::string(id)] = SessionSender{send, ctx};
+    g_session_send[std::string(id)] = SessionSender{send, ctx, relay};
+    if (relay && ctx && !g_routeOwners.count(ctx)) g_routeOwners[ctx] = g_nextRouteOwner++;
+}
+extern "C" void rctl_webrtc_route_session(const char *id, void (*send)(void *ctx, const char *json), void *ctx) {
+    route_session(id, send, ctx, false);
+}
+extern "C" void rctl_webrtc_route_relay_session(const char *id, void (*send)(void *ctx, const char *json), void *ctx) {
+    route_session(id, send, ctx, true);
+}
+// The route owner's number for a relay-routed id, or 0 (none, or a local route).
+static uint64_t relay_route_owner_locked(const std::string &id) {
+    auto route = g_session_send.find(id);
+    if (route == g_session_send.end() || !route->second.relay) return 0;
+    auto owner = g_routeOwners.find(route->second.ctx);
+    return owner == g_routeOwners.end() ? 0 : owner->second;
 }
 
 extern "C" void rctl_webrtc_unroute_session(const char *id) {
@@ -1571,21 +1615,30 @@ extern "C" void rctl_webrtc_close_owner(void *ctx) {
             g_unrouteAfterClosed.erase(it->first);
             it = g_session_send.erase(it);
         }
+        // A later owner, even at the same address, gets a new number.
+        g_routeOwners.erase(ctx);
     }
     // Callback draining and PeerConnection destruction must run outside g_mtx.
     for (auto &session : closing) destroy_session(std::move(session), true);
 }
 
 // The local browser sends {kind, payload}; wrap it with the session id into the
-// {type, id, kind, payload} envelope handle_signal expects, and dispatch.
+// {type, id, kind, payload} envelope handle_signal expects, and dispatch. The
+// local socket opened and owns its session itself (core/net/Term.mm), so only
+// the browser's answer and candidates are forwarded: never an open, close,
+// authorization reply or offer, with which a LAN peer (or a local process
+// without an Origin in Relay-only mode) could replace its session by a scoped
+// one under another controller's identity.
 extern "C" void rctl_webrtc_handle_local_signal(const char *id, const char *browser_json) {
     if (!id || !browser_json) return;
     // Copying the payload below recurses once per nesting level.
     if (!rctl::ops::nestingWithin(browser_json, strlen(browser_json))) return;
     json b;
     try { b = json::parse(browser_json); } catch (...) { return; }
-    json m = {{"type", "webrtc_signal"}, {"id", std::string(id)}};
-    if (b.contains("kind")) m["kind"] = b["kind"];
+    if (!b.is_object() || !b.contains("kind") || !b["kind"].is_string()) return;
+    const auto kind = b["kind"].get<std::string>();
+    if (kind != "answer" && kind != "candidate") return;
+    json m = {{"type", "webrtc_signal"}, {"id", std::string(id)}, {"kind", kind}};
     if (b.contains("payload")) m["payload"] = b["payload"];
     rctl_webrtc_handle_signal(m.dump().c_str());
 }
@@ -1818,6 +1871,7 @@ extern "C" void rctl_webrtc_handle_signal(const char *jsonStr) {
     if (id.empty() || id.size() > 256) return;
 
     if (kind == "authorization_renew") {
+        { std::lock_guard<std::mutex> lk(g_mtx); if (!relay_route_owner_locked(id)) return; }
         const auto p = m.value("payload", json::object());
         if (!p.is_object() || !p.contains("authorization_revision") || !p["authorization_revision"].is_number_integer() ||
             !p.contains("nonce") || !p["nonce"].is_string()) return;
@@ -1874,6 +1928,19 @@ extern "C" void rctl_webrtc_handle_signal(const char *jsonStr) {
         json ice = payload;
         bool camera = false;
         rctl::WebRTCPermissions permissions = rctl::legacyWebRTCPermissions();
+        // Scopes, guest grants, controller identity and leases are relay
+        // assertions: an open that carries any of them is honored only on a
+        // route a relay client installed, never on a local /ws/signal route.
+        if (payload.is_object()) {
+            static const char *const relayOnly[] = {"access_mode", "permissions", "allow_direct", "scopes",
+                                                    "authorization_revision", "controller_id"};
+            bool asserted = false;
+            for (const char *field : relayOnly) asserted = asserted || payload.contains(field);
+            if (asserted) {
+                std::lock_guard<std::mutex> lk(g_mtx);
+                if (!relay_route_owner_locked(id)) { wlog("session open with relay fields refused on a local route " + id); return; }
+            }
+        }
         if (payload.is_object()) {
             if (payload.contains("role") && (!payload["role"].is_string() || (payload["role"]!="screen" && payload["role"]!="camera" && payload["role"]!="operations"))) return;
             ice = payload.contains("ice") ? payload["ice"] : json::array();
@@ -1917,6 +1984,11 @@ extern "C" void rctl_webrtc_handle_signal(const char *jsonStr) {
             }
             {
                 std::lock_guard<std::mutex> lk(g_mtx);
+                // A principal is the relay connection's: the same controller
+                // id and revision from another relay is another principal.
+                const uint64_t routeOwner = relay_route_owner_locked(id);
+                if (!routeOwner) return;
+                if (!principal.empty()) principal = "relay-" + std::to_string(routeOwner) + "/" + principal;
                 if (!g_session_send.count(id) || g_authorizations.count(id) || g_sessions.count(id) || g_guestRetiring.count(id) ||
                     g_guestOperationsRetiring.count(id) || g_controllerOperationsRetiring.count(id) ||
                     g_operationsDestroying.count(id) || g_closedOwed.count(id) ||

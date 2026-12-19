@@ -82,6 +82,10 @@ bool rctl_webrtc_files_channel_alive(void *sender_token);
 // until its `closed` has been sent, so ctx must stay valid until the owner
 // calls close_owner.
 void rctl_webrtc_route_session(const char *id, void (*send)(void *ctx, const char *json), void *ctx);
+// The same, for a route a relay client installs: only such routes accept
+// scoped, guest, controller-identity and authorization envelopes, and the
+// controller principals they attest are scoped to that owner (ctx).
+void rctl_webrtc_route_relay_session(const char *id, void (*send)(void *ctx, const char *json), void *ctx);
 void rctl_webrtc_unroute_session(const char *id);
 // Close only sessions routed to this transport owner and drop every route it
 // owns, also one still awaiting `closed`; LAN/other relays survive.
@@ -91,6 +95,7 @@ void rctl_webrtc_owner_input_override(void);
 void rctl_webrtc_owner_input_event(int kind, int a, int b, int c);
 // SpringBoard loss retires guest screen/input contexts; owner paths reconnect.
 void rctl_webrtc_guest_input_unavailable(void);
+// Forwards only a local browser's `answer` and `candidate`.
 void rctl_webrtc_handle_local_signal(const char *id, const char *browser_json);
 
 #ifdef __cplusplus

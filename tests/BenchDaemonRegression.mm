@@ -47,6 +47,7 @@ extern "C" void rctl_webrtc_close_owner(void *) {}
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sys/time.h>
 #include <signal.h>
 #include <sqlite3.h>
 #include <stdint.h>
@@ -1436,11 +1437,38 @@ static void test_atomic_push_regression() {
     CHECK(rctl::fs::atomicWriteFile((dir + "/").c_str(), "x", 1) == rctl::fs::AtomicWriteStatus::CannotOpen);
     CHECK(rctl::fs::atomicWriteFile("", "x", 1) == rctl::fs::AtomicWriteStatus::CannotOpen);
 
+    // 8i. A temporary a crashed write left behind is swept by the next write
+    // into that directory once it is stale; a recent one (a write in flight),
+    // a link and a lookalike name stay.
+    const std::string stale = dir + "/.rctl-push-0123456789abcdef0123456789abcdef.tmp";
+    const std::string fresh = dir + "/.rctl-push-fedcba9876543210fedcba9876543210.tmp";
+    const std::string staleLink = dir + "/.rctl-push-00000000000000000000000000000000.tmp";
+    const std::string lookalike = dir + "/.rctl-push-not-hex.tmp";
+    for (const auto &path : {stale, fresh, lookalike}) {
+        int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+        CHECK(fd >= 0 && write(fd, "partial", 7) == 7);
+        close(fd);
+    }
+    CHECK(symlink(file.c_str(), staleLink.c_str()) == 0);
+    struct timeval old_times[2] = {{time(nullptr) - 3600, 0}, {time(nullptr) - 3600, 0}};
+    CHECK(utimes(stale.c_str(), old_times) == 0 && utimes(lookalike.c_str(), old_times) == 0);
+    CHECK(lutimes(staleLink.c_str(), old_times) == 0);
+    CHECK(rctl::fs::isPushTemporaryName(".rctl-push-0123456789abcdef0123456789abcdef.tmp") &&
+          !rctl::fs::isPushTemporaryName(".rctl-push-0123456789ABCDEF0123456789abcdef.tmp") &&
+          !rctl::fs::isPushTemporaryName(".rctl-push-0123.tmp"));
+    CHECK(rctl::fs::atomicWriteFile(file.c_str(), "swept", 5) == rctl::fs::AtomicWriteStatus::Ok);
+    CHECK(lstat(stale.c_str(), &st) != 0 && errno == ENOENT);
+    CHECK(lstat(fresh.c_str(), &st) == 0 && lstat(lookalike.c_str(), &st) == 0);
+    CHECK(lstat(staleLink.c_str(), &st) == 0 && S_ISLNK(st.st_mode) && read_whole_file(file) == "swept");
+    unlink(fresh.c_str());
+    unlink(lookalike.c_str());
+    unlink(staleLink.c_str());
+
     unlink(link_path.c_str());
     rmdir(subdir.c_str());
     unlink(file.c_str());
     rmdir(dir.c_str());
-    puts("[PASS] atomic /v1/push write regression (temp 0600, fsync->rename, mode/setid, ENOSPC/EIO cleanup)");
+    puts("[PASS] atomic /v1/push write regression (temp 0600, fsync->rename, mode/setid, ENOSPC/EIO cleanup, stale temp sweep)");
 }
 
 int main() {

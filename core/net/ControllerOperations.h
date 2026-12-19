@@ -18,8 +18,9 @@ bool rctl_webrtc_controller_operations_current(const char *owner);
 
 // Controller identity v1 (protocol/signaling-v1.md). Copies the session's
 // relay-attested controller principal into `out` (NUL-terminated). The screen
-// and camera sessions one controller opened under one grant revision share
-// it, and it owns their camera control and recordings. False when the open
+// and camera sessions one controller opened under one grant revision, through
+// one relay connection, share it, and it owns their camera control and
+// recordings. False when the open
 // carried no identity (the session then owns them alone), the session is
 // unknown, or `size` is too small. Known from the session's start until its
 // end is confirmed.
@@ -28,6 +29,10 @@ bool rctl_webrtc_controller_principal(const char *owner, char *out, size_t size)
 // principal; the ending session then leaves the principal's resources to it.
 // True for a session without a principal.
 bool rctl_webrtc_controller_principal_last(const char *owner);
+// True while another published, lease-current camera session shares the
+// owner's principal. Camera control lasts only while the principal watches
+// the camera; recordings stay with the principal until its last session.
+bool rctl_webrtc_controller_principal_camera_live(const char *owner);
 
 // Request/reply buffers are borrowed for the call. `reply` must be invoked
 // exactly once per request, also on failure; ctx stays owned by the bridge.
