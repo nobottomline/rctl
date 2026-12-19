@@ -84,8 +84,8 @@ func TestControllerSelfRevokeAndPresence(t *testing.T) {
 	defer cancel()
 	otherCtx, otherCancel := context.WithCancel(context.Background())
 	defer otherCancel()
-	ts.relay.registerControllerSignal(claim.Controller.ID, "screen", cancel)
-	ts.relay.registerControllerSignal(other.Controller.ID, "other", otherCancel)
+	ts.relay.registerControllerSignal(claim.Controller.ID, "screen", confirmingSignal(cancel))
+	ts.relay.registerControllerSignal(other.Controller.ID, "other", confirmingSignal(otherCancel))
 	list("online", 1)
 	if _, err := ts.db.Exec(`UPDATE controllers SET heartbeat_at=? WHERE id=?`, time.Now().Add(-2*time.Minute).Unix(), claim.Controller.ID); err != nil {
 		t.Fatal(err)

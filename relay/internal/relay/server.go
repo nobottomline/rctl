@@ -59,11 +59,11 @@ type server struct {
 
 	controllerSignalsMu sync.Mutex
 	controllerGrantsMu  sync.Mutex
-	controllerSignals   map[string]map[string]context.CancelFunc
+	controllerSignals   map[string]map[string]*signalConnection
 
 	guestGrantsMu      sync.Mutex
 	guestConnectionsMu sync.Mutex
-	guestConnections   map[string]map[string]*guestConnection
+	guestConnections   map[string]map[string]*signalConnection
 
 	packageMu           sync.Mutex
 	publicPackage       []byte

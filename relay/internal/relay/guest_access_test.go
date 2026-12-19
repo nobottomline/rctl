@@ -227,7 +227,7 @@ func TestGuestPermissionsRevocationAndExpiry(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	connection := &guestConnection{cancel: cancel, done: make(chan struct{})}
+	connection := &signalConnection{cancel: cancel, done: make(chan struct{})}
 	if !f.s.registerGuestConnection(original, "test-signal", connection) {
 		t.Fatal("register")
 	}

@@ -36,16 +36,6 @@ func guestFromContext(ctx context.Context) (guestPrincipal, bool) {
 	return p, ok
 }
 
-// Grant mutation and resource registration share guestGrantsMu. Cancellation
-// waits occur after releasing it so a closing resource can finish its DB checks.
-type guestConnection struct {
-	cancel    context.CancelFunc
-	done      chan struct{}
-	confirmed bool // written before closing done
-	device    *deviceConn
-	signalID  string
-}
-
 var guestPermissionSet = func() map[string]struct{} {
 	m := make(map[string]struct{}, len(guestPermissionIDs))
 	for _, p := range guestPermissionIDs {
@@ -524,12 +514,12 @@ func (s *server) handleGuestPermissions(w http.ResponseWriter, r *http.Request) 
 		}
 		revision++
 	}
-	var closing []*guestConnection
+	var closing []*signalConnection
 	if changed {
 		closing = s.cancelGuestConnections(r.PathValue("id"))
 	}
 	s.guestGrantsMu.Unlock()
-	confirmed := waitGuestConnections(closing)
+	confirmed := waitSignalConnections(closing)
 	if changed {
 		s.audit(r, "guest_permissions_changed", "grant_id", r.PathValue("id"), "permissions", permissions, "authorization_revision", revision)
 	}
@@ -561,7 +551,7 @@ func (s *server) revokeGuest(w http.ResponseWriter, r *http.Request, all bool) {
 	}
 	closing := s.cancelGuestConnections(target)
 	s.guestGrantsMu.Unlock()
-	confirmed := waitGuestConnections(closing)
+	confirmed := waitSignalConnections(closing)
 	s.audit(r, "guest_access_revoked", "grant_id", r.PathValue("id"), "all", all)
 	writeJSON(w, 200, map[string]any{"ok": true, "disconnect_confirmed": confirmed})
 }
@@ -580,7 +570,7 @@ func (s *server) handleGuestEnd(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "guest_end_failed")
 		return
 	}
-	confirmed := waitGuestConnections(closing)
+	confirmed := waitSignalConnections(closing)
 	s.clearGuestCookie(w, guestCookie)
 	s.audit(r, "guest_session_ended", "grant_id", p.GrantID)
 	writeJSON(w, 200, map[string]any{"ok": true, "disconnect_confirmed": confirmed})
@@ -603,14 +593,14 @@ func (s *server) handleGuestDelete(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-func (s *server) registerGuestConnection(p guestPrincipal, id string, c *guestConnection) bool {
+func (s *server) registerGuestConnection(p guestPrincipal, id string, c *signalConnection) bool {
 	s.guestConnectionsMu.Lock()
 	defer s.guestConnectionsMu.Unlock()
 	if s.guestConnections == nil {
-		s.guestConnections = map[string]map[string]*guestConnection{}
+		s.guestConnections = map[string]map[string]*signalConnection{}
 	}
 	if s.guestConnections[p.GrantID] == nil {
-		s.guestConnections[p.GrantID] = map[string]*guestConnection{}
+		s.guestConnections[p.GrantID] = map[string]*signalConnection{}
 	}
 	if len(s.guestConnections[p.GrantID]) >= 4 {
 		return false
@@ -626,10 +616,10 @@ func (s *server) unregisterGuestConnection(grantID, id string) {
 		delete(s.guestConnections, grantID)
 	}
 }
-func (s *server) cancelGuestConnections(grantID string) []*guestConnection {
+func (s *server) cancelGuestConnections(grantID string) []*signalConnection {
 	s.guestConnectionsMu.Lock()
 	defer s.guestConnectionsMu.Unlock()
-	result := []*guestConnection{}
+	result := []*signalConnection{}
 	for id, connections := range s.guestConnections {
 		if grantID != "" && id != grantID {
 			continue
@@ -640,18 +630,4 @@ func (s *server) cancelGuestConnections(grantID string) []*guestConnection {
 		}
 	}
 	return result
-}
-func waitGuestConnections(connections []*guestConnection) bool {
-	deadline := time.NewTimer(4 * time.Second)
-	defer deadline.Stop()
-	confirmed := true
-	for _, c := range connections {
-		select {
-		case <-c.done:
-			confirmed = confirmed && c.confirmed
-		case <-deadline.C:
-			return false
-		}
-	}
-	return confirmed
 }
