@@ -451,7 +451,7 @@ the screen, decides what a tool may do:
 | Listen (iPad playback), room microphone | yes | `audio.listen`: `audio.playback.*` / `audio.microphone.*` join shared capture, packets on `audio` / `room-mic` |
 | Microphone recording | yes, with download | `audio.listen`: start, stop, discard, status; download waits for the transfer channel |
 | iPad speaker | yes | `device.control` (`audio.output.*`) |
-| Camera switch, recording | yes, with download | `camera`, while the session shows the screen; download waits for the transfer channel |
+| Camera switch, recording | yes, with download | `camera`; switching also works while showing the camera on current devices, recording only while the session shows the screen; download waits for the transfer channel |
 | Camera stills, full-resolution screenshot | yes | no (transfer channel) |
 | Console: device info, diagnostics | yes | `screen.view` |
 | Console: apps, URLs, typed text, alerts, effects, brightness | yes | `device.control`; typed text is US-ASCII only |

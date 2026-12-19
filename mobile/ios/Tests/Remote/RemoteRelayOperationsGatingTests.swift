@@ -111,13 +111,14 @@ final class RemoteRelayOperationsGatingTests: XCTestCase {
     }
 
     func testDevicesWithCameraOperationsKeepOperationsWhileShowingTheCamera() {
-        // The camera peer opened its own operations channel.
-        for capability in Self.operationCapabilities where capability != .talkRoute {
-            XCTAssertEqual(Self.relay(showsCamera: true).availability(of: capability), .available,
-                           "\(capability) uses the camera peer's operations channel")
+        // The camera peer opened its own operations channel. It has no audio,
+        // room-mic or transfer channel: Talk routing, listening starts and
+        // recordings stay screen-only.
+        let screenOnly: Set<RemoteCapability> = [.talkRoute, .listen, .roomMicrophone, .microphoneRecording, .cameraRecording]
+        for capability in Self.operationCapabilities {
+            let expected: RemoteFeatureAvailability = screenOnly.contains(capability) ? .unavailable(.screenViewOnly) : .available
+            XCTAssertEqual(Self.relay(showsCamera: true).availability(of: capability), expected, "\(capability) on the camera peer")
         }
-        // Talk routing is screen-only on the device.
-        XCTAssertEqual(Self.relay(showsCamera: true).availability(of: RemoteCapability.talkRoute), .unavailable(.screenViewOnly))
         // Older devices keep the screen-only rule.
         var channels = Self.channels
         channels.removeValue(forKey: ControllerOperationsContract.operationsChannel)

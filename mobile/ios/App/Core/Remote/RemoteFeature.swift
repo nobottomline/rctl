@@ -180,6 +180,13 @@ struct RemoteFeatureContext: Equatable, Sendable {
     /// list, the controller holds every operation's scope (both from the
     /// generated table), and this peer has the operations channel open.
     /// There is no fallback to any other route.
+    /// Operations the device refuses on the camera peer.
+    static func isScreenPeerOnly(_ operation: String) -> Bool {
+        operation == "talk.route.set" || operation == "audio.playback.start" ||
+            operation == "audio.microphone.start" ||
+            operation.hasPrefix("audio.record.") || operation.hasPrefix("camera.record.")
+    }
+
     private func relayOperationsBlock(_ names: [String]) -> RemoteFeatureBlock? {
         let operations = names.compactMap(ControllerOperationsContract.operation(named:))
         guard operations.count == names.count else { return .localNetworkOnly }
@@ -194,8 +201,10 @@ struct RemoteFeatureContext: Equatable, Sendable {
         if showsCamera {
             // Current devices also open the channel on the camera peer (no
             // feature is advertised: the open channel is the signal); older
-            // ones do not. Talk routing stays on the screen peer.
-            if !channelOpen || names.contains("talk.route.set") { return .screenViewOnly }
+            // ones do not. That peer has no audio, room-mic or transfer
+            // channel, so Talk routing, listening starts and recordings stay
+            // on the screen peer.
+            if !channelOpen || names.contains(where: Self.isScreenPeerOnly) { return .screenViewOnly }
         }
         return channelOpen ? nil : .notConnected
     }
