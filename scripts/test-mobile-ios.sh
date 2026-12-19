@@ -60,6 +60,21 @@ boot_log=$(mktemp "${TMPDIR:-/tmp}/rctl-sim-boot.XXXXXX")
 (
     xcrun simctl boot "$simulator"
     xcrun simctl bootstatus "$simulator" -b
+    # bootstatus can return before launchd and installd in a fresh simulator are
+    # ready to spawn processes or install the test runner under host CPU load.
+    ready=0
+    for _ in $(seq 1 60); do
+        if xcrun simctl spawn "$simulator" launchctl print system >/dev/null 2>&1 \
+            && xcrun simctl listapps "$simulator" >/dev/null 2>&1; then
+            ready=1
+            break
+        fi
+        sleep 1
+    done
+    if [[ "$ready" -ne 1 ]]; then
+        echo "Timed out waiting for simulator $simulator launchd/installd readiness." >&2
+        exit 1
+    fi
 ) >"$boot_log" 2>&1 &
 boot_pid=$!
 

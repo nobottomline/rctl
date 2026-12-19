@@ -220,7 +220,7 @@ final class RelayAdminSessionsTests: XCTestCase {
 
         let recentScreen = RelayAdminSessionDetailViewController(environment: environment, sessionID: "sess_demo_tablet")
         RelayAdminOperationsTestSupport.host(recentScreen, size: CGSize(width: 390, height: 844))
-        try await Task.sleep(seconds: 0.02)
+        recentScreen.renderer.renderNow()
         recentScreen.view.layoutIfNeeded()
 
         XCTAssertNotNil(RelayAdminOperationsTestSupport.visibleView(identifier: "admin-session-fact-ip", in: recentScreen.view))
@@ -245,7 +245,7 @@ final class RelayAdminSessionsTests: XCTestCase {
         // Older session enables Sign out session and transitions to Session ended once revoked.
         let olderScreen = RelayAdminSessionDetailViewController(environment: environment, sessionID: "sess_demo_laptop")
         RelayAdminOperationsTestSupport.host(olderScreen)
-        try await Task.sleep(seconds: 0.02)
+        olderScreen.renderer.renderNow()
         olderScreen.view.layoutIfNeeded()
 
         let enabledSignOut = try XCTUnwrap(
@@ -256,7 +256,7 @@ final class RelayAdminSessionsTests: XCTestCase {
 
         try await harness.model.sessions.revoke(id: "sess_demo_laptop")
         await harness.model.sessions.refresh()
-        try await Task.sleep(seconds: 0.02)
+        olderScreen.renderer.renderNow()
         olderScreen.view.layoutIfNeeded()
 
         XCTAssertNil(RelayAdminOperationsTestSupport.visibleView(identifier: "admin-session-sign-out", in: olderScreen.view))

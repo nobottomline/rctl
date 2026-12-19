@@ -248,7 +248,9 @@ final class RelayAdminEnrollmentScreenTests: XCTestCase {
 
         screen.cancelDownload()
         harness.service.release("downloadDevicePackage")
-        try await Task.sleep(seconds: 0.05)
+        try await awaitCondition("partial temporary file removed") {
+            ((try? FileManager.default.contentsOfDirectory(atPath: shareRoot.path)) ?? []).isEmpty
+        }
 
         let directoriesAfterCancel = (try? FileManager.default.contentsOfDirectory(atPath: shareRoot.path)) ?? []
         XCTAssertTrue(directoriesAfterCancel.isEmpty, "Cancelling removes the partial temporary file")

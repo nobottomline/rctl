@@ -76,8 +76,8 @@ final class RemoteFilesScreenTests: XCTestCase {
         controller.endAppearanceTransition()
 
         let failed = await waitUntil {
-            if case .failed = model.phase { return true }
-            return false
+            guard case .failed = model.phase else { return false }
+            return self.subviews(of: RCButton.self, in: controller.view).contains { $0.accessibilityIdentifier == "files-retry" }
         }
         XCTAssertTrue(failed)
         controller.view.setNeedsLayout()
@@ -91,7 +91,11 @@ final class RemoteFilesScreenTests: XCTestCase {
         // Switch service to empty folder and verify empty state renders cleanly.
         failing.mode = .empty
         model.retry()
-        let loaded = await waitUntil { model.phase == .loaded }
+        let loaded = await waitUntil {
+            model.phase == .loaded
+                && self.subviews(of: RCEmptyStateView.self, in: controller.view).count == 1
+                && !self.subviews(of: RCButton.self, in: controller.view).contains { $0.accessibilityIdentifier == "files-retry" }
+        }
         XCTAssertTrue(loaded)
         controller.view.layoutIfNeeded()
         XCTAssertTrue(model.visibleItems.isEmpty)

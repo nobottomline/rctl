@@ -79,8 +79,8 @@ final class RemotePhotosScreenTests: XCTestCase {
         controller.endAppearanceTransition()
 
         let failed = await waitUntil {
-            if case .failed = model.phase { return true }
-            return false
+            guard case .failed = model.phase else { return false }
+            return self.subviews(of: RCButton.self, in: controller.view).contains { $0.accessibilityIdentifier == "photos-retry" }
         }
         XCTAssertTrue(failed)
         controller.view.layoutIfNeeded()
@@ -90,7 +90,11 @@ final class RemotePhotosScreenTests: XCTestCase {
 
         stub.mode = .empty
         model.retry()
-        let loadedEmpty = await waitUntil { model.phase == .loaded }
+        let loadedEmpty = await waitUntil {
+            model.phase == .loaded
+                && self.subviews(of: RCEmptyStateView.self, in: controller.view).contains { !$0.isHidden }
+                && !self.subviews(of: RCButton.self, in: controller.view).contains { $0.accessibilityIdentifier == "photos-retry" }
+        }
         XCTAssertTrue(loadedEmpty)
         controller.view.layoutIfNeeded()
         XCTAssertTrue(model.items.isEmpty)
