@@ -67,6 +67,9 @@ final class FakeTransferDevice: ControllerOperationsTransport, ControllerTransfe
     var commitSizeMismatches = 0
     /// Opening replies wait for `releaseReplies()`.
     var holdOpeningReplies = false
+    var refuseNextOpenAsBusy = false
+
+    func beginClosingChannel() { lock.withLock { channelOpen = false } }
     var openingReplyOverride: String?
     /// Scripted responses apply to both cancellation operations in order.
     enum CancelResponse: Sendable {
@@ -215,6 +218,10 @@ final class FakeTransferDevice: ControllerOperationsTransport, ControllerTransfe
               let args = object["args"] as? [String: Any] else { return .closed }
         let response: CancelResponse? = lock.withLock {
             recorded.append(Request(op: op, args: args))
+            if refuseNextOpenAsBusy && (op == "files.open" || op == "files.upload.begin") {
+                refuseNextOpenAsBusy = false
+                return .refusal("busy")
+            }
             guard op == "transfer.cancel" || op == "files.upload.cancel", !cancelResponses.isEmpty else { return nil }
             return cancelResponses.removeFirst()
         }

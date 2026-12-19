@@ -107,4 +107,80 @@ final class ControllerCancelRetryTests: XCTestCase {
         try await device.waitFor { device.uploadedData == nil }
         XCTAssertEqual(device.operationNames.filter { $0 == "files.upload.cancel" }.count, 3)
     }
+
+    func testBusyOpenRetriesOnTheOriginalPeer() async throws {
+        var operations = ControllerOperationsClient.Limits()
+        operations.busyRetryDelays = [0]
+        let (client, device) = makeTransferClient(operationLimits: operations)
+        let data = randomData(128)
+        device.setObject(data, for: "/var/mobile/retry")
+        device.refuseNextOpenAsBusy = true
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        _ = try await client.download(.file(path: "/var/mobile/retry"), to: file)
+        XCTAssertEqual(try Data(contentsOf: file), data)
+        XCTAssertEqual(device.operationNames, ["files.open", "files.open", "transfer.finish"])
+        XCTAssertNil(device.lastReadHandle)
+    }
+
+    func testBusyReadDoesNotOpenOnReplacementPeer() async throws {
+        try await checkBusyOpen(upload: false)
+    }
+
+    func testBusyUploadDoesNotOpenOnReplacementPeer() async throws {
+        try await checkBusyOpen(upload: true)
+    }
+
+    private func checkBusyOpen(upload: Bool) async throws {
+        var operations = ControllerOperationsClient.Limits()
+        operations.busyRetryDelays = [0.5]
+        var limits = ControllerTransferClient.Limits()
+        limits.resumeAttempts = 0
+        let (client, device) = makeTransferClient(limits: limits, operationLimits: operations)
+        let path = "/var/mobile/busy"
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        if upload { try randomData(128).write(to: file) }
+        else { device.setObject(randomData(128), for: path) }
+        device.refuseNextOpenAsBusy = true
+        let task = Task {
+            if upload { _ = try await client.upload(from: file, to: path) }
+            else { _ = try await client.download(.file(path: path), to: file) }
+        }
+        let operation = upload ? "files.upload.begin" : "files.open"
+        try await device.waitFor { device.operationNames == [operation] && device.operations?.outstandingCount == 0 }
+        device.closeChannel()
+        device.openChannel()
+        do {
+            try await task.value
+            XCTFail("An opening request must stay on its original peer")
+        } catch {
+            XCTAssertEqual(error as? ControllerTransferError, .channelClosed)
+        }
+        XCTAssertEqual(device.operationNames, [operation])
+        XCTAssertNil(device.lastReadHandle)
+        XCTAssertNil(device.uploadedData)
+    }
+
+    func testReadIsReleasedWhenBulkChannelBecomesUnavailableBeforeRegistration() async throws {
+        var limits = ControllerTransferClient.Limits()
+        limits.resumeAttempts = 0
+        let (client, device) = makeTransferClient(limits: limits)
+        device.holdOpeningReplies = true
+        device.setObject(randomData(128), for: "/var/mobile/closing")
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let task = Task { try await client.download(.file(path: "/var/mobile/closing"), to: file) }
+        try await device.waitFor { device.lastReadHandle != nil }
+        device.beginClosingChannel()
+        device.releaseReplies()
+        do {
+            _ = try await task.value
+            XCTFail("A read needs an open bulk channel")
+        } catch {
+            XCTAssertEqual(error as? ControllerTransferError, .channelClosed)
+        }
+        try await device.waitFor { device.lastReadHandle == nil && client.readSlotsInUse == 0 }
+        XCTAssertEqual(device.operationNames, ["files.open", "transfer.cancel"])
+    }
 }

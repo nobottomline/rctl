@@ -559,8 +559,9 @@ Invariants:
   buffer, a busy or rate-limited response, or a timeout can trigger up to
   five retries after 0.5, 1, 2, 4 and 8 seconds. A second timeout, a
   permanent refusal or channel closure ends retries. The client releases
-  the slot when cleanup succeeds or stops. Pending cancellations never
-  follow a transfer onto a new peer.
+  the slot when cleanup succeeds or stops. Closing the channel stops
+  pending cancellations and busy retries of opening requests before
+  they can reach a replacement peer.
 - When the transfer channel closes (the peer is replaced), a file or Photos
   original reopens at the bytes already stored with its first `etag`, a
   preview or recording export restarts, and a snapshot fails rather than

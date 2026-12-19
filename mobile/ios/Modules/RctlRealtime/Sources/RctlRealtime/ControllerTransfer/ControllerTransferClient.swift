@@ -92,6 +92,7 @@ public final class ControllerTransferClient: @unchecked Sendable {
     private var readsInUse = 0
     /// Reads cancelled locally whose `transfer.cancel` is still on its way.
     private var unconfirmedReadCancels = 0
+    private var openingTasks: [UInt64: Task<ControllerTransferTicket, Error>] = [:]
     private var cancellations: [UInt64: Task<Void, Never>] = [:]
     /// Writes handed to the write queue and not run yet. Tests and diagnostics.
     private var queuedWrites = 0
@@ -193,6 +194,8 @@ public final class ControllerTransferClient: @unchecked Sendable {
         var actions = Actions()
         lock.lock()
         closes &+= 1
+        let pendingOpens = openingTasks
+        openingTasks.removeAll()
         let pendingCancels = cancellations
         cancellations.removeAll()
         receiver.reset()
@@ -207,6 +210,7 @@ public final class ControllerTransferClient: @unchecked Sendable {
         lock.unlock()
         // The device retires all handles with this channel. Never wait out
         // backoff or send a pending retry on the replacement connection.
+        pendingOpens.values.forEach { $0.cancel() }
         pendingCancels.values.forEach { $0.cancel() }
         actions.run()
     }
@@ -297,7 +301,9 @@ public final class ControllerTransferClient: @unchecked Sendable {
                 try checkEpoch(epoch)
                 throw CancellationError()
             case .channelClosed:
-                // Channel retirement already releases reads on the device.
+                // The transport can report unavailable before its close callback.
+                // Only the original generation may still own this handle.
+                cancelQuietly(ticket.transfer, upload: false, generation: attempt.generation)
                 guard source.resumable || source.restartable, reopens < limits.resumeAttempts else {
                     throw ControllerTransferError.channelClosed
                 }
@@ -718,35 +724,53 @@ public final class ControllerTransferClient: @unchecked Sendable {
 
     // MARK: Operations
 
-    /// Sends a transfer-opening operation. The device request is not
-    /// abandoned when the calling task is cancelled, and a reply that arrives
-    /// after the caller left (cancelled, or the open timed out) is cancelled
-    /// on the device right away, so an open never leaves a transfer
-    /// streaming or a slot held.
+    /// Busy replies have no side effects. Retry only on the same peer.
+    /// The operations client routes late successes to cleanup even if the
+    /// caller cancels while an opening request is in flight.
     private func openTicket(_ operation: String, _ arguments: ControllerOperationArguments,
                             upload: Bool, generation: UInt64) async throws -> ControllerTransferTicket {
-        let box = TicketBox { [weak self] ticket in self?.discardLate(ticket, upload: upload, generation: generation) }
         let operations = operations
         let timeout = limits.openTimeout
         let late: ControllerOperationLateResult = { [weak self] result in
             guard let ticket = try? result.decode(ControllerTransferTicket.self) else { return }
             self?.discardLate(ticket, upload: upload, generation: generation)
         }
-        Task.detached {
-            do {
-                // `busy` means the request was not admitted, so retrying never repeats an effect.
-                box.deliver(.success(try await operations.perform(operation, arguments, as: ControllerTransferTicket.self,
-                                                                  timeout: timeout, retryingBusy: true, lateResult: late)))
-            } catch {
-                box.deliver(.failure(error))
+        let id = allocateWaiter()
+        let task = try lock.withLock { () throws -> Task<ControllerTransferTicket, Error> in
+            guard generation == closes else { throw ControllerTransferError.channelClosed }
+            let task = Task.detached { [weak self] in
+                var delays = operations.limits.busyRetryDelays.makeIterator()
+                while true {
+                    try Task.checkCancellation()
+                    guard self?.isOpen == true, self?.channelGeneration == generation else {
+                        throw ControllerTransferError.channelClosed
+                    }
+                    do {
+                        return try await operations.perform(operation, arguments, as: ControllerTransferTicket.self,
+                                                            timeout: timeout, lateResult: late)
+                    } catch ControllerOperationError.refused(.busy) {
+                        guard let delay = delays.next(), delay.isFinite else { throw ControllerOperationError.refused(.busy) }
+                        try await Task.sleep(nanoseconds: UInt64(min(60, max(0, delay)) * 1_000_000_000))
+                    }
+                }
             }
+            openingTasks[id] = task
+            return task
         }
+        defer { lock.withLock { openingTasks[id] = nil } }
         do {
-            return try await withTaskCancellationHandler {
-                try await box.value()
+            let ticket = try await withTaskCancellationHandler {
+                try await task.value
             } onCancel: {
-                box.cancel()
+                task.cancel()
             }
+            if Task.isCancelled {
+                discardLate(ticket, upload: upload, generation: generation)
+                throw CancellationError()
+            }
+            return ticket
+        } catch is CancellationError where !Task.isCancelled {
+            throw ControllerTransferError.channelClosed
         } catch let error as ControllerOperationError {
             throw Self.transferError(error)
         }
@@ -1166,66 +1190,6 @@ private struct Actions {
     func run() {
         for (continuation, outcome) in outcomes { continuation.resume(returning: outcome) }
         for continuation in wakeups { continuation.resume() }
-    }
-}
-
-/// Delivers an opening reply to its caller, or hands it to `discard` when
-/// the caller stopped waiting first.
-private final class TicketBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var result: Result<ControllerTransferTicket, Error>?
-    private var continuation: CheckedContinuation<ControllerTransferTicket, Error>?
-    private var abandoned = false
-    private let discard: @Sendable (ControllerTransferTicket) -> Void
-
-    init(discard: @escaping @Sendable (ControllerTransferTicket) -> Void) {
-        self.discard = discard
-    }
-
-    func value() async throws -> ControllerTransferTicket {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<ControllerTransferTicket, Error>) in
-            lock.lock()
-            if let result {
-                self.result = nil
-                lock.unlock()
-                continuation.resume(with: result)
-            } else if abandoned {
-                lock.unlock()
-                continuation.resume(throwing: CancellationError())
-            } else {
-                self.continuation = continuation
-                lock.unlock()
-            }
-        }
-    }
-
-    func deliver(_ result: Result<ControllerTransferTicket, Error>) {
-        lock.lock()
-        if abandoned {
-            lock.unlock()
-            if case let .success(ticket) = result { discard(ticket) }
-            return
-        }
-        if let continuation {
-            self.continuation = nil
-            lock.unlock()
-            continuation.resume(with: result)
-            return
-        }
-        self.result = result
-        lock.unlock()
-    }
-
-    func cancel() {
-        lock.lock()
-        abandoned = true
-        let waiting = continuation
-        continuation = nil
-        let stored = result
-        result = nil
-        lock.unlock()
-        waiting?.resume(throwing: CancellationError())
-        if case let .success(ticket)? = stored { discard(ticket) }
     }
 }
 
