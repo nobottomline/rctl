@@ -6,26 +6,27 @@ import Ajv2020 from 'ajv/dist/2020.js'
 const root = dirname(fileURLToPath(import.meta.url))
 const manifest = JSON.parse(await readFile(resolve(root, 'fixtures/manifest.json'), 'utf8'))
 const ajv = new Ajv2020({ allErrors: true, strict: true })
-const validators = new Map()
+const schemas = new Map()
 
 for (const name of await readdir(resolve(root, 'schemas'))) {
   if (!name.endsWith('.schema.json')) continue
   const schema = JSON.parse(await readFile(resolve(root, 'schemas', name), 'utf8'))
-  validators.set(name, ajv.compile(schema))
+  ajv.compile(schema)
+  schemas.set(name, schema)
 }
 
 let failed = false
 const registered = new Set(['manifest.json'])
 for (const entry of manifest.fixtures) {
-  const validate = validators.get(entry.schema)
-  if (!validate) throw new Error(`unknown fixture schema: ${entry.schema}`)
+  const schema = schemas.get(entry.schema)
+  if (!schema) throw new Error(`unknown fixture schema: ${entry.schema}`)
   const fixturePath = resolve(root, 'fixtures', entry.path)
   const value = JSON.parse(await readFile(fixturePath, 'utf8'))
-  const valid = validate(value)
+  const valid = ajv.validate(schema, value)
   registered.add(entry.path)
   if (valid !== entry.valid) {
     failed = true
-    const errors = validate.errors ? ajv.errorsText(validate.errors, { separator: '\n    ' }) : 'none'
+    const errors = ajv.errors ? ajv.errorsText(ajv.errors, { separator: '\n    ' }) : 'none'
     process.stderr.write(`${entry.path}: expected valid=${entry.valid}, got ${valid}\n    ${errors}\n`)
   }
 }
@@ -75,7 +76,7 @@ const operations = new Map(contract.operations.map((operation) => [operation.nam
 const errorCodes = new Set(contract.errors)
 const fail = (message) => { failed = true; process.stderr.write(`${message}\n`) }
 
-const requestValidator = validators.get('controller-operations.schema.json')
+const requestSchema = schemas.get('controller-operations.schema.json')
 // Containers nested in a value, the value itself included. Requests deeper than
 // controller_request_depth are refused before parsing, like oversize ones.
 const nesting = (value) => value !== null && typeof value === 'object'
@@ -107,7 +108,7 @@ for (const testCase of corpus.cases) {
     if (expect.id !== undefined && (!correlated || expect.id !== request.id)) fail(`${at}: expect.id must echo a valid request id`)
     if (expect.id === undefined && correlated) fail(`${at}: an error after a valid id is correlated`)
     if (!request) continue
-    const schemaValid = requestValidator(request) && !tooDeep
+    const schemaValid = ajv.validate(requestSchema, request) && !tooDeep
     const envelopeError = expect.error === 'invalid_request' || expect.error === 'request_too_large'
     if (schemaValid === envelopeError && expect.error !== 'request_too_large') fail(`${at}: schema validity disagrees with the expected envelope result`)
     if (tooDeep && expect.error !== 'invalid_request') fail(`${at}: a request nested deeper than the limit must be invalid_request`)

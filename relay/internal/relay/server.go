@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -91,6 +92,42 @@ func (s *server) close() {
 	}
 }
 
+// Only plain filenames need a parent directory. SQLite owns URI parsing.
+// Resolve relative directories beneath the working directory and absolute
+// ones beneath their volume root, without following links out of that root.
+func prepareDatabaseDirectory(path string) error {
+	if path == ":memory:" || strings.HasPrefix(path, "file:") {
+		return nil
+	}
+	base := "."
+	if filepath.IsAbs(path) {
+		base = filepath.VolumeName(path) + string(filepath.Separator)
+		path = strings.TrimPrefix(path, base)
+	}
+	if !filepath.IsLocal(path) || filepath.Clean(path) == "." {
+		return errors.New("invalid RCTL_RELAY_DB path")
+	}
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return root.MkdirAll(filepath.Dir(path), 0o700)
+}
+
+func packageLoadFailure(err error) string {
+	switch {
+	case err == nil:
+		return "unexpected architecture"
+	case errors.Is(err, os.ErrNotExist):
+		return "file not found"
+	case errors.Is(err, os.ErrPermission):
+		return "permission denied"
+	default:
+		return "unreadable or invalid package"
+	}
+}
+
 func Run() {
 	cfg, err := loadConfig()
 	if err != nil {
@@ -99,7 +136,7 @@ func Run() {
 	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	if err := os.MkdirAll(filepath.Dir(cfg.DatabasePath), 0o700); err != nil {
+	if err := prepareDatabaseDirectory(cfg.DatabasePath); err != nil {
 		logger.Error("create database dir", "error", err)
 		os.Exit(1)
 	}
@@ -122,24 +159,24 @@ func Run() {
 	if cfg.PublicPackagePath != "" {
 		packageData, packageInfo, prepared, err := loadPublicPackagePrepared(cfg.PublicPackagePath)
 		if err != nil || packageInfo.Architecture != "iphoneos-arm" {
-			logger.Error("load public device package", "error", err)
+			logger.Error("load public device package", "reason", packageLoadFailure(err))
 			os.Exit(1)
 		}
 		s.publicPackage = packageData
 		s.publicPackageInfo = packageInfo
 		s.publicPrepared = prepared
-		logger.Info("public device package ready", "version", packageInfo.Version, "format", packageInfo.DataFormat)
+		logger.Info("public device package ready", "bytes", len(packageData))
 	}
 	if cfg.RootlessPackagePath != "" {
 		packageData, packageInfo, prepared, err := loadPublicPackagePrepared(cfg.RootlessPackagePath)
 		if err != nil || packageInfo.Architecture != "iphoneos-arm64" {
-			logger.Error("load rootless device package (expected iphoneos-arm64)", "error", err)
+			logger.Error("load rootless device package (expected iphoneos-arm64)", "reason", packageLoadFailure(err))
 			os.Exit(1)
 		}
 		s.rootlessPackage = packageData
 		s.rootlessPackageInfo = packageInfo
 		s.rootlessPrepared = prepared
-		logger.Info("rootless device package ready", "version", packageInfo.Version)
+		logger.Info("rootless device package ready", "bytes", len(packageData))
 	}
 	if err := s.migrate(context.Background()); err != nil {
 		logger.Error("migrate database", "error", err)
@@ -163,7 +200,7 @@ func Run() {
 	}
 
 	go func() {
-		logger.Info("relay listening", "addr", cfg.ListenAddr, "public_url", cfg.PublicURL, "insecure", cfg.AllowInsecure)
+		logger.Info("relay listening", "insecure", cfg.AllowInsecure)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("server failed", "error", err)
 			os.Exit(1)

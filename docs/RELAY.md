@@ -369,6 +369,12 @@ memory by `device_id`. Hundreds of mostly idle devices are realistic on a small
 VPS. Video traffic is the real limit: active viewers consume bandwidth and CPU
 because the relay forwards encrypted streams between browser and device.
 
+`RCTL_RELAY_DB` defaults to `./data/rctl-relay.db`. For a database outside the
+working directory, set an absolute path. The relay creates missing parent
+directories with private permissions. Relative directory creation stays
+within the working directory. SQLite handles `file:` URIs directly, so create
+their parent directories before startup.
+
 Subdomains are not required. They can be added later for hosted multi-tenant
 deployments, but path-based routing is simpler and better for self-hosted users.
 
@@ -513,7 +519,9 @@ POST /api/admin/enrollments/clear-history
 
 `RCTL_RELAY_HISTORY_RETENTION` (default `720h`) removes revoked controllers and
 terminal tokens automatically once they are older than the window; `0` disables
-the purge. Audit history is bounded by row count only.
+the purge. Audit history is bounded by row count only. The admin history
+retains request details. Process audit logs contain only the event and actor
+kind so log forwarding does not copy session identifiers or request data.
 
 A controller with the `relay.admin` scope reaches the same operations under
 `/api/controller/admin/` with a signed request instead of a cookie. Login,
