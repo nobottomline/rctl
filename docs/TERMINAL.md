@@ -121,8 +121,8 @@ without a passcode has nothing to ask, like the relay administration
 actions), then requests the token for exactly `{cols, rows}` and opens the
 shell with it. The app attaches to the channel before `terminal.open`, so
 output the shell prints before the reply is kept, and waits for its previous
-`terminal.close` to finish first, so an earlier shell's exit message cannot
-end the new session. `terminal_already_open` means this session's earlier
+`terminal.close` reply first: the device sends the earlier shell's exit
+message before that reply, so it does not end the new session. `terminal_already_open` means this session's earlier
 shell is still alive: the app hangs it up and asks the person to try again.
 
 Leaving the screen, the app moving to the background, or the session ending
