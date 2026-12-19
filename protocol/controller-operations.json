@@ -1,9 +1,9 @@
 {
   "version": 1,
   "channels": [
-    { "id": "operations", "label": "controller-operations", "feature": "controller.operations_v1", "scope": "screen.view" },
-    { "id": "transfer", "label": "controller-transfer", "feature": "controller.transfer_v2", "scope": "screen.view" },
-    { "id": "terminal", "label": "controller-terminal", "feature": "controller.terminal_v1", "scope": "terminal" }
+    { "id": "operations", "label": "controller-operations", "feature": "controller.operations_v1", "roles": ["screen", "camera"] },
+    { "id": "transfer", "label": "controller-transfer", "feature": "controller.transfer_v2", "roles": ["screen"] },
+    { "id": "terminal", "label": "controller-terminal", "feature": "controller.terminal_v1", "roles": ["screen"], "scope": "terminal" }
   ],
   "scopes": [
     "screen.view",

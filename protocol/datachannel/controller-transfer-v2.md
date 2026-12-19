@@ -94,8 +94,9 @@ descriptors, never shared temporary paths.
 ## Uploads
 
 1. `files.upload.begin {path, size, overwrite}` returns
-   `{transfer, transfer_num, offset: 0, size, name}`. Overwrite requires a confirmation
-   token; without it the commit is atomic no-replace and an existing target is
+   `{transfer, transfer_num, offset: 0, size, name}`. Overwrite, and a target
+   outside the user area (`/var/mobile`), require a confirmation token; without
+   overwrite the commit is atomic no-replace and an existing target is
    `target_exists`. At most `controller_transfer_uploads` (1) upload per
    session; `upload_in_progress` refuses another. Space below the declared size
    plus a safety margin is `insufficient_space`.

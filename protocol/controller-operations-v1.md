@@ -289,7 +289,7 @@ and so does the camera PeerConnection for the transfer and terminal operations.
 | `terminal.close` | `terminal` | — | `{ok}` |
 | `terminal.status` | `terminal` | — | `{open, exit}` |
 
-† only when `overwrite` is true.
+† when `overwrite` is true or the target is outside the user area (`/var/mobile`).
 
 A transfer-opening result is `{transfer, transfer_num, size, name, etag}`. The
 handle's scope is the scope of the operation that opened it; a handle from
