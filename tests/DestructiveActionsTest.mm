@@ -62,8 +62,6 @@ int main(void) {
                                                 reason, sizeof(reason)));
         assert(!rctl_destructive_package_allowed("not-installed", path.fileSystemRepresentation,
                                                  reason, sizeof(reason)));
-        unlink(path.fileSystemRepresentation);
-        rmdir(tmpDir);
 
         // Remote principals: the shared protected names, essential and
         // required packages; LAN keeps its narrower rule.
@@ -78,6 +76,8 @@ int main(void) {
         assert(!rctl_remote_package_removal_allowed("absent.test", path.fileSystemRepresentation, reason, sizeof(reason)) &&
                !strcmp(reason, "package_not_installed"));
         assert(rctl_remote_package_removal_allowed("ordinary.test", path.fileSystemRepresentation, reason, sizeof(reason)));
+        unlink(path.fileSystemRepresentation);
+        rmdir(tmpDir);
 
         // Controller reads: protected trees, files and credential artifacts are
         // refused, but the root and the ancestors of protected paths are not.
