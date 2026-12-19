@@ -2,7 +2,6 @@ import Foundation
 import RctlClient
 import RctlRealtime
 import UIKit
-import UniformTypeIdentifiers
 import XCTest
 @testable import Rctl
 
@@ -164,7 +163,7 @@ final class RemoteCameraSafetyTests: XCTestCase {
 
     func testCameraStillWithAHugeCanvasIsRefused() async {
         let spy = GatedCameraService()
-        await spy.setStill(Self.image(width: 12_000, height: 1, type: .jpeg))
+        await spy.setStill(Self.image(width: 12_000, height: 1, type: "public.jpeg"))
         let vm = RemoteCameraViewModel(services: makeServices(), cameraService: spy, leaseController: nil,
                                        currentMedia: .screen, photoSaver: DemoRemotePhotoLibrarySaver(), onSelectMedia: { _ in })
         defer { vm.cleanup() }
@@ -202,14 +201,14 @@ final class RemoteCameraSafetyTests: XCTestCase {
 
     /// A real image of `width` × `height`. A long thin strip keeps the
     /// bitmap tiny while its honest header exceeds the side limit.
-    static func image(width: Int, height: Int, type: UTType = .png) -> Data {
+    static func image(width: Int, height: Int, type: String = "public.png") -> Data {
         let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
                                 space: CGColorSpaceCreateDeviceRGB(),
                                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
         context.setFillColor(UIColor.gray.cgColor)
         context.fill(CGRect(x: 0, y: 0, width: width, height: height))
         let output = NSMutableData()
-        let destination = CGImageDestinationCreateWithData(output, type.identifier as CFString, 1, nil)!
+        let destination = CGImageDestinationCreateWithData(output, type as CFString, 1, nil)!
         CGImageDestinationAddImage(destination, context.makeImage()!, nil)
         CGImageDestinationFinalize(destination)
         return output as Data

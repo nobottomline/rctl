@@ -2,7 +2,6 @@ import Foundation
 import ImageIO
 import RctlRealtime
 import UIKit
-import UniformTypeIdentifiers
 import XCTest
 @testable import Rctl
 
@@ -159,7 +158,7 @@ final class RemotePhotosPagingTests: XCTestCase {
     }
 
     private static func writeGIF(to url: URL, frames: Int, side: Int) throws {
-        let type = UTType.gif.identifier as CFString
+        let type = "com.compuserve.gif" as CFString
         let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, type, frames, nil))
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: side, height: side),
                                                format: { let f = UIGraphicsImageRendererFormat(); f.scale = 1; return f }())
