@@ -28,10 +28,12 @@ public protocol RctlPointerReplyReceiver: AnyObject, Sendable {
 /// to their client for the same reason. The registry holds only channels the
 /// current peer adopted; `reset()` detaches all of them synchronously, so a
 /// replaced peer can neither deliver nor accept a packet, and pending
-/// operations fail with it.
+/// operations fail with it. The `controller-terminal` lane follows the same
+/// generation (see `RealtimeTerminalLane`).
 final class RealtimeAuxiliaryChannels: @unchecked Sendable {
     static let operationsLabel = ControllerOperationsContract.operationsChannel
-    static let labels: Set<String> = ["audio", "room-mic", "mic-in", "pointer", "pointer-motion", operationsLabel]
+    static let terminalLabel = RealtimeTerminalLane.label
+    static let labels: Set<String> = ["audio", "room-mic", "mic-in", "pointer", "pointer-motion", operationsLabel, terminalLabel]
 
     /// Talk is realtime: a backlog beyond ~160 ms of Opus is stale, so new
     /// frames are dropped instead of queued behind it.
@@ -52,6 +54,7 @@ final class RealtimeAuxiliaryChannels: @unchecked Sendable {
     private weak var audioReceiver: (any RctlAudioPacketReceiver)?
     private weak var pointerReceiver: (any RctlPointerReplyReceiver)?
     private weak var operations: ControllerOperationsClient?
+    let terminal = RealtimeTerminalLane()
 
     enum Adoption: Equatable {
         case adopted
@@ -69,10 +72,19 @@ final class RealtimeAuxiliaryChannels: @unchecked Sendable {
     }
 
     func adopt(_ channel: LKRTCDataChannel, generation expected: UInt64) -> Adoption {
-        lock.lock(); defer { lock.unlock() }
-        guard expected == generation else { return .stale }
-        guard channel.readyState != .closed else { return .closed }
+        lock.lock()
+        guard expected == generation else {
+            lock.unlock()
+            return .stale
+        }
+        guard channel.readyState != .closed else {
+            lock.unlock()
+            return .closed
+        }
         channels[channel.label] = channel
+        let displaced = channel.label == Self.terminalLabel ? terminal.adopt(channel) : nil
+        lock.unlock()
+        displaced?.laneDidClose()
         return .adopted
     }
 
@@ -86,8 +98,10 @@ final class RealtimeAuxiliaryChannels: @unchecked Sendable {
         let removed = channels[channel.label] === channel
         if removed { channels.removeValue(forKey: channel.label) }
         let operations = removed && channel.label == Self.operationsLabel ? operations : nil
+        let terminalAttachment = removed && channel.label == Self.terminalLabel ? terminal.remove(channel) : nil
         lock.unlock()
         operations?.transportDidClose()
+        terminalAttachment?.laneDidClose()
     }
 
     func reset() {
@@ -95,8 +109,10 @@ final class RealtimeAuxiliaryChannels: @unchecked Sendable {
         generation &+= 1
         channels.removeAll(keepingCapacity: false)
         let operations = operations
+        let terminalAttachment = terminal.reset()
         lock.unlock()
         operations?.transportDidClose()
+        terminalAttachment?.laneDidClose()
     }
 
     func setOperationsClient(_ client: ControllerOperationsClient?) {
@@ -142,10 +158,17 @@ final class RealtimeAuxiliaryChannels: @unchecked Sendable {
             // without decoding it.
             guard !buffer.isBinary, !buffer.data.isEmpty else { return true }
             operations?.receive(buffer.data)
+        case Self.terminalLabel:
+            terminal.deliver(buffer.data, binary: buffer.isBinary, from: channel)
         default:
             break
         }
         return true
+    }
+
+    func bufferedAmountDidChange(on channel: LKRTCDataChannel) {
+        guard channel.label == Self.terminalLabel else { return }
+        terminal.bufferedAmountDidChange(on: channel)
     }
 
     func isOpen(_ label: String) -> Bool {

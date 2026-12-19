@@ -12,7 +12,8 @@ public enum TerminalSocketFailure: Equatable, Sendable {
     case protocolViolation
 }
 
-/// One WebSocket to the device PTY bridge (`/ws/term`).
+/// One connection to the device PTY bridge: the LAN WebSocket (`/ws/term`)
+/// or any `TerminalTransport` with the same framing.
 ///
 /// - Sends go out in order, one frame in flight at a time, from a queue
 ///   bounded in bytes. `send(input:)` refuses input that would exceed it.
@@ -74,14 +75,20 @@ public final class TerminalSocket {
         makeTransport = transport
     }
 
-    /// Opens a new connection, replacing any current one.
+    /// Opens a new WebSocket connection, replacing any current one.
     public func connect(_ request: URLRequest, size: TerminalGridSize) {
+        connect(using: makeTransport(request, limits.messageBytes), size: size)
+    }
+
+    /// Runs the same framing, queues and generations over another transport
+    /// (the relay's `controller-terminal` channel), replacing any current
+    /// connection.
+    public func connect(using transport: TerminalTransport, size: TerminalGridSize) {
         teardown()
         generation += 1
         let generation = generation
         self.size = size
         state = .connecting
-        let transport = makeTransport(request, limits.messageBytes)
         self.transport = transport
         transport.start { [weak self] event in
             guard let self, self.generation == generation else { return }
@@ -266,8 +273,9 @@ public enum TerminalTransportEvent: Equatable, Sendable {
     case failed(TerminalSocketFailure)
 }
 
-/// The WebSocket underneath `TerminalSocket`. Every callback is delivered on
-/// the main actor; a cancelled transport delivers nothing further.
+/// The message channel underneath `TerminalSocket` (a WebSocket, or the
+/// relay's terminal DataChannel). Every callback is delivered on the main
+/// actor; a cancelled transport delivers nothing further.
 @MainActor
 public protocol TerminalTransport: AnyObject {
     func start(_ events: @escaping @MainActor (TerminalTransportEvent) -> Void)
