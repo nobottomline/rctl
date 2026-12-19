@@ -921,6 +921,29 @@ void testFinishCancellation() {
     std::cout << "finish: a resumed download's rehash stops promptly when cancelled\n";
 }
 
+// Closing the transfer channel ends the engine with its own answer: every
+// descriptor and temporary upload goes, later operations say why, and the
+// session end that follows changes nothing.
+void testCloseWithReason() {
+    const std::string directory = sandbox + "/close-reason";
+    mkdir(directory.c_str(), 0700);
+    writeFile(directory + "/object", "abc");
+    transfer::Engine engine;
+    auto read = engine.openRead(open((directory + "/object").c_str(), O_RDONLY), "object", "files.read", 0, "");
+    transfer::UploadTarget target;
+    target.directory = open(directory.c_str(), O_RDONLY | O_DIRECTORY);
+    target.name = "upload";
+    target.path = directory + "/upload";
+    engine.openWrite(target, 4, "files.write");
+    assert(engine.openDescriptors() == 3 && temporaries(directory) == 1);
+    assert(engine.closeAll("operation_unavailable") && engine.openDescriptors() == 0 && temporaries(directory) == 0);
+    assert(engine.closeAll());   // the session end afterwards: idempotent, keeps the first answer
+    try { engine.status(read["transfer"]); assert(false); } catch (const transfer::Failure &e) { assert(std::string(e.what()) == "operation_unavailable"); }
+    try { engine.openRead(open((directory + "/object").c_str(), O_RDONLY), "object", "files.read", 0, ""); assert(false); }
+    catch (const transfer::Failure &e) { assert(std::string(e.what()) == "operation_unavailable"); }
+    std::cout << "engine closed by its channel: everything released, later operations answer operation_unavailable\n";
+}
+
 // The lease check precedes loosening the temporary file's permissions.
 void testCommitChecksBeforeEffect() {
     const std::string directory = sandbox + "/commit-order";
@@ -993,6 +1016,7 @@ int main(int argc, char **argv) {
     testControlFrameBound();
     testFinishCancellation();
     testCommitChecksBeforeEffect();
+    testCloseWithReason();
     testNonUTF8Listing();
     testTerminal();
     std::string command = "rm -rf '" + sandbox + "'";

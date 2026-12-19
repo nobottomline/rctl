@@ -36,6 +36,8 @@ extern "C" void rctl_webrtc_set_controller_operations(rctl_controller_request re
 // current-owner set as the operations channel.
 static rctl_controller_channel_message installedMessage = nullptr;
 static rctl_controller_channel_writable installedWritable = nullptr;
+static rctl_controller_channel_closed installedClosed = nullptr;
+extern "C" void rctl_webrtc_set_controller_channel_closed(rctl_controller_channel_closed closed) { installedClosed = closed; }
 struct FakeChannel {
     std::vector<std::pair<std::string, bool>> sent;
     size_t queued = 0;
@@ -63,10 +65,15 @@ extern "C" size_t rctl_webrtc_controller_channel_buffered(const char *owner, int
 // Sessions opened on a camera PeerConnection have the operations channel only;
 // screen sessions carry every channel.
 static std::set<std::string> cameraOwners;
+// Owners whose controller-transfer the controller closed before the
+// dispatcher saw the session: the bridge leaves it out of the mask.
+static std::set<std::string> transferClosedOwners;
 extern "C" unsigned rctl_webrtc_controller_channels(const char *owner) {
     std::lock_guard<std::mutex> lock(currentMutex);
     if (!owner || cameraOwners.count(owner)) return 0;
-    return (1u << RCTL_CONTROLLER_TRANSFER) | (1u << RCTL_CONTROLLER_TERMINAL) | (1u << RCTL_CONTROLLER_AUDIO) | (1u << RCTL_CONTROLLER_ROOM_MIC);
+    unsigned mask = (1u << RCTL_CONTROLLER_TRANSFER) | (1u << RCTL_CONTROLLER_TERMINAL) | (1u << RCTL_CONTROLLER_AUDIO) | (1u << RCTL_CONTROLLER_ROOM_MIC);
+    if (transferClosedOwners.count(owner)) mask &= ~(1u << RCTL_CONTROLLER_TRANSFER);
+    return mask;
 }
 
 // Controller identity v1: owners whose relay open carried a controller id,
@@ -1073,6 +1080,95 @@ void testStrangerFloodBound() {
     std::cout << "unknown-transfer replies stop at the control bound: " << sent << " of 20000\n";
 }
 
+// --- Stage 2: the controller closes its transfer or terminal channel ------------
+
+// The iOS app closes both channels on a peer it keeps during a screen/camera
+// handover. Their resources are released at once, not when the PeerConnection
+// ends: every descriptor, read slot and partial upload of controller-transfer,
+// and the PTY of controller-terminal. The channel is not reopened within the
+// session (the device is the only offerer), so its operations then answer
+// operation_unavailable; a new session (the next peer) has its own.
+void testTransferChannelClosed() {
+    enableFeatures({spec::Feature::OperationsV1, spec::Feature::TransferV2});
+    const json scopes = {"files.read", "files.write", "screen.view"};
+    const std::string owner = "transfer-channel-closed";
+    setCurrent(owner, true);
+    configureChannel(owner, RCTL_CONTROLLER_TRANSFER, true);   // nothing drains: reads stay open
+    handedOut.clear();
+    std::vector<json> reads;
+    for (int i = 0; i < 4; ++i) {
+        auto opened = call(owner, scopes, "files.open", {{"path", "/var/mobile/Media/x.bin"}});
+        assert(opened.contains("result"));
+        reads.push_back(opened["result"]);
+    }
+    assert(call(owner, scopes, "files.open", {{"path", "/var/mobile/Media/x.bin"}})["error"] == "transfer_limit");
+    auto upload = call(owner, scopes, "files.upload.begin", {{"path", "/var/mobile/Documents/closed.bin"}, {"size", 100}});
+    sendFrame(owner, RCTL_CONTROLLER_TRANSFER, rctl::transfer::encode(0, upload["result"]["transfer_num"], 0, "half", 4));
+    assert(handedOut.size() == 6 && temporaryUploads() == 1);   // the refused fifth read handed one out too, closed at once
+    installedClosed(owner.c_str(), RCTL_CONTROLLER_TRANSFER);
+    installedClosed(owner.c_str(), RCTL_CONTROLLER_TRANSFER);   // a repeated close is harmless
+    assert(waitUntil([&] {
+        for (int fd : handedOut) if (fcntl(fd, F_GETFD) != -1) return false;
+        return temporaryUploads() == 0 && sessionOf(owner)->transfers.openDescriptors() == 0;
+    }));
+    assert(call(owner, scopes, "files.open", {{"path", "/var/mobile/Media/x.bin"}})["error"] == "operation_unavailable");
+    assert(call(owner, scopes, "transfer.status", {{"transfer", reads[0]["transfer"]}})["error"] == "operation_unavailable");
+    assert(call(owner, scopes, "files.upload.commit", {{"transfer", upload["result"]["transfer"]}, {"sha256", std::string(64, 'a')}})["error"] == "operation_unavailable");
+    assert(call(owner, scopes, "device.info", json::object()).contains("result"));   // the session itself goes on
+    finish(owner);   // session end releases nothing twice
+
+    // The handover's new peer is a new session with its own four reads.
+    const std::string next = "transfer-channel-next";
+    setCurrent(next, true);
+    configureChannel(next, RCTL_CONTROLLER_TRANSFER, true);
+    for (int i = 0; i < 4; ++i) assert(call(next, scopes, "files.open", {{"path", "/var/mobile/Media/x.bin"}}).contains("result"));
+    finish(next);
+
+    // A channel closed before the dispatcher first saw the session never
+    // serves: nothing reaches the device.
+    const std::string early = "transfer-channel-closed-early";
+    { std::lock_guard<std::mutex> lock(currentMutex); transferClosedOwners.insert(early); }
+    setCurrent(early, true);
+    assert(call(early, scopes, "files.open", {{"path", "/var/mobile/Media/x.bin"}})["error"] == "operation_unavailable");
+    assert(deviceCalls(early) == 0);
+    finish(early);
+    std::cout << "controller-transfer closed: descriptors, read slots and the partial upload freed at once; refused afterwards\n";
+}
+
+void testTerminalChannelClosed() {
+    enableFeatures({spec::Feature::OperationsV1, spec::Feature::TerminalV1});
+    const json scopes = {"screen.view", "terminal"};
+    const json size = {{"cols", 80}, {"rows", 24}};
+    const unsigned shells = rctl_root_shell_count();
+    const std::string owner = "terminal-channel-closed";
+    setCurrent(owner, true);
+    configureChannel(owner, RCTL_CONTROLLER_TERMINAL, false);
+    auto token = issueToken(owner, scopes, "terminal.open", size);
+    assert(call(owner, scopes, "terminal.open", {{"cols", 80}, {"rows", 24}, {"token", token}})["result"]["ok"] == true);
+    const pid_t shell = sessionOf(owner)->terminal->shell();
+    assert(shell > 0 && kill(shell, 0) == 0 && rctl_root_shell_count() == shells + 1);
+    installedClosed(owner.c_str(), RCTL_CONTROLLER_TERMINAL);
+    assert(waitUntil([&] { return kill(shell, 0) == -1 && errno == ESRCH && rctl_root_shell_count() == shells; }));
+    assert(call(owner, scopes, "terminal.status", json::object())["error"] == "operation_unavailable");
+    assert(call(owner, scopes, "confirmation.issue", {{"operation", "terminal.open"}, {"args", size}})["error"] == "operation_unavailable");
+    assert(!strcmp(sessionOf(owner)->terminal->open(80, 24), "operation_unavailable"));   // even past the dispatcher
+    assert(rctl_root_shell_count() == shells);
+    finish(owner);
+
+    // A close racing the session end: both release, neither twice, no crash.
+    const std::string racing = "terminal-channel-racing";
+    setCurrent(racing, true);
+    configureChannel(racing, RCTL_CONTROLLER_TERMINAL, false);
+    token = issueToken(racing, scopes, "terminal.open", size);
+    assert(call(racing, scopes, "terminal.open", {{"cols", 80}, {"rows", 24}, {"token", token}})["result"]["ok"] == true);
+    const pid_t racingShell = sessionOf(racing)->terminal->shell();
+    installedClosed(racing.c_str(), RCTL_CONTROLLER_TERMINAL);
+    setCurrent(racing, false);
+    assert(installedEnd(racing.c_str()));
+    assert(waitUntil([&] { return kill(racingShell, 0) == -1 && errno == ESRCH && rctl_root_shell_count() == shells; }));
+    std::cout << "controller-terminal closed: the shell is hung up and reaped at once, never reopened; a racing session end is safe\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1089,7 +1185,7 @@ int main(int argc, char **argv) {
     rctl::files::setUserAreaRootsForTesting({"/var/mobile", "/private/var/mobile", sandbox + "/Documents"});
     signal(SIGPIPE, SIG_IGN);
     rctl_controller_dispatcher_init(fakeDeviceAction);
-    assert(installedRequest && installedEnd && installedMessage && installedWritable);
+    assert(installedRequest && installedEnd && installedMessage && installedWritable && installedClosed);
     testConfirmationSlot();
     testScopeTable();
     testEnvelopeAndValidation();
@@ -1106,6 +1202,8 @@ int main(int argc, char **argv) {
     testIdentifiedCameraSession();
     testEndWithoutRequests();
     testStrangerFloodBound();
+    testTransferChannelClosed();
+    testTerminalChannelClosed();
     (void)system(("rm -rf '" + sandbox + "'").c_str());
     std::cout << "controller dispatcher tests passed\n";
     return 0;

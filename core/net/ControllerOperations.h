@@ -56,10 +56,17 @@ typedef void (*rctl_controller_channel_message)(const char *owner, int channel,
 typedef void (*rctl_controller_channel_writable)(const char *owner, int channel);
 void rctl_webrtc_set_controller_channels(rctl_controller_channel_message message,
     rctl_controller_channel_writable writable, size_t low_water);
+// The controller closed the session's controller-transfer or
+// controller-terminal channel. Called on a libdatachannel thread, possibly
+// under its transport locks: it must only schedule work, never block or take
+// the bridge's lock. Not called once the session's teardown has started.
+typedef void (*rctl_controller_channel_closed)(const char *owner, int channel);
+void rctl_webrtc_set_controller_channel_closed(rctl_controller_channel_closed closed);
 // The channels the session was created with, as a mask of 1 << RCTL_CONTROLLER_*.
 // A screen session of a device whose dispatcher serves the channels has
 // controller-transfer (and, with `terminal`, controller-terminal), and `audio`
-// and `room-mic` with `audio.listen`; a camera session has none of them.
+// and `room-mic` with `audio.listen`; a camera session has none of them. A
+// transfer or terminal channel the controller has closed is left out.
 unsigned rctl_webrtc_controller_channels(const char *owner);
 // Fenced like replies: false once the session is retired or expired, or the
 // channel is not open. Never blocks on the peer, and refuses to queue once the

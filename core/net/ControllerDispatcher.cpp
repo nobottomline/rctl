@@ -100,6 +100,9 @@ struct Session : rctl::ops::RequestGate {
     std::string owner;
     std::set<std::string> scopes;
     unsigned channels = 0;   // 1 << RCTL_CONTROLLER_*, fixed when the session is created
+    // Channels the controller has closed. The device is the only offerer and
+    // does not renegotiate, so a closed channel stays closed for the session.
+    std::atomic<unsigned> closedChannels{0};
     // The relay attested the controller's identity: its screen and camera
     // sessions share one principal, which owns camera control and recordings.
     bool identified = false;
@@ -112,7 +115,7 @@ struct Session : rctl::ops::RequestGate {
     std::atomic<bool> pumpQueued{false};
     std::shared_ptr<rctl::terminal::Terminal> terminal;   // only with the terminal scope
     bool has(std::string_view scope) const { return scopes.count(std::string(scope)) != 0; }
-    bool carries(int channel) const { return channels & (1u << channel); }
+    bool carries(int channel) const { return (channels & ~closedChannels.load()) & (1u << channel); }
     // The device serves the feature and this PeerConnection has its channel.
     bool serves(spec::Feature feature) const {
         if (!available(feature)) return false;
@@ -743,6 +746,26 @@ void channelMessage(const char *owner, int channel, const uint8_t *data, size_t 
     }
 }
 
+// The controller closed controller-transfer or controller-terminal. What the
+// channel carried is released now rather than when the PeerConnection ends:
+// every transfer's descriptor, slot and temporary upload (the session-end
+// path, answering operation_unavailable from then on), or the PTY (hung up
+// and reaped, and never opened again). The transport thread only marks the
+// channel and schedules the work; the session is kept alive by the block and
+// both releases are idempotent against a session end racing them.
+void channelClosed(const char *owner, int channel) {
+    if (channel != RCTL_CONTROLLER_TRANSFER && channel != RCTL_CONTROLLER_TERMINAL) return;
+    auto session = liveSession(owner);
+    if (!session || !session->carries(channel)) return;
+    session->closedChannels.fetch_or(1u << channel);
+    struct Work { std::shared_ptr<Session> session; int channel; };
+    dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), new Work{std::move(session), channel}, [](void *raw) {
+        std::unique_ptr<Work> work(static_cast<Work *>(raw));
+        if (work->channel == RCTL_CONTROLLER_TRANSFER) (void)work->session->transfers.closeAll("operation_unavailable");
+        else if (work->session->terminal) work->session->terminal->retire();
+    });
+}
+
 void channelWritable(const char *owner, int channel) {
     auto session = liveSession(owner);
     if (!session) return;
@@ -757,5 +780,6 @@ extern "C" void rctl_controller_dispatcher_init(rctl_controller_device_action ac
     featureMask = (1u << unsigned(spec::Feature::OperationsV1)) | (1u << unsigned(spec::Feature::TransferV2)) |
                   (1u << unsigned(spec::Feature::TerminalV1));
     rctl_webrtc_set_controller_channels(channelMessage, channelWritable, rctl::transfer::lowWater);
+    rctl_webrtc_set_controller_channel_closed(channelClosed);
     rctl_webrtc_set_controller_operations(request, end);
 }
