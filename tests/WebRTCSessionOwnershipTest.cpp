@@ -482,6 +482,11 @@ struct LoopbackController {
     std::vector<std::string> transferBytes, operationReplies;
     bool stopReading = false;   // a controller that no longer reads controller-transfer
     std::string id, nonce;
+    // What the device signaled to this controller, guarded by `mutex`.
+    std::vector<std::string> deviceSignals;
+    std::string offerSdp;
+    bool offerFromPublishedSession = false;   // checked when the offer arrived
+    bool holdOffer = false;                    // record the offer without applying it
     std::mutex offerMutex;
     bool offerApplied = false;
     std::vector<std::pair<std::string, std::string>> pendingOfferCandidates;
@@ -489,6 +494,9 @@ struct LoopbackController {
     bool answerSent = false;
     std::vector<std::string> pendingCandidates;
 
+    // Runs inside the device's offer callback. libdatachannel answers within
+    // setRemoteDescription(), and the answer goes back before this returns:
+    // the earliest moment any controller could answer.
     void applyOffer(const std::string &sdp) {
         pc->setRemoteDescription(rtc::Description(sdp, "offer"));
         std::vector<std::pair<std::string, std::string>> queued;
@@ -498,6 +506,20 @@ struct LoopbackController {
             queued.swap(pendingOfferCandidates);
         }
         for (const auto &c : queued) pc->addRemoteCandidate(rtc::Candidate(c.first, c.second));
+        if (auto answer = pc->localDescription()) sendAnswer(std::string(*answer));
+    }
+
+    // Sends the answer once, then the candidates gathered before it.
+    void sendAnswer(const std::string &sdp) {
+        std::vector<std::string> queued;
+        {
+            std::lock_guard<std::mutex> lock(answerMutex);
+            if (answerSent) return;
+            rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "answer"}, {"payload", {{"sdp", sdp}}}}.dump().c_str());
+            answerSent = true;
+            queued.swap(pendingCandidates);
+        }
+        for (const auto &msg : queued) rctl_webrtc_handle_signal(msg.c_str());
     }
 
     void applyRemoteCandidate(const std::string &cand, const std::string &mid) {
@@ -512,26 +534,9 @@ struct LoopbackController {
     }
 
     void attachAnswerSignaling() {
-        pc->onLocalDescription([this](rtc::Description description) {
-            // libdatachannel auto-offers on the first createDataChannel() before
-            // start_session() inserts g_sessions[id]; wait for registration so an
-            // in-process loopback answer under TSan cannot arrive early and drop.
-            for (int i = 0; i < 5000; ++i) {
-                {
-                    std::lock_guard<std::mutex> lk(g_mtx);
-                    if (g_sessions.count(id)) break;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
-            rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "answer"}, {"payload", {{"sdp", std::string(description)}}}}.dump().c_str());
-            std::vector<std::string> queued;
-            {
-                std::lock_guard<std::mutex> lock(answerMutex);
-                answerSent = true;
-                queued.swap(pendingCandidates);
-            }
-            for (const auto &msg : queued) rctl_webrtc_handle_signal(msg.c_str());
-        });
+        // applyOffer() has normally answered already. There is no wait for
+        // registration: the device offers only after publishing the session.
+        pc->onLocalDescription([this](rtc::Description description) { sendAnswer(std::string(description)); });
         pc->onLocalCandidate([this](rtc::Candidate candidate) {
             std::string msg = json{{"id", id}, {"kind", "candidate"}, {"payload", {{"candidate", std::string(candidate)}, {"mid", candidate.mid()}}}}.dump();
             {
@@ -561,12 +566,32 @@ static void loopbackSignal(void *, const char *raw) {
     auto message = json::parse(raw);
     const auto kind = message.value("kind", std::string());
     auto &peer = *loopback;
+    {
+        std::lock_guard<std::mutex> lock(peer.mutex);
+        peer.deviceSignals.push_back(kind);
+    }
     if (kind == "authorization_challenge") {
         std::lock_guard<std::mutex> lock(peer.mutex);
         peer.nonce = message["payload"]["nonce"].get<std::string>();
         peer.changed.notify_all();
     } else if (kind == "offer") {
-        peer.applyOffer(message["payload"]["sdp"].get<std::string>());
+        // The offer may only come from the registered, authorized session.
+        bool published = false;
+        {
+            std::lock_guard<std::mutex> lk(g_mtx);
+            auto it = g_sessions.find(peer.id);
+            published = it != g_sessions.end() && it->second->pc->localDescription() &&
+                        (!it->second->lease || it->second->lease->authorized(authorization_now()));
+        }
+        bool hold;
+        {
+            std::lock_guard<std::mutex> lock(peer.mutex);
+            peer.offerSdp = message["payload"]["sdp"].get<std::string>();
+            peer.offerFromPublishedSession = published;
+            hold = peer.holdOffer;
+            peer.changed.notify_all();
+        }
+        if (!hold) peer.applyOffer(message["payload"]["sdp"].get<std::string>());
     } else if (kind == "candidate") {
         peer.applyRemoteCandidate(message["payload"]["candidate"].get<std::string>(), message["payload"]["mid"].get<std::string>());
     }
@@ -1242,6 +1267,248 @@ static void testOwnerOverridePreemptsWithoutClosingGuest() {
     puts("Owner input override preempts held guest input with input_busy without closing the guest session");
 }
 
+// --- The device signals only a complete, authorized, published session ----------
+
+static std::vector<std::string> allSignalsFor(const std::string &id) {
+    std::lock_guard<std::mutex> lock(signalLogMutex);
+    std::vector<std::string> kinds;
+    for (const auto &entry : signalLog)
+        if (entry.first == id) kinds.push_back(entry.second);
+    return kinds;
+}
+static size_t mediaSections(const std::string &sdp, const std::string &type = "") {
+    size_t count = 0;
+    const std::string line = "\nm=" + type;
+    for (size_t at = sdp.find(line); at != std::string::npos; at = sdp.find(line, at + 1)) ++count;
+    return count;
+}
+static bool confirmGuestEnd(const char *, bool) { return true; }
+
+// The relay's close, an expiry or SpringBoard loss can retire the lease while
+// start_session() is still building the session; the final check then rejects
+// it. With auto-negotiation, libdatachannel offers and gathers candidates on
+// the first createDataChannel(), so such a session would already have sent its
+// SDP and ICE candidates. Cover the PeerConnections whose first channel is an
+// operations channel (controller screen/camera, guest screen/data-only).
+static void testRejectedSetupSignalsNothing() {
+    int owner;
+    controllerDrained = true;
+    rctl_webrtc_set_controller_operations(controllerRequest, controllerEnd);
+    rctl_webrtc_set_controller_channels(recordChannelMessage, recordChannelWritable, 0);
+    rctl_webrtc_set_guest_operations(nullptr, operationsDrained, nullptr);
+    struct ControllerCase { const char *id; bool camera; std::vector<std::string> scopes; };
+    const ControllerCase controllers[] = {
+        {"rejected-controller-screen", false, {"audio.listen", "files.read", "microphone.talk", "screen.view", "terminal"}},
+        {"rejected-controller-camera", true, {"camera", "screen.view"}},
+    };
+    for (const auto &c : controllers) {
+        rctl_webrtc_route_session(c.id, recordSignal, &owner);
+        auto lease = std::make_shared<rctl::ControllerAuthorizationLease>(4, authorization_now());
+        lease->confirmed = true;
+        lease->retired = true;
+        start_session(c.id, json::array(), c.camera, rctl::scopedWebRTCPermissions(c.scopes), lease);
+        assert(!g_sessions.count(c.id));
+    }
+    struct GuestCase { const char *id; const char *role; std::vector<std::string> rights; };
+    const GuestCase guests[] = {
+        {"rejected-guest-screen", "screen", {"files.list", "screen.view"}},
+        {"rejected-guest-operations", "operations", {"audio.microphone.listen", "files.list"}},
+    };
+    for (const auto &c : guests) {
+        rctl_webrtc_route_session(c.id, recordSignal, &owner);
+        rctl_webrtc_handle_signal(json{{"id", c.id}, {"kind", "open"}, {"payload", {{"access_mode", "guest-v1"}, {"allow_direct", true},
+            {"role", c.role}, {"authorization_revision", 1}, {"permissions", c.rights}, {"ice", json::array()}}}}.dump().c_str());
+        std::shared_ptr<rctl::ControllerAuthorizationLease> lease;
+        { std::lock_guard<std::mutex> lk(g_mtx); lease = g_authorizations.at(c.id).lease; lease->retired = true; }
+        rctl::WebRTCPermissions permissions;
+        assert(rctl::guestWebRTCPermissions(c.rights, permissions));
+        start_session(c.id, json::array(), false, permissions, lease);
+        assert(!g_sessions.count(c.id));
+    }
+    // Loopback host candidates follow an offer within milliseconds.
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    for (const char *id : {"rejected-controller-screen", "rejected-controller-camera", "rejected-guest-screen", "rejected-guest-operations"}) {
+        for (const auto &kind : allSignalsFor(id)) assert(kind != "offer" && kind != "candidate" && kind != "answer");
+    }
+    rctl_webrtc_close_owner(&owner);
+    rctl_webrtc_set_guest_operations(nullptr, nullptr, nullptr);
+    rctl_webrtc_set_controller_channels(nullptr, nullptr, 64 * 1024);
+    rctl_webrtc_set_controller_operations(nullptr, nullptr);
+    puts("a session rejected by the final lease check sends no offer and no candidate");
+}
+
+// Every session type, against a real controller PeerConnection that answers
+// from inside the offer callback. The offer is single, comes from the
+// published session, precedes every candidate and describes the whole session.
+struct EndToEndCase {
+    const char *id;
+    json open;          // the open payload, as LAN, the relay or a guest sends it
+    int64_t revision;   // 0: no lease (LAN, admin browser, an old relay's scoped open)
+    bool guest;
+    bool media;
+    std::set<std::string> labels;
+};
+static void connectEndToEnd(const EndToEndCase &c) {
+    int owner;
+    LoopbackController peer;
+    loopback = &peer;
+    peer.id = c.id;
+    peer.pc = std::make_shared<rtc::PeerConnection>(rtc::Configuration());
+    peer.attachAnswerSignaling();
+    peer.pc->onDataChannel([&](std::shared_ptr<rtc::DataChannel> channel) {
+        const auto label = channel->label();
+        channel->onOpen([&, label] { std::lock_guard<std::mutex> lock(peer.mutex); peer.open.insert(label); peer.changed.notify_all(); });
+        std::lock_guard<std::mutex> lock(peer.mutex);
+        peer.channels[label] = channel;
+        if (channel->isOpen()) peer.open.insert(label);
+        peer.changed.notify_all();
+    });
+    rctl_webrtc_route_session(c.id, loopbackSignal, &owner);
+    rctl_webrtc_handle_signal(json{{"id", c.id}, {"kind", "open"}, {"payload", c.open}}.dump().c_str());
+    if (c.revision) {
+        assert(waitLoopback([&] { return !peer.nonce.empty(); }));
+        json renew = {{"nonce", peer.nonce}, {"authorization_revision", c.revision}};
+        if (c.guest) renew["remaining_ms"] = 20000;
+        rctl_webrtc_handle_signal(json{{"id", c.id}, {"kind", "authorization_renew"}, {"payload", renew}}.dump().c_str());
+    }
+    assert(waitLoopback([&] {
+        return std::all_of(c.labels.begin(), c.labels.end(), [&](const std::string &label) { return peer.open.count(label) != 0; });
+    }, 20));
+    auto session = g_sessions.at(c.id);
+    if (c.media) {
+        for (int i = 0; i < 1000 && !session->track->isOpen(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        assert(session->track->isOpen());
+    }
+    assert(session->pc->state() == rtc::PeerConnection::State::Connected);
+    assert(session->pc->signalingState() == rtc::PeerConnection::SignalingState::Stable && !session->pc->negotiationNeeded());
+    {
+        std::lock_guard<std::mutex> lock(peer.mutex);
+        const auto &kinds = peer.deviceSignals;
+        const auto offer = std::find(kinds.begin(), kinds.end(), std::string("offer"));
+        assert(std::count(kinds.begin(), kinds.end(), std::string("offer")) == 1);
+        assert(std::count(kinds.begin(), kinds.end(), std::string("answer")) == 0);
+        assert(std::find(kinds.begin(), offer, std::string("candidate")) == offer);
+        assert(peer.offerFromPublishedSession);
+        // All channels share one SCTP association; media is the only other section.
+        assert(mediaSections(peer.offerSdp, "application") == 1);
+        assert(mediaSections(peer.offerSdp, "video") == (c.media ? 1u : 0u));
+        assert(mediaSections(peer.offerSdp) == (c.media ? 2u : 1u));
+        std::set<std::string> created;
+        for (const auto &entry : peer.channels) created.insert(entry.first);
+        assert(created == c.labels && peer.open == c.labels);
+    }
+    rctl_webrtc_handle_signal(json{{"id", c.id}, {"kind", "close"}}.dump().c_str());
+    assert(!g_sessions.count(c.id));
+    // A connected PeerConnection finishes closing its SCTP transport asynchronously.
+    for (int i = 0; i < 200 && session->pc->state() != rtc::PeerConnection::State::Closed; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    assert(session->pc->state() == rtc::PeerConnection::State::Closed);
+    rctl_webrtc_close_owner(&owner);
+    peer.pc->resetCallbacks();
+    peer.pc->close();
+    loopback = nullptr;
+}
+static void testEverySessionTypeOffersOnceAfterPublication() {
+    controllerDrained = true;
+    rctl_webrtc_set_controller_operations(controllerRequest, controllerEnd);
+    rctl_webrtc_set_controller_channels(recordChannelMessage, recordChannelWritable, 0);
+    rctl_webrtc_set_guest_input_cb(nullptr, confirmGuestEnd);
+    rctl_webrtc_set_guest_operations(nullptr, operationsDrained, nullptr);
+    const std::set<std::string> fullTrust = {"audio", "control", "files", "mic-in", "pointer", "pointer-motion", "room-mic", "state"};
+    const json lanScreen = {{"role", "screen"}, {"ice", json::array()}};
+    const EndToEndCase cases[] = {
+        // Term.mm's LAN opens, and the relay's admin-browser open (same payload).
+        {"lws_7_1", lanScreen, 0, false, true, fullTrust},
+        {"lcam_7_2", {{"role", "camera"}, {"ice", json::array()}}, 0, false, true, {"state"}},
+        {"admin-browser-screen", lanScreen, 0, false, true, fullTrust},
+        // An old relay's scoped open without a revision: no lease, no operations.
+        {"legacy-scoped-screen", {{"role", "screen"}, {"scopes", {"device.control", "screen.view"}}, {"ice", json::array()}}, 0, false, true,
+         {"control", "pointer", "pointer-motion", "state"}},
+        {"controller-screen-e2e", {{"role", "screen"}, {"scopes", {"audio.listen", "files.read", "microphone.talk", "screen.view", "terminal"}},
+         {"authorization_revision", 4}, {"ice", json::array()}}, 4, false, true,
+         {"audio", "controller-operations", "controller-terminal", "controller-transfer", "mic-in", "room-mic", "state"}},
+        {"controller-camera-e2e", {{"role", "camera"}, {"scopes", {"camera", "screen.view"}}, {"authorization_revision", 4}, {"ice", json::array()}},
+         4, false, true, {"controller-operations", "state"}},
+        {"guest-screen-e2e", {{"access_mode", "guest-v1"}, {"allow_direct", true}, {"role", "screen"}, {"authorization_revision", 1},
+         {"permissions", {"files.list", "input.touch", "screen.view"}}, {"ice", json::array()}}, 1, true, true, {"control", "guest-operations", "state"}},
+        {"guest-operations-e2e", {{"access_mode", "guest-v1"}, {"allow_direct", true}, {"role", "operations"}, {"authorization_revision", 1},
+         {"permissions", {"audio.microphone.listen", "files.list"}}, {"ice", json::array()}}, 1, true, false, {"guest-operations", "room-mic", "state"}},
+        {"guest-camera-e2e", {{"access_mode", "guest-v1"}, {"allow_direct", true}, {"role", "camera"}, {"authorization_revision", 1},
+         {"permissions", {"camera.live"}}, {"ice", json::array()}}, 1, true, true, {"state"}},
+    };
+    for (const auto &c : cases) connectEndToEnd(c);
+    rctl_webrtc_set_guest_operations(nullptr, nullptr, nullptr);
+    rctl_webrtc_set_guest_input_cb(nullptr, nullptr);
+    rctl_webrtc_set_controller_channels(nullptr, nullptr, 64 * 1024);
+    rctl_webrtc_set_controller_operations(nullptr, nullptr);
+    puts("LAN, admin-browser, legacy scoped, controller and guest sessions: one offer, after publication, answered at once, connected");
+}
+
+// Controllers never offer (the relay closes a socket that tries). On direct
+// LAN the device ignores one: it neither rolls back its pending offer nor
+// renegotiates a connected session.
+static void testControllerOfferIgnored() {
+    int owner;
+    rtc::PeerConnection rogue;
+    auto rogueChannel = rogue.createDataChannel("rogue");   // auto-offers locally
+    const std::string rogueOffer = std::string(*rogue.localDescription());
+    const char *id = "lws_8_3";
+    const auto offerSignal = json{{"id", id}, {"kind", "offer"}, {"payload", {{"sdp", rogueOffer}}}}.dump();
+
+    LoopbackController peer;
+    loopback = &peer;
+    peer.id = id;
+    peer.holdOffer = true;
+    peer.pc = std::make_shared<rtc::PeerConnection>(rtc::Configuration());
+    peer.attachAnswerSignaling();
+    peer.pc->onDataChannel([&](std::shared_ptr<rtc::DataChannel> channel) {
+        const auto label = channel->label();
+        channel->onOpen([&, label] { std::lock_guard<std::mutex> lock(peer.mutex); peer.open.insert(label); peer.changed.notify_all(); });
+        std::lock_guard<std::mutex> lock(peer.mutex);
+        peer.channels[label] = channel;
+        if (channel->isOpen()) peer.open.insert(label);
+        peer.changed.notify_all();
+    });
+    rctl_webrtc_route_session(id, loopbackSignal, &owner);
+    rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "open"}, {"payload", {{"role", "screen"}, {"ice", json::array()}}}}.dump().c_str());
+    assert(waitLoopback([&] { return !peer.offerSdp.empty(); }));
+    auto session = g_sessions.at(id);
+    const auto deviceUfrag = session->pc->localDescription()->iceUfrag();
+
+    // Before the answer: the device keeps its own offer.
+    rctl_webrtc_handle_signal(offerSignal.c_str());
+    assert(session->pc->signalingState() == rtc::PeerConnection::SignalingState::HaveLocalOffer);
+    assert(session->pc->localDescription()->type() == rtc::Description::Type::Offer);
+    assert(session->pc->localDescription()->iceUfrag() == deviceUfrag && !session->pc->remoteDescription());
+    std::string heldOffer;
+    { std::lock_guard<std::mutex> lock(peer.mutex); heldOffer = peer.offerSdp; }
+    peer.applyOffer(heldOffer);
+    assert(waitLoopback([&] { return peer.open.count("state") && peer.open.count("control"); }, 20));
+    assert(session->pc->state() == rtc::PeerConnection::State::Connected);
+    const auto controllerUfrag = session->pc->remoteDescription()->iceUfrag();
+
+    // Connected: no renegotiation, the session keeps working.
+    rctl_webrtc_handle_signal(offerSignal.c_str());
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    assert(session->pc->signalingState() == rtc::PeerConnection::SignalingState::Stable);
+    assert(session->pc->remoteDescription()->iceUfrag() == controllerUfrag);
+    assert(session->pc->localDescription()->iceUfrag() == deviceUfrag);
+    assert(session->pc->state() == rtc::PeerConnection::State::Connected && session->stateDc->isOpen());
+    {
+        std::lock_guard<std::mutex> lock(peer.mutex);
+        assert(std::count(peer.deviceSignals.begin(), peer.deviceSignals.end(), std::string("offer")) == 1);
+        assert(std::count(peer.deviceSignals.begin(), peer.deviceSignals.end(), std::string("answer")) == 0);
+        assert(peer.channels.at("control")->isOpen());
+    }
+    rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "close"}}.dump().c_str());
+    rctl_webrtc_close_owner(&owner);
+    peer.pc->resetCallbacks();
+    peer.pc->close();
+    loopback = nullptr;
+    rogue.close();
+    puts("a controller offer neither rolls back the device's offer nor renegotiates a connected session");
+}
+
 int main() {
     testControllerOperations();
     testControllerChannels();
@@ -1301,4 +1568,8 @@ int main() {
     rctl_webrtc_close_owner(&local);
     assert(g_sessions.empty() && g_session_send.empty());
     puts("WebRTC authorization lease, delayed/replayed replies and owner teardown passed (LAN and other relay preserved)");
+    testRejectedSetupSignalsNothing();
+    testEverySessionTypeOffersOnceAfterPublication();
+    testControllerOfferIgnored();
+    assert(g_sessions.empty() && g_session_send.empty());
 }
