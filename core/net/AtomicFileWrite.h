@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <dirent.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string>
@@ -31,6 +33,43 @@ struct AtomicWriteOps {
 // setuid, setgid, or sticky bits. New files keep the LAN upload default 0644.
 inline mode_t atomicWriteMode(bool has_existing, mode_t existing_mode) {
     return has_existing ? static_cast<mode_t>(existing_mode & 0777) : static_cast<mode_t>(0644);
+}
+
+// True for the temporary names atomicWriteFile() creates: ".rctl-push-",
+// 32 lowercase hex digits, ".tmp".
+inline bool isPushTemporaryName(const char *name) {
+    static constexpr char kPrefix[] = ".rctl-push-", kSuffix[] = ".tmp";
+    const size_t prefix = sizeof(kPrefix) - 1, suffix = sizeof(kSuffix) - 1;
+    if (strlen(name) != prefix + 32 + suffix || strncmp(name, kPrefix, prefix) != 0 ||
+        strcmp(name + prefix + 32, kSuffix) != 0) return false;
+    for (size_t i = prefix; i < prefix + 32; ++i)
+        if (!((name[i] >= '0' && name[i] <= '9') || (name[i] >= 'a' && name[i] <= 'f'))) return false;
+    return true;
+}
+
+// A write that rctld did not finish (a crash between creating the temporary
+// file and renaming it) leaves the temporary behind. The next write into the
+// same directory removes such files once they are older than any write could
+// take: regular, one link, owned by this process's user, never through a link.
+inline constexpr time_t kStalePushTemporarySeconds = 15 * 60;
+inline constexpr size_t kPushSweepEntries = 10000;
+inline unsigned sweepStalePushTemporaries(int dir_fd, time_t now = time(nullptr)) {
+    const int scan = fcntl(dir_fd, F_DUPFD_CLOEXEC, 0);
+    if (scan < 0) return 0;
+    DIR *dir = fdopendir(scan);
+    if (!dir) { ::close(scan); return 0; }
+    unsigned removed = 0;
+    size_t seen = 0;
+    while (struct dirent *entry = readdir(dir)) {
+        if (++seen > kPushSweepEntries) break;
+        if (!isPushTemporaryName(entry->d_name)) continue;
+        struct stat st = {};
+        if (fstatat(dir_fd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+            st.st_uid != geteuid() || now - st.st_mtimespec.tv_sec < kStalePushTemporarySeconds) continue;
+        if (unlinkat(dir_fd, entry->d_name, 0) == 0) ++removed;
+    }
+    closedir(dir);
+    return removed;
 }
 
 // Write `len` bytes to a private 0600 temporary file in `path`'s directory,
@@ -71,6 +110,7 @@ inline AtomicWriteStatus atomicWriteFile(const char *path, const void *data, siz
         int fd;
         ~DirGuard() { if (fd >= 0) ::close(fd); }
     } dir_guard{dir_fd};
+    (void)sweepStalePushTemporaries(dir_fd);
 
     struct stat existing = {};
     bool has_existing = false;
