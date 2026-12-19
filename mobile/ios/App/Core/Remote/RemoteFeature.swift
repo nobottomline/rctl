@@ -292,9 +292,11 @@ struct RemoteFeatureContext: Equatable, Sendable {
         case .cameraLive: Rule(relay: true, scope: "camera", deviceFeature: "camera.live")
         case .cameraSwitch:
             Rule(deviceFeature: "camera.live", relayOperations: ["camera.live.status", "camera.live.position"])
-        case .cameraRecording:
-            Rule(deviceFeature: "camera.live",
-                 relayOperations: ["camera.live.status", "camera.record.start", "camera.record.stop", "camera.record.discard"])
+        // Over the relay a recording must be made on the screen peer (only it
+        // can export it), while the camera is live only while this app shows
+        // it on the camera peer, one peer at a time. Until a recording can be
+        // owned by the controller across both peers, it is not offered there.
+        case .cameraRecording: Rule(deviceFeature: "camera.live", relayLater: true)
         case .cameraRecordingExport: Rule(deviceFeature: "camera.live", relayLater: true)
         case .cameraStill: Rule(deviceFeature: "camera.live")
         case .files: Rule(deviceFeature: "files.streaming")

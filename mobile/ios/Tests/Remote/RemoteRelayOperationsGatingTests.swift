@@ -33,7 +33,7 @@ final class RemoteRelayOperationsGatingTests: XCTestCase {
     func testStageOneCapabilitiesAreTheOnesCarriedByOperations() {
         XCTAssertEqual(Set(Self.operationCapabilities), [
             .listen, .roomMicrophone, .talkRoute, .deviceSpeaker, .microphoneRecording, .cameraSwitch,
-            .cameraRecording, .deviceInfo, .console, .clipboard, .orientation, .brightness, .system, .quality,
+            .deviceInfo, .console, .clipboard, .orientation, .brightness, .system, .quality,
         ])
     }
 
@@ -114,7 +114,7 @@ final class RemoteRelayOperationsGatingTests: XCTestCase {
         // The camera peer opened its own operations channel. It has no audio,
         // room-mic or transfer channel: Talk routing, listening starts and
         // recordings stay screen-only.
-        let screenOnly: Set<RemoteCapability> = [.talkRoute, .listen, .roomMicrophone, .microphoneRecording, .cameraRecording]
+        let screenOnly: Set<RemoteCapability> = [.talkRoute, .listen, .roomMicrophone, .microphoneRecording]
         for capability in Self.operationCapabilities {
             let expected: RemoteFeatureAvailability = screenOnly.contains(capability) ? .unavailable(.screenViewOnly) : .available
             XCTAssertEqual(Self.relay(showsCamera: true).availability(of: capability), expected, "\(capability) on the camera peer")

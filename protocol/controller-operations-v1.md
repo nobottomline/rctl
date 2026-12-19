@@ -258,7 +258,10 @@ whose last viewer has left. `camera.record.start` while this session records
 keeps the recording. Recordings belong to the session that made them, so they
 are made on the screen PeerConnection, whose controller-transfer channel can
 export them; on the camera PeerConnection `camera.record.*` answers
-`operation_unavailable`. A guest's camera reservation refuses control.
+`operation_unavailable`. Camera control is owned by a session, not by a
+controller: control taken by a switch on the camera PeerConnection makes the
+same controller's screen PeerConnection receive `resource_in_use` until the
+camera session ends. A guest's camera reservation refuses control.
 
 ### `files.read`, `files.write`, `system.destructive`, `terminal`
 
