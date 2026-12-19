@@ -76,8 +76,12 @@ such as `ping` are supplied by the device's packages, not emulated by the termin
   `403` before the upgrade, so other web pages cannot open the terminal through
   a LAN visitor's browser. Origin-less clients are allowed.
 - Output is streamed; commands are not logged by default.
-- The terminal is root-equivalent. It must remain LAN/private until auth and
-  internet transport are implemented.
+- The terminal is root-equivalent. The unauthenticated `/ws/term` endpoint
+  stays on the trusted LAN (and behind the browser-only admin relay tunnel).
+  Over the relay, a native controller reaches a shell only through
+  `controller-terminal` (see below): it needs the `terminal` scope and a
+  single-use confirmation token per open, which the iOS app requests only
+  after Face ID or the passcode.
 - `/v1/exec` can be added later for bounded automation commands, but the primary
   operator interface should remain the PTY terminal.
 
