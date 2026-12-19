@@ -29,6 +29,8 @@ struct RemoteToolServiceFactory {
         var camera: (any RemoteCameraServicing)?
         var clipboard: (any RemoteClipboardServicing)?
         var quality: (any RemoteQualityServicing)?
+        /// The relay demo's in-memory device behind `controller-terminal`.
+        var terminal: RemoteTerminalChannel?
     }
 
     var route: Route {
@@ -102,6 +104,15 @@ struct RemoteToolServiceFactory {
             return nil
 #endif
         case .none: return nil
+        }
+    }
+
+    /// The channel a relay terminal attaches to: the screen peer, or the
+    /// relay demo's in-memory device. LAN sessions use `/ws/term` instead.
+    func terminalChannel() -> RemoteTerminalChannel? {
+        switch route {
+        case .relay: services.isDemo ? demo.terminal : services.realtime
+        case .lan, .demo, .none: nil
         }
     }
 

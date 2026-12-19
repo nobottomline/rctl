@@ -26,8 +26,13 @@ final class RemoteRelayOperationsGatingTests: XCTestCase {
                              connected: true, showsCamera: showsCamera)
     }
 
+    /// Stage 1: capabilities carried by operations alone. The terminal also
+    /// needs its own channel (RemoteRelayTerminalGatingTests).
     private static var operationCapabilities: [RemoteCapability] {
-        RemoteCapability.allCases.filter { !RemoteFeatureContext.rule(for: $0).relayOperations.isEmpty }
+        RemoteCapability.allCases.filter {
+            let rule = RemoteFeatureContext.rule(for: $0)
+            return !rule.relayOperations.isEmpty && rule.relayChannel == nil
+        }
     }
 
     func testStageOneCapabilitiesAreTheOnesCarriedByOperations() {
@@ -38,12 +43,12 @@ final class RemoteRelayOperationsGatingTests: XCTestCase {
     }
 
     func testEveryRelayOperationIsAStageOneTableEntry() {
-        for capability in RemoteCapability.allCases {
+        for capability in RemoteCapability.allCases where RemoteFeatureContext.rule(for: capability).relayChannel == nil {
             for name in RemoteFeatureContext.rule(for: capability).relayOperations {
                 let operation = ControllerOperationsContract.operation(named: name)
                 XCTAssertNotNil(operation, "\(name) is not in protocol/controller-operations.json")
-                // The app implements only the operations channel; transfer and
-                // terminal operations must not light up a capability.
+                // Transfer operations must not light up a capability here;
+                // the terminal has its own channel and suite.
                 XCTAssertEqual(operation?.feature, ControllerOperationsContract.operationsFeature, name)
                 XCTAssertNil(operation?.confirmation, "\(name) would need a confirmation flow")
                 XCTAssertNotNil(operation?.scope, name)
@@ -144,13 +149,13 @@ final class RemoteRelayOperationsGatingTests: XCTestCase {
 
     func testStageTwoAndLANOnlyCapabilitiesStayOffTheRelay() {
         let full = Self.relay()
-        for capability: RemoteCapability in [.files, .filesWrite, .photos, .photosDelete, .terminal, .automation,
+        for capability: RemoteCapability in [.files, .filesWrite, .photos, .photosDelete, .automation,
                                              .respring, .systemDestructive, .cameraStill, .screenshotFull] {
             XCTAssertEqual(full.availability(of: capability), .unavailable(.localNetworkOnly), "\(capability)")
         }
         XCTAssertEqual(full.availability(of: .microphoneRecordingExport), .unavailable(.relayLater))
         XCTAssertEqual(full.availability(of: .cameraRecordingExport), .unavailable(.relayLater))
-        for tool: RemoteTool in [.files, .photos, .terminal] {
+        for tool: RemoteTool in [.files, .photos] {
             XCTAssertEqual(full.availability(of: tool), .unavailable(.localNetworkOnly), "\(tool)")
         }
         for tool: RemoteTool in [.console, .system, .clipboard, .quality, .audio, .camera] {

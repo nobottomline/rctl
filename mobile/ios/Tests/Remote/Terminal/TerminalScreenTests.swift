@@ -70,7 +70,7 @@ final class TerminalScreenTests: XCTestCase {
         return window
     }
 
-    func testRelaySessionsNeverOpenATerminalConnection() {
+    func testRelayWithoutTheTerminalFeatureNeverOpensAConnection() {
         var made = 0
         let services = makeServices(local: false)
         let controller = TerminalViewController(services: services) {
@@ -365,5 +365,105 @@ extension TerminalScreenTests {
         XCTAssertEqual(card.accessibilityElements?.count, 3, "title, reason and Reconnect")
         card.apply(.unavailable("Available on a local network connection."))
         XCTAssertEqual(card.accessibilityElements?.count, 2, "no hidden button")
+    }
+}
+
+// MARK: - Relay terminal
+
+extension TerminalScreenTests {
+    private func makeRelayServices(client: ControllerOperationsClient) -> RemoteDeviceServices {
+        let open = RctlRealtimeChannelState.open
+        return RemoteDeviceServices(
+            http: nil, operations: client, realtime: RctlRealtimeSession { _ in }, deviceName: "Test device",
+            featureContext: RemoteFeatureContext(
+                isLocal: false, scopes: ["screen.view", "device.control", "terminal"],
+                deviceFeatures: ["terminal.pty", "controller.operations_v1", "controller.terminal_v1"],
+                channels: ["controller-operations": open, "controller-terminal": open], connected: true
+            )
+        )
+    }
+
+    private func waitFor(_ what: String, timeout: TimeInterval = 5, _ condition: () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() {
+            guard Date() < deadline else { return XCTFail("Timed out: \(what)") }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+
+    /// The relay demo device behind both channels, through the real engine,
+    /// screen and transport.
+    func testRelayTerminalRunsThroughTheRealScreenAfterConfirmation() async throws {
+        let device = RemoteRelayDemoOperations.makeDevice()
+        let services = makeRelayServices(client: device.client)
+        let auth = StubDeviceOwnerAuthentication(result: .authorized)
+        let controller = TerminalViewController.make(services: services, authentication: auth, relayChannel: device.terminal)
+        let window = host(controller)
+        controller.connect()
+        XCTAssertEqual(controller.status, .connecting)
+        try await waitFor("live") { controller.status == .live }
+        XCTAssertEqual(auth.reasons, ["open a root shell on “Test device”"])
+        try await waitFor("greeting") {
+            controller.renderFrame()
+            return controller.terminalView.screenText.hasPrefix("Demo shell, not a device.")
+        }
+        for character in "ls" { controller.terminalView.insertText(String(character)) }
+        controller.terminalView.insertText("\n")
+        try await waitFor("ls output") {
+            controller.renderFrame()
+            return controller.terminalView.screenText.contains("Documents")
+        }
+        XCTAssertTrue(device.terminal.isShellOpen)
+
+        // Leaving the screen hangs up the device shell.
+        controller.tearDown()
+        try await waitFor("hang-up") { !device.terminal.isShellOpen }
+        window.isHidden = true
+    }
+
+    func testRelayConfirmationRefusedShowsWhyAndOffersARetry() async throws {
+        let device = RemoteRelayDemoOperations.makeDevice()
+        let services = makeRelayServices(client: device.client)
+        let auth = StubDeviceOwnerAuthentication(result: .cancelled)
+        let controller = TerminalViewController.make(services: services, authentication: auth, relayChannel: device.terminal)
+        let window = host(controller)
+        controller.connect()
+        try await waitFor("failed") { if case .failed = controller.status { true } else { false } }
+        XCTAssertEqual(controller.status, .failed("Confirm it is you to open the shell."))
+        XCTAssertEqual(controller.statusView.status.actionTitle, "Try again")
+        XCTAssertEqual(device.terminal.opens, 0)
+
+        auth.result = .authorized
+        controller.connect()
+        try await waitFor("live") { controller.status == .live }
+        XCTAssertEqual(auth.reasons.count, 2)
+        XCTAssertEqual(device.terminal.opens, 1)
+        controller.tearDown()
+        window.isHidden = true
+    }
+
+    func testRelayBackgroundingHangsUpAndReconnectAsksAgain() async throws {
+        let device = RemoteRelayDemoOperations.makeDevice()
+        let services = makeRelayServices(client: device.client)
+        let auth = StubDeviceOwnerAuthentication(result: .authorized)
+        let controller = TerminalViewController.make(services: services, authentication: auth, relayChannel: device.terminal)
+        let window = host(controller)
+        controller.connect()
+        try await waitFor("live") { controller.status == .live }
+        NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        XCTAssertEqual(controller.status, .closed("Closed while rctl was in the background."))
+        try await waitFor("hang-up") { !device.terminal.isShellOpen }
+        XCTAssertEqual(auth.reasons.count, 1, "no automatic reconnect")
+
+        controller.connect()
+        try await waitFor("live again") { controller.status == .live }
+        XCTAssertEqual(auth.reasons.count, 2, "reconnecting asks for the owner again")
+        XCTAssertEqual(device.terminal.opens, 2)
+
+        // The session ending hangs up too.
+        services.invalidate()
+        XCTAssertTrue(controller.isTornDown)
+        try await waitFor("hang-up at session end") { !device.terminal.isShellOpen }
+        window.isHidden = true
     }
 }

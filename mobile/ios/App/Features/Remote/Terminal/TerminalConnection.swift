@@ -3,7 +3,7 @@ import RctlRealtime
 import RctlTerminal
 
 /// The PTY the terminal screen talks to: the device shell over the LAN
-/// bridge, or the in-memory demo shell.
+/// bridge or the relay's terminal channel, or the in-memory demo shell.
 @MainActor
 protocol TerminalConnection: AnyObject {
     var state: TerminalSocket.State { get }
@@ -19,14 +19,19 @@ protocol TerminalConnection: AnyObject {
     func drainOutput(maxBytes: Int) -> [Data]
     /// True when more buffered bytes remain after a drain.
     var hasPendingOutput: Bool { get }
+    /// Explains the latest `.failed` state better than its generic failure
+    /// (a refused open, a cancelled confirmation), or nil.
+    var failureDetail: String? { get }
 }
 
 extension TerminalConnection {
     var hasPendingOutput: Bool { false }
+    var failureDetail: String? { nil }
 }
 
 /// The device's root PTY over `/ws/term` on the trusted LAN. Relay sessions
-/// never construct one: the relay offers app controllers no terminal route.
+/// never construct one: they use `RelayTerminalConnection` over the
+/// `controller-terminal` channel, never an HTTP tunnel.
 @MainActor
 final class LiveTerminalConnection: TerminalConnection {
     private let http: LocalDeviceHTTP

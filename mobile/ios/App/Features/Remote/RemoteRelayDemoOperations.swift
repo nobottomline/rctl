@@ -10,6 +10,8 @@ final class RemoteRelayDemoOperations: ControllerOperationsTransport, @unchecked
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "com.greatlove.rctl.demo-operations")
     private weak var client: ControllerOperationsClient?
+    /// The same device's `controller-terminal` channel and shell.
+    let terminal = RemoteRelayDemoTerminal()
 
     private var clipboard = "https://example.invalid/relay-notes"
     private var quality: (scale: Double, fps: Int, bitrate: Int) = (0.5, 30, 2_500_000)
@@ -24,12 +26,12 @@ final class RemoteRelayDemoOperations: ControllerOperationsTransport, @unchecked
     private var cameraPosition = "back"
     private var cameraRecording = false
 
-    /// A client bound to a fresh demo device.
-    static func makeClient() -> ControllerOperationsClient {
+    /// A client bound to a fresh demo device, and that device's terminal channel.
+    static func makeDevice() -> (client: ControllerOperationsClient, terminal: RemoteRelayDemoTerminal) {
         let peer = RemoteRelayDemoOperations()
         let client = ControllerOperationsClient(transport: peer)
         peer.client = client
-        return client
+        return (client, peer.terminal)
     }
 
     func sendControllerOperation(_ request: Data) -> ControllerOperationsSendResult {
@@ -38,7 +40,11 @@ final class RemoteRelayDemoOperations: ControllerOperationsTransport, @unchecked
               let op = object["op"] as? String,
               let args = object["args"] as? [String: Any] else { return .closed }
         lock.lock()
-        let reply = answer(op, args)
+        let reply: Reply = switch terminal.answer(op, args) {
+        case let .success(result)?: .success(result)
+        case let .failure(refusal)?: .failure(refusal.code)
+        case nil: answer(op, args)
+        }
         lock.unlock()
         let body: [String: Any] = switch reply {
         case let .success(result): ["id": id, "result": result]

@@ -1,10 +1,11 @@
 import Foundation
 import RctlTerminal
 
-/// In-memory stand-in for the device shell (`--rctl-remote-demo`): a prompt,
-/// echo and line editing, and a few commands with colored output. Its bytes
-/// go through the same engine and screen as the real PTY, so UI tests and
-/// screenshots exercise the real rendering path without a device.
+/// In-memory stand-in for the device shell (`--rctl-remote-demo`) on a LAN
+/// route. Its bytes go through the same engine and screen as the real PTY,
+/// so UI tests and screenshots exercise the real rendering path without a
+/// device. The relay demo runs the same shell behind an in-memory
+/// `controller-terminal` channel instead (`RemoteRelayDemoTerminal`).
 @MainActor
 final class DemoTerminalConnection: TerminalConnection {
     private(set) var state: TerminalSocket.State = .idle {
@@ -18,25 +19,19 @@ final class DemoTerminalConnection: TerminalConnection {
     private(set) var size = TerminalGridSize(columns: 80, rows: 24)
     private var output: [Data] = []
     var hasPendingOutput: Bool { !output.isEmpty }
-    private var line: [UInt8] = []
-    private var escape: EscapeState = .none
+    private var shell = DemoTerminalShell()
     private var generation = 0
-
-    private enum EscapeState { case none, escape, csi, ss3 }
-
-    private static let prompt = "\u{1b}[0m/var/root # "
 
     func connect(size: TerminalGridSize) {
         generation += 1
         let generation = generation
         self.size = size
-        line = []
-        escape = .none
+        shell = DemoTerminalShell()
         state = .connecting
         let open = { [weak self] in
             guard let self, self.generation == generation, self.state == .connecting else { return }
             self.state = .open
-            self.write("Demo shell, not a device.\r\nTry ls, colors or help.\r\n" + Self.prompt)
+            self.write(self.shell.start())
         }
         if openDelay <= 0 {
             open()
@@ -55,7 +50,9 @@ final class DemoTerminalConnection: TerminalConnection {
 
     func send(_ bytes: [UInt8]) -> Bool {
         guard state == .open else { return false }
-        for byte in bytes { consume(byte) }
+        let result = shell.consume(bytes)
+        if !result.output.isEmpty { write(result.output) }
+        if result.exited { state = .closed }
         return true
     }
 
@@ -74,19 +71,50 @@ final class DemoTerminalConnection: TerminalConnection {
         return taken
     }
 
-    // MARK: Shell
+    private func write(_ data: Data) {
+        let wasEmpty = output.isEmpty
+        output.append(data)
+        if wasEmpty { onOutput?() }
+    }
+}
 
-    private func consume(_ byte: UInt8) {
+/// The demo shell itself: a prompt, echo and line editing, and a few commands
+/// with colored output. Invented data only; no device is involved.
+struct DemoTerminalShell: Sendable {
+    private var line: [UInt8] = []
+    private var escape: EscapeState = .none
+
+    private enum EscapeState: Sendable { case none, escape, csi, ss3 }
+
+    private static let prompt = "\u{1b}[0m/var/root # "
+
+    /// The greeting and first prompt.
+    mutating func start() -> Data {
+        line = []
+        escape = .none
+        return Data(("Demo shell, not a device.\r\nTry ls, colors or help.\r\n" + Self.prompt).utf8)
+    }
+
+    /// Feeds typed bytes. Returns what the shell prints, and whether it exited.
+    mutating func consume(_ bytes: [UInt8]) -> (output: Data, exited: Bool) {
+        var output = Data()
+        for byte in bytes {
+            if consume(byte, into: &output) { return (output, true) }
+        }
+        return (output, false)
+    }
+
+    private mutating func consume(_ byte: UInt8, into output: inout Data) -> Bool {
         switch escape {
         case .escape:
             escape = byte == UInt8(ascii: "[") ? .csi : byte == UInt8(ascii: "O") ? .ss3 : .none
-            return
+            return false
         case .csi:
             if (0x40...0x7E).contains(byte) { escape = .none }
-            return
+            return false
         case .ss3:
             escape = .none
-            return
+            return false
         case .none:
             break
         }
@@ -94,38 +122,42 @@ final class DemoTerminalConnection: TerminalConnection {
         case 0x1B:
             escape = .escape
         case 0x0D:
-            write("\r\n")
-            run(String(decoding: line, as: UTF8.self))
+            output.append(contentsOf: "\r\n".utf8)
+            let command = String(decoding: line, as: UTF8.self)
             line = []
+            return run(command, into: &output)
         case 0x7F, 0x08:
-            guard !line.isEmpty else { return }
+            guard !line.isEmpty else { return false }
             // Remove one whole UTF-8 character.
             while let last = line.last, last & 0xC0 == 0x80 { line.removeLast() }
             if !line.isEmpty { line.removeLast() }
-            write("\u{8} \u{8}")
+            output.append(contentsOf: "\u{8} \u{8}".utf8)
         case 0x03:
             line = []
-            write("^C\r\n" + Self.prompt)
+            output.append(contentsOf: ("^C\r\n" + Self.prompt).utf8)
         case 0x04:
             if line.isEmpty {
-                write("exit\r\n")
-                state = .closed
+                output.append(contentsOf: "exit\r\n".utf8)
+                return true
             }
         case 0x0C:
-            write("\u{1b}[H\u{1b}[2J" + Self.prompt + String(decoding: line, as: UTF8.self))
+            output.append(contentsOf: ("\u{1b}[H\u{1b}[2J" + Self.prompt).utf8)
+            output.append(contentsOf: line)
         case 0x09:
             break
         case 0x20...0x7E, 0x80...0xFF:
-            guard line.count < 1024 else { return }
+            guard line.count < 1024 else { return false }
             line.append(byte)
-            write(Data([byte]))
+            output.append(byte)
         default:
             break
         }
+        return false
     }
 
-    private func run(_ command: String) {
+    private func run(_ command: String, into output: inout Data) -> Bool {
         let words = command.split(separator: " ").map(String.init)
+        func write(_ text: String) { output.append(contentsOf: text.utf8) }
         switch words.first {
         case nil:
             break
@@ -157,21 +189,11 @@ final class DemoTerminalConnection: TerminalConnection {
         case "help":
             write("Commands: ls, colors, clear, echo, pwd, whoami, uname, exit\r\n")
         case "exit":
-            state = .closed
-            return
+            return true
         default:
             write("sh: \(words[0]): not found\r\n")
         }
         write(Self.prompt)
-    }
-
-    private func write(_ text: String) {
-        write(Data(text.utf8))
-    }
-
-    private func write(_ data: Data) {
-        let wasEmpty = output.isEmpty
-        output.append(data)
-        if wasEmpty { onOutput?() }
+        return false
     }
 }
