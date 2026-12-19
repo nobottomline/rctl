@@ -51,10 +51,10 @@ readonly build_flags=(-Demit-lib-vt=true -Demit-xcframework=true -Doptimize=Rele
 # Ghostty's XCFramework has an arm64-only simulator slice. Intel Macs and
 # generic simulator builds also link x86_64, built here and merged in.
 readonly x86_simulator_flags=(-Demit-lib-vt=true -Dtarget=x86_64-ios-simulator -Doptimize=ReleaseFast -Dstrip=true)
-# Keeps libSystem's private __ulock_wait/__ulock_wake out of the library. See
-# the patch header and docs/TERMINAL.md.
-readonly patch_file="third_party/libghostty-vt/patches/tinyio-apple-public-futex.patch"
-readonly patch_sha256="f6a3ac33c6a95fe6bf33d13d38ce5652a94973f64603486716a32782dab7b97b"
+# Keeps libSystem's private __ulock_wait/__ulock_wake and the iOS 14 preadv
+# out of the library. See the patch header and docs/TERMINAL.md.
+readonly patch_file="third_party/libghostty-vt/patches/tinyio-apple-ios13.patch"
+readonly patch_sha256="0ec710bc835622f84c36ac7af11d32deec2c9c8df47fb718be29b775aded05a9"
 
 # The published prebuilt archive for the inputs above. Set prebuilt_sha256 to
 # the value scripts/publish-libghostty-vt.sh prints once the asset is uploaded.
@@ -110,9 +110,50 @@ xcrun --sdk iphoneos --show-sdk-path >/dev/null 2>&1 \
     || fail "the iOS and iOS Simulator SDKs are missing. Install the iOS platform in Xcode > Settings > Components."
 command -v curl >/dev/null 2>&1 || fail "curl is required to download the pinned sources."
 
+# Downloads retry every failure, including a transfer cut short, and restart
+# from an empty file. Callers still check every result against its pin.
+download() {
+    local proto=$1 url=$2 output=$3
+    shift 3
+    curl --fail --silent --show-error --location --proto "$proto" --proto-redir '=https' \
+        --connect-timeout 30 --retry 4 --retry-delay 2 --retry-all-errors \
+        "$@" --output "$output" "$url"
+}
+
 # The checks every artifact must pass, built here or downloaded. Prints each
 # problem and returns 1.
 minimum_ios() { otool -arch "$2" -l "$1" | awk '/minos/ { print $2 }' | sort -u; }
+
+# Every libSystem function a slice imports must exist on the slice's minimum
+# iOS, because the app imports them strongly. A C file references each import
+# through the SDK headers below, and clang's availability check rejects any
+# that is newer. An import none of these headers declares fails as well, so a
+# new one is reviewed before it ships. _availability_version_check is
+# compiler-rt's (iOS 13+, declared in no header).
+readonly libsystem_headers=(errno.h fcntl.h libkern/OSCacheControl.h malloc/malloc.h math.h
+    stdlib.h string.h strings.h sys/mman.h sys/stat.h sys/sysctl.h sys/uio.h time.h unistd.h)
+check_imports() {
+    local lib=$1 arch=$2 sdk=$3 target=$4 probe result=0
+    probe=$(mktemp -d "${TMPDIR:-/tmp}/rctl-ghostty-imports.XXXXXX") || return 1
+    {
+        printf '#include <%s>\n' "${libsystem_headers[@]}"
+        printf 'void rctl_imports(void) {\n    void *volatile p;\n'
+        comm -23 <(nm -u -arch "$arch" "$lib" | grep -v -e ':$' -e '^$' | sort -u) \
+            <(nm -g -U -arch "$arch" "$lib" | awk 'NF == 3 { print $3 }' | sort -u) \
+            | sed -e 's/^_//' -e 's/[$].*//' | grep -v -x '_availability_version_check' \
+            | sort -u | sed 's/.*/    p = (void *)\&&;/'
+        printf '}\n'
+    } > "$probe/imports.c"
+    if ! xcrun --sdk "$sdk" clang -x c -target "$target" -fsyntax-only \
+        -Werror=unguarded-availability -Werror=unguarded-availability-new \
+        "$probe/imports.c" 2> "$probe/log"; then
+        echo "  ${lib#"$PWD/"} ($arch) imports functions that $target lacks:" >&2
+        grep -E 'error:' "$probe/log" | sed 's/^.*error: /    /' >&2
+        result=1
+    fi
+    rm -rf "$probe"
+    return "$result"
+}
 verify_artifact() {
     local xcf=$1 ok=0 platform lib
     [[ -f "$xcf/Info.plist" ]] || { echo "  no Info.plist" >&2; return 1; }
@@ -137,6 +178,11 @@ verify_artifact() {
         || { echo "  the device slice does not target iOS 13.0" >&2; ok=1; }
     [[ "$(minimum_ios "$xcf/ios-arm64_x86_64-simulator/libghostty-vt.a" x86_64)" == "13.0" ]] \
         || { echo "  the x86_64 simulator slice does not target iOS 13.0" >&2; ok=1; }
+    check_imports "$xcf/ios-arm64/libghostty-vt.a" arm64 iphoneos arm64-apple-ios13.0 || ok=1
+    check_imports "$xcf/ios-arm64_x86_64-simulator/libghostty-vt.a" x86_64 iphonesimulator \
+        x86_64-apple-ios13.0-simulator || ok=1
+    check_imports "$xcf/ios-arm64_x86_64-simulator/libghostty-vt.a" arm64 iphonesimulator \
+        arm64-apple-ios14.0-simulator || ok=1
     return "$ok"
 }
 
@@ -160,8 +206,7 @@ install_prebuilt() (
     tmp=$(mktemp -d "$out/.prebuilt.XXXXXX") || skip "could not create a temporary directory"
     trap 'rm -rf "$tmp"' EXIT
     echo "Downloading prebuilt libghostty-vt $ghostty_tag ($prebuilt_tag)"
-    curl --fail --silent --show-error --location --proto "$proto" --proto-redir '=https' \
-        --retry 3 --max-filesize 268435456 --output "$tmp/archive.zip" "$url" \
+    download "$proto" "$url" "$tmp/archive.zip" --max-filesize 268435456 \
         || skip "could not download $url"
     [[ "$(shasum -a 256 "$tmp/archive.zip" | cut -d' ' -f1)" == "$sha" ]] \
         || skip "the download does not match its pinned SHA-256"
@@ -213,8 +258,7 @@ elif [[ ! -x "$zig" ]]; then
     mkdir -p "$tools"
     zig_tmp=$(mktemp -d "$tools/.zig.XXXXXX")
     trap 'rm -rf "$zig_tmp"' EXIT
-    curl --fail --silent --show-error --location --proto '=https' --retry 3 \
-        --output "$zig_tmp/zig.tar.xz" "$zig_url" \
+    download '=https' "$zig_url" "$zig_tmp/zig.tar.xz" \
         || fail "could not download $zig_url. Check the network, or put Zig $zig_pinned on PATH."
     [[ "$(shasum -a 256 "$zig_tmp/zig.tar.xz" | cut -d' ' -f1)" == "$zig_sha256" ]] \
         || fail "the Zig download does not match its pinned SHA-256; nothing was installed."
@@ -240,8 +284,12 @@ if [[ ! -d "$src/.git" ]]; then
     fi
 fi
 if ! git -C "$src" cat-file -e "$ghostty_commit^{commit}" 2>/dev/null; then
-    git -C "$src" fetch --quiet --depth 1 origin "$ghostty_commit" \
-        || fail "could not fetch Ghostty $ghostty_commit. Check the network."
+    for attempt in 1 2 3 4 5; do
+        git -C "$src" fetch --quiet --depth 1 origin "$ghostty_commit" && break
+        (( attempt < 5 )) || fail "could not fetch Ghostty $ghostty_commit. Check the network."
+        echo "Fetching Ghostty failed; retrying ($attempt of 4)" >&2
+        sleep $((attempt * 2))
+    done
 fi
 git -C "$src" checkout --quiet --force --detach "$ghostty_commit"
 git -C "$src" clean -fdxq
@@ -285,8 +333,7 @@ printf 'pub fn build(_: *@import("std").Build) void {}\n' > "$shim/build.zig"
         file="$downloads/${url##*/}"
         if [[ ! -f "$file" ]]; then
             echo "Downloading ${url##*/}" >&2
-            curl --fail --silent --show-error --location --proto '=https' --retry 3 \
-                --output "$file.part" "$url" || fail "could not download $url. Check the network."
+            download '=https' "$url" "$file.part" || fail "could not download $url. Check the network."
             mv "$file.part" "$file"
         fi
         printf '        .d%d = .{ .url = "file://%s", .hash = "%s" },\n' "$pending" "$file" "$package"
