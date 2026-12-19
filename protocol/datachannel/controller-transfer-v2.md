@@ -112,7 +112,7 @@ descriptors, never shared temporary paths.
    delete the temporary file.
 
 `transfer.status {transfer}` reports `{offset, size, state}` so a controller can
-continue an upload after reopening its channel within the same session. `state`
+recover the acknowledged offset while the channel is still open. `state`
 is `active`, `complete` (every byte sent or received) or `failed` (with
 `error`, the code that ended it).
 
@@ -129,7 +129,9 @@ at once instead of when the PeerConnection ends: it cancels every read and
 upload of the session as `transfer.cancel` would, closing their descriptors,
 freeing their slots and deleting partial uploads. The channel is not reopened
 within the session: the device creates it as the offerer and never
-renegotiates. From then on the session's transfer-opening operations and the
-handle operations (`transfer.*`, `files.upload.commit`, `files.upload.cancel`)
-answer `operation_unavailable`; a controller that needs transfers again opens a
-new session, which has its own channel and slots.
+renegotiates. All operations that require `controller.transfer_v2` then
+return `operation_unavailable`, including file and media listings, destructive
+actions and their confirmations. Recording operations also require this
+channel when the controller has no shared identity. See the
+[operation contract](../controller-operations-v1.md). A new session has its
+own channel and slots.

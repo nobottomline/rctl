@@ -560,9 +560,10 @@ Invariants:
 - When the transfer channel closes (the peer is replaced), a file or Photos
   original reopens at the bytes already stored with its first `etag`, a
   preview or recording export restarts, and a snapshot fails rather than
-  being taken again. An upload continues only if the device session still
-  knows it (`transfer.status`); after a new session it fails and is retried by
-  the person. Resume state lives in the running call only, never on disk.
+  being taken again. While the channel is open, `transfer.status` recovers
+  the upload offset after a missed acknowledgement. Channel closure discards
+  the partial upload, so the person must retry it on the new peer.
+  Resume state lives in the running call only, never on disk.
   Closing the tool, backgrounding and the session's end cancel transfers on
   the device and delete their files.
 - Relay file writes stay inside /var/mobile. A controller without `terminal`
