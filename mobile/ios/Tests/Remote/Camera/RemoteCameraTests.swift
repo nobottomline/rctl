@@ -112,7 +112,7 @@ final class RemoteCameraTests: XCTestCase {
 
         XCTAssertEqual(vm.liveAvailability, .available)
         XCTAssertEqual(vm.switchAvailability, .unavailable(.localNetworkOnly))
-        XCTAssertEqual(vm.recordingAvailability, .unavailable(.localNetworkOnly))
+        XCTAssertEqual(vm.recordingAvailability, .unavailable(.relayLater))
         XCTAssertEqual(vm.stillAvailability, .unavailable(.localNetworkOnly))
         XCTAssertFalse(vm.isLocalCameraControlAvailable)
 
