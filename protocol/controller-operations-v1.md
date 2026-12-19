@@ -211,6 +211,8 @@ Listening is shared among owner-class principals (the LAN owner and each
 controller session): capture starts with the first listener and stops only when
 the last one leaves. Audio arrives on the existing `audio` and `room-mic`
 channels; a listener whose lease is expired or retired receives no packet.
+When no screen or camera viewer is left, the LAN owner's listen ends with it; a controller that
+still listens keeps the capture running.
 Recording is exclusive: one session owns the single recording artifact until it
 discards it or ends. Starting fails with `resource_in_use` while a guest,
 another controller or the LAN owner has a recording armed or an unexported
