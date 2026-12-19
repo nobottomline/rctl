@@ -188,9 +188,15 @@ is still tearing that session down for another reason. Either way the device
 sends `closed` once the cleanup has finished, over the session's route, which it
 keeps until then; a dropped device transport removes it. A `close` the device
 sends on its own, before the relay's (it retired the session after a lease
-expiry or a failed PeerConnection), is its confirmation: the relay answers with
-its own `close` and keeps the device transport. An unanswered relay `close`, or
-one answered with `close`, still disconnects a guest's device transport. The
+expiry, a failed PeerConnection or SpringBoard input loss), is its confirmation:
+the device emits it only after the same cleanup fence has been confirmed
+(teardown, operations drain and, for interactive guests, acknowledged
+SpringBoard input cleanup), withholding it while cleanup is pending so an
+unsolicited `close` never claims unconfirmed completion. Once sent, the relay
+answers with its own `close` and keeps the device transport; if the relay sends
+`close` first while cleanup is still pending, the pending `close` and later
+`closed` exchange above applies instead. An unanswered relay `close`, or one
+answered with `close`, still disconnects a guest's device transport. The
 relay's route for a session ends with the device's `close`, so a `closed`
 that follows it is not awaited. The administrative result reports
 `disconnect_confirmed` separately from persisted authorization denial. Device

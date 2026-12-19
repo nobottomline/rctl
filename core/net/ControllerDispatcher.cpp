@@ -103,6 +103,9 @@ struct Session : rctl::ops::RequestGate {
     // Channels the controller has closed. The device is the only offerer and
     // does not renegotiate, so a closed channel stays closed for the session.
     std::atomic<unsigned> closedChannels{0};
+    // True once post-insertion lease and channel checks have reconciled any
+    // retirement or channel close that raced session creation.
+    std::atomic<bool> verified{false};
     // The relay attested the controller's identity: its screen and camera
     // sessions share one principal, which owns camera control and recordings.
     bool identified = false;
@@ -115,7 +118,9 @@ struct Session : rctl::ops::RequestGate {
     std::atomic<bool> pumpQueued{false};
     std::shared_ptr<rctl::terminal::Terminal> terminal;   // only with the terminal scope
     bool has(std::string_view scope) const { return scopes.count(std::string(scope)) != 0; }
-    bool carries(int channel) const { return (channels & ~closedChannels.load()) & (1u << channel); }
+    bool carries(int channel) const {
+        return (channels & ~closedChannels.load(std::memory_order_acquire)) & (1u << channel);
+    }
     // The device serves the feature and this PeerConnection has its channel.
     bool serves(spec::Feature feature) const {
         if (!available(feature)) return false;
@@ -127,6 +132,11 @@ struct Session : rctl::ops::RequestGate {
 };
 std::mutex sessionsMutex;
 std::map<std::string, std::shared_ptr<Session>> sessions;
+// Channel closes reported before the session's first operations request (or
+// racing between the channels snapshot and sessionFor insertion). Consumed on
+// creation or cleared in end(); bounded to the bridge's leased-session cap.
+constexpr size_t kPendingClosedLimit = 512;
+std::map<std::string, unsigned> closedBeforeSession;
 
 // --- Envelope -----------------------------------------------------------------
 
@@ -473,7 +483,7 @@ json transferOperation(Session &session, const std::string &op, const std::strin
 }
 
 json terminalOperation(Session &session, const std::string &op, const json &arguments) {
-    if (!session.terminal) fail("operation_unavailable");
+    if (!session.terminal || !session.serves(spec::Feature::TerminalV1)) fail("operation_unavailable");
     if (op == "terminal.status") return session.terminal->status();
     if (op == "terminal.close") { session.terminal->close(); return {{"ok", true}}; }
     const auto cols = (uint16_t)arguments["cols"].get<int>(), rows = (uint16_t)arguments["rows"].get<int>();
@@ -542,6 +552,7 @@ json run(const std::shared_ptr<Session> &owned, const Envelope &request) {
         OwnedDescriptor fd(descriptorField(opened, "_fd"));
         if (fd.fd < 0) fail("operation_failed");
         requireCurrent(session);
+        if (!session.serves(operation->feature)) fail("operation_unavailable");
         result = session.transfers.openRead(fd.release(), opened.value("name", std::string("download")), std::string(scope), offset, etag);
         schedulePump(owned);
     } else if (operation->transfer == spec::Transfer::Write) {
@@ -549,6 +560,7 @@ json run(const std::shared_ptr<Session> &owned, const Envelope &request) {
         OwnedDescriptor directory(descriptorField(prepared, "_dir_fd"));
         if (directory.fd < 0) fail("operation_failed");
         requireCurrent(session);
+        if (!session.serves(operation->feature)) fail("operation_unavailable");
         rctl::transfer::UploadTarget target;
         target.name = prepared.value("name", std::string());
         target.path = prepared.value("path", std::string());
@@ -589,6 +601,29 @@ void execute(void *raw) {
     task->reply(task->context, value.c_str());
 }
 
+void scheduleChannelRelease(std::shared_ptr<Session> session, int channel) {
+    struct Work { std::shared_ptr<Session> session; int channel; };
+    dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), new Work{std::move(session), channel}, [](void *raw) {
+        std::unique_ptr<Work> work(static_cast<Work *>(raw));
+        if (work->channel == RCTL_CONTROLLER_TRANSFER) (void)work->session->transfers.closeAll("operation_unavailable");
+        else if (work->session->terminal) work->session->terminal->retire();
+    });
+}
+
+// Reconciles a published session against a fresh bridge mask obtained AFTER
+// insertion. Monotonic: closed bits are only added, never cleared.
+void applyClosedChannels(const std::shared_ptr<Session> &session, unsigned liveChannels) {
+    constexpr unsigned kCloseable = (1u << RCTL_CONTROLLER_TRANSFER) | (1u << RCTL_CONTROLLER_TERMINAL);
+    const unsigned missing = (session->channels & kCloseable) & ~liveChannels;
+    if (!missing) return;
+    const unsigned prev = session->closedChannels.fetch_or(missing, std::memory_order_acq_rel);
+    const unsigned newlyClosed = missing & ~prev;
+    if (newlyClosed & (1u << RCTL_CONTROLLER_TRANSFER)) scheduleChannelRelease(session, RCTL_CONTROLLER_TRANSFER);
+    if (newlyClosed & (1u << RCTL_CONTROLLER_TERMINAL)) scheduleChannelRelease(session, RCTL_CONTROLLER_TERMINAL);
+}
+
+std::shared_ptr<Session> liveSession(const char *owner);
+
 // `channels` are the channels the bridge created for this session and
 // `identified` whether it has a controller principal. They are queried before
 // sessionsMutex is taken: the bridge's lock is held around transport sends,
@@ -601,11 +636,17 @@ std::shared_ptr<Session> sessionFor(const char *owner, const char *scopes, unsig
         if (sessions.size() > kSessionLimit) { sessions.erase(owner); return nullptr; }
         json parsed = json::parse(scopes ? scopes : "[]", nullptr, false);
         if (!parsed.is_array()) { sessions.erase(owner); return nullptr; }
+        unsigned preClosed = 0;
+        if (auto closed = closedBeforeSession.find(owner); closed != closedBeforeSession.end()) {
+            preClosed = closed->second;
+            closedBeforeSession.erase(closed);
+        }
         slot = std::make_shared<Session>();
         slot->owner = owner;
         for (const auto &scope : parsed)
             if (scope.is_string()) slot->scopes.insert(scope.get<std::string>());
         slot->channels = channels;
+        slot->closedChannels.store(preClosed, std::memory_order_relaxed);
         slot->identified = identified;
         slot->transferSink = std::make_unique<TransferSink>(owner);
         slot->pumpQueue = dispatch_queue_create("com.greatlove.rctl.controller-transfer", DISPATCH_QUEUE_SERIAL);
@@ -623,24 +664,36 @@ void request(const char *owner, const char *scopes, const char *body, size_t len
     // Check the lease before creating state: a retired owner gets no session.
     if (!rctl_webrtc_controller_operations_current(owner)) { reply(context, errorReply(envelope.id, "access_ended").c_str()); return; }
     bool created = false;
-    char principal[128];
-    const bool identified = rctl_webrtc_controller_principal(owner, principal, sizeof principal);
-    auto session = sessionFor(owner, scopes, rctl_webrtc_controller_channels(owner), identified, created);
+    auto session = liveSession(owner);
+    if (!session) {
+        char principal[128];
+        const bool identified = rctl_webrtc_controller_principal(owner, principal, sizeof principal);
+        session = sessionFor(owner, scopes, rctl_webrtc_controller_channels(owner), identified, created);
+    }
     if (!session) { reply(context, errorReply(envelope.id, "busy").c_str()); return; }
-    // The lease may have been retired, and end() may have found no session to
-    // end, between the check above and the insertion. The bridge retires the
-    // lease before it calls end(), so checking again after the insertion is
-    // enough: a stale creator withdraws its session unless a request was
-    // admitted before the session was marked ended (then end() still runs).
-    if (created && !rctl_webrtc_controller_operations_current(owner)) {
-        session->ended.store(true);
-        if (session->pending.load() == 0) {
-            std::lock_guard<std::mutex> lock(sessionsMutex);
-            auto it = sessions.find(owner);
-            if (it != sessions.end() && it->second == session) sessions.erase(it);
-        }
+    if (session->ended.load()) {
         reply(context, errorReply(envelope.id, "access_ended").c_str());
         return;
+    }
+    // The lease may have been retired, or a channel closed/errored, between
+    // the pre-insertion snapshot and sessionFor() publishing the session —
+    // before end() or channelClosed() could see it. Every thread arriving
+    // before verification finishes reconciles against fresh bridge state
+    // outside sessionsMutex, so neither the first request nor concurrent
+    // requests can observe a stale channel or leak a retired session.
+    if (!session->verified.load(std::memory_order_acquire)) {
+        if (!rctl_webrtc_controller_operations_current(owner)) {
+            session->ended.store(true);
+            if (session->pending.load() == 0) {
+                std::lock_guard<std::mutex> lock(sessionsMutex);
+                auto it = sessions.find(owner);
+                if (it != sessions.end() && it->second == session) sessions.erase(it);
+            }
+            reply(context, errorReply(envelope.id, "access_ended").c_str());
+            return;
+        }
+        applyClosedChannels(session, rctl_webrtc_controller_channels(owner));
+        session->verified.store(true, std::memory_order_release);
     }
     if (session->ended.load()) {
         reply(context, errorReply(envelope.id, "access_ended").c_str());
@@ -683,6 +736,7 @@ bool end(const char *owner) {
     std::shared_ptr<Session> session;
     {
         std::lock_guard<std::mutex> lock(sessionsMutex);
+        closedBeforeSession.erase(owner);
         auto it = sessions.find(owner);
         if (it != sessions.end()) session = it->second;
     }
@@ -725,6 +779,7 @@ std::shared_ptr<Session> liveSession(const char *owner) {
 void channelMessage(const char *owner, int channel, const uint8_t *data, size_t length, bool binary) {
     if (!owner) return;
     auto session = liveSession(owner);
+    if (session && !session->carries(channel)) return;
     if (channel == RCTL_CONTROLLER_TERMINAL) {
         if (session && session->terminal) session->terminal->input(data, length, binary);
         return;
@@ -751,24 +806,32 @@ void channelMessage(const char *owner, int channel, const uint8_t *data, size_t 
 // every transfer's descriptor, slot and temporary upload (the session-end
 // path, answering operation_unavailable from then on), or the PTY (hung up
 // and reaped, and never opened again). The transport thread only marks the
-// channel and schedules the work; the session is kept alive by the block and
-// both releases are idempotent against a session end racing them.
+// channel (or remembers the close if no session exists yet) and schedules the
+// work; it never blocks or calls back into the bridge. Both releases are
+// idempotent against a session end racing them.
 void channelClosed(const char *owner, int channel) {
-    if (channel != RCTL_CONTROLLER_TRANSFER && channel != RCTL_CONTROLLER_TERMINAL) return;
-    auto session = liveSession(owner);
-    if (!session || !session->carries(channel)) return;
-    session->closedChannels.fetch_or(1u << channel);
-    struct Work { std::shared_ptr<Session> session; int channel; };
-    dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), new Work{std::move(session), channel}, [](void *raw) {
-        std::unique_ptr<Work> work(static_cast<Work *>(raw));
-        if (work->channel == RCTL_CONTROLLER_TRANSFER) (void)work->session->transfers.closeAll("operation_unavailable");
-        else if (work->session->terminal) work->session->terminal->retire();
-    });
+    if (!owner || (channel != RCTL_CONTROLLER_TRANSFER && channel != RCTL_CONTROLLER_TERMINAL)) return;
+    const unsigned bit = 1u << channel;
+    std::shared_ptr<Session> session;
+    {
+        std::lock_guard<std::mutex> lock(sessionsMutex);
+        auto it = sessions.find(owner);
+        if (it == sessions.end()) {
+            if (closedBeforeSession.size() < kPendingClosedLimit || closedBeforeSession.count(owner))
+                closedBeforeSession[owner] |= bit;
+            return;
+        }
+        if (it->second->ended.load()) return;
+        session = it->second;
+    }
+    if (!(session->channels & bit)) return;
+    if (session->closedChannels.fetch_or(bit, std::memory_order_acq_rel) & bit) return;
+    scheduleChannelRelease(std::move(session), channel);
 }
 
 void channelWritable(const char *owner, int channel) {
     auto session = liveSession(owner);
-    if (!session) return;
+    if (!session || !session->carries(channel)) return;
     if (channel == RCTL_CONTROLLER_TRANSFER) schedulePump(session);
     else if (channel == RCTL_CONTROLLER_TERMINAL && session->terminal) session->terminal->writable();
 }
