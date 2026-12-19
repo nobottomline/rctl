@@ -136,6 +136,16 @@ final class RemoteViewportView: UIView {
         }
     }
 
+    /// Returns the latest upright decoded video frame (or demo placeholder in Debug demo).
+    func snapshotCurrentFrame() async -> UIImage? {
+#if DEBUG
+        if let demoPlaceholder, let image = demoPlaceholder.image {
+            return image
+        }
+#endif
+        return await videoView.snapshotLastFrame()
+    }
+
 #if DEBUG
     private var demoPlaceholder: UIImageView?
 

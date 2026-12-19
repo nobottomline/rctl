@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/nobottomline/rctl/protocol/schemas/controller-terminal-fixtures.schema.json",
+  "title": "rctl controller-terminal v1 golden frames",
+  "description": "Binary frames are hex with an optional payload_fill; device text messages use `text`. `expect.frame` is the zero-based index of the first rejected frame.",
+  "type": "object",
+  "required": ["version", "cases"],
+  "additionalProperties": false,
+  "properties": {
+    "version": { "const": 1 },
+    "cases": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["name", "from", "frames", "expect"],
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "from": { "enum": ["device", "controller"] },
+          "frames": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "hex": { "type": "string", "pattern": "^(?:[0-9a-f]{2})*$" },
+                "text": { "type": "string" },
+                "payload_fill": {
+                  "type": "object",
+                  "required": ["byte", "count"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "byte": { "type": "integer", "minimum": 0, "maximum": 255 },
+                    "count": { "type": "integer", "minimum": 1, "maximum": 1048576 }
+                  }
+                }
+              },
+              "minProperties": 1
+            }
+          },
+          "expect": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "valid": { "const": true },
+              "error": { "const": "invalid_frame" },
+              "frame": { "type": "integer", "minimum": 0 }
+            },
+            "minProperties": 1
+          }
+        }
+      }
+    }
+  }
+}

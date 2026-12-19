@@ -9,6 +9,7 @@ var relayFeatures = []string{
 	"webrtc.signaling",
 	"controller.native_signaling",
 	"controller.relay_admin_v1",
+	controllerIdentityFeature,
 	"browser.guest_sessions_v1",
 	"admin.audit",
 	"capability.negotiation",

@@ -1,5 +1,6 @@
 import Combine
 import RctlClient
+import RctlProtocol
 import RctlRealtime
 import UIKit
 
@@ -22,7 +23,7 @@ enum RemoteSessionTarget: Equatable {
 /// only while `canControl`. Remote input, Home and the keyboard exist only while
 /// controls are enabled; the keyboard panel closes itself when they are not.
 @MainActor
-final class RemoteSessionViewController: RCViewController, AppRoutable {
+final class RemoteSessionViewController: RCViewController, AppRoutable, RemoteInputHost {
     let route: AppRoute
     private let environment: AppEnvironment
     private let target: RemoteSessionTarget
@@ -45,10 +46,104 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
     private let statusOverlay = RemoteStatusOverlayView()
     private var keyboardPanel: RemoteKeyboardPanelView?
     private weak var toolsController: RemoteToolsViewController?
+    /// Created when the Audio tool first opens (`RemoteAudioStageHosting`).
+    private var audioIndicator: RemoteAudioStageIndicator?
+    private lazy var toolCoordinator: RemoteToolCoordinator? = makeToolCoordinator()
+    private(set) var cameraLeaseController: RemoteCameraLeaseController?
+    var lastAppliedQualityPreset: DeviceQualityPreset?
+#if DEBUG
+    private(set) lazy var demoCameraService = DemoRemoteCameraService(
+        initiallyLive: demo?.snapshot.media == .camera
+    )
+    private(set) lazy var demoClipboardService = DemoRemoteClipboardService()
+    private(set) lazy var demoQualityService = DemoRemoteQualityService()
+    /// The relay demo device's terminal channel, set with its operations peer.
+    private(set) var demoRelayTerminal: RemoteRelayDemoTerminal?
+#endif
+
+    var currentMediaRole: ControllerMediaRole {
+#if DEBUG
+        if let demo { return demo.snapshot.media }
+#endif
+        return model?.media ?? .screen
+    }
+
+    var currentDeviceOrientation: Int {
+#if DEBUG
+        if let demo, demo.orientation == .landscapeRight { return 4 }
+#endif
+        return model?.deviceOrientation ?? 1
+    }
+
+    var latestDiagnostics: RctlRealtimeDiagnostics { currentDiagnostics }
+
+    func captureViewportFrame() async -> UIImage? {
+        await viewport?.snapshotCurrentFrame()
+    }
+
+    func selectMediaRole(_ media: ControllerMediaRole) {
+        selectMedia(media)
+    }
+    /// Trackpad, physical keyboard, pasted text and macros for this session.
+    private(set) var inputController: RemoteInputController?
+    private let trackpadOverlay = RemoteTrackpadOverlayView()
+    private let inputLayer = RemoteStageInputLayer()
+    private var linkObservation: AnyCancellable?
+    private var freezeTracker = RemoteFreezeTracker()
+    private var linkNotice = RemoteLinkNoticePolicy()
+    private(set) var linkHealth: RemoteLinkHealth?
+    private var linkRefresh: DispatchWorkItem?
+    private var compatibilityDismissed = false
+
+    private func makeToolCoordinator() -> RemoteToolCoordinator? {
+        let authentication = environment.deviceOwnerAuthentication
+        if let model {
+            return RemoteToolCoordinator(services: model.services, model: model, host: self, authentication: authentication)
+        }
+#if DEBUG
+        if demo != nil, let context = currentFeatureContext {
+            // The relay demo talks to an in-memory device behind the
+            // operations, transfer and terminal channels.
+            let device = context.isLocal ? nil : RemoteRelayDemoOperations.makeDevice()
+            demoRelayTerminal = device?.terminal
+            let services = RemoteDeviceServices(
+                http: nil, operations: device?.client, transfers: device?.transfers,
+                realtime: RctlRealtimeSession { _ in }, deviceName: deviceName,
+                featureContext: context, isDemo: true
+            )
+            return RemoteToolCoordinator(services: services, model: nil, host: self, authentication: authentication)
+        }
+#endif
+        return nil
+    }
+
+    private func configureCameraLease() {
+        guard cameraLeaseController == nil, let services = toolCoordinator?.services, services.featureContext.isLocal else {
+            return
+        }
+        let service: (any RemoteCameraServicing)?
+#if DEBUG
+        if services.isDemo {
+            service = demoCameraService
+        } else {
+            service = services.http.map(LiveRemoteCameraService.init)
+        }
+#else
+        service = services.http.map(LiveRemoteCameraService.init)
+#endif
+        let lease = RemoteCameraLeaseController(services: services, service: service)
+        lease.setSessionMedia(currentMediaRole)
+        services.onInvalidate { [weak lease] in
+            MainActor.assumeIsolated { lease?.invalidate() }
+        }
+        cameraLeaseController = lease
+    }
     private var missingState: (topBar: RCTopBar, empty: RCEmptyStateView)?
 
     private var presentation: RemoteSessionPresentation?
     private var toolsDiagnostics: RctlRealtimeDiagnostics?
+    private var toolsFeatureContext: RemoteFeatureContext?
+    private var cachedToolEntries: [RemoteToolEntryPresentation] = []
     /// The user wants the keyboard panel (it may still be waiting for the keyboard).
     private var keyboardVisible = false
     private var keyboardOverlap: CGFloat = 0
@@ -116,10 +211,11 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
                 model = RemoteSessionModel(
                     appModel: environment.appModel,
                     target: .local(device.address),
-                    localClient: environment.localDevices.client
+                    localClient: environment.localDevices.client,
+                    deviceName: device.name
                 )
             case .relay:
-                model = relayDevice.map { RemoteSessionModel(appModel: environment.appModel, deviceID: $0.id) }
+                model = relayDevice.map { RemoteSessionModel(appModel: environment.appModel, deviceID: $0.id, deviceName: $0.name) }
             }
         }
         if let model { path = RemoteAccessPathPresentation(model.accessPath) }
@@ -149,10 +245,13 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
         self.viewport = viewport
         self.header = header
         view.addSubview(viewport)
+        trackpadOverlay.isHidden = true
+        view.addSubview(trackpadOverlay)
         view.addSubview(statusOverlay)
+        view.addSubview(inputLayer)
         view.addSubview(dock)
         view.addSubview(header)
-        view.accessibilityElements = [header, statusOverlay, viewport, dock]
+        updateAccessibilityOrder()
 
         header.onBack = { [weak self] in self?.environment.router.pop() }
         statusOverlay.onReconnect = { [weak self] in self?.reconnect() }
@@ -171,10 +270,14 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
                 model?.sendTouch(phase: event.phase.rawValue, finger: event.finger, x: event.x, y: event.y)
             }
             renderer.observe(model)
+            linkObservation = model.diagnosticsDidChange.sink { [weak self] in
+                MainActor.assumeIsolated { self?.updateLinkHealth() }
+            }
         }
 #if DEBUG
         if let demo { viewport.showDemoPlaceholder(RemoteSessionDemo.placeholderImage(media: demo.snapshot.media)) }
 #endif
+        setUpInput(viewport: viewport)
 
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(keyboardWillChangeFrame(_:)), name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
@@ -188,11 +291,13 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
             .sink { [weak self] active in
                 MainActor.assumeIsolated { self?.sceneActivityChanged(active) }
             }
+        configureCameraLease()
         renderer.renderNow()
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        updateKeyFocus()
         guard !didStartSession, !tornDown, isSessionScreen else { return }
         didStartSession = true
         if let model {
@@ -224,6 +329,11 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
             }
         case .cycle: runDemoCycle(step: 0)
         default: break
+        }
+        if let raw = DebugLaunch.argument("rctl-remote-tool"), let tool = RemoteTool(rawValue: raw) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + settle + 0.4) { [weak self] in
+                MainActor.assumeIsolated { self?.toolCoordinator?.open(tool) }
+            }
         }
 #endif
     }
@@ -258,7 +368,9 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
 #endif
 
     private func sceneActivityChanged(_ active: Bool) {
-        guard !tornDown, let model else { return }
+        guard !tornDown else { return }
+        cameraLeaseController?.setAppActive(active)
+        guard let model else { return }
         if active {
             Task { await model.resume() }
         } else {
@@ -273,9 +385,18 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
         diagnosticsObservation = nil
         NotificationCenter.default.removeObserver(self)
         keyboardPanel?.resignFocus()
-        // Release held touches through the model before the session closes.
+        linkObservation = nil
+        linkRefresh?.cancel()
+        linkRefresh = nil
+        // Release held touches and keys through the model before the session closes.
+        inputController?.invalidate()
+        trackpadOverlay.reset()
         viewport?.inputEnabled = false
-        model?.disconnect()
+        cameraLeaseController?.invalidate()
+        cameraLeaseController = nil
+        // Ends every tool's transfers, sockets and media with the session.
+        model?.endSession()
+        toolCoordinator?.services.invalidate()
         renderer.cancelAll()
     }
 
@@ -300,6 +421,32 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
         )
     }
 
+    private var currentFeatureContext: RemoteFeatureContext? {
+#if DEBUG
+        if let demo {
+            let local = demo.accessPath.label == "LAN"
+            let open: RctlRealtimeChannelState = .open
+            return RemoteFeatureContext(
+                isLocal: local,
+                scopes: local ? nil : ["screen.view", "device.control", "audio.listen", "microphone.talk", "camera", "terminal",
+                                       "files.read", "files.write", "system.destructive"],
+                deviceFeatures: ["screen.webrtc", "camera.live", "audio.playback", "audio.room_mic", "audio.virtual_mic",
+                                 "files.streaming", "media.library", "terminal.pty", "destructive.confirmation",
+                                 "controller.operations_v1", "controller.transfer_v2", "controller.terminal_v1",
+                                 RemoteFeatureContext.controllerIdentityFeature],
+                // Like a device, the camera peer has no transfer channel.
+                channels: ["control": open, "audio": open, "room-mic": open, "mic-in": open, "pointer": open, "pointer-motion": open,
+                           "state": open, "controller-operations": open, "controller-terminal": open]
+                    .merging(demo.snapshot.media == .camera ? [:] : ["controller-transfer": open]) { $1 },
+                connected: demo.snapshot.state == .connected,
+                showsCamera: demo.snapshot.media == .camera,
+                relayFeatures: local ? nil : [RemoteFeatureContext.controllerIdentityFeature]
+            )
+        }
+#endif
+        return model?.services.featureContext
+    }
+
     private var currentDiagnostics: RctlRealtimeDiagnostics {
 #if DEBUG
         if let demo { return demo.diagnostics }
@@ -316,7 +463,6 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
             let animated = previous != nil && view.window != nil
             header?.apply(next, animated: animated)
             dock.apply(next)
-            viewport?.inputEnabled = next.controlsEnabled
             statusOverlay.apply(next.overlay, animated: animated)
             if !next.controlsEnabled, keyboardVisible {
                 setKeyboardVisible(false)
@@ -325,7 +471,20 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
                 updateSystemGestureDeferral()
             }
         }
+        renderInput()
+        updateLinkHealth()
         renderTools()
+    }
+
+    private func resolvedToolEntries() -> [RemoteToolEntryPresentation] {
+        let context = currentFeatureContext
+        if context == toolsFeatureContext && !cachedToolEntries.isEmpty {
+            return cachedToolEntries
+        }
+        toolsFeatureContext = context
+        let entries = RemoteToolEntryPresentation.all(in: context)
+        cachedToolEntries = entries
+        return entries
     }
 
     private func renderTools() {
@@ -333,7 +492,9 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
         let diagnostics = currentDiagnostics
         let tools = RemoteToolsPresentation(
             diagnostics: diagnostics == toolsDiagnostics ? toolsController.currentDiagnostics : RemoteDiagnosticsPresentation(diagnostics),
-            actionsEnabled: presentation.controlsEnabled
+            actionsEnabled: presentation.controlsEnabled,
+            tools: resolvedToolEntries(),
+            link: linkHealth
         )
         toolsDiagnostics = diagnostics
         toolsController.update(tools)
@@ -343,6 +504,7 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
 
     private func selectMedia(_ media: ControllerMediaRole) {
         setKeyboardVisible(false)
+        cameraLeaseController?.setSessionMedia(media)
 #if DEBUG
         if demo != nil {
             demo?.selectMedia(media)
@@ -386,10 +548,12 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
     }
 
     private func sendText(_ text: String) -> RemoteTextInputResult {
-#if DEBUG
-        if demo != nil { return .sent(characterCount: text.count) }
-#endif
-        return model?.sendText(text) ?? .rejected(message: "Control mode is required for keyboard input.")
+        guard let inputController else {
+            return model?.sendText(text) ?? .rejected(message: "Control mode is required for keyboard input.")
+        }
+        return inputController.sendText(text) { [weak self] result in
+            self?.keyboardPanel?.completePendingSend(result)
+        }
     }
 
     private func presentTools() {
@@ -398,11 +562,20 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
         let controller = RemoteToolsViewController(
             deviceName: deviceName,
             path: path,
-            tools: RemoteToolsPresentation(diagnostics: RemoteDiagnosticsPresentation(diagnostics), actionsEnabled: presentation.controlsEnabled)
+            tools: RemoteToolsPresentation(diagnostics: RemoteDiagnosticsPresentation(diagnostics), actionsEnabled: presentation.controlsEnabled,
+                                           tools: resolvedToolEntries(), link: linkHealth)
         )
         toolsDiagnostics = diagnostics
         controller.onHardware = { [weak self] action in self?.sendHardware(action) }
         controller.onReconnect = { [weak self] in self?.reconnect() }
+        controller.onOrientation = { [weak self] in
+            guard let self, !self.tornDown else { return }
+            self.toolCoordinator?.openOrientation()
+        }
+        controller.onOpenTool = { [weak self] tool in
+            guard let self, !self.tornDown else { return }
+            self.toolCoordinator?.open(tool)
+        }
         toolsController = controller
         if let model {
             diagnosticsObservation = model.diagnosticsDidChange.sink { [weak self] in
@@ -418,6 +591,176 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
             return
         }
         renderTools()
+    }
+
+    // MARK: Input tools
+
+    private func setUpInput(viewport: RemoteViewportView) {
+        guard let services = toolCoordinator?.services else { return }
+#if DEBUG
+        let demoControl: (() -> Bool)? = demo == nil ? nil : { [weak self] in self?.presentation?.controlsEnabled == true }
+#else
+        let demoControl: (() -> Bool)? = nil
+#endif
+        let controller = RemoteInputController(services: services, model: model, demoControl: demoControl)
+        inputController = controller
+        trackpadOverlay.controller = controller
+        controller.onChange = { [weak self] in self?.renderInput() }
+        controller.onNotice = { message, icon in
+            RCHaptics.play(.warning)
+            RCToast.show(message, tone: .warning, icon: icon, duration: 3)
+        }
+        inputLayer.onExitTrackpad = { [weak controller] in controller?.setTrackpad(false) }
+        inputLayer.onTogglePause = { [weak controller] in
+            guard let controller else { return }
+            if controller.isRecording { controller.toggleRecordingPause() } else { controller.togglePlaybackPause() }
+        }
+        inputLayer.onStop = { [weak controller] in
+            guard let controller else { return }
+            if controller.isRecording { controller.stopRecording() } else { controller.stopPlayback() }
+        }
+        inputLayer.onDismissCompatibility = { [weak self] in
+            self?.compatibilityDismissed = true
+            self?.renderInput()
+        }
+#if DEBUG
+        if demo != nil {
+            viewport.onTouch = { [weak controller] event in
+                controller?.recordDemo(.touch(phase: event.phase.rawValue, finger: event.finger, x: event.x, y: event.y))
+            }
+        }
+#endif
+    }
+
+    private func updateAccessibilityOrder() {
+        view.accessibilityElements = [header, statusOverlay, audioIndicator, inputLayer,
+                                      trackpadOverlay.isHidden ? nil : trackpadOverlay,
+                                      viewport, keyboardPanel, dock].compactMap { $0 }
+    }
+
+    /// Stage chrome for the input tools and which surface takes touches.
+    private func renderInput() {
+        guard !tornDown, let presentation else { return }
+        let animated = view.window != nil
+        let activity = inputController?.activity ?? .none
+        inputLayer.apply(activity: activity, animated: animated)
+        let trackpad = inputController?.trackpadEnabled == true
+        if trackpadOverlay.isHidden == trackpad {
+            trackpadOverlay.isHidden = !trackpad
+            if trackpad { trackpadOverlay.showGuide() } else { trackpadOverlay.reset() }
+            updateAccessibilityOrder()
+        }
+        viewport?.inputEnabled = presentation.controlsEnabled && (inputController?.stageTouchesEnabled ?? true)
+        // Clipboard availability (and with it Unicode paste) changes with the
+        // channels and device features, after the panel was built.
+        keyboardPanel?.allowsUnicode = inputController?.acceptsUnicodeText ?? false
+        inputLayer.apply(compatibility: compatibilityDismissed ? nil : RemoteCompatibilityNotice.message(device: deviceProtocol),
+                         animated: animated)
+        updateKeyFocus()
+    }
+
+    private var deviceProtocol: WireProtocolVersion? {
+#if DEBUG
+        if demo != nil, DebugLaunch.argument("rctl-remote-demo-compat") == "newer" {
+            return WireProtocolVersion(major: WireProtocolVersion.current.major, minor: WireProtocolVersion.current.minor + 1)
+        }
+#endif
+        return model?.deviceProtocol
+    }
+
+    private var linkInput: RemoteLinkHealth.Input? {
+#if DEBUG
+        if let demo {
+            var diagnostics = demo.diagnostics
+            if DebugLaunch.argument("rctl-remote-demo-link") == "slow", diagnostics.roundTripMilliseconds != nil {
+                diagnostics.roundTripMilliseconds = 142
+            }
+            return RemoteLinkHealth.Input(state: demo.snapshot.state, reconnecting: demo.snapshot.reconnecting,
+                                          videoHealth: demo.snapshot.videoHealth, videoAvailable: demo.snapshot.videoAvailable,
+                                          diagnostics: diagnostics, isLocal: demo.snapshot.isLocal)
+        }
+#endif
+        guard let model, let accessPath else { return nil }
+        return RemoteLinkHealth.Input(state: model.state, reconnecting: model.reconnecting, videoHealth: model.videoHealth,
+                                      videoAvailable: model.videoAvailable, diagnostics: model.diagnostics,
+                                      isLocal: accessPath.isLocal)
+    }
+
+    /// Recomputes the link status; the notice shows trouble for a few seconds
+    /// and a freeze keeps the status amber for its window.
+    private func updateLinkHealth() {
+        guard !tornDown, var input = linkInput else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        freezeTracker.observe(input.videoHealth, at: now)
+        input.recentFreeze = freezeTracker.recentFreeze(at: now)
+        let health = RemoteLinkHealth(input)
+        let reason = linkNotice.update(health, at: now)
+        inputLayer.apply(linkReason: reason, animated: view.window != nil)
+        if health != linkHealth {
+            linkHealth = health
+            renderTools()
+        }
+        // Re-evaluate once when the notice or the freeze window ends.
+        let deadlines = [reason == nil ? nil : linkNotice.shownUntil,
+                         input.recentFreeze ? freezeTracker.freezeWindowEnd() : nil].compactMap { $0 }
+        linkRefresh?.cancel()
+        linkRefresh = nil
+        if let next = deadlines.min() {
+            let work = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { self?.updateLinkHealth() } }
+            linkRefresh = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, next - now + 0.02), execute: work)
+        }
+    }
+
+    // MARK: Physical keyboard
+
+    override var canBecomeFirstResponder: Bool { presentation?.controlsEnabled == true }
+
+    /// The stage takes physical key presses while Control is on and the text
+    /// panel does not have focus.
+    private func updateKeyFocus() {
+        // A sheet over the stage owns focus (it may have its own text field).
+        guard !tornDown, view.window != nil, presentedViewController == nil else { return }
+        let wantsKeys = presentation?.controlsEnabled == true && keyboardPanel?.hasFocus != true
+        if wantsKeys, !isFirstResponder {
+            becomeFirstResponder()
+        } else if !wantsKeys, isFirstResponder {
+            resignFirstResponder()
+        }
+    }
+
+    @discardableResult
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        if resigned { inputController?.releaseKeyboard() }
+        return resigned
+    }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        // Keys the text panel did not consume bubble up here; they belong to it.
+        let panelFocused = keyboardPanel?.hasFocus == true
+        let unhandled = presses.filter { press in
+            guard #available(iOS 13.4, *), !panelFocused, let key = press.key, let input = inputController else { return true }
+            return !input.keyPressed(usage: key.keyCode.rawValue)
+        }
+        if !unhandled.isEmpty { super.pressesBegan(unhandled, with: event) }
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        releasePresses(presses, event: event, cancelled: false)
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        releasePresses(presses, event: event, cancelled: true)
+    }
+
+    private func releasePresses(_ presses: Set<UIPress>, event: UIPressesEvent?, cancelled: Bool) {
+        let unhandled = presses.filter { press in
+            guard #available(iOS 13.4, *), let key = press.key, let input = inputController else { return true }
+            return !input.keyReleased(usage: key.keyCode.rawValue)
+        }
+        guard !unhandled.isEmpty else { return }
+        if cancelled { super.pressesCancelled(unhandled, with: event) } else { super.pressesEnded(unhandled, with: event) }
     }
 
     // MARK: Keyboard panel
@@ -436,6 +779,7 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
 #endif
             self?.model?.sendKeyboard(key)
         }
+        panel.allowsUnicode = inputController?.acceptsUnicodeText ?? false
         panel.onClose = { [weak self] in self?.setKeyboardVisible(false) }
         panel.onHeightChange = { [weak self] in
             guard let self, self.panelPhase == .shown else { return }
@@ -444,7 +788,7 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
         }
         view.insertSubview(panel, belowSubview: header ?? dock)
         keyboardPanel = panel
-        view.accessibilityElements = [header, statusOverlay, viewport, panel, dock].compactMap { $0 }
+        updateAccessibilityOrder()
         return panel
     }
 
@@ -491,6 +835,7 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
             if panelOnScreen {
                 concealKeyboardPanel(timing: nil, animated: animate)
             }
+            updateKeyFocus()
         }
     }
 
@@ -642,9 +987,13 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
         place(dock, resting.dock)
         place(viewport, active.viewport)
         place(statusOverlay, active.viewport)
+        place(trackpadOverlay, active.viewport)
+        place(inputLayer, active.viewport)
+        layoutAudioIndicator(in: active.viewport)
         viewport.inputExclusion = active.viewportOcclusion.isNull
             ? .null
             : active.viewportOcclusion.offsetBy(dx: -active.viewport.minX, dy: -active.viewport.minY)
+        trackpadOverlay.inputExclusion = viewport.inputExclusion
     }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
@@ -688,6 +1037,10 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
     }
 
     override func accessibilityPerformEscape() -> Bool {
+        if inputController?.trackpadEnabled == true {
+            inputController?.setTrackpad(false)
+            return true
+        }
         if keyboardVisible {
             setKeyboardVisible(false)
             return true
@@ -727,5 +1080,31 @@ final class RemoteSessionViewController: RCViewController, AppRoutable {
         topBar.frame = CGRect(x: 0, y: 0, width: bounds.width, height: barHeight)
         // Centered below the bar, like the scanner's camera states.
         empty.frame = CGRect(x: safe.minX + RCSpace.xl, y: barHeight, width: max(0, safe.width - 2 * RCSpace.xl), height: max(0, safe.maxY - barHeight - RCSpace.lg))
+    }
+}
+
+// MARK: - Audio indicator
+
+extension RemoteSessionViewController: RemoteAudioStageHosting {
+    func attachAudioIndicator(_ controller: RemoteAudioController) {
+        guard !tornDown, let header else { return }
+        if audioIndicator == nil {
+            let indicator = RemoteAudioStageIndicator()
+            indicator.onOpen = { [weak self] in self?.toolCoordinator?.open(.audio) }
+            view.insertSubview(indicator, belowSubview: keyboardPanel ?? header)
+            audioIndicator = indicator
+            updateAccessibilityOrder()
+            view.setNeedsLayout()
+        }
+        audioIndicator?.bind(controller)
+    }
+
+    /// Top trailing corner of the video, clear of the header and dock.
+    private func layoutAudioIndicator(in viewport: CGRect) {
+        guard let indicator = audioIndicator else { return }
+        let size = indicator.sizeThatFits(.zero)
+        let inset: CGFloat = 10
+        place(indicator, CGRect(x: viewport.maxX - inset - size.width, y: viewport.minY + inset,
+                                width: size.width, height: size.height))
     }
 }

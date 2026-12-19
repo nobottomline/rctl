@@ -96,8 +96,12 @@ does not imply a usable media session: screen/camera entry points still require
 their corresponding media permission, and reserved features remain unavailable.
 Use the revoke endpoint to remove all access.
 
-Success returns `{"ok":true,"scopes":["screen.view"],"authorization_revision":2,"changed":true}`.
-Normalized no-ops return `changed:false` and the unchanged revision. Stale forms
+Success returns `{"ok":true,"scopes":["screen.view"],"authorization_revision":2,"changed":true,"disconnect_confirmed":true}`.
+Normalized no-ops return `changed:false` and the unchanged revision.
+`disconnect_confirmed` reports whether every device acknowledged retiring the
+sessions a change closed (true when there were none); it appears on revoke
+responses too and is absent from older relays (see
+[signaling](signaling-v1.md#controller-authorization-lease-v1)). Stale forms
 return 409 `controller_permissions_changed`, revoked controllers return 409
 `controller_revoked`, missing controllers return 404, malformed/unknown input
 returns 400. The command uses existing admin session/CSRF/rate-limit policy; a

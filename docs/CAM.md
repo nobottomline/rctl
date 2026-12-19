@@ -119,6 +119,34 @@ GET /v1/cam_agent_state
 agents. `cam_status` reports `off`, `waiting_for_app`, or `live`, plus position,
 owner, frame counters and recording metadata.
 
+`cam_record?on=…` and `cam_record?discard=1` answer `409` while a native
+controller owns the recording (see
+[controller operations](../protocol/controller-operations-v1.md)); status reads
+are unaffected. A controller switches position or records only after taking
+exclusive camera control; it never starts the camera itself, the camera
+PeerConnection does. Those operations travel on `controller-operations`,
+which the device offers on the camera PeerConnection too (with its own lease),
+so a controller watching only the camera can switch it.
+
+Who owns control and the recording depends on the relay. When the relay and
+the device both support controller identity
+([signaling](../protocol/signaling-v1.md#controller-identity-v1)), the relay
+names the controller in each session's protected open, and the controller's
+screen and camera PeerConnections share one owner for its grant. It can record
+while it watches the camera and export the file on the screen PeerConnection,
+the only one with a controller-transfer channel. Camera control ends with its
+last camera session, so after it switches back to the screen another
+controller can take the camera; the recording stays until its last session
+ends. Without an identity each session owns
+them alone, so `camera.record.*` answers `operation_unavailable` on the camera
+PeerConnection: a recording made there could never leave the device. Turning
+the camera off, which the last camera viewer leaving does, finalizes a running
+recording; the file stays with its owner. A switch is decided on the same queue
+as viewer changes, so it never restarts a camera whose last viewer has just
+left. When the last WebRTC camera viewer leaves, the
+camera stays on if a guest's `camera.live` reservation owns it; that guest's
+stop or session end turns it off.
+
 The browser renews a 30-second camera lease through `cam_status?lease=1`. If a
 tab closes, crashes, loses the relay, or is suspended long enough, the daemon
 stops camera and recording and resumes the screen. Capture is always off after a

@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/nobottomline/rctl/protocol/schemas/controller-operations.schema.json",
+  "title": "rctl controller-operations v1 message",
+  "description": "A request, a result reply or an error reply. An error without id is uncorrelated (sent before a valid id was read).",
+  "oneOf": [
+    { "$ref": "#/$defs/request" },
+    { "$ref": "#/$defs/result" },
+    { "$ref": "#/$defs/error" }
+  ],
+  "$defs": {
+    "id": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+    "request": {
+      "type": "object",
+      "required": ["id", "op", "args"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "op": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z]+(?:\\.[a-z_]+)+$" },
+        "args": { "type": "object" },
+        "result": false,
+        "error": false
+      },
+      "additionalProperties": true
+    },
+    "result": {
+      "type": "object",
+      "required": ["id", "result"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "result": { "type": "object" },
+        "op": false,
+        "error": false
+      },
+      "additionalProperties": true
+    },
+    "error": {
+      "type": "object",
+      "required": ["error"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "error": { "type": "string", "pattern": "^[a-z]+(?:_[a-z]+)*$" },
+        "op": false,
+        "result": false
+      },
+      "additionalProperties": true
+    }
+  }
+}

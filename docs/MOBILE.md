@@ -120,10 +120,12 @@ remain warnings or unavailable controls.
   enforced again by `rctld`; browser-admin and local-LAN sessions preserve the
   existing full-trust channel set.
 
-The legacy `files` channel is temporarily unavailable to scoped native sessions
-because its daemon-side reply destination is process-global. Native file support
-must first make transfer state and replies session-owned; failing closed avoids
-cross-controller delivery while the native screen controller proceeds independently.
+The legacy `files` channel stays unavailable to scoped native sessions. Its
+replies are routed per channel, but v1 keeps one process-global upload slot and
+has no transfer ids. Native files over the relay use the session-owned
+[controller-transfer v2](../protocol/datachannel/controller-transfer-v2.md)
+contract once the device advertises `controller.transfer_v2`; other relay tools
+use [controller operations](../protocol/controller-operations-v1.md).
 
 Do not combine screen and camera into one PeerConnection until the proven
 device-side second-SSRC failure has been removed and physically qualified.
@@ -433,6 +435,175 @@ stale backlog rather than increasing latency. File transfer has explicit
 backpressure, cancellation and integrity state. Application suspension must not
 leave camera, microphones, recordings or iPad power assertions active.
 
+## Remote Tools And Access Paths
+
+Decision (2026-12): the iOS controller reaches parity with the browser device
+client through one Tools surface in Session Controls, gated by a single
+capability table (`App/Core/Remote/RemoteFeature.swift`). The access path, not
+the screen, decides what a tool may do:
+
+| Capability | Direct LAN | Relay (native controller) |
+|---|---|---|
+| Screen, touch, keyboard, hardware buttons, macros | yes | `screen.view` / `device.control` over DataChannels |
+| Trackpad / pointer | yes | `device.control` (`pointer`, `pointer-motion`) |
+| Talk (phone microphone to iPad) | yes | `microphone.talk` (`mic-in`); the route is per session (`talk.route.*`) |
+| Live camera | yes, with front/back switch | `camera`; the track is the lease |
+| Listen (iPad playback), room microphone | yes | `audio.listen`: `audio.playback.*` / `audio.microphone.*` join shared capture, packets on `audio` / `room-mic` |
+| Microphone recording | yes, with download | `audio.listen`: start, stop, discard, status, also while showing the camera when relay and device support controller identity; saving is `capture.download` on the screen peer's transfer channel |
+| iPad speaker | yes | `device.control` (`audio.output.*`) |
+| Camera switch | yes | `camera`; also while showing the camera on current devices |
+| Camera recording | yes, with download | `camera`: start, stop, discard, status while showing the camera, when the relay and the device both advertise `controller.identity_v1`; saving is `capture.download` on the screen peer's transfer channel |
+| Camera stills | yes | `camera`: `camera.snapshot` on the transfer channel; refused while the camera is live |
+| Console: device info, diagnostics | yes | `screen.view` |
+| Console: apps, URLs, typed text, alerts, effects, brightness | yes | `device.control`; typed text is US-ASCII only |
+| Console scripts (`/v1/script`) | yes | never |
+| Clipboard, orientation, pasted Unicode text | yes | `device.control`; clipboard text up to 32 KiB |
+| Quality | yes | `screen.view`; refused while a LAN `/stream` viewer is connected |
+| System inventory (packages, tweaks, libraries, owners) | yes | `device.control`, read-only |
+| Tweak toggle, package removal, respring | yes | `system.destructive`: confirmed operations, one single-use token each; rctl and protected packages are refused |
+| Files: browse, download | yes | `files.read`: the whole filesystem except protected paths |
+| Files: upload, replace, delete | yes | `files.write`, inside /var/mobile; replace and delete need a token. Outside /var/mobile also `terminal`, then Face ID or the passcode (a phone passcode is required) before the token |
+| Photos | yes | `files.read`: browse, thumbnails, previews, originals; search matches names on the phone. `files.write`: delete with a token |
+| Terminal | yes (`/ws/term`) | `terminal` on `controller-terminal`; every open needs Face ID, Touch ID or the passcode, then a single-use token |
+| Screenshot | full-resolution PNG | full-resolution PNG (`screen.snapshot`); the latest decoded frame on devices without the transfer channel |
+
+Relay controllers have no generic device tunnel (see
+[CONTROLLER-AUTH.md](CONTROLLER-AUTH.md#relay-administration)); `/proxy`,
+`/stream` and `/term` stay browser-only. The relay rows above travel on the
+current peer's `controller-operations` channel (the screen, or the camera on
+current devices)
+([controller operations v1](../protocol/controller-operations-v1.md)). Rows
+that move bytes (files, Photos, stills, screenshots, recording exports) and
+the confirmed system actions also need the screen peer's
+`controller-transfer` channel
+([transfer v2](../protocol/datachannel/controller-transfer-v2.md)). A relay
+capability is offered only when the relay device list advertises
+`controller.operations_v1` (and `controller.transfer_v2` for those rows), the
+channels are open on the current peer and the controller holds the scope the
+generated operation table names for each of its operations
+(`capture.download` takes the scope of its `kind`); otherwise it stays "Local
+network only", and there is no fallback route. Rows marked "no" are shown as
+unavailable with that reason. The transfer rows are implemented in the app
+and host-tested against an in-memory device; they are not yet qualified on a
+physical iPad over a real relay.
+
+The relay terminal also needs `controller.terminal_v1` in the device list
+and the `controller-terminal` channel open on the screen peer (the camera
+peer has none: "Screen view only"). Its operations still travel on
+`controller-operations`, so `controller.operations_v1` is required as well.
+Each open runs LocalAuthentication (`.deviceOwnerAuthentication`) at the
+point of use, then `confirmation.issue` for `terminal.open {cols, rows}`
+and `terminal.open` with that token; cancelling the prompt sends nothing.
+`TerminalSocket` runs the unchanged LAN framing over the channel. Output
+waits in the attachment, up to 8 MiB, until the screen draws it; the channel
+has no flow control toward the app (the device paces to the network only), so
+output that keeps arriving while the app cannot draw ends the terminal
+instead of growing memory. Closing
+the screen, backgrounding and session end detach from the channel at once
+and send `terminal.close`; reconnecting is an explicit tap with a new prompt
+and token.
+
+Invariants:
+
+- The table is a UI gate only. The relay and `rctld` enforce authorization
+  again, and the LAN HTTP client is constructed only for LAN sessions.
+- Unknown device features fail closed once the device has answered; a closed
+  channel makes its capability unavailable until it reopens. On the relay,
+  unknown features always fail closed.
+- `RemoteToolServiceFactory` picks each tool's implementation for the
+  session (LAN HTTP, relay operations, or the demo). Tools check
+  capabilities, never the access path.
+- Operations use the current peer's channel, whatever it shows. Devices open
+  `controller-operations` on the camera peer too (its own lease, no transfer,
+  terminal, `audio` or `room-mic` channel; `talk.route.set`, listening starts
+  and every transfer and terminal operation answer `operation_unavailable`
+  there); the channel opening is the signal, no feature is advertised. Older
+  devices open it only on the screen peer: while a relay session shows the
+  camera without that channel, operation-backed capabilities report "Screen
+  view only", and transfer rows report it on every device.
+- Recordings work on the camera peer only when the relay (`/v1/capabilities`)
+  and the device (relay device list) both advertise `controller.identity_v1`:
+  the relay then names this controller to the device, and the recording
+  belongs to the controller across its screen and camera peers. Otherwise
+  camera recording over the relay says it is not on the relay yet (older
+  relay) or not supported (older device), and microphone recording stays on
+  the screen peer. The device releases a controller's recording when its last
+  peer closes, so switching between screen and camera connects the new peer
+  before the old one is stopped (make before break). Only a connected peer is
+  kept, at most one and never past the switch (25 s at most); a second switch
+  before the first connected keeps it, and a failed switch releases it. The
+  kept peer closes its `controller-transfer` and `controller-terminal`
+  channels at once. The device releases file descriptors, removes partial
+  uploads and hangs up the shell on channel closure. A new peer is required
+  to use these channels again, even if the switch fails. The recording
+  is exported with `capture.download` on the screen peer.
+- `ControllerTransferClient` (RctlRealtime) moves the bytes. Downloads go
+  straight to an owner-only temporary file through one serial write queue
+  with a bounded backlog (a transfer that outruns the disk fails instead of
+  growing memory), and the file's SHA-256 is checked against
+  `transfer.finish` before a tool sees it. Frames follow the device's
+  receiver rules; anything after a download's eof is refused without
+  touching it. Frames that arrive before their opening reply are held in a
+  bounded buffer; held frames and queued writes are charged a per-frame
+  overhead, so empty frames are bounded too, and an empty frame that does not
+  end the object is neither a write nor progress for the stall watchdog. A
+  transfer number already in use, or a resumed opening whose `etag` differs,
+  is refused before anything is registered. Uploads hash the staged file
+  first, send 16 KiB frames while the channel buffers less than 256 KiB and
+  the device has acknowledged all but 4 MiB, read `transfer.status` when acks
+  stop (the device drops them under load), and commit with the digest. At
+  most four downloads run at once, like the device's limit. An opening the
+  device answers after the caller left (cancelled, or timed out) is cancelled
+  on the device as soon as the reply arrives, and a read's slot stays taken
+  until its `transfer.cancel` is answered, so the next opening does not meet
+  `transfer_limit`.
+- When the transfer channel closes (the peer is replaced), a file or Photos
+  original reopens at the bytes already stored with its first `etag`, a
+  preview or recording export restarts, and a snapshot fails rather than
+  being taken again. While the channel is open, `transfer.status` recovers
+  the upload offset after a missed acknowledgement. Channel closure discards
+  the partial upload, so the person must retry it on the new peer.
+  Resume state lives in the running call only, never on disk.
+  Closing the tool, backgrounding and the session's end cancel transfers on
+  the device and delete their files.
+- Relay file writes stay inside /var/mobile. A controller without `terminal`
+  is told so before anything is sent (the device also refuses links out of
+  the area). With `terminal`, every write that needs a token (replace,
+  delete, outside /var/mobile) asks for Face ID, Touch ID or the passcode
+  first, and refuses a phone without a passcode, because only the device can
+  tell whether a link makes a path inside /var/mobile a system path; an
+  upload the device answers with `confirmation_required` asks then and
+  retries with a token.
+- The operations client mirrors the contract's limits (six outstanding, 120
+  per second, request and reply size) and refuses locally instead of
+  queueing. A timed-out or cancelled request keeps its slot until the late
+  reply or a grace period, because the device still runs it. `busy` is
+  retried only for reads. Closing or replacing the peer, suspension and
+  session end fail every pending request; the device releases what the
+  session held when its peer closes.
+- `RemoteDeviceServices` belongs to the session screen. Closing it invalidates
+  the LAN client, sockets, audio pipelines, leases and timers of every tool;
+  backgrounding stops media and input. Pushed workspaces keep the session
+  running so Talk and Listen continue while a panel is open.
+- Media lanes (Opus playback, Talk, pointer) bypass the transport queue on a
+  locked channel registry that `stop()` clears synchronously, so a replaced
+  peer can neither deliver nor accept a packet. Talk drops frames when more
+  than ~8 KiB is buffered instead of adding delay.
+- Opus uses AudioToolbox's built-in codec through `AVAudioConverter`
+  (available since iOS 11); no libopus build is added to the app.
+- The controller's `AVAudioSession` is `.playAndRecord` with mode
+  `.default`, configured once per activation and never switched while
+  engines run. Voice-processing modes would add echo cancellation, AGC and
+  noise suppression to Talk, which must stay raw; `.measurement` would lower
+  the speaker level Listen needs. A2DP and AirPlay are allowed; HFP is not,
+  because it would drop Listen to telephone quality. The session is not
+  mixable and deactivates with `.notifyOthersOnDeactivation` once every lane
+  stops. Talking with Listen on the speaker feeds iPad audio back into the
+  microphone; that is accepted rather than adding processing by default.
+- Audio stops on background, interruption, route loss and media-services
+  reset. There is no background audio mode yet; an explicit, user-started
+  background Listen is a separate decision.
+
 ## Files, Photos And Terminal
 
 Large downloads continue through the authenticated HTTP stream tunnel directly
@@ -451,8 +622,9 @@ PhotoKit transaction on the controlled device.
 
 Use an established terminal emulator component after a license, maintenance and
 malformed-sequence review. A terminal is not a styled text view. Keep the PTY
-WebSocket protocol unchanged and require biometric confirmation before opening
-an unrestricted root terminal when the user enables that policy.
+framing unchanged on every transport. Over the relay, every root shell open
+requires Face ID, Touch ID or the passcode before the app asks the device for
+its confirmation token; a direct LAN session keeps the trusted-LAN contract.
 
 ## Product UI
 

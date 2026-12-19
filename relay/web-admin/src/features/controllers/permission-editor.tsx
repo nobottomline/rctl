@@ -6,6 +6,7 @@ import { Spinner } from "@/components/ui/spinner"
 import { ScopePicker } from "@/features/controllers/scope-picker"
 import { useAdminData } from "@/lib/admin-data"
 import { api, ApiError } from "@/lib/api"
+import { reportDisconnect } from "@/lib/disconnect"
 import { errorText } from "@/lib/errors"
 import { holdsRelayAdmin, RELAY_ADMIN_SCOPE, relayAdminOffered, sameScopes, scopeElevated, scopeLabel } from "@/lib/scopes"
 import { toast } from "@/lib/toast"
@@ -88,7 +89,8 @@ function Editor({ controller }: { controller: Controller }) {
       const next = { scopes: res.scopes ?? draft, revision: res.authorization_revision ?? base.revision + 1 }
       setBase(next)
       setDraft(next.scopes)
-      toast.success(res.changed === false ? "Nothing changed" : "Permissions saved. Its open sessions are closing.")
+      if (res.changed === false) toast.success("Nothing changed")
+      else reportDisconnect(res, "Permissions saved")
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) handleError(err)
       else if (err instanceof ApiError && err.code === "controller_permissions_changed") {

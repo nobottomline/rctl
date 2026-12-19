@@ -65,6 +65,12 @@ public final class RctlRemoteVideoView: UIView {
     public func setDeviceOrientation(_ orientation: Int?) {
         presentationView.setDeviceOrientation(orientation)
     }
+
+    /// Returns a copy of the most recently presented decoded video frame, oriented upright.
+    public func snapshotLastFrame() async -> UIImage? {
+        guard let cgImage = await presentationView.presenter.snapshotLastFrame() else { return nil }
+        return UIImage(cgImage: cgImage)
+    }
 }
 
 private final class VideoFrameObserver: NSObject, LKRTCVideoRenderer, @unchecked Sendable {

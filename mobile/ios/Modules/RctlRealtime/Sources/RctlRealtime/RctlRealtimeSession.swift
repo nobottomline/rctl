@@ -5,7 +5,7 @@ import RctlProtocol
 public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
     public typealias EventHandler = @MainActor @Sendable (RctlRealtimeEvent) -> Void
 
-    private static let acceptedChannels = Set(["control", "audio", "room-mic", "mic-in", "state"])
+    private static let acceptedChannels = Set(["control", "state"]).union(RealtimeAuxiliaryChannels.labels)
     private static let maximumPendingCandidates = 256
     private static let maximumControlBufferedBytes: UInt64 = 64 * 1_024
     private static let connectionTimeout: TimeInterval = 15
@@ -18,6 +18,17 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
     private let eventDelivery: RealtimeEventDelivery
     private let queue = DispatchQueue(label: "com.greatlove.rctl.realtime.session")
     private let controlBuffer = RealtimeControlBuffer()
+    private let auxiliary = RealtimeAuxiliaryChannels()
+    /// RPC over the current peer's `controller-operations` channel. It
+    /// exists only for scoped relay controllers, never on LAN or camera
+    /// peers; requests fail with `channelClosed` until the device opens it,
+    /// and every pending request fails when the peer stops or is replaced.
+    public let controllerOperations: ControllerOperationsClient
+    /// Bulk bytes over the current peer's `controller-transfer` channel,
+    /// opened and finished through `controllerOperations`. Like it, the
+    /// channel exists only for scoped relay controllers on the screen peer;
+    /// transfers stop receiving the moment the peer stops or is replaced.
+    public let controllerTransfers: ControllerTransferClient
     private var controlTimer: DispatchSourceTimer?
     private var controlTimerRevision: UInt64 = 0
     private var pressedControl = PressedControlState()
@@ -45,6 +56,9 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
     private var freshness = VideoFreshness()
     private var videoHealth: RctlVideoHealth = .waiting
     private var connectedAt: TimeInterval?
+    /// The previous peer of a media switch, open but detached from the app
+    /// until the next peer connects (`retainCurrentPeerForHandover`).
+    private var retained: RetainedPeer?
     private var statistics = VideoStatisticsAccumulator()
     private var statisticsPending = false
     private var lastStatisticsAt: TimeInterval = 0
@@ -60,7 +74,11 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
         self.factory = factory
         self.urlSession = urlSession
         self.eventDelivery = RealtimeEventDelivery(handler: eventHandler)
+        controllerOperations = ControllerOperationsClient(transport: auxiliary)
+        controllerTransfers = ControllerTransferClient(operations: controllerOperations, transport: auxiliary)
         super.init()
+        auxiliary.setOperationsClient(controllerOperations)
+        auxiliary.setTransferClient(controllerTransfers)
     }
 
     deinit {
@@ -70,6 +88,7 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
 
     public func start(with request: URLRequest, localAddress: LocalDeviceAddress? = nil) throws {
         try Self.validateWebSocketRequest(request, localAddress: localAddress)
+        auxiliary.reset()
         eventDelivery.advance { revision in
             queue.async { [weak self] in
                 guard let self, self.eventDelivery.isCurrent(revision) else { return }
@@ -81,14 +100,53 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
 
     public func stop(notify: Bool = true) {
         controlBuffer.reset(open: false)
+        // Media lanes and operations stop synchronously: no packet is
+        // delivered or sent for this peer after stop returns, even before the
+        // queue tears it down, and pending operations have already failed.
+        auxiliary.reset()
         eventDelivery.advance { revision in
             queue.async { [weak self] in
                 guard let self else { return }
                 self.eventRevision = revision
                 self.stopLocked(emitClosed: false)
+                self.releaseRetainedLocked()
                 if notify { self.emit(.connection(.closed)) }
             }
         }
+    }
+
+    /// Make before break for a media switch. Detaches the current peer from
+    /// the app exactly like `stop(notify: false)` (no channel, packet, track
+    /// or event reaches it, and pending operations fail at once), but leaves
+    /// its connection and signaling open, so the device keeps this
+    /// controller's session, and what it owns such as an unexported
+    /// recording, until the next peer is up. The retained peer closes when
+    /// the next `start` connects or fails, on `stop()`,
+    /// `releaseRetainedPeer()`, or after `limit`, whichever is first. Only a
+    /// connected peer is retained, and at most one: a peer that never
+    /// connected is stopped and an earlier retained peer stays, so callers
+    /// may call this for every switch.
+    public func retainCurrentPeerForHandover(limit: TimeInterval = 20) {
+        controlBuffer.reset(open: false)
+        auxiliary.reset()
+        eventDelivery.advance { revision in
+            queue.async { [weak self] in
+                guard let self else { return }
+                self.eventRevision = revision
+                self.retainLocked(limit: limit)
+            }
+        }
+    }
+
+    /// Closes a peer kept by `retainCurrentPeerForHandover` now, for a switch
+    /// that ended before its next peer started.
+    public func releaseRetainedPeer() {
+        queue.async { [weak self] in self?.releaseRetainedLocked() }
+    }
+
+    /// Whether a previous peer is kept open. Tests and diagnostics.
+    var hasRetainedPeer: Bool {
+        queue.sync { retained != nil }
     }
 
 #if canImport(UIKit)
@@ -128,6 +186,49 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
         }
     }
 #endif
+
+    /// Audio packets are delivered on a WebRTC thread while the current peer's
+    /// `audio` / `room-mic` channels are open. The receiver is held weakly.
+    public func setAudioReceiver(_ receiver: (any RctlAudioPacketReceiver)?) {
+        auxiliary.setAudioReceiver(receiver)
+    }
+
+    /// `pointer` replies are delivered on a WebRTC thread. Held weakly.
+    public func setPointerReceiver(_ receiver: (any RctlPointerReplyReceiver)?) {
+        auxiliary.setPointerReceiver(receiver)
+    }
+
+    /// True while the current peer has the named channel open. Safe from any thread.
+    public func isChannelOpen(_ label: String) -> Bool {
+        if RealtimeAuxiliaryChannels.labels.contains(label) { return auxiliary.isOpen(label) }
+        return false
+    }
+
+    /// Attaches to the current peer's `controller-terminal` channel, ending
+    /// any earlier attachment. Nil unless the channel is open: it exists only
+    /// for scoped relay controllers holding `terminal`, on the screen peer.
+    /// The attachment ends (`.closed`) when the channel closes or the peer
+    /// stops or is replaced; `events` runs on a WebRTC thread.
+    public func attachControllerTerminal(
+        limits: ControllerTerminalAttachment.Limits = ControllerTerminalAttachment.Limits(),
+        events: @escaping ControllerTerminalAttachment.EventHandler
+    ) -> ControllerTerminalAttachment? {
+        auxiliary.terminal.attach(limits: limits, events: events)
+    }
+
+    /// Sends one raw Opus packet (mono, 48 kHz, 20 ms) on `mic-in`. Returns
+    /// false, without queueing, when the channel is closed or already holds
+    /// more than a few frames: Talk drops stale audio instead of adding delay.
+    /// Safe from any thread; does not consult the app's View/Control mode.
+    public func sendMicrophonePacket(_ packet: Data) -> Bool {
+        auxiliary.sendMicrophone(packet)
+    }
+
+    /// Sends one UTF-8 JSON pointer request. `motion` selects the unordered,
+    /// unreliable `pointer-motion` lane, which only accepts `move` requests.
+    public func sendPointer(_ message: Data, motion: Bool = false) -> Bool {
+        auxiliary.sendPointer(message, motion: motion)
+    }
 
     public func sendControl(_ message: ControlMessage) async throws {
         let data = try WireJSON.encode(message)
@@ -509,17 +610,62 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
         emit(.connection(.failed))
     }
 
-    private func stopLocked(emitClosed: Bool) {
+    private func stopLocked(emitClosed: Bool, keepingRetained: Bool = false) {
         guard running || peerConnection != nil || webSocket != nil else { return }
         generation &+= 1
         running = false
-        stopResources()
+        stopResources(keepingRetained: keepingRetained)
         if emitClosed {
             emit(.connection(.closed))
         }
     }
 
-    private func stopResources(emitChannelClosed: Bool = true) {
+    private func retainLocked(limit: TimeInterval) {
+        // Only a connected peer carries the device session worth keeping. A
+        // peer still connecting (a second switch before the first finished)
+        // is stopped, and a peer retained earlier stays.
+        guard running, connectedAt != nil, peerConnection != nil || webSocket != nil else {
+            stopLocked(emitClosed: false, keepingRetained: true)
+            return
+        }
+        releaseRetainedLocked()
+        // Nothing stays pressed on a peer that lives on for the switch.
+        releasePressedControlLocked(failOnError: false)
+        let peer = peerConnection
+        let socket = webSocket
+        let kept = Array(channels.values)
+        for label in channels.keys { emit(.channel(label: label, state: .closed)) }
+        // Detached before teardown, so stopResources closes none of them.
+        kept.forEach { $0.delegate = nil }
+        channels.removeAll(keepingCapacity: false)
+        // Closing these channels releases transfers and the shell on the
+        // device. The detached peer only preserves recording ownership.
+        let bulk: Set<String> = [RealtimeAuxiliaryChannels.transferLabel, RealtimeAuxiliaryChannels.terminalLabel]
+        kept.filter { bulk.contains($0.label) }.forEach { $0.close() }
+        peer?.delegate = nil
+        videoTrack?.isEnabled = false
+        peerConnection = nil
+        webSocket = nil
+        generation &+= 1
+        running = false
+        stopResources(emitChannelClosed: false, keepingRetained: true)
+        let expiry = DispatchWorkItem { [weak self] in self?.releaseRetainedLocked() }
+        retained = RetainedPeer(peer: peer, channels: kept, socket: socket, expiry: expiry)
+        queue.asyncAfter(deadline: .now() + max(0, limit), execute: expiry)
+    }
+
+    private func releaseRetainedLocked() {
+        guard let previous = retained else { return }
+        retained = nil
+        previous.expiry.cancel()
+        previous.channels.forEach { $0.close() }
+        previous.peer?.close()
+        previous.socket?.cancel(with: .goingAway, reason: nil)
+    }
+
+    private func stopResources(emitChannelClosed: Bool = true, keepingRetained: Bool = false) {
+        // A failed or stopped switch also ends the peer kept for it.
+        if !keepingRetained { releaseRetainedLocked() }
         controlBuffer.reset(open: false)
         cancelControlTimerLocked()
         monitorTimer?.cancel()
@@ -533,6 +679,7 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
                 emit(.channel(label: label, state: .closed))
             }
         }
+        auxiliary.reset()
         channels.values.forEach {
             $0.delegate = nil
             $0.close()
@@ -684,18 +831,49 @@ extension RctlRealtimeSession: LKRTCPeerConnectionDelegate {
     public func peerConnection(_ peerConnection: LKRTCPeerConnection, didRemove candidates: [LKRTCIceCandidate]) {}
 
     public func peerConnection(_ peerConnection: LKRTCPeerConnection, didOpen dataChannel: LKRTCDataChannel) {
+        // Read before the queue hop: `stop()` resets the auxiliary registry
+        // synchronously, so a callback queued before it is recognised as stale
+        // even while the old peer is still being torn down.
+        let generation = auxiliary.currentGeneration
         queue.async { [weak self] in
             guard let self, self.running, self.peerConnection === peerConnection else {
                 dataChannel.close()
                 return
             }
-            guard Self.acceptedChannels.contains(dataChannel.label), self.channels[dataChannel.label] == nil else {
+            let label = dataChannel.label
+            guard Self.acceptedChannels.contains(label), self.channels[label] == nil else {
                 dataChannel.close()
                 return
             }
-            self.channels[dataChannel.label] = dataChannel
+            if RealtimeAuxiliaryChannels.labels.contains(label) {
+                // Adopted before the delegate is set, so the first messages
+                // are delivered rather than dropped as not current.
+                switch self.auxiliary.adopt(dataChannel, generation: generation) {
+                case .adopted: break
+                case .stale:
+                    dataChannel.close()
+                    return
+                case .closed:
+                    self.emit(.channel(label: label, state: .closed))
+                    return
+                }
+            } else if dataChannel.readyState == .closed {
+                self.emit(.channel(label: label, state: .closed))
+                return
+            }
+            self.channels[label] = dataChannel
             dataChannel.delegate = self
-            self.emit(.channel(label: dataChannel.label, state: Self.channelState(dataChannel.readyState)))
+            // A close between the check above and the delegate is never
+            // reported to the delegate; release the channel here instead.
+            if dataChannel.readyState == .closed {
+                dataChannel.delegate = nil
+                self.auxiliary.remove(dataChannel)
+                self.channels.removeValue(forKey: label)
+                self.emit(.channel(label: label, state: .closed))
+                return
+            }
+            self.emit(.channel(label: label, state: Self.channelState(dataChannel.readyState)))
+            if dataChannel.readyState == .open { self.auxiliary.didOpen(dataChannel) }
         }
     }
 
@@ -726,6 +904,8 @@ extension RctlRealtimeSession: LKRTCPeerConnectionDelegate {
                 self.disconnectWorkItem = nil
                 self.emit(.connection(.connected))
                 self.startMonitorLocked()
+                // The new peer is up: the previous one can go.
+                self.releaseRetainedLocked()
             case .disconnected:
                 self.emit(.connection(.disconnected))
                 if self.disconnectWorkItem == nil {
@@ -850,14 +1030,23 @@ extension RctlRealtimeSession: LKRTCDataChannelDelegate {
         queue.async { [weak self] in
             guard let self, self.channels[dataChannel.label] === dataChannel else { return }
             self.emit(.channel(label: dataChannel.label, state: Self.channelState(dataChannel.readyState)))
+            if dataChannel.readyState == .open { self.auxiliary.didOpen(dataChannel) }
             if dataChannel.readyState == .closed {
                 dataChannel.delegate = nil
+                self.auxiliary.remove(dataChannel)
                 self.channels.removeValue(forKey: dataChannel.label)
             }
         }
     }
 
+    /// Upload and terminal pacing follow the send buffer directly on the
+    /// WebRTC thread; other channels ignore it.
+    public func dataChannel(_ dataChannel: LKRTCDataChannel, didChangeBufferedAmount amount: UInt64) {
+        auxiliary.bufferedAmountDidChange(on: dataChannel)
+    }
+
     public func dataChannel(_ dataChannel: LKRTCDataChannel, didReceiveMessageWith buffer: LKRTCDataBuffer) {
+        if auxiliary.deliver(buffer, from: dataChannel) { return }
         guard dataChannel.label == "state", !buffer.isBinary else { return }
         let data = buffer.data
         queue.async { [weak self, weak dataChannel] in
@@ -886,4 +1075,13 @@ extension RctlRealtimeSession: LKRTCDataChannelDelegate {
         @unknown default: .closed
         }
     }
+}
+
+/// A peer kept open during a media switch: its connection, signaling and
+/// channels, none of them attached to the session any more.
+private struct RetainedPeer {
+    let peer: LKRTCPeerConnection?
+    let channels: [LKRTCDataChannel]
+    let socket: URLSessionWebSocketTask?
+    let expiry: DispatchWorkItem
 }

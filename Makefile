@@ -6,7 +6,9 @@
 #   audio/        -> rctlaudio.dylib  (inactive mediaserverd audio payload)
 # Extra payload (web client, LaunchDaemon plist) ships via layout/.
 #
-#   make deps              build the pinned iOS WebRTC static libs (run once, first)
+#   make deps              build every pinned native dependency (run once, first)
+#   make deps-device       the iOS WebRTC static libs for the device package
+#   make deps-mobile       libghostty-vt for the native iOS controller (Xcode only)
 #   make package           build the .deb into ./packages/
 #   make package-relay     build a private relay-enabled .deb into ./personalized/
 #   scripts/deploy.sh      build and safely install over SSH (USB tunnel by default)
@@ -28,6 +30,16 @@ export TARGET
 export THEOS_DEVICE_IP ?= rctl-device
 export THEOS_DEVICE_PORT ?= 2222
 
+# The native controller and dependency targets need only Xcode, not Theos.
+RCTL_XCODE_GOALS := deps deps-device deps-mobile protocol-generate protocol-check \
+	mobile-ios-test mobile-ios-build mobile-ios-app-test mobile-ios-typecheck-ios13 mobile-test
+ifneq ($(MAKECMDGOALS),)
+ifeq ($(filter-out $(RCTL_XCODE_GOALS),$(MAKECMDGOALS)),)
+RCTL_WITHOUT_THEOS := 1
+endif
+endif
+
+ifndef RCTL_WITHOUT_THEOS
 include $(THEOS)/makefiles/common.mk
 
 SUBPROJECTS += springboard
@@ -36,6 +48,7 @@ SUBPROJECTS += app
 SUBPROJECTS += updater
 
 include $(THEOS)/makefiles/aggregate.mk
+endif
 
 ifeq ($(THEOS_PACKAGE_SCHEME),rootless)
 RCTL_WEB_STAGE = usr/local/share/rctl/web
@@ -88,9 +101,14 @@ test-personalize:
 	@python3 scripts/test_build_packages.py
 	@scripts/test_personalize_deb.sh
 
-.PHONY: deps
-deps:
+.PHONY: deps deps-device deps-mobile
+deps: deps-device deps-mobile
+
+deps-device:
 	@third_party/webrtc/build-ios.sh
+
+deps-mobile:
+	@bash scripts/build-libghostty-vt.sh
 
 .PHONY: test-camera-recorder
 test-camera-recorder:
@@ -130,7 +148,21 @@ test-webrtc-permissions:
 	@/tmp/rctl-webrtc-permissions-test
 
 .PHONY: test
-test: test-guest-dispatcher test-retained-state test-release-scripts
+test: test-guest-dispatcher test-controller-dispatcher test-retained-state test-release-scripts
+.PHONY: test-controller-dispatcher
+RCTL_CONTROLLER_SOURCES = core/net/ControllerTransfer.cpp core/net/ControllerTerminal.cpp core/net/RootShell.cpp \
+	core/security/ControllerFiles.cpp core/security/DestructiveActions.mm
+test-controller-dispatcher:
+	@xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -Icore \
+		-Ithird_party/webrtc/.lib/libdatachannel/deps/json/single_include \
+		tests/ControllerDispatcherTest.cpp $(RCTL_CONTROLLER_SOURCES) -framework Foundation -o /tmp/rctl-controller-dispatcher-test
+	@/tmp/rctl-controller-dispatcher-test protocol/fixtures/controller-operations-v1.json
+	@xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -Icore \
+		-Ithird_party/webrtc/.lib/libdatachannel/deps/json/single_include \
+		tests/ControllerChannelsTest.cpp $(RCTL_CONTROLLER_SOURCES) -framework Foundation -o /tmp/rctl-controller-channels-test
+	@/tmp/rctl-controller-channels-test protocol/fixtures
+	@xcrun --sdk macosx clang++ -std=c++17 -Icore tests/CaptureResourcesTest.cpp -o /tmp/rctl-capture-resources-test
+	@/tmp/rctl-capture-resources-test
 .PHONY: test-retained-state
 test-retained-state:
 	@xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -Icore \
@@ -148,7 +180,7 @@ test-guest-dispatcher:
 	@/tmp/rctl-guest-files-test
 	@xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -Icore \
 		-Ithird_party/webrtc/.lib/libdatachannel/deps/json/single_include \
-		tests/GuestDispatcherTest.mm -framework Foundation -o /tmp/rctl-guest-dispatcher-test
+		tests/GuestDispatcherTest.mm core/net/RootShell.cpp -framework Foundation -o /tmp/rctl-guest-dispatcher-test
 	@/tmp/rctl-guest-dispatcher-test
 
 test: test-camera-recorder test-media-activity test-media-library test-virtual-mic test-webrtc-permissions test-destructive-actions test-local-access test-personalize test-update-signing-key test-apt-publish test-package-stage test-rootless-paths test-display-geometry test-capture-pcm test-script-validation test-game-keyboard test-http-headers
@@ -200,6 +232,11 @@ test-rootless-paths:
 		tests/DestructiveActionsTest.mm core/security/DestructiveActions.mm \
 		-framework Foundation -o /tmp/rctl-rootless-paths-test
 	@/tmp/rctl-rootless-paths-test
+	@xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -Icore -I$(THEOS)/vendor/include \
+		-DRCTL_ROOTLESS=1 -DTHEOS_PACKAGE_INSTALL_PREFIX='""' -DRCTL_TEST_UNRESOLVED_BOOTSTRAP=1 \
+		tests/DestructiveActionsTest.mm core/security/DestructiveActions.mm \
+		-framework Foundation -o /tmp/rctl-rootless-unresolved-test
+	@/tmp/rctl-rootless-unresolved-test
 	@xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -Icore -I$(THEOS)/vendor/include -DRCTL_ROOTLESS=1 \
 		-DTHEOS_PACKAGE_INSTALL_PREFIX='"/private/preboot/rctl-test/jb"' \
 		tests/RootlessUpdateTest.mm core/update/UpdateLauncher.mm core/protocol/Capabilities.mm \
@@ -217,12 +254,13 @@ protocol-check:
 	@node protocol/generate.mjs --check
 	@cd protocol && { [ -d node_modules ] || npm ci; } && npm test
 
-mobile-ios-test: protocol-check
+mobile-ios-test: protocol-check deps-mobile
 	@swift test --package-path mobile/ios/Modules/RctlProtocol
 	@swift test --package-path mobile/ios/Modules/RctlClient
 	@swift test --package-path mobile/ios/Modules/RctlRealtime
+	@swift test --package-path mobile/ios/Modules/RctlTerminal
 
-mobile-ios-build:
+mobile-ios-build: deps-mobile
 	@xcodebuild -project mobile/ios/Rctl.xcodeproj -scheme Rctl \
 		-configuration Debug -destination 'generic/platform=iOS Simulator' \
 		-derivedDataPath mobile/ios/.derivedData CODE_SIGNING_ALLOWED=NO build
@@ -274,6 +312,25 @@ test-local-access:
 		-framework Foundation -o /tmp/rctl-local-access-test-bin
 	@/tmp/rctl-local-access-test-bin
 
+.PHONY: test-daemon-rest
+test: test-daemon-rest
+# daemon/main.mm's REST handler on the host; the WebRTC bridge and the relay
+# client are iOS builds and are replaced by inert definitions in the test.
+RCTL_DAEMON_HOST_SOURCES = core/config/LocalAccess.mm core/config/RelayInstall.mm core/protocol/Capabilities.mm \
+	core/security/DestructiveActions.mm core/update/UpdateLauncher.mm core/net/HttpStreamServer.mm \
+	core/net/LocalDiscovery.mm core/net/Term.mm core/net/GuestDispatcher.mm core/net/ControllerDispatcher.cpp \
+	core/net/ControllerTransfer.cpp core/net/ControllerTerminal.cpp core/net/RootShell.cpp \
+	core/security/ControllerFiles.cpp core/net/WebRTCPermissions.cpp core/net/CameraIngest.mm \
+	core/net/MpegTsRecorder.cpp core/net/MediaLibrary.mm core/net/VirtualMicServer.mm
+test-daemon-rest:
+	@xcrun --sdk macosx clang -std=c11 -Icore -c core/ipc/Ipc.c -o /tmp/rctl-daemon-rest-ipc.o
+	@xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -Wno-deprecated-declarations -Icore -Idaemon \
+		-Ithird_party/webrtc/.lib/libdatachannel/deps/json/single_include \
+		tests/DaemonRestHandlerTest.mm $(RCTL_DAEMON_HOST_SOURCES) /tmp/rctl-daemon-rest-ipc.o -lsqlite3 \
+		-framework Foundation -framework IOKit -framework AudioToolbox -framework AVFoundation \
+		-framework ImageIO -framework CoreGraphics -framework CoreMedia -o /tmp/rctl-daemon-rest-test
+	@/tmp/rctl-daemon-rest-test
+
 .PHONY: test-daemon-regression bench-daemon
 test: test-daemon-regression
 test-daemon-regression:
@@ -285,7 +342,7 @@ test-daemon-regression:
 			-DRCTL_MEDIA_ROOT="\"$$TMPDIR/media/root\"" \
 			-DRCTL_GUEST_MEDIA_BOUNDARY_ROOT="\"$$TMPDIR/media\"" \
 			-DRCTL_MEDIA_CACHE_ROOT="\"$$TMPDIR/media/cache\"" \
-			tests/BenchDaemonRegression.mm "$$TMPDIR/Ipc.o" core/net/Term.mm core/net/HttpStreamServer.mm \
+			tests/BenchDaemonRegression.mm "$$TMPDIR/Ipc.o" core/net/Term.mm core/net/RootShell.cpp core/net/HttpStreamServer.mm \
 			core/net/MpegTsRecorder.cpp core/net/CameraIngest.mm core/net/MediaLibrary.mm \
 			core/config/LocalAccess.mm core/security/DestructiveActions.mm \
 			-lsqlite3 -framework Foundation -framework AVFoundation -framework ImageIO \
@@ -300,7 +357,7 @@ bench-daemon:
 			-DRCTL_MEDIA_ROOT='"/tmp/rctl-bench-media/root"' \
 			-DRCTL_GUEST_MEDIA_BOUNDARY_ROOT='"/tmp/rctl-bench-media"' \
 			-DRCTL_MEDIA_CACHE_ROOT='"/tmp/rctl-bench-media/cache"' \
-			tests/BenchDaemon.mm "$$TMPDIR/Ipc.o" core/net/Term.mm core/net/HttpStreamServer.mm \
+			tests/BenchDaemon.mm "$$TMPDIR/Ipc.o" core/net/Term.mm core/net/RootShell.cpp core/net/HttpStreamServer.mm \
 			core/net/MpegTsRecorder.cpp core/net/VirtualMicServer.mm core/net/WebRTCPermissions.cpp \
 			core/net/MediaLibrary.mm core/security/DestructiveActions.mm \
 			-lsqlite3 -framework Foundation -framework AVFoundation -framework ImageIO \

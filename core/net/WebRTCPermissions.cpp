@@ -1,6 +1,7 @@
 #include "net/WebRTCPermissions.h"
 #include "net/GuestInputState.h"
 #include "protocol/GuestPermissions.generated.h"
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <iterator>
@@ -135,19 +136,35 @@ WebRTCPermissions scopedWebRTCPermissions(const std::vector<std::string> &scopes
     for (const auto &scope : scopes) {
         const std::string_view sv(scope);
         if (sv.empty()) continue;
+        bool known = true;
         switch (sv.front()) {
-            case 'a': if (sv == "audio.listen") result.audioListen = true; break;
-            case 'c': if (sv == "camera") result.camera = true; break;
-            case 'd': if (sv == "device.control") result.deviceControl = true; break;
+            case 'a': known = sv == "audio.listen"; if (known) result.audioListen = true; break;
+            case 'c': known = sv == "camera"; if (known) result.camera = true; break;
+            case 'd':
+                if (sv == "device.control") result.deviceControl = true;
+                else if (sv == "device.update") result.deviceUpdate = true;
+                else known = false;
+                break;
             case 'f':
                 if (sv == "files.read") result.filesRead = true;
                 else if (sv == "files.write") result.filesWrite = true;
+                else known = false;
                 break;
-            case 'm': if (sv == "microphone.talk") result.microphoneTalk = true; break;
-            case 's': if (sv == "screen.view") result.screenView = true; break;
-            default: break;
+            case 'm': known = sv == "microphone.talk"; if (known) result.microphoneTalk = true; break;
+            case 's':
+                if (sv == "screen.view") result.screenView = true;
+                else if (sv == "system.destructive") result.systemDestructive = true;
+                else known = false;
+                break;
+            case 't': known = sv == "terminal"; if (known) result.terminal = true; break;
+            default: known = false; break;
         }
+        // Duplicates from a malformed envelope add nothing; relay.admin and
+        // future strings are ignored rather than widening authority.
+        if (known && std::find(result.controllerScopes.begin(), result.controllerScopes.end(), scope) == result.controllerScopes.end())
+            result.controllerScopes.push_back(scope);
     }
+    std::sort(result.controllerScopes.begin(), result.controllerScopes.end());
     return result;
 }
 
@@ -159,6 +176,16 @@ bool webRTCFilesMessageAllowed(const WebRTCPermissions &permissions,
     if (operation == "put" || operation == "put_eof") return permissions.filesWrite;
     if (operation == "cancel") return permissions.filesRead || permissions.filesWrite;
     return false;
+}
+
+std::string controllerPrincipal(std::string_view controllerID, int64_t revision) {
+    if (controllerID.empty() || controllerID.size() > 64 || revision < 1 || revision > 9007199254740991LL) return {};
+    for (unsigned char c : controllerID) {
+        const bool allowed = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!allowed) return {};
+    }
+    // Distinct from the per-session "controller:<session id>" and "lan" keys.
+    return "controller-id:" + std::string(controllerID) + "/" + std::to_string(revision);
 }
 
 } // namespace rctl

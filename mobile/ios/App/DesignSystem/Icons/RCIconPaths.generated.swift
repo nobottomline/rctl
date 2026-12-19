@@ -8,6 +8,7 @@ import CoreGraphics
 /// Lucide glyphs used by the app. Raw value = Lucide icon name.
 enum RCIconGlyph: String, CaseIterable, Sendable {
     case activity = "activity"
+    case aperture = "aperture"
     case appWindow = "app-window"
     case arrowBigUp = "arrow-big-up"
     case arrowDown = "arrow-down"
@@ -18,8 +19,15 @@ enum RCIconGlyph: String, CaseIterable, Sendable {
     case arrowRight = "arrow-right"
     case arrowRightToLine = "arrow-right-to-line"
     case arrowUp = "arrow-up"
+    case arrowUpDown = "arrow-up-down"
+    case arrowUpFromLine = "arrow-up-from-line"
+    case audioLines = "audio-lines"
+    case audioWaveform = "audio-waveform"
     case badgeCheck = "badge-check"
+    case battery = "battery"
     case bell = "bell"
+    case box = "box"
+    case bug = "bug"
     case camera = "camera"
     case cameraOff = "camera-off"
     case cast = "cast"
@@ -34,47 +42,81 @@ enum RCIconGlyph: String, CaseIterable, Sendable {
     case circleCheckBig = "circle-check-big"
     case circleDot = "circle-dot"
     case circleHelp = "circle-help"
+    case circlePause = "circle-pause"
+    case circlePlay = "circle-play"
+    case circlePlus = "circle-plus"
     case circleStop = "circle-stop"
     case circleX = "circle-x"
     case clipboard = "clipboard"
+    case clipboardCheck = "clipboard-check"
+    case clipboardCopy = "clipboard-copy"
     case clipboardPaste = "clipboard-paste"
+    case clock = "clock"
     case command = "command"
     case copy = "copy"
     case cornerDownLeft = "corner-down-left"
+    case cornerLeftUp = "corner-left-up"
     case cpu = "cpu"
+    case crosshair = "crosshair"
     case delete = "delete"
     case download = "download"
+    case ear = "ear"
     case earth = "earth"
     case ellipsis = "ellipsis"
     case ellipsisVertical = "ellipsis-vertical"
     case externalLink = "external-link"
     case eye = "eye"
     case eyeOff = "eye-off"
+    case file = "file"
+    case fileArchive = "file-archive"
+    case fileAudio = "file-audio"
+    case fileCode = "file-code"
+    case fileDown = "file-down"
+    case fileImage = "file-image"
+    case fileText = "file-text"
+    case fileUp = "file-up"
+    case fileVideo = "file-video"
+    case film = "film"
+    case filter = "filter"
     case fingerprint = "fingerprint"
     case flashlight = "flashlight"
     case flashlightOff = "flashlight-off"
+    case folder = "folder"
+    case folderOpen = "folder-open"
+    case folderPlus = "folder-plus"
+    case folderUp = "folder-up"
+    case gamepad2 = "gamepad-2"
     case gauge = "gauge"
     case globe = "globe"
     case gripHorizontal = "grip-horizontal"
     case hand = "hand"
     case hardDrive = "hard-drive"
+    case hash = "hash"
+    case headphones = "headphones"
     case history = "history"
     case house = "house"
+    case image = "image"
+    case images = "images"
     case info = "info"
     case keyRound = "key-round"
     case keyboard = "keyboard"
     case keyboardOff = "keyboard-off"
     case layers = "layers"
+    case layoutGrid = "layout-grid"
     case layoutPanelTop = "layout-panel-top"
+    case library = "library"
     case lightbulb = "lightbulb"
     case lightbulbOff = "lightbulb-off"
     case link = "link"
+    case list = "list"
     case listRestart = "list-restart"
     case loaderCircle = "loader-circle"
     case lock = "lock"
     case lockOpen = "lock-open"
     case logOut = "log-out"
     case maximize2 = "maximize-2"
+    case megaphone = "megaphone"
+    case messageSquare = "message-square"
     case mic = "mic"
     case micOff = "mic-off"
     case minimize2 = "minimize-2"
@@ -82,20 +124,26 @@ enum RCIconGlyph: String, CaseIterable, Sendable {
     case monitor = "monitor"
     case monitorSmartphone = "monitor-smartphone"
     case moon = "moon"
+    case mouse = "mouse"
+    case mousePointer = "mouse-pointer"
     case mousePointer2 = "mouse-pointer-2"
     case mousePointerClick = "mouse-pointer-click"
     case move = "move"
     case network = "network"
     case octagonX = "octagon-x"
     case option = "option"
+    case `package` = "package"
     case palette = "palette"
     case panelBottom = "panel-bottom"
     case panelTop = "panel-top"
+    case pause = "pause"
     case pencil = "pencil"
+    case play = "play"
     case plugZap = "plug-zap"
     case plus = "plus"
     case pointer = "pointer"
     case power = "power"
+    case puzzle = "puzzle"
     case qrCode = "qr-code"
     case radar = "radar"
     case radioTower = "radio-tower"
@@ -113,24 +161,35 @@ enum RCIconGlyph: String, CaseIterable, Sendable {
     case scanQrCode = "scan-qr-code"
     case scanText = "scan-text"
     case screenShare = "screen-share"
+    case scrollText = "scroll-text"
     case search = "search"
+    case send = "send"
     case server = "server"
     case settings = "settings"
     case share = "share"
+    case shield = "shield"
     case shieldAlert = "shield-alert"
     case shieldCheck = "shield-check"
     case signal = "signal"
     case slidersHorizontal = "sliders-horizontal"
     case smartphone = "smartphone"
     case sparkles = "sparkles"
+    case speaker = "speaker"
+    case square = "square"
     case squareDashed = "square-dashed"
     case squarePen = "square-pen"
+    case squareTerminal = "square-terminal"
     case sun = "sun"
+    case sunDim = "sun-dim"
     case sunMoon = "sun-moon"
+    case switchCamera = "switch-camera"
     case tablet = "tablet"
     case tabletSmartphone = "tablet-smartphone"
     case tag = "tag"
+    case terminal = "terminal"
     case textCursorInput = "text-cursor-input"
+    case thermometer = "thermometer"
+    case timer = "timer"
     case toggleRight = "toggle-right"
     case touchpad = "touchpad"
     case trash2 = "trash-2"
@@ -139,6 +198,7 @@ enum RCIconGlyph: String, CaseIterable, Sendable {
     case type = "type"
     case undo2 = "undo-2"
     case unplug = "unplug"
+    case upload = "upload"
     case user = "user"
     case users = "users"
     case vibrate = "vibrate"
@@ -150,6 +210,7 @@ enum RCIconGlyph: String, CaseIterable, Sendable {
     case wifi = "wifi"
     case wifiHigh = "wifi-high"
     case wifiOff = "wifi-off"
+    case wrench = "wrench"
     case x = "x"
     case zap = "zap"
 }
@@ -165,6 +226,15 @@ extension RCIconGlyph {
             p.curve(14.8889, 22, 14.7911, 21.9267, 14.76, 21.82); p.line(9.24, 2.18);
             p.curve(9.2089, 2.0733, 9.1111, 2, 9, 2); p.curve(8.8889, 2, 8.7911, 2.0733, 8.76, 2.18);
             p.line(6.41, 10.54); p.curve(6.1685, 11.4013, 5.3845, 11.9974, 4.49, 12); p.line(2, 12);
+        case .aperture:
+            p.move(22, 12); p.curve(22, 17.5228, 17.5228, 22, 12, 22); p.curve(6.4772, 22, 2, 17.5228, 2, 12);
+            p.curve(2, 6.4772, 6.4772, 2, 12, 2); p.curve(17.5228, 2, 22, 6.4772, 22, 12); p.close();
+            p.move(14.31, 8); p.line(20.05, 17.94);
+            p.move(9.69, 8); p.line(21.17, 8);
+            p.move(7.38, 12); p.line(13.12, 2.06);
+            p.move(9.69, 16); p.line(3.95, 6.06);
+            p.move(14.31, 16); p.line(2.83, 16);
+            p.move(16.62, 12); p.line(10.88, 21.94);
         case .appWindow:
             p.move(4, 4); p.line(20, 4); p.curve(21.1046, 4, 22, 4.8954, 22, 6); p.line(22, 18);
             p.curve(22, 19.1046, 21.1046, 20, 20, 20); p.line(4, 20); p.curve(2.8954, 20, 2, 19.1046, 2, 18);
@@ -204,6 +274,28 @@ extension RCIconGlyph {
         case .arrowUp:
             p.move(5, 12); p.line(12, 5); p.line(19, 12);
             p.move(12, 19); p.line(12, 5);
+        case .arrowUpDown:
+            p.move(21, 16); p.line(17, 20); p.line(13, 16);
+            p.move(17, 20); p.line(17, 4);
+            p.move(3, 8); p.line(7, 4); p.line(11, 8);
+            p.move(7, 4); p.line(7, 20);
+        case .arrowUpFromLine:
+            p.move(18, 9); p.line(12, 3); p.line(6, 9);
+            p.move(12, 3); p.line(12, 17);
+            p.move(5, 21); p.line(19, 21);
+        case .audioLines:
+            p.move(2, 10); p.line(2, 13);
+            p.move(6, 6); p.line(6, 17);
+            p.move(10, 3); p.line(10, 21);
+            p.move(14, 8); p.line(14, 15);
+            p.move(18, 5); p.line(18, 18);
+            p.move(22, 10); p.line(22, 13);
+        case .audioWaveform:
+            p.move(2, 13); p.curve(3.1046, 13, 4, 12.1046, 4, 11); p.line(4, 7); p.curve(4, 5.8954, 4.8954, 5, 6, 5);
+            p.curve(7.1046, 5, 8, 5.8954, 8, 7); p.line(8, 20); p.curve(8, 21.1046, 8.8954, 22, 10, 22);
+            p.curve(11.1046, 22, 12, 21.1046, 12, 20); p.line(12, 4); p.curve(12, 2.8954, 12.8954, 2, 14, 2);
+            p.curve(15.1046, 2, 16, 2.8954, 16, 4); p.line(16, 17); p.curve(16, 18.1046, 16.8954, 19, 18, 19);
+            p.curve(19.1046, 19, 20, 18.1046, 20, 17); p.line(20, 13); p.curve(20, 11.8954, 20.8954, 11, 22, 11);
         case .badgeCheck:
             p.move(3.85, 8.62); p.curve(3.5534, 7.2837, 3.9606, 5.8886, 4.9295, 4.9217);
             p.curve(5.8984, 3.9549, 7.2944, 3.5506, 8.63, 3.85); p.curve(9.3651, 2.7004, 10.6355, 2.0048, 12, 2.0048);
@@ -221,6 +313,11 @@ extension RCIconGlyph {
             p.curve(2.6914, 14.6468, 1.9891, 13.3712, 1.9891, 12); p.curve(1.9891, 10.6288, 2.6914, 9.3532, 3.85, 8.62);
             p.close();
             p.move(9, 12); p.line(11, 14); p.line(15, 10);
+        case .battery:
+            p.move(4, 7); p.line(16, 7); p.curve(17.1046, 7, 18, 7.8954, 18, 9); p.line(18, 15);
+            p.curve(18, 16.1046, 17.1046, 17, 16, 17); p.line(4, 17); p.curve(2.8954, 17, 2, 16.1046, 2, 15);
+            p.line(2, 9); p.curve(2, 7.8954, 2.8954, 7, 4, 7); p.close();
+            p.move(22, 11); p.line(22, 13);
         case .bell:
             p.move(10.268, 21); p.curve(10.6253, 21.6188, 11.2855, 21.9999, 12, 21.9999);
             p.curve(12.7145, 21.9999, 13.3747, 21.6188, 13.732, 21);
@@ -230,6 +327,30 @@ extension RCIconGlyph {
             p.curve(21.0751, 16.0424, 21.0065, 15.6199, 20.74, 15.327); p.curve(19.41, 13.956, 18, 12.499, 18, 8);
             p.curve(18, 4.6863, 15.3137, 2, 12, 2); p.curve(8.6863, 2, 6, 4.6863, 6, 8);
             p.curve(6, 12.499, 4.589, 13.956, 3.262, 15.326);
+        case .box:
+            p.move(21, 8); p.curve(20.9993, 7.2862, 20.6182, 6.6269, 20, 6.27); p.line(13, 2.27);
+            p.curve(12.3812, 1.9127, 11.6188, 1.9127, 11, 2.27); p.line(4, 6.27);
+            p.curve(3.3818, 6.6269, 3.0007, 7.2862, 3, 8); p.line(3, 16);
+            p.curve(3.0007, 16.7138, 3.3818, 17.3731, 4, 17.73); p.line(11, 21.73);
+            p.curve(11.6188, 22.0873, 12.3812, 22.0873, 13, 21.73); p.line(20, 17.73);
+            p.curve(20.6182, 17.3731, 20.9993, 16.7138, 21, 16); p.close();
+            p.move(3.3, 7); p.line(12, 12); p.line(20.7, 7);
+            p.move(12, 22); p.line(12, 12);
+        case .bug:
+            p.move(8, 2); p.line(9.88, 3.88);
+            p.move(14.12, 3.88); p.line(16, 2);
+            p.move(9, 7.13); p.line(9, 6.13); p.curve(8.9506, 5.0262, 9.5114, 3.9844, 10.4599, 3.4178);
+            p.curve(11.4085, 2.8511, 12.5915, 2.8511, 13.5401, 3.4178);
+            p.curve(14.4886, 3.9844, 15.0494, 5.0262, 15, 6.13); p.line(15, 7.13);
+            p.move(12, 20); p.curve(8.7, 20, 6, 17.3, 6, 14); p.line(6, 11); p.curve(6, 8.7909, 7.7909, 7, 10, 7);
+            p.line(14, 7); p.curve(16.2091, 7, 18, 8.7909, 18, 11); p.line(18, 14); p.curve(18, 17.3, 15.3, 20, 12, 20);
+            p.move(12, 20); p.line(12, 11);
+            p.move(6.53, 9); p.curve(4.6, 8.8, 3, 7.1, 3, 5);
+            p.move(6, 13); p.line(2, 13);
+            p.move(3, 21); p.curve(3, 18.9, 4.7, 17.1, 6.8, 17);
+            p.move(20.97, 5); p.curve(20.97, 7.1, 19.37, 8.8, 17.47, 9);
+            p.move(22, 13); p.line(18, 13);
+            p.move(17.2, 17); p.curve(19.3, 17.1, 21, 18.9, 21, 21);
         case .camera:
             p.move(14.5, 4); p.line(9.5, 4); p.line(7, 7); p.line(4, 7); p.curve(2.8954, 7, 2, 7.8954, 2, 9);
             p.line(2, 18); p.curve(2, 19.1046, 2.8954, 20, 4, 20); p.line(20, 20);
@@ -292,6 +413,20 @@ extension RCIconGlyph {
             p.move(9.09, 9); p.curve(9.5754, 7.62, 10.9854, 6.7914, 12.4272, 7.0387);
             p.curve(13.869, 7.286, 14.9222, 8.5372, 14.92, 10); p.curve(14.92, 12, 11.92, 13, 11.92, 13);
             p.move(12, 17); p.line(12.01, 17);
+        case .circlePause:
+            p.move(22, 12); p.curve(22, 17.5228, 17.5228, 22, 12, 22); p.curve(6.4772, 22, 2, 17.5228, 2, 12);
+            p.curve(2, 6.4772, 6.4772, 2, 12, 2); p.curve(17.5228, 2, 22, 6.4772, 22, 12); p.close();
+            p.move(10, 15); p.line(10, 9);
+            p.move(14, 15); p.line(14, 9);
+        case .circlePlay:
+            p.move(22, 12); p.curve(22, 17.5228, 17.5228, 22, 12, 22); p.curve(6.4772, 22, 2, 17.5228, 2, 12);
+            p.curve(2, 6.4772, 6.4772, 2, 12, 2); p.curve(17.5228, 2, 22, 6.4772, 22, 12); p.close();
+            p.move(10, 8); p.line(16, 12); p.line(10, 16); p.line(10, 8); p.close();
+        case .circlePlus:
+            p.move(22, 12); p.curve(22, 17.5228, 17.5228, 22, 12, 22); p.curve(6.4772, 22, 2, 17.5228, 2, 12);
+            p.curve(2, 6.4772, 6.4772, 2, 12, 2); p.curve(17.5228, 2, 22, 6.4772, 22, 12); p.close();
+            p.move(8, 12); p.line(16, 12);
+            p.move(12, 8); p.line(12, 16);
         case .circleStop:
             p.move(22, 12); p.curve(22, 17.5228, 17.5228, 22, 12, 22); p.curve(6.4772, 22, 2, 17.5228, 2, 12);
             p.curve(2, 6.4772, 6.4772, 2, 12, 2); p.curve(17.5228, 2, 22, 6.4772, 22, 12); p.close();
@@ -310,6 +445,24 @@ extension RCIconGlyph {
             p.move(16, 4); p.line(18, 4); p.curve(19.1046, 4, 20, 4.8954, 20, 6); p.line(20, 20);
             p.curve(20, 21.1046, 19.1046, 22, 18, 22); p.line(6, 22); p.curve(4.8954, 22, 4, 21.1046, 4, 20);
             p.line(4, 6); p.curve(4, 4.8954, 4.8954, 4, 6, 4); p.line(8, 4);
+        case .clipboardCheck:
+            p.move(9, 2); p.line(15, 2); p.curve(15.5523, 2, 16, 2.4477, 16, 3); p.line(16, 5);
+            p.curve(16, 5.5523, 15.5523, 6, 15, 6); p.line(9, 6); p.curve(8.4477, 6, 8, 5.5523, 8, 5); p.line(8, 3);
+            p.curve(8, 2.4477, 8.4477, 2, 9, 2); p.close();
+            p.move(16, 4); p.line(18, 4); p.curve(19.1046, 4, 20, 4.8954, 20, 6); p.line(20, 20);
+            p.curve(20, 21.1046, 19.1046, 22, 18, 22); p.line(6, 22); p.curve(4.8954, 22, 4, 21.1046, 4, 20);
+            p.line(4, 6); p.curve(4, 4.8954, 4.8954, 4, 6, 4); p.line(8, 4);
+            p.move(9, 14); p.line(11, 16); p.line(15, 12);
+        case .clipboardCopy:
+            p.move(9, 2); p.line(15, 2); p.curve(15.5523, 2, 16, 2.4477, 16, 3); p.line(16, 5);
+            p.curve(16, 5.5523, 15.5523, 6, 15, 6); p.line(9, 6); p.curve(8.4477, 6, 8, 5.5523, 8, 5); p.line(8, 3);
+            p.curve(8, 2.4477, 8.4477, 2, 9, 2); p.close();
+            p.move(8, 4); p.line(6, 4); p.curve(4.8954, 4, 4, 4.8954, 4, 6); p.line(4, 20);
+            p.curve(4, 21.1046, 4.8954, 22, 6, 22); p.line(18, 22); p.curve(19.1046, 22, 20, 21.1046, 20, 20);
+            p.line(20, 18);
+            p.move(16, 4); p.line(18, 4); p.curve(19.1046, 4, 20, 4.8954, 20, 6); p.line(20, 10);
+            p.move(21, 14); p.line(11, 14);
+            p.move(15, 10); p.line(11, 14); p.line(15, 18);
         case .clipboardPaste:
             p.move(15, 2); p.line(9, 2); p.curve(8.4477, 2, 8, 2.4477, 8, 3); p.line(8, 5);
             p.curve(8, 5.6, 8.4, 6, 9, 6); p.line(15, 6); p.curve(15.6, 6, 16, 5.6, 16, 5); p.line(16, 3);
@@ -319,6 +472,10 @@ extension RCIconGlyph {
             p.move(16, 4); p.line(18, 4); p.curve(19.1046, 4, 20, 4.8954, 20, 6); p.line(20, 8); p.move(11, 14);
             p.line(21, 14);
             p.move(17, 10); p.line(21, 14); p.line(17, 18);
+        case .clock:
+            p.move(22, 12); p.curve(22, 17.5228, 17.5228, 22, 12, 22); p.curve(6.4772, 22, 2, 17.5228, 2, 12);
+            p.curve(2, 6.4772, 6.4772, 2, 12, 2); p.curve(17.5228, 2, 22, 6.4772, 22, 12); p.close();
+            p.move(12, 6); p.line(12, 12); p.line(16, 14);
         case .command:
             p.move(15, 6); p.line(15, 18); p.curve(15, 19.6569, 16.3431, 21, 18, 21);
             p.curve(19.6569, 21, 21, 19.6569, 21, 18); p.curve(21, 16.3431, 19.6569, 15, 18, 15); p.line(6, 15);
@@ -336,6 +493,9 @@ extension RCIconGlyph {
         case .cornerDownLeft:
             p.move(9, 10); p.line(4, 15); p.line(9, 20);
             p.move(20, 4); p.line(20, 11); p.curve(20, 13.2091, 18.2091, 15, 16, 15); p.line(4, 15);
+        case .cornerLeftUp:
+            p.move(14, 9); p.line(9, 4); p.line(4, 9);
+            p.move(20, 20); p.line(13, 20); p.curve(10.7909, 20, 9, 18.2091, 9, 16); p.line(9, 4);
         case .cpu:
             p.move(6, 4); p.line(18, 4); p.curve(19.1046, 4, 20, 4.8954, 20, 6); p.line(20, 18);
             p.curve(20, 19.1046, 19.1046, 20, 18, 20); p.line(6, 20); p.curve(4.8954, 20, 4, 19.1046, 4, 18);
@@ -351,6 +511,13 @@ extension RCIconGlyph {
             p.move(20, 9); p.line(22, 9);
             p.move(9, 2); p.line(9, 4);
             p.move(9, 20); p.line(9, 22);
+        case .crosshair:
+            p.move(22, 12); p.curve(22, 17.5228, 17.5228, 22, 12, 22); p.curve(6.4772, 22, 2, 17.5228, 2, 12);
+            p.curve(2, 6.4772, 6.4772, 2, 12, 2); p.curve(17.5228, 2, 22, 6.4772, 22, 12); p.close();
+            p.move(22, 12); p.line(18, 12);
+            p.move(6, 12); p.line(2, 12);
+            p.move(12, 6); p.line(12, 2);
+            p.move(12, 22); p.line(12, 18);
         case .delete:
             p.move(10, 5); p.curve(9.5031, 5, 9.024, 5.185, 8.656, 5.519); p.line(2.328, 11.259);
             p.curve(2.1192, 11.4485, 2.0001, 11.7175, 2.0001, 11.9995);
@@ -364,6 +531,13 @@ extension RCIconGlyph {
             p.curve(3.8954, 21, 3, 20.1046, 3, 19); p.line(3, 15);
             p.move(7, 10); p.line(12, 15); p.line(17, 10);
             p.move(12, 15); p.line(12, 3);
+        case .ear:
+            p.move(6, 8.5); p.curve(6, 4.9101, 8.9101, 2, 12.5, 2); p.curve(16.0899, 2, 19, 4.9101, 19, 8.5);
+            p.curve(19, 14.5, 13, 14.5, 13, 18.5); p.curve(13, 20.433, 11.433, 22, 9.5, 22);
+            p.curve(7.567, 22, 6, 20.433, 6, 18.5);
+            p.move(15, 8.5); p.curve(15, 7.1193, 13.8807, 6, 12.5, 6); p.curve(11.1193, 6, 10, 7.1193, 10, 8.5);
+            p.line(10, 9.5); p.curve(11.1046, 9.5, 12, 10.3954, 12, 11.5);
+            p.curve(12, 12.6046, 11.1046, 13.5, 10, 13.5);
         case .earth:
             p.move(21.54, 15); p.line(17, 15); p.curve(15.8954, 15, 15, 15.8954, 15, 17); p.line(15, 21.54);
             p.move(7, 3.34); p.line(7, 5); p.curve(7, 6.6569, 8.3431, 8, 10, 8);
@@ -412,6 +586,88 @@ extension RCIconGlyph {
             p.curve(1.9787, 12.1235, 1.9787, 11.8765, 2.062, 11.652);
             p.curve(2.9486, 9.5019, 4.5087, 7.6972, 6.508, 6.509);
             p.move(2, 2); p.line(22, 22);
+        case .file:
+            p.move(15, 2); p.line(6, 2); p.curve(4.8954, 2, 4, 2.8954, 4, 4); p.line(4, 20);
+            p.curve(4, 21.1046, 4.8954, 22, 6, 22); p.line(18, 22); p.curve(19.1046, 22, 20, 21.1046, 20, 20);
+            p.line(20, 7); p.close();
+            p.move(14, 2); p.line(14, 6); p.curve(14, 7.1046, 14.8954, 8, 16, 8); p.line(20, 8);
+        case .fileArchive:
+            p.move(10, 12); p.line(10, 11);
+            p.move(10, 18); p.line(10, 16);
+            p.move(10, 7); p.line(10, 6);
+            p.move(14, 2); p.line(14, 6); p.curve(14, 7.1046, 14.8954, 8, 16, 8); p.line(20, 8);
+            p.move(15.5, 22); p.line(18, 22); p.curve(19.1046, 22, 20, 21.1046, 20, 20); p.line(20, 7); p.line(15, 2);
+            p.line(6, 2); p.curve(4.8954, 2, 4, 2.8954, 4, 4); p.line(4, 20);
+            p.curve(4.0001, 20.355, 4.0946, 20.7036, 4.274, 21.01);
+            p.move(12, 20); p.curve(12, 21.1046, 11.1046, 22, 10, 22); p.curve(8.8954, 22, 8, 21.1046, 8, 20);
+            p.curve(8, 18.8954, 8.8954, 18, 10, 18); p.curve(11.1046, 18, 12, 18.8954, 12, 20); p.close();
+        case .fileAudio:
+            p.move(17.5, 22); p.line(18, 22); p.curve(19.1046, 22, 20, 21.1046, 20, 20); p.line(20, 7); p.line(15, 2);
+            p.line(6, 2); p.curve(4.8954, 2, 4, 2.8954, 4, 4); p.line(4, 7);
+            p.move(14, 2); p.line(14, 6); p.curve(14, 7.1046, 14.8954, 8, 16, 8); p.line(20, 8);
+            p.move(2, 19); p.curve(2, 17.8954, 2.8954, 17, 4, 17); p.curve(5.1046, 17, 6, 17.8954, 6, 19);
+            p.line(6, 20); p.curve(6, 21.1046, 5.1046, 22, 4, 22); p.curve(2.8954, 22, 2, 21.1046, 2, 20);
+            p.line(2, 16); p.curve(2, 12.6863, 4.6863, 10, 8, 10); p.curve(11.3137, 10, 14, 12.6863, 14, 16);
+            p.line(14, 20); p.curve(14, 21.1046, 13.1046, 22, 12, 22); p.curve(10.8954, 22, 10, 21.1046, 10, 20);
+            p.line(10, 19); p.curve(10, 17.8954, 10.8954, 17, 12, 17); p.curve(13.1046, 17, 14, 17.8954, 14, 19);
+        case .fileCode:
+            p.move(10, 12.5); p.line(8, 15); p.line(10, 17.5);
+            p.move(14, 12.5); p.line(16, 15); p.line(14, 17.5);
+            p.move(14, 2); p.line(14, 6); p.curve(14, 7.1046, 14.8954, 8, 16, 8); p.line(20, 8);
+            p.move(15, 2); p.line(6, 2); p.curve(4.8954, 2, 4, 2.8954, 4, 4); p.line(4, 20);
+            p.curve(4, 21.1046, 4.8954, 22, 6, 22); p.line(18, 22); p.curve(19.1046, 22, 20, 21.1046, 20, 20);
+            p.line(20, 7); p.close();
+        case .fileDown:
+            p.move(15, 2); p.line(6, 2); p.curve(4.8954, 2, 4, 2.8954, 4, 4); p.line(4, 20);
+            p.curve(4, 21.1046, 4.8954, 22, 6, 22); p.line(18, 22); p.curve(19.1046, 22, 20, 21.1046, 20, 20);
+            p.line(20, 7); p.close();
+            p.move(14, 2); p.line(14, 6); p.curve(14, 7.1046, 14.8954, 8, 16, 8); p.line(20, 8);
+            p.move(12, 18); p.line(12, 12);
+            p.move(9, 15); p.line(12, 18); p.line(15, 15);
+        case .fileImage:
+            p.move(15, 2); p.line(6, 2); p.curve(4.8954, 2, 4, 2.8954, 4, 4); p.line(4, 20);
+            p.curve(4, 21.1046, 4.8954, 22, 6, 22); p.line(18, 22); p.curve(19.1046, 22, 20, 21.1046, 20, 20);
+            p.line(20, 7); p.close();
+            p.move(14, 2); p.line(14, 6); p.curve(14, 7.1046, 14.8954, 8, 16, 8); p.line(20, 8);
+            p.move(12, 12); p.curve(12, 13.1046, 11.1046, 14, 10, 14); p.curve(8.8954, 14, 8, 13.1046, 8, 12);
+            p.curve(8, 10.8954, 8.8954, 10, 10, 10); p.curve(11.1046, 10, 12, 10.8954, 12, 12); p.close();
+            p.move(20, 17); p.line(18.704, 15.704); p.curve(17.7629, 14.763, 16.2371, 14.763, 15.296, 15.704);
+            p.line(9, 22);
+        case .fileText:
+            p.move(15, 2); p.line(6, 2); p.curve(4.8954, 2, 4, 2.8954, 4, 4); p.line(4, 20);
+            p.curve(4, 21.1046, 4.8954, 22, 6, 22); p.line(18, 22); p.curve(19.1046, 22, 20, 21.1046, 20, 20);
+            p.line(20, 7); p.close();
+            p.move(14, 2); p.line(14, 6); p.curve(14, 7.1046, 14.8954, 8, 16, 8); p.line(20, 8);
+            p.move(10, 9); p.line(8, 9);
+            p.move(16, 13); p.line(8, 13);
+            p.move(16, 17); p.line(8, 17);
+        case .fileUp:
+            p.move(15, 2); p.line(6, 2); p.curve(4.8954, 2, 4, 2.8954, 4, 4); p.line(4, 20);
+            p.curve(4, 21.1046, 4.8954, 22, 6, 22); p.line(18, 22); p.curve(19.1046, 22, 20, 21.1046, 20, 20);
+            p.line(20, 7); p.close();
+            p.move(14, 2); p.line(14, 6); p.curve(14, 7.1046, 14.8954, 8, 16, 8); p.line(20, 8);
+            p.move(12, 12); p.line(12, 18);
+            p.move(15, 15); p.line(12, 12); p.line(9, 15);
+        case .fileVideo:
+            p.move(15, 2); p.line(6, 2); p.curve(4.8954, 2, 4, 2.8954, 4, 4); p.line(4, 20);
+            p.curve(4, 21.1046, 4.8954, 22, 6, 22); p.line(18, 22); p.curve(19.1046, 22, 20, 21.1046, 20, 20);
+            p.line(20, 7); p.close();
+            p.move(14, 2); p.line(14, 6); p.curve(14, 7.1046, 14.8954, 8, 16, 8); p.line(20, 8);
+            p.move(10, 11); p.line(15, 14); p.line(10, 17); p.line(10, 11); p.close();
+        case .film:
+            p.move(5, 3); p.line(19, 3); p.curve(20.1046, 3, 21, 3.8954, 21, 5); p.line(21, 19);
+            p.curve(21, 20.1046, 20.1046, 21, 19, 21); p.line(5, 21); p.curve(3.8954, 21, 3, 20.1046, 3, 19);
+            p.line(3, 5); p.curve(3, 3.8954, 3.8954, 3, 5, 3); p.close();
+            p.move(7, 3); p.line(7, 21);
+            p.move(3, 7.5); p.line(7, 7.5);
+            p.move(3, 12); p.line(21, 12);
+            p.move(3, 16.5); p.line(7, 16.5);
+            p.move(17, 3); p.line(17, 21);
+            p.move(17, 7.5); p.line(21, 7.5);
+            p.move(17, 16.5); p.line(21, 16.5);
+        case .filter:
+            p.move(22, 3); p.line(2, 3); p.line(10, 12.46); p.line(10, 19); p.line(14, 21); p.line(14, 12.46);
+            p.line(22, 3); p.close();
         case .fingerprint:
             p.move(12, 10); p.curve(10.8954, 10, 10, 10.8954, 10, 12); p.curve(10, 13.02, 9.9, 14.51, 9.74, 16);
             p.move(14, 13.12); p.curve(14, 15.5, 14, 19.5, 13, 22);
@@ -436,6 +692,50 @@ extension RCIconGlyph {
             p.move(7, 2); p.line(18, 2); p.line(18, 6); p.curve(18, 8, 16, 8, 16, 10); p.line(16, 11);
             p.move(11, 6); p.line(18, 6);
             p.move(2, 2); p.line(22, 22);
+        case .folder:
+            p.move(20, 20); p.curve(21.1046, 20, 22, 19.1046, 22, 18); p.line(22, 8);
+            p.curve(22, 6.8954, 21.1046, 6, 20, 6); p.line(12.1, 6);
+            p.curve(11.4203, 6.0067, 10.7838, 5.6677, 10.41, 5.1); p.line(9.6, 3.9);
+            p.curve(9.2301, 3.3383, 8.6026, 3.0001, 7.93, 3); p.line(4, 3); p.curve(2.8954, 3, 2, 3.8954, 2, 5);
+            p.line(2, 18); p.curve(2, 19.1046, 2.8954, 20, 4, 20); p.close();
+        case .folderOpen:
+            p.move(6, 14); p.line(7.5, 11.1); p.curve(7.8323, 10.4401, 8.5013, 10.0171, 9.24, 10); p.line(20, 10);
+            p.curve(20.6192, 9.9989, 21.204, 10.2847, 21.5836, 10.7739);
+            p.curve(21.9632, 11.263, 22.0948, 11.9005, 21.94, 12.5); p.line(20.4, 18.5);
+            p.curve(20.1708, 19.3879, 19.367, 20.0062, 18.45, 20); p.line(4, 20);
+            p.curve(2.8954, 20, 2, 19.1046, 2, 18); p.line(2, 5); p.curve(2, 3.8954, 2.8954, 3, 4, 3); p.line(7.9, 3);
+            p.curve(8.5797, 2.9933, 9.2162, 3.3323, 9.59, 3.9); p.line(10.4, 5.1);
+            p.curve(10.7699, 5.6617, 11.3974, 5.9999, 12.07, 6); p.line(18, 6); p.curve(19.1046, 6, 20, 6.8954, 20, 8);
+            p.line(20, 10);
+        case .folderPlus:
+            p.move(12, 10); p.line(12, 16);
+            p.move(9, 13); p.line(15, 13);
+            p.move(20, 20); p.curve(21.1046, 20, 22, 19.1046, 22, 18); p.line(22, 8);
+            p.curve(22, 6.8954, 21.1046, 6, 20, 6); p.line(12.1, 6);
+            p.curve(11.4203, 6.0067, 10.7838, 5.6677, 10.41, 5.1); p.line(9.6, 3.9);
+            p.curve(9.2301, 3.3383, 8.6026, 3.0001, 7.93, 3); p.line(4, 3); p.curve(2.8954, 3, 2, 3.8954, 2, 5);
+            p.line(2, 18); p.curve(2, 19.1046, 2.8954, 20, 4, 20); p.close();
+        case .folderUp:
+            p.move(20, 20); p.curve(21.1046, 20, 22, 19.1046, 22, 18); p.line(22, 8);
+            p.curve(22, 6.8954, 21.1046, 6, 20, 6); p.line(12.1, 6);
+            p.curve(11.4203, 6.0067, 10.7838, 5.6677, 10.41, 5.1); p.line(9.6, 3.9);
+            p.curve(9.2301, 3.3383, 8.6026, 3.0001, 7.93, 3); p.line(4, 3); p.curve(2.8954, 3, 2, 3.8954, 2, 5);
+            p.line(2, 18); p.curve(2, 19.1046, 2.8954, 20, 4, 20); p.close();
+            p.move(12, 10); p.line(12, 16);
+            p.move(9, 13); p.line(12, 10); p.line(15, 13);
+        case .gamepad2:
+            p.move(6, 11); p.line(10, 11);
+            p.move(8, 9); p.line(8, 13);
+            p.move(15, 12); p.line(15.01, 12);
+            p.move(18, 10); p.line(18.01, 10);
+            p.move(17.32, 5); p.line(6.68, 5); p.curve(4.63, 5.0005, 2.9121, 6.5508, 2.702, 8.59);
+            p.curve(2.696, 8.642, 2.692, 8.691, 2.685, 8.742); p.curve(2.604, 9.416, 2, 14.456, 2, 16);
+            p.curve(2, 17.6569, 3.3431, 19, 5, 19); p.curve(6, 19, 6.5, 18.5, 7, 18); p.line(8.414, 16.586);
+            p.curve(8.789, 16.2109, 9.2976, 16.0001, 9.828, 16); p.line(14.172, 16);
+            p.curve(14.7024, 16.0001, 15.211, 16.2109, 15.586, 16.586); p.line(17, 18);
+            p.curve(17.5, 18.5, 18, 19, 19, 19); p.curve(20.6569, 19, 22, 17.6569, 22, 16);
+            p.curve(22, 14.455, 21.396, 9.416, 21.315, 8.742); p.curve(21.308, 8.692, 21.304, 8.642, 21.298, 8.591);
+            p.curve(21.0883, 6.5514, 19.3704, 5.0005, 17.32, 5); p.close();
         case .gauge:
             p.move(12, 14); p.line(16, 10);
             p.move(3.34, 19); p.curve(0.9133, 14.7972, 1.8544, 9.4588, 5.572, 6.3392);
@@ -479,6 +779,18 @@ extension RCIconGlyph {
             p.curve(6.4811, 4.0004, 5.7877, 4.4303, 5.45, 5.11); p.close();
             p.move(6, 16); p.line(6.01, 16);
             p.move(10, 16); p.line(10.01, 16);
+        case .hash:
+            p.move(4, 9); p.line(20, 9);
+            p.move(4, 15); p.line(20, 15);
+            p.move(10, 3); p.line(8, 21);
+            p.move(16, 3); p.line(14, 21);
+        case .headphones:
+            p.move(3, 14); p.line(6, 14); p.curve(7.1046, 14, 8, 14.8954, 8, 16); p.line(8, 19);
+            p.curve(8, 20.1046, 7.1046, 21, 6, 21); p.line(5, 21); p.curve(3.8954, 21, 3, 20.1046, 3, 19);
+            p.line(3, 12); p.curve(3, 7.0294, 7.0294, 3, 12, 3); p.curve(16.9706, 3, 21, 7.0294, 21, 12);
+            p.line(21, 19); p.curve(21, 20.1046, 20.1046, 21, 19, 21); p.line(18, 21);
+            p.curve(16.8954, 21, 16, 20.1046, 16, 19); p.line(16, 16); p.curve(16, 14.8954, 16.8954, 14, 18, 14);
+            p.line(21, 14);
         case .history:
             p.move(3, 12); p.curve(3, 16.9706, 7.0294, 21, 12, 21); p.curve(16.9706, 21, 21, 16.9706, 21, 12);
             p.curve(21, 7.0294, 16.9706, 3, 12, 3); p.curve(9.484, 3.0095, 7.069, 3.9912, 5.26, 5.74); p.line(3, 8);
@@ -491,6 +803,23 @@ extension RCIconGlyph {
             p.curve(11.4544, 1.843, 12.5456, 1.843, 13.291, 2.473); p.line(20.291, 8.472);
             p.curve(20.7408, 8.8521, 21.0001, 9.4111, 21, 10); p.line(21, 19);
             p.curve(21, 20.1046, 20.1046, 21, 19, 21); p.line(5, 21); p.curve(3.8954, 21, 3, 20.1046, 3, 19); p.close();
+        case .image:
+            p.move(5, 3); p.line(19, 3); p.curve(20.1046, 3, 21, 3.8954, 21, 5); p.line(21, 19);
+            p.curve(21, 20.1046, 20.1046, 21, 19, 21); p.line(5, 21); p.curve(3.8954, 21, 3, 20.1046, 3, 19);
+            p.line(3, 5); p.curve(3, 3.8954, 3.8954, 3, 5, 3); p.close();
+            p.move(11, 9); p.curve(11, 10.1046, 10.1046, 11, 9, 11); p.curve(7.8954, 11, 7, 10.1046, 7, 9);
+            p.curve(7, 7.8954, 7.8954, 7, 9, 7); p.curve(10.1046, 7, 11, 7.8954, 11, 9); p.close();
+            p.move(21, 15); p.line(17.914, 11.914); p.curve(17.133, 11.1332, 15.867, 11.1332, 15.086, 11.914);
+            p.line(6, 21);
+        case .images:
+            p.move(18, 22); p.line(4, 22); p.curve(2.8954, 22, 2, 21.1046, 2, 20); p.line(2, 6);
+            p.move(22, 13); p.line(20.704, 11.704); p.curve(19.7629, 10.763, 18.2371, 10.763, 17.296, 11.704);
+            p.line(11, 18);
+            p.move(14, 8); p.curve(14, 9.1046, 13.1046, 10, 12, 10); p.curve(10.8954, 10, 10, 9.1046, 10, 8);
+            p.curve(10, 6.8954, 10.8954, 6, 12, 6); p.curve(13.1046, 6, 14, 6.8954, 14, 8); p.close();
+            p.move(8, 2); p.line(20, 2); p.curve(21.1046, 2, 22, 2.8954, 22, 4); p.line(22, 16);
+            p.curve(22, 17.1046, 21.1046, 18, 20, 18); p.line(8, 18); p.curve(6.8954, 18, 6, 17.1046, 6, 16);
+            p.line(6, 4); p.curve(6, 2.8954, 6.8954, 2, 8, 2); p.close();
         case .info:
             p.move(22, 12); p.curve(22, 17.5228, 17.5228, 22, 12, 22); p.curve(6.4772, 22, 2, 17.5228, 2, 12);
             p.curve(2, 6.4772, 6.4772, 2, 12, 2); p.curve(17.5228, 2, 22, 6.4772, 22, 12); p.close();
@@ -545,6 +874,19 @@ extension RCIconGlyph {
             p.move(2, 17); p.curve(1.999, 17.3906, 2.2255, 17.746, 2.58, 17.91); p.line(11.18, 21.82);
             p.curve(11.7044, 22.0574, 12.3056, 22.0574, 12.83, 21.82); p.line(21.41, 17.92);
             p.curve(21.7717, 17.7574, 22.0031, 17.3965, 22, 17);
+        case .layoutGrid:
+            p.move(4, 3); p.line(9, 3); p.curve(9.5523, 3, 10, 3.4477, 10, 4); p.line(10, 9);
+            p.curve(10, 9.5523, 9.5523, 10, 9, 10); p.line(4, 10); p.curve(3.4477, 10, 3, 9.5523, 3, 9); p.line(3, 4);
+            p.curve(3, 3.4477, 3.4477, 3, 4, 3); p.close();
+            p.move(15, 3); p.line(20, 3); p.curve(20.5523, 3, 21, 3.4477, 21, 4); p.line(21, 9);
+            p.curve(21, 9.5523, 20.5523, 10, 20, 10); p.line(15, 10); p.curve(14.4477, 10, 14, 9.5523, 14, 9);
+            p.line(14, 4); p.curve(14, 3.4477, 14.4477, 3, 15, 3); p.close();
+            p.move(15, 14); p.line(20, 14); p.curve(20.5523, 14, 21, 14.4477, 21, 15); p.line(21, 20);
+            p.curve(21, 20.5523, 20.5523, 21, 20, 21); p.line(15, 21); p.curve(14.4477, 21, 14, 20.5523, 14, 20);
+            p.line(14, 15); p.curve(14, 14.4477, 14.4477, 14, 15, 14); p.close();
+            p.move(4, 14); p.line(9, 14); p.curve(9.5523, 14, 10, 14.4477, 10, 15); p.line(10, 20);
+            p.curve(10, 20.5523, 9.5523, 21, 9, 21); p.line(4, 21); p.curve(3.4477, 21, 3, 20.5523, 3, 20);
+            p.line(3, 15); p.curve(3, 14.4477, 3.4477, 14, 4, 14); p.close();
         case .layoutPanelTop:
             p.move(4, 3); p.line(20, 3); p.curve(20.5523, 3, 21, 3.4477, 21, 4); p.line(21, 9);
             p.curve(21, 9.5523, 20.5523, 10, 20, 10); p.line(4, 10); p.curve(3.4477, 10, 3, 9.5523, 3, 9); p.line(3, 4);
@@ -555,6 +897,11 @@ extension RCIconGlyph {
             p.move(15, 14); p.line(20, 14); p.curve(20.5523, 14, 21, 14.4477, 21, 15); p.line(21, 20);
             p.curve(21, 20.5523, 20.5523, 21, 20, 21); p.line(15, 21); p.curve(14.4477, 21, 14, 20.5523, 14, 20);
             p.line(14, 15); p.curve(14, 14.4477, 14.4477, 14, 15, 14); p.close();
+        case .library:
+            p.move(16, 6); p.line(20, 20);
+            p.move(12, 6); p.line(12, 20);
+            p.move(8, 8); p.line(8, 20);
+            p.move(4, 4); p.line(4, 20);
         case .lightbulb:
             p.move(15, 14); p.curve(15.2, 13, 15.7, 12.3, 16.5, 11.5); p.curve(17.5, 10.6, 18, 9.3, 18, 8);
             p.curve(18, 4.6863, 15.3137, 2, 12, 2); p.curve(8.6863, 2, 6, 4.6863, 6, 8);
@@ -578,6 +925,13 @@ extension RCIconGlyph {
             p.curve(8.9063, 8.904, 7.4856, 9.434, 6.46, 10.46); p.line(3.46, 13.46);
             p.curve(1.5651, 15.4219, 1.5922, 18.5404, 3.5209, 20.4691);
             p.curve(5.4496, 22.3978, 8.5681, 22.4249, 10.53, 20.53); p.line(12.24, 18.82);
+        case .list:
+            p.move(3, 12); p.line(3.01, 12);
+            p.move(3, 18); p.line(3.01, 18);
+            p.move(3, 6); p.line(3.01, 6);
+            p.move(8, 12); p.line(21, 12);
+            p.move(8, 18); p.line(21, 18);
+            p.move(8, 6); p.line(21, 6);
         case .listRestart:
             p.move(21, 6); p.line(3, 6);
             p.move(7, 12); p.line(3, 12);
@@ -613,6 +967,14 @@ extension RCIconGlyph {
             p.move(9, 21); p.line(3, 21); p.line(3, 15);
             p.move(21, 3); p.line(14, 10);
             p.move(3, 21); p.line(10, 14);
+        case .megaphone:
+            p.move(3, 11); p.line(21, 6); p.line(21, 18); p.line(3, 14); p.line(3, 11); p.close();
+            p.move(11.6, 16.8); p.curve(11.3142, 17.8361, 10.4973, 18.641, 9.4572, 18.9115);
+            p.curve(8.417, 19.182, 7.3115, 18.877, 6.5572, 18.1115);
+            p.curve(5.8028, 17.3459, 5.5142, 16.2361, 5.8, 15.2);
+        case .messageSquare:
+            p.move(21, 15); p.curve(21, 16.1046, 20.1046, 17, 19, 17); p.line(7, 17); p.line(3, 21); p.line(3, 5);
+            p.curve(3, 3.8954, 3.8954, 3, 5, 3); p.line(19, 3); p.curve(20.1046, 3, 21, 3.8954, 21, 5); p.close();
         case .mic:
             p.move(12, 2); p.curve(10.3431, 2, 9, 3.3431, 9, 5); p.line(9, 12);
             p.curve(9, 13.6569, 10.3431, 15, 12, 15); p.curve(13.6569, 15, 15, 13.6569, 15, 12); p.line(15, 5);
@@ -655,6 +1017,20 @@ extension RCIconGlyph {
             p.move(12, 3); p.curve(9.5147, 5.4853, 9.5147, 9.5147, 12, 12);
             p.curve(14.4853, 14.4853, 18.5147, 14.4853, 21, 12); p.curve(21, 16.9706, 16.9706, 21, 12, 21);
             p.curve(7.0294, 21, 3, 16.9706, 3, 12); p.curve(3, 7.0294, 7.0294, 3, 12, 3); p.close();
+        case .mouse:
+            p.move(12, 2); p.curve(15.866, 2, 19, 5.134, 19, 9); p.line(19, 15);
+            p.curve(19, 18.866, 15.866, 22, 12, 22); p.curve(8.134, 22, 5, 18.866, 5, 15); p.line(5, 9);
+            p.curve(5, 5.134, 8.134, 2, 12, 2); p.close();
+            p.move(12, 6); p.line(12, 10);
+        case .mousePointer:
+            p.move(12.586, 12.586); p.line(19, 19);
+            p.move(3.688, 3.037); p.curve(3.5017, 2.9585, 3.2865, 3.0006, 3.1436, 3.1436);
+            p.curve(3.0006, 3.2865, 2.9585, 3.5017, 3.037, 3.688); p.line(9.537, 19.687);
+            p.curve(9.619, 19.8855, 9.8184, 20.0096, 10.0327, 19.9955);
+            p.curve(10.247, 19.9815, 10.4285, 19.8325, 10.484, 19.625); p.line(12.053, 13.542);
+            p.curve(12.2232, 12.8182, 12.7809, 12.2485, 13.501, 12.063); p.line(19.625, 10.484);
+            p.curve(19.8335, 10.4299, 19.9839, 10.2482, 19.9982, 10.0332);
+            p.curve(20.0125, 9.8183, 19.8875, 9.6183, 19.688, 9.537); p.close();
         case .mousePointer2:
             p.move(4.037, 4.688); p.curve(3.9562, 4.5016, 3.9975, 4.2848, 4.1412, 4.1412);
             p.curve(4.2848, 3.9975, 4.5016, 3.9562, 4.688, 4.037); p.line(20.688, 10.537);
@@ -709,6 +1085,17 @@ extension RCIconGlyph {
         case .option:
             p.move(3, 3); p.line(9, 3); p.line(15, 21); p.line(21, 21);
             p.move(14, 3); p.line(21, 3);
+        case .`package`:
+            p.move(11, 21.73); p.curve(11.6188, 22.0873, 12.3812, 22.0873, 13, 21.73); p.line(20, 17.73);
+            p.curve(20.6182, 17.3731, 20.9993, 16.7138, 21, 16); p.line(21, 8);
+            p.curve(20.9993, 7.2862, 20.6182, 6.6269, 20, 6.27); p.line(13, 2.27);
+            p.curve(12.3812, 1.9127, 11.6188, 1.9127, 11, 2.27); p.line(4, 6.27);
+            p.curve(3.3818, 6.6269, 3.0007, 7.2862, 3, 8); p.line(3, 16);
+            p.curve(3.0007, 16.7138, 3.3818, 17.3731, 4, 17.73); p.close();
+            p.move(12, 22); p.line(12, 12);
+            p.move(3.3, 7); p.line(11.003, 11.734); p.curve(11.6203, 12.089, 12.3797, 12.089, 12.997, 11.734);
+            p.line(20.7, 7);
+            p.move(7.5, 4.27); p.line(16.5, 9.42);
         case .palette:
             p.move(14, 6.5); p.curve(14, 6.7761, 13.7761, 7, 13.5, 7); p.curve(13.2239, 7, 13, 6.7761, 13, 6.5);
             p.curve(13, 6.2239, 13.2239, 6, 13.5, 6); p.curve(13.7761, 6, 14, 6.2239, 14, 6.5); p.close();
@@ -739,6 +1126,13 @@ extension RCIconGlyph {
             p.curve(21, 20.1046, 20.1046, 21, 19, 21); p.line(5, 21); p.curve(3.8954, 21, 3, 20.1046, 3, 19);
             p.line(3, 5); p.curve(3, 3.8954, 3.8954, 3, 5, 3); p.close();
             p.move(3, 9); p.line(21, 9);
+        case .pause:
+            p.move(15, 4); p.line(17, 4); p.curve(17.5523, 4, 18, 4.4477, 18, 5); p.line(18, 19);
+            p.curve(18, 19.5523, 17.5523, 20, 17, 20); p.line(15, 20); p.curve(14.4477, 20, 14, 19.5523, 14, 19);
+            p.line(14, 5); p.curve(14, 4.4477, 14.4477, 4, 15, 4); p.close();
+            p.move(7, 4); p.line(9, 4); p.curve(9.5523, 4, 10, 4.4477, 10, 5); p.line(10, 19);
+            p.curve(10, 19.5523, 9.5523, 20, 9, 20); p.line(7, 20); p.curve(6.4477, 20, 6, 19.5523, 6, 19);
+            p.line(6, 5); p.curve(6, 4.4477, 6.4477, 4, 7, 4); p.close();
         case .pencil:
             p.move(21.174, 6.812); p.curve(22.275, 5.7113, 22.2752, 3.9265, 21.1745, 2.8255);
             p.curve(20.0738, 1.7245, 18.289, 1.7243, 17.188, 2.825); p.line(3.842, 16.174);
@@ -747,6 +1141,8 @@ extension RCIconGlyph {
             p.curve(2.2769, 21.9829, 2.4679, 22.0309, 2.644, 21.978); p.line(6.997, 20.658);
             p.curve(7.3102, 20.5628, 7.5952, 20.3921, 7.827, 20.161); p.close();
             p.move(15, 5); p.line(19, 9);
+        case .play:
+            p.move(6, 3); p.line(20, 12); p.line(6, 21); p.line(6, 3); p.close();
         case .plugZap:
             p.move(6.3, 20.3); p.curve(6.7503, 20.7519, 7.362, 21.0059, 8, 21.0059);
             p.curve(8.638, 21.0059, 9.2497, 20.7519, 9.7, 20.3); p.line(12, 18); p.line(6, 12); p.line(3.7, 14.3);
@@ -777,6 +1173,41 @@ extension RCIconGlyph {
             p.move(18.4, 6.6); p.curve(21.9086, 10.1099, 21.9138, 15.7975, 18.4117, 19.3138);
             p.curve(14.9096, 22.8302, 9.222, 22.848, 5.6979, 19.3537);
             p.curve(2.1739, 15.8593, 2.1435, 10.1718, 5.63, 6.64);
+        case .puzzle:
+            p.move(15.39, 4.39); p.curve(15.646, 4.6462, 16.0204, 4.744, 16.369, 4.6457);
+            p.curve(16.7176, 4.5473, 16.9857, 4.2682, 17.07, 3.916);
+            p.curve(17.3573, 2.7203, 18.4714, 1.911, 19.6974, 2.0077);
+            p.curve(20.9233, 2.1044, 21.8969, 3.0783, 21.9932, 4.3042);
+            p.curve(22.0894, 5.5302, 21.2798, 6.6441, 20.084, 6.931);
+            p.curve(19.7318, 7.0153, 19.4527, 7.2834, 19.3543, 7.632);
+            p.curve(19.256, 7.9806, 19.3538, 8.355, 19.61, 8.611); p.line(21.293, 10.293);
+            p.curve(21.7457, 10.7457, 22.0001, 11.3597, 22.0001, 12);
+            p.curve(22.0001, 12.6403, 21.7457, 13.2543, 21.293, 13.707); p.line(19.61, 15.39);
+            p.curve(19.354, 15.6462, 18.9796, 15.744, 18.631, 15.6457);
+            p.curve(18.2824, 15.5473, 18.0143, 15.2682, 17.93, 14.916);
+            p.curve(17.6427, 13.7203, 16.5286, 12.911, 15.3026, 13.0077);
+            p.curve(14.0767, 13.1044, 13.1031, 14.0783, 13.0068, 15.3042);
+            p.curve(12.9106, 16.5302, 13.7202, 17.6441, 14.916, 17.931);
+            p.curve(15.2682, 18.0153, 15.5473, 18.2834, 15.6457, 18.632);
+            p.curve(15.744, 18.9806, 15.6462, 19.355, 15.39, 19.611); p.line(13.707, 21.293);
+            p.curve(13.2543, 21.7457, 12.6403, 22.0001, 12, 22.0001);
+            p.curve(11.3597, 22.0001, 10.7457, 21.7457, 10.293, 21.293); p.line(8.61, 19.61);
+            p.curve(8.354, 19.3538, 7.9796, 19.256, 7.631, 19.3543);
+            p.curve(7.2824, 19.4527, 7.0143, 19.7318, 6.93, 20.084);
+            p.curve(6.6427, 21.2797, 5.5286, 22.089, 4.3026, 21.9923);
+            p.curve(3.0767, 21.8956, 2.1031, 20.9217, 2.0068, 19.6958);
+            p.curve(1.9106, 18.4698, 2.7202, 17.3559, 3.916, 17.069);
+            p.curve(4.2682, 16.9847, 4.5473, 16.7166, 4.6457, 16.368);
+            p.curve(4.744, 16.0194, 4.6462, 15.645, 4.39, 15.389); p.line(2.707, 13.707);
+            p.curve(2.2543, 13.2543, 1.9999, 12.6403, 1.9999, 12);
+            p.curve(1.9999, 11.3597, 2.2543, 10.7457, 2.707, 10.293); p.line(4.39, 8.61);
+            p.curve(4.646, 8.3538, 5.0204, 8.256, 5.369, 8.3543); p.curve(5.7176, 8.4527, 5.9857, 8.7318, 6.07, 9.084);
+            p.curve(6.3573, 10.2797, 7.4714, 11.089, 8.6974, 10.9923);
+            p.curve(9.9233, 10.8956, 10.8969, 9.9217, 10.9932, 8.6958);
+            p.curve(11.0894, 7.4698, 10.2798, 6.3559, 9.084, 6.069);
+            p.curve(8.7318, 5.9847, 8.4527, 5.7166, 8.3543, 5.368); p.curve(8.256, 5.0194, 8.3538, 4.645, 8.61, 4.389);
+            p.line(10.293, 2.707); p.curve(10.7457, 2.2543, 11.3597, 1.9999, 12, 1.9999);
+            p.curve(12.6403, 1.9999, 13.2543, 2.2543, 13.707, 2.707); p.close();
         case .qrCode:
             p.move(4, 3); p.line(7, 3); p.curve(7.5523, 3, 8, 3.4477, 8, 4); p.line(8, 7);
             p.curve(8, 7.5523, 7.5523, 8, 7, 8); p.line(4, 8); p.curve(3.4477, 8, 3, 7.5523, 3, 7); p.line(3, 4);
@@ -919,10 +1350,28 @@ extension RCIconGlyph {
             p.move(12, 17); p.line(12, 21);
             p.move(17, 8); p.line(22, 3);
             p.move(17, 3); p.line(22, 3); p.line(22, 8);
+        case .scrollText:
+            p.move(15, 12); p.line(10, 12);
+            p.move(15, 8); p.line(10, 8);
+            p.move(19, 17); p.line(19, 5); p.curve(19, 3.8954, 18.1046, 3, 17, 3); p.line(4, 3);
+            p.move(8, 21); p.line(20, 21); p.curve(21.1046, 21, 22, 20.1046, 22, 19); p.line(22, 18);
+            p.curve(22, 17.4477, 21.5523, 17, 21, 17); p.line(11, 17); p.curve(10.4477, 17, 10, 17.4477, 10, 18);
+            p.line(10, 19); p.curve(10, 20.1046, 9.1046, 21, 8, 21); p.curve(6.8954, 21, 6, 20.1046, 6, 19);
+            p.line(6, 5); p.curve(6, 3.8954, 5.1046, 3, 4, 3); p.curve(2.8954, 3, 2, 3.8954, 2, 5); p.line(2, 7);
+            p.curve(2, 7.5523, 2.4477, 8, 3, 8); p.line(6, 8);
         case .search:
             p.move(19, 11); p.curve(19, 15.4183, 15.4183, 19, 11, 19); p.curve(6.5817, 19, 3, 15.4183, 3, 11);
             p.curve(3, 6.5817, 6.5817, 3, 11, 3); p.curve(15.4183, 3, 19, 6.5817, 19, 11); p.close();
             p.move(21, 21); p.line(16.7, 16.7);
+        case .send:
+            p.move(14.536, 21.686); p.curve(14.6138, 21.8799, 14.804, 22.005, 15.0128, 21.9996);
+            p.curve(15.2217, 21.9943, 15.4052, 21.8596, 15.473, 21.662); p.line(21.973, 2.662);
+            p.curve(22.0383, 2.4811, 21.9932, 2.2788, 21.8572, 2.1428);
+            p.curve(21.7212, 2.0068, 21.5189, 1.9617, 21.338, 2.027); p.line(2.338, 8.527);
+            p.curve(2.1404, 8.5948, 2.0057, 8.7783, 2.0004, 8.9872);
+            p.curve(1.995, 9.196, 2.1201, 9.3862, 2.314, 9.464); p.line(10.244, 12.644);
+            p.curve(10.7506, 12.8468, 11.1523, 13.2478, 11.356, 13.754); p.close();
+            p.move(21.854, 2.147); p.line(10.914, 13.086);
         case .server:
             p.move(4, 2); p.line(20, 2); p.curve(21.1046, 2, 22, 2.8954, 22, 4); p.line(22, 8);
             p.curve(22, 9.1046, 21.1046, 10, 20, 10); p.line(4, 10); p.curve(2.8954, 10, 2, 9.1046, 2, 8); p.line(2, 4);
@@ -964,6 +1413,12 @@ extension RCIconGlyph {
             p.curve(19.1046, 22, 20, 21.1046, 20, 20); p.line(20, 12);
             p.move(16, 6); p.line(12, 2); p.line(8, 6);
             p.move(12, 2); p.line(12, 15);
+        case .shield:
+            p.move(20, 13); p.curve(20, 18, 16.5, 20.5, 12.34, 21.95);
+            p.curve(12.1222, 22.0238, 11.8855, 22.0203, 11.67, 21.94); p.curve(7.5, 20.5, 4, 18, 4, 13); p.line(4, 6);
+            p.curve(4, 5.4477, 4.4477, 5, 5, 5); p.curve(7, 5, 9.5, 3.8, 11.24, 2.28);
+            p.curve(11.6777, 1.9061, 12.3223, 1.9061, 12.76, 2.28); p.curve(14.51, 3.81, 17, 5, 19, 5);
+            p.curve(19.5523, 5, 20, 5.4477, 20, 6); p.close();
         case .shieldAlert:
             p.move(20, 13); p.curve(20, 18, 16.5, 20.5, 12.34, 21.95);
             p.curve(12.1222, 22.0238, 11.8855, 22.0203, 11.67, 21.94); p.curve(7.5, 20.5, 4, 18, 4, 13); p.line(4, 6);
@@ -1016,6 +1471,18 @@ extension RCIconGlyph {
             p.move(22, 5); p.line(18, 5);
             p.move(4, 17); p.line(4, 19);
             p.move(5, 18); p.line(3, 18);
+        case .speaker:
+            p.move(6, 2); p.line(18, 2); p.curve(19.1046, 2, 20, 2.8954, 20, 4); p.line(20, 20);
+            p.curve(20, 21.1046, 19.1046, 22, 18, 22); p.line(6, 22); p.curve(4.8954, 22, 4, 21.1046, 4, 20);
+            p.line(4, 4); p.curve(4, 2.8954, 4.8954, 2, 6, 2); p.close();
+            p.move(12, 6); p.line(12.01, 6);
+            p.move(16, 14); p.curve(16, 16.2091, 14.2091, 18, 12, 18); p.curve(9.7909, 18, 8, 16.2091, 8, 14);
+            p.curve(8, 11.7909, 9.7909, 10, 12, 10); p.curve(14.2091, 10, 16, 11.7909, 16, 14); p.close();
+            p.move(12, 14); p.line(12.01, 14);
+        case .square:
+            p.move(5, 3); p.line(19, 3); p.curve(20.1046, 3, 21, 3.8954, 21, 5); p.line(21, 19);
+            p.curve(21, 20.1046, 20.1046, 21, 19, 21); p.line(5, 21); p.curve(3.8954, 21, 3, 20.1046, 3, 19);
+            p.line(3, 5); p.curve(3, 3.8954, 3.8954, 3, 5, 3); p.close();
         case .squareDashed:
             p.move(5, 3); p.curve(3.8954, 3, 3, 3.8954, 3, 5);
             p.move(19, 3); p.curve(20.1046, 3, 21, 3.8954, 21, 5);
@@ -1039,6 +1506,12 @@ extension RCIconGlyph {
             p.curve(8.4607, 16.0351, 8.2715, 15.9866, 8.1424, 15.8576);
             p.curve(8.0134, 15.7285, 7.9649, 15.5393, 8.016, 15.364); p.line(8.856, 12.491);
             p.curve(8.9505, 12.1691, 9.1245, 11.8761, 9.362, 11.639); p.close();
+        case .squareTerminal:
+            p.move(7, 11); p.line(9, 9); p.line(7, 7);
+            p.move(11, 13); p.line(15, 13);
+            p.move(5, 3); p.line(19, 3); p.curve(20.1046, 3, 21, 3.8954, 21, 5); p.line(21, 19);
+            p.curve(21, 20.1046, 20.1046, 21, 19, 21); p.line(5, 21); p.curve(3.8954, 21, 3, 20.1046, 3, 19);
+            p.line(3, 5); p.curve(3, 3.8954, 3.8954, 3, 5, 3); p.close();
         case .sun:
             p.move(16, 12); p.curve(16, 14.2091, 14.2091, 16, 12, 16); p.curve(9.7909, 16, 8, 14.2091, 8, 12);
             p.curve(8, 9.7909, 9.7909, 8, 12, 8); p.curve(14.2091, 8, 16, 9.7909, 16, 12); p.close();
@@ -1050,6 +1523,17 @@ extension RCIconGlyph {
             p.move(20, 12); p.line(22, 12);
             p.move(6.34, 17.66); p.line(4.93, 19.07);
             p.move(19.07, 4.93); p.line(17.66, 6.34);
+        case .sunDim:
+            p.move(16, 12); p.curve(16, 14.2091, 14.2091, 16, 12, 16); p.curve(9.7909, 16, 8, 14.2091, 8, 12);
+            p.curve(8, 9.7909, 9.7909, 8, 12, 8); p.curve(14.2091, 8, 16, 9.7909, 16, 12); p.close();
+            p.move(12, 4); p.line(12.01, 4);
+            p.move(20, 12); p.line(20.01, 12);
+            p.move(12, 20); p.line(12.01, 20);
+            p.move(4, 12); p.line(4.01, 12);
+            p.move(17.657, 6.343); p.line(17.667, 6.343);
+            p.move(17.657, 17.657); p.line(17.667, 17.657);
+            p.move(6.343, 17.657); p.line(6.353, 17.657);
+            p.move(6.343, 6.343); p.line(6.353, 6.343);
         case .sunMoon:
             p.move(12, 8); p.curve(10.9574, 9.1146, 10.9864, 10.8552, 12.0656, 11.9344);
             p.curve(13.1448, 13.0136, 14.8854, 13.0426, 16, 12); p.curve(16, 14.2091, 14.2091, 16, 12, 16);
@@ -1062,6 +1546,15 @@ extension RCIconGlyph {
             p.move(20, 12); p.line(22, 12);
             p.move(6.3, 17.7); p.line(4.9, 19.1);
             p.move(19.1, 4.9); p.line(17.7, 6.3);
+        case .switchCamera:
+            p.move(11, 19); p.line(4, 19); p.curve(2.8954, 19, 2, 18.1046, 2, 17); p.line(2, 7);
+            p.curve(2, 5.8954, 2.8954, 5, 4, 5); p.line(9, 5);
+            p.move(13, 5); p.line(20, 5); p.curve(21.1046, 5, 22, 5.8954, 22, 7); p.line(22, 17);
+            p.curve(22, 18.1046, 21.1046, 19, 20, 19); p.line(15, 19);
+            p.move(15, 12); p.curve(15, 13.6569, 13.6569, 15, 12, 15); p.curve(10.3431, 15, 9, 13.6569, 9, 12);
+            p.curve(9, 10.3431, 10.3431, 9, 12, 9); p.curve(13.6569, 9, 15, 10.3431, 15, 12); p.close();
+            p.move(18, 22); p.line(15, 19); p.line(18, 16);
+            p.move(6, 2); p.line(9, 5); p.line(6, 8);
         case .tablet:
             p.move(6, 2); p.line(18, 2); p.curve(19.1046, 2, 20, 2.8954, 20, 4); p.line(20, 20);
             p.curve(20, 21.1046, 19.1046, 22, 18, 22); p.line(6, 22); p.curve(4.8954, 22, 4, 21.1046, 4, 20);
@@ -1083,6 +1576,9 @@ extension RCIconGlyph {
             p.move(8, 7.5); p.curve(8, 7.7761, 7.7761, 8, 7.5, 8); p.curve(7.2239, 8, 7, 7.7761, 7, 7.5);
             p.curve(7, 7.2239, 7.2239, 7, 7.5, 7); p.curve(7.7761, 7, 8, 7.2239, 8, 7.5); p.close(); p.move(7.495, 7.5);
             p.line(7.505, 7.5);
+        case .terminal:
+            p.move(4, 17); p.line(10, 11); p.line(4, 5);
+            p.move(12, 19); p.line(20, 19);
         case .textCursorInput:
             p.move(5, 4); p.line(6, 4); p.curve(7.6569, 4, 9, 5.3431, 9, 7); p.curve(9, 5.3431, 10.3431, 4, 12, 4);
             p.line(13, 4);
@@ -1093,6 +1589,17 @@ extension RCIconGlyph {
             p.move(13, 8); p.line(20, 8); p.curve(21.1046, 8, 22, 8.8954, 22, 10); p.line(22, 14);
             p.curve(22, 15.1046, 21.1046, 16, 20, 16); p.line(13, 16);
             p.move(9, 7); p.line(9, 17);
+        case .thermometer:
+            p.move(14, 4); p.line(14, 14.54); p.curve(15.5679, 15.4452, 16.3323, 17.2906, 15.8637, 19.0394);
+            p.curve(15.3951, 20.7881, 13.8104, 22.0041, 12, 22.0041);
+            p.curve(10.1896, 22.0041, 8.6049, 20.7881, 8.1363, 19.0394);
+            p.curve(7.6677, 17.2906, 8.4321, 15.4452, 10, 14.54); p.line(10, 4); p.curve(10, 2.8954, 10.8954, 2, 12, 2);
+            p.curve(13.1046, 2, 14, 2.8954, 14, 4); p.close();
+        case .timer:
+            p.move(10, 2); p.line(14, 2);
+            p.move(12, 14); p.line(15, 11);
+            p.move(20, 14); p.curve(20, 18.4183, 16.4183, 22, 12, 22); p.curve(7.5817, 22, 4, 18.4183, 4, 14);
+            p.curve(4, 9.5817, 7.5817, 6, 12, 6); p.curve(16.4183, 6, 20, 9.5817, 20, 14); p.close();
         case .toggleRight:
             p.move(8, 6); p.line(16, 6); p.curve(19.3137, 6, 22, 8.6863, 22, 12);
             p.curve(22, 15.3137, 19.3137, 18, 16, 18); p.line(8, 18); p.curve(4.6863, 18, 2, 15.3137, 2, 12);
@@ -1148,6 +1655,11 @@ extension RCIconGlyph {
             p.curve(21.0059, 7.362, 20.7519, 6.7503, 20.3, 6.3); p.line(17.7, 3.7);
             p.curve(17.2497, 3.2481, 16.638, 2.9941, 16, 2.9941); p.curve(15.362, 2.9941, 14.7503, 3.2481, 14.3, 3.7);
             p.close();
+        case .upload:
+            p.move(21, 15); p.line(21, 19); p.curve(21, 20.1046, 20.1046, 21, 19, 21); p.line(5, 21);
+            p.curve(3.8954, 21, 3, 20.1046, 3, 19); p.line(3, 15);
+            p.move(17, 8); p.line(12, 3); p.line(7, 8);
+            p.move(12, 3); p.line(12, 15);
         case .user:
             p.move(19, 21); p.line(19, 19); p.curve(19, 16.7909, 17.2091, 15, 15, 15); p.line(9, 15);
             p.curve(6.7909, 15, 5, 16.7909, 5, 19); p.line(5, 21);
@@ -1229,6 +1741,15 @@ extension RCIconGlyph {
             p.move(2, 8.82); p.curve(3.2366, 7.7141, 4.6481, 6.821, 6.177, 6.177);
             p.move(22, 8.82); p.curve(18.9172, 6.0628, 14.8327, 4.7008, 10.712, 5.056);
             p.move(2, 2); p.line(22, 22);
+        case .wrench:
+            p.move(14.7, 6.3); p.curve(14.3189, 6.6888, 14.3189, 7.3112, 14.7, 7.7); p.line(16.3, 9.3);
+            p.curve(16.6888, 9.6811, 17.3112, 9.6811, 17.7, 9.3); p.line(21.47, 5.53);
+            p.curve(22.4996, 7.8053, 22.0122, 10.4804, 20.2463, 12.2463);
+            p.curve(18.4804, 14.0122, 15.8053, 14.4996, 13.53, 13.47); p.line(6.62, 20.38);
+            p.curve(5.7916, 21.2084, 4.4484, 21.2084, 3.62, 20.38);
+            p.curve(2.7916, 19.5516, 2.7916, 18.2084, 3.62, 17.38); p.line(10.53, 10.47);
+            p.curve(9.5004, 8.1947, 9.9878, 5.5196, 11.7537, 3.7537);
+            p.curve(13.5196, 1.9878, 16.1947, 1.5004, 18.47, 2.53); p.line(14.71, 6.29); p.close();
         case .x:
             p.move(18, 6); p.line(6, 18);
             p.move(6, 6); p.line(18, 18);

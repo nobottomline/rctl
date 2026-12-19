@@ -392,8 +392,8 @@ static NSMutableArray *g_relay_clients;
         NSData *routedData = [NSJSONSerialization dataWithJSONObject:routed options:0 error:nil];
         NSString *raw = [[NSString alloc] initWithData:routedData encoding:NSUTF8StringEncoding];
         if ([dict[@"kind"] isEqualToString:@"open"]) {
-            rctl_webrtc_route_session(internalID.UTF8String, relay_webrtc_send_routed,
-                                      (__bridge void *)self);
+            rctl_webrtc_route_relay_session(internalID.UTF8String, relay_webrtc_send_routed,
+                                            (__bridge void *)self);
         }
         if (raw) rctl_webrtc_handle_signal(raw.UTF8String);
         if ([dict[@"kind"] isEqualToString:@"close"]) {

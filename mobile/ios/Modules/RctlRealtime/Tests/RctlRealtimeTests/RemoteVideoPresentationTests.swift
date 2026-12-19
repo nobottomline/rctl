@@ -316,6 +316,69 @@ struct RemoteVideoPresentationTests {
         await deliverInBackground(count: 5, deliver: deliver)
     }
 
+    @Test("Retained last frame detaches from decoder pool on idle and releases immediately on clear, background, and memory warning")
+    func lastFrameReleasesDecoderPoolOnIdleClearAndBackground() async throws {
+        let view = makeView(width: 120, height: 80)
+        view.presenter.setIdleDetachDelayForTesting(0.05)
+        let recorder = RenderRecorder()
+        view.presenter.setRenderObserver { recorder.observe($0) }
+        let renderer = RctlMetalVideoRenderer(view: view)
+
+        // Pool with limit 2: if lastFrame stays pinned to the decoder pool buffer,
+        // acquiring 2 fresh buffers simultaneously will fail and exhaust the pool.
+        let pool = try BoundedPixelBufferPool(width: 64, height: 36, limit: 2)
+        do {
+            let pb = try #require(pool.make())
+            await deliverInBackground(count: 1) { _ in
+                renderer.renderFrame(makeFrame(pb, timestamp: 1))
+            }
+        }
+        try await waitUntil { recorder.snapshot.presented == [1] }
+        try await waitUntil(timeout: 2) { view.presenter.retainedFrameIsDetachedForTesting == true }
+
+        // Both pool slots must now be free because the retained screenshot buffer is detached.
+        let slot1 = pool.make()
+        let slot2 = pool.make()
+        #expect(slot1 != nil && slot2 != nil, "Decoder pool must have all slots free after idle detach")
+        #expect(pool.exhaustedCount == 0)
+
+        // Screenshot still works from the detached buffer!
+        let idleSnapshot = await view.presenter.snapshotLastFrame()
+        #expect(idleSnapshot != nil)
+
+        // Background notification drops the retained frame immediately.
+        NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        let bgSnapshot = await view.presenter.snapshotLastFrame()
+        #expect(bgSnapshot == nil)
+
+        // Present again, then verify memory warning drops it.
+        if let pb = slot1 {
+            await deliverInBackground(count: 1) { _ in
+                renderer.renderFrame(makeFrame(pb, timestamp: 2))
+            }
+        }
+        try await waitUntil { recorder.snapshot.presented == [1, 2] }
+        NotificationCenter.default.post(name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+        let memSnapshot = await view.presenter.snapshotLastFrame()
+        #expect(memSnapshot == nil)
+
+        // Present again, block renderQueue, and verify clear() releases lastFrame synchronously.
+        if let pb = slot2 {
+            await deliverInBackground(count: 1) { _ in
+                renderer.renderFrame(makeFrame(pb, timestamp: 3))
+            }
+        }
+        try await waitUntil { recorder.snapshot.presented == [1, 2, 3] }
+        let gate = RenderGate(view.presenter.renderQueue)
+        gate.close()
+        renderer.clear()
+        #expect(view.presenter.retainedFrameIsDetachedForTesting == nil)
+        gate.open()
+        await idle(view.presenter.renderQueue)
+        let clearedSnapshot = await view.presenter.snapshotLastFrame()
+        #expect(clearedSnapshot == nil)
+    }
+
     private func attachedView(
         track: LKRTCVideoTrack,
         observer: @escaping @Sendable (RctlVideoPresenter.RenderEvent) -> Void

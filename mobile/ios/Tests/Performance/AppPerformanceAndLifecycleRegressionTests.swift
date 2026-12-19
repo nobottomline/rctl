@@ -830,4 +830,485 @@ final class AppPerformanceAndLifecycleRegressionTests: XCTestCase {
             }
         }
     }
+
+    func testRemoteAudioRegistryPrunesDeadServicesAndViewControllerDeallocates() async throws {
+        weak var weakServices: RemoteDeviceServices?
+        weak var weakController: RemoteAudioController?
+        weak var weakVC: RemoteAudioViewController?
+
+        do {
+            let context = RemoteFeatureContext(
+                isLocal: true, scopes: nil,
+                deviceFeatures: ["audio.playback", "audio.room_mic", "audio.virtual_mic"],
+                channels: ["control": .open, "audio": .open, "room-mic": .open, "mic-in": .open],
+                connected: true
+            )
+            let services = RemoteDeviceServices(
+                http: nil, realtime: RctlRealtimeSession { _ in },
+                deviceName: "Audio iPad", featureContext: context, isDemo: true
+            )
+            weakServices = services
+            let controller = RemoteAudioController.controller(for: services)
+            weakController = controller
+            let vc = RemoteAudioViewController(controller: controller, shareFiles: TemporaryShareFiles())
+            weakVC = vc
+            let host = ListsTraitHost(category: .large)
+            defer { host.tearDown() }
+            vc.view.frame = CGRect(x: 0, y: 0, width: 393, height: 600)
+            host.host(vc.view)
+            controller.setListen(true)
+            try await Task.sleep(seconds: 0.05)
+            vc.view.removeFromSuperview()
+            // Intentionally drop services without calling invalidate() to prove registry pruning works.
+        }
+
+        try await awaitCondition("audio services and view controller deallocate") {
+            weakServices == nil && weakVC == nil
+        }
+
+        // Trigger pruning via lookup on a fresh services instance.
+        let probe = RemoteDeviceServices(
+            http: nil, realtime: RctlRealtimeSession { _ in },
+            deviceName: "Probe", featureContext: RemoteFeatureContext(isLocal: true, scopes: nil, deviceFeatures: nil, channels: [:], connected: false),
+            isDemo: true
+        )
+        defer { probe.invalidate() }
+        XCTAssertNil(RemoteAudioController.existingController(for: probe))
+        try await awaitCondition("dead audio controller pruned and deallocated") { weakController == nil }
+    }
+
+    func testRemoteFormattersByteCountMatchesReferenceAcrossBoundaries() {
+        let units = ["B", "KB", "MB", "GB", "TB"]
+        func reference(_ bytes: Int64) -> String {
+            guard bytes >= 0 else { return "0 B" }
+            var value = Double(bytes)
+            var index = 0
+            while value >= 1024, index < units.count - 1 {
+                value /= 1024
+                index += 1
+            }
+            if index == 0 { return "\(bytes) B" }
+            let formatted = value >= 10 ? String(format: "%.0f", value) : String(format: "%.1f", value)
+            return "\(formatted) \(units[index])"
+        }
+
+        let cases: [Int64] = [
+            -50, -1, 0, 1, 512, 1_023, 1_024, 1_025, 1_536, 9_900,
+            10_188, 10_189, 10_239, 10_240, 10_241, 102_400,
+            1_048_575, 1_048_576, 1_572_864, 10_433_331, 10_485_760,
+            1_073_741_824, 10_737_418_240, 1_099_511_627_776, Int64.max,
+        ]
+        for bytes in cases {
+            XCTAssertEqual(RemoteFormatters.byteCount(bytes), reference(bytes), "Mismatch for \(bytes)")
+        }
+    }
+
+    func testRemoteFilePresentationGlyphMatchesNSStringPathExtension() throws {
+        let names = [
+            "photo.JPG", "clip.m4v", "song.OPUS", "pkg.deb", "App.SWIFT",
+            "Info.PLIST", "notes.txt", "archive.tar.gz", "a.m", "header.H",
+            ".swift", ".gitignore", "trailing.", "noext", "café.png", "file.unknownext",
+        ]
+        for name in names {
+            let entry = try DeviceFileEntry(name: name, isDirectory: false, size: 10)
+            let ext = (name as NSString).pathExtension.lowercased()
+            let expected: RCIconGlyph
+            switch ext {
+            case "jpg", "jpeg", "png", "heic", "heif", "gif", "webp", "bmp", "tiff", "svg": expected = .fileImage
+            case "mov", "mp4", "m4v", "mkv", "avi", "webm": expected = .fileVideo
+            case "m4a", "mp3", "wav", "aac", "flac", "ogg", "opus", "caf": expected = .fileAudio
+            case "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "deb", "ipa", "dmg": expected = .fileArchive
+            case "swift", "m", "mm", "h", "c", "cpp", "ts", "tsx", "js", "jsx", "py", "go", "sh", "json", "plist", "xml", "yaml", "yml": expected = .fileCode
+            case "txt", "md", "log", "csv", "conf", "cfg", "ini", "rtf", "pdf": expected = .fileText
+            default: expected = .file
+            }
+            XCTAssertEqual(RemoteFilePresentation.glyph(for: entry), expected, "Glyph mismatch for \(name)")
+        }
+        let dir = try DeviceFileEntry(name: "folder.swift", isDirectory: true, size: 0)
+        XCTAssertEqual(RemoteFilePresentation.glyph(for: dir), .folder)
+    }
+
+    func testRemoteFilesASCIINaturalSortStrictWeakOrderAndSearchParity() throws {
+        let samples = ["file1.txt", "file2.txt", "file10.txt", "file01.txt", "File2.txt", "IMG_9.HEIC", "IMG_10.HEIC", "a_b", "a-b", "alpha", "Alpha", "100", "20"]
+        // Verify irreflexivity, antisymmetry, and transitivity across all triples.
+        for a in samples {
+            XCTAssertEqual(RemoteFilesModel.compareASCIINatural(a, a), .orderedSame, a)
+            for b in samples {
+                let ab = RemoteFilesModel.compareASCIINatural(a, b)
+                let ba = RemoteFilesModel.compareASCIINatural(b, a)
+                XCTAssertEqual(ab.rawValue, -ba.rawValue, "Antisymmetry failed for \(a) vs \(b)")
+                if ab == .orderedAscending {
+                    for c in samples where RemoteFilesModel.compareASCIINatural(b, c) == .orderedAscending {
+                        XCTAssertEqual(RemoteFilesModel.compareASCIINatural(a, c), .orderedAscending, "Transitivity failed for \(a) < \(b) < \(c)")
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(RemoteFilesModel.compareASCIINatural("file2.txt", "file10.txt"), .orderedAscending)
+        XCTAssertEqual(RemoteFilesModel.compareASCIINatural("IMG_9.HEIC", "IMG_10.HEIC"), .orderedAscending)
+        XCTAssertTrue(RemoteFilesModel.containsASCIICaseInsensitive("Report-2026_12.PDF", lowerNeedle: Array("report-2026".utf8)))
+        XCTAssertFalse(RemoteFilesModel.containsASCIICaseInsensitive("Report-2026_12.PDF", lowerNeedle: Array("2027".utf8)))
+    }
+
+    func testRemotePhotoGridCellLazyAccessibilityAndViewerSkipsReloadOnTransferTick() async throws {
+        let demo = DemoRemotePhotosService(itemCount: 4)
+        let page = try await demo.listMedia(filter: .all, query: "", cursor: 0, limit: 4, refresh: false)
+        let asset = try XCTUnwrap(page.items.first)
+        let cache = RemotePhotoThumbnailCache()
+        let thumbData = try await demo.thumbnailData(id: asset.id)
+        let thumbImage = try XCTUnwrap(RemotePhotoThumbnailCache.downsample(data: thumbData, maxPixelSize: 200))
+        cache.store(thumbImage, id: asset.id, generation: 0, maxPixelSize: 200)
+
+        let cell = RemotePhotoGridCell(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+        var actionsInvocations = 0
+        cell.accessibilityActionsProvider = {
+            actionsInvocations += 1
+            return [UIAccessibilityCustomAction(name: "Save") { _ in true }]
+        }
+        cell.configure(asset: asset, generation: 0, pixelSize: 200, cache: cache, service: demo)
+        XCTAssertEqual(actionsInvocations, 0, "Configuring a grid cell must not eagerly construct VoiceOver custom actions")
+        XCTAssertEqual(cell.accessibilityCustomActions?.count, 1)
+        XCTAssertEqual(actionsInvocations, 1)
+        XCTAssertTrue(cell.accessibilityLabel?.contains(asset.name) == true)
+
+        // Viewer must not reloadData when activeTransfer updates during a download.
+        let context = RemoteFeatureContext(
+            isLocal: true, scopes: nil, deviceFeatures: ["media.library"],
+            channels: ["control": .open], connected: true
+        )
+        let services = RemoteDeviceServices(
+            http: nil, realtime: RctlRealtimeSession { _ in },
+            deviceName: "Test iPad", featureContext: context, isDemo: true
+        )
+        defer { services.invalidate() }
+        let tempRoot = FileManager.default.temporaryDirectory.appendingPathComponent("rctl-photo-viewer-reg-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let slowService = SlowProgressPhotosService(items: page.items)
+        let model = RemotePhotosModel(services: services, service: slowService, fileStore: RemoteTransferFileStore(root: tempRoot))
+        model.start()
+        try await awaitCondition("photos loaded") { model.phase == .loaded && model.items.count == 4 }
+
+        let viewer = RemotePhotoViewerViewController(model: model, initialIndex: 0)
+        let window = makeSceneWindow()
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        window.rootViewController = viewer
+        window.isHidden = false
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        window.layoutIfNeeded()
+        let reloadsBeforeTransfer = viewer.pagerReloadCountForTesting
+        XCTAssertEqual(reloadsBeforeTransfer, 1)
+
+        model.downloadForExport(asset, onReady: { _ in }, onFailure: { _ in })
+        try await awaitCondition("transfer active") { model.activeTransfer != nil }
+        try await Task.sleep(seconds: 0.08)
+        XCTAssertEqual(viewer.pagerReloadCountForTesting, reloadsBeforeTransfer, "Transfer progress ticks must not reload the photo viewer pager")
+        model.cancelActiveTransfer()
+    }
+
+    func testRemotePointerProtocolFastParserAndEncoderEdgeCases() {
+        let owner = String(repeating: "ab", count: 16)
+        // Verify number formatting edge cases match wire contract exactly.
+        XCTAssertEqual(RemotePointerRequest.number(-0.0004, limit: 2048), "0")
+        XCTAssertEqual(RemotePointerRequest.number(1.005, limit: 2048), "1.005")
+        XCTAssertEqual(RemotePointerRequest.number(-1.5, limit: 2048), "-1.5")
+        XCTAssertEqual(RemotePointerRequest.number(0, limit: 2048), "0")
+        let move = RemotePointerRequest.move(owner: owner, sequence: 7, dx: -0.05, dy: 12.3456, wheel: 0.5)
+        XCTAssertEqual(
+            String(decoding: move.encoded(id: 11), as: UTF8.self),
+            "{\"id\":11,\"action\":\"move\",\"owner\":\"\(owner)\",\"sequence\":7,\"dx\":-0.05,\"dy\":12.346,\"wheel\":0.5}"
+        )
+
+        // Verify fast parser and JSONSerialization fallback agree on edge cases.
+        let edgeCases: [(String, RemotePointerReply?)] = [
+            ("{\"id\":1,\"ok\":true,\"pointer_version\":1,\"active\":false,\"lease_ms\":1500,\"sequence\":0}", .success(id: 1, active: false, sequence: 0)),
+            (" { \"id\" : 9 , \"error\" : \"pointer_busy\" } ", .failure(id: 9, code: "pointer_busy")),
+            ("{\"id\":2,\"error\":\"bad\\u0020code\"}", .failure(id: 2, code: "bad code")),
+            ("{\"id\":3,\"error\":\"\(String(repeating: "x", count: 80))\"}", .failure(id: 3, code: String(repeating: "x", count: 64))),
+            ("{\"id\":4,\"ok\":true,\"pointer_version\":1,\"active\":true,\"lease_ms\":1500,\"sequence\":5,\"extra\":\"ok\"}", .success(id: 4, active: true, sequence: 5)),
+            ("{\"id\":4,\"ok\":true,\"pointer_version\":1,\"active\":true,\"lease_ms\":1500,\"sequence\":5} trailing", nil),
+            ("{\"id\":01,\"error\":\"x\"}", nil),
+            ("{\"id\":4,\"ok\":true,\"pointer_version\":1,\"active\":true,\"lease_ms\":1500,\"sequence\":-1}", .failure(id: 4, code: "invalid_pointer_response")),
+            ("{\"id\":4,\"ok\":true,\"pointer_version\":1,\"active\":true,\"lease_ms\":1500,\"sequence\":1.5}", .failure(id: 4, code: "invalid_pointer_response")),
+            ("{\"id\":4,\"ok\":null,\"pointer_version\":1,\"active\":true,\"lease_ms\":1500,\"sequence\":0}", .failure(id: 4, code: "invalid_pointer_response")),
+        ]
+        for (raw, expected) in edgeCases {
+            XCTAssertEqual(RemotePointerReply.parse(Data(raw.utf8)), expected, "Failed for: \(raw)")
+        }
+    }
+
+    func testRemotePointerClientNextTickDelayUsesKeepaliveWhenIdle() {
+        let transport = RegPointerTransport()
+        let client = RemotePointerClient(transport: transport, makeOwner: { String(repeating: "aa", count: 16) })
+        XCTAssertNil(client.nextTickDelay(now: 0))
+
+        client.start(now: 0)
+        // Connecting: pending acquire request has 1.4s timeout.
+        let connectingDelay = client.nextTickDelay(now: 0)
+        XCTAssertNotNil(connectingDelay)
+
+        client.receive(Data("{\"id\":1,\"ok\":true,\"pointer_version\":1,\"active\":true,\"lease_ms\":1500,\"sequence\":0}".utf8), now: 0)
+        // Active and idle: sleeps until keepalive (~0.3s) instead of waking at 16 ms.
+        let idleDelay = client.nextTickDelay(now: 0) ?? 0
+        XCTAssertEqual(idleDelay, RemotePointerClient.keepaliveInterval, accuracy: 0.005)
+
+        // Pending motion switches immediately back to 16 ms coalescing tick.
+        client.move(dx: 2, dy: -1, now: 0.01)
+        XCTAssertEqual(client.nextTickDelay(now: 0.01), RemotePointerClient.tickInterval)
+
+        // After flushing motion, drops back to remaining keepalive window.
+        client.tick(now: 0.026)
+        let afterFlush = client.nextTickDelay(now: 0.026) ?? 0
+        XCTAssertGreaterThan(afterFlush, 0.25)
+
+        client.stop(now: 0.05)
+        XCTAssertNil(client.nextTickDelay(now: 0.05))
+    }
+
+    func testRemoteInputControllerIdleTrackpadAndMacroPlaybackBoundedUpdates() async throws {
+        let context = RemoteFeatureContext(
+            isLocal: true, scopes: nil, deviceFeatures: ["screen.webrtc"],
+            channels: ["control": .open, "pointer": .open, "pointer-motion": .open],
+            connected: true
+        )
+        weak var weakController: RemoteInputController?
+        do {
+            let services = RemoteDeviceServices(
+                http: nil, realtime: RctlRealtimeSession { _ in },
+                deviceName: "Input iPad", featureContext: context, isDemo: true
+            )
+            defer { services.invalidate() }
+            let suite = "rctl.tests.input.reg.\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suite)!
+            defer { defaults.removePersistentDomain(forName: suite) }
+
+            let controller = RemoteInputController(services: services, model: nil, demoControl: { true }, store: RemoteMacroStore(defaults: defaults))
+            weakController = controller
+
+            controller.setTrackpad(true)
+            try await awaitCondition("demo trackpad activates") {
+                if case let .trackpad(status) = controller.activity { return status.mode == .active }
+                return false
+            }
+            // Active & idle trackpad must NOT run at 62.5 Hz fast cadence.
+            XCTAssertTrue(controller.isTickTimerRunningForTesting)
+            XCTAssertFalse(controller.isTickTimerFastForTesting, "Idle trackpad should sleep at keepalive cadence instead of 16 ms")
+
+            // Moving raises timer to fast 16 ms cadence, then drops back to idle after flush.
+            controller.indirectMove(dx: 4, dy: 2)
+            XCTAssertTrue(controller.isTickTimerFastForTesting)
+            try await awaitCondition("trackpad returns to idle cadence after motion flushes") {
+                !controller.isTickTimerFastForTesting
+            }
+            controller.setTrackpad(false)
+            XCTAssertFalse(controller.isTickTimerRunningForTesting)
+
+            // Macro with 40 rapid events over 0.2s must NOT fire onChange 40 times.
+            var events: [RemoteMacroEvent] = []
+            for i in 0..<40 {
+                events.append(RemoteMacroEvent(time: Double(i) * 0.005, input: .touch(phase: i == 0 ? 0 : (i == 39 ? 2 : 1), finger: 0, x: 0.5, y: 0.5)))
+            }
+            let macro = RemoteMacro(name: "Rapid", events: events)
+            var changeCount = 0
+            controller.onChange = { changeCount += 1 }
+            controller.play(macro)
+            try await awaitCondition("macro finishes") { !controller.isPlaying }
+            XCTAssertLessThan(changeCount, 12, "Macro playback should throttle UI activity updates to clockTimer + state transitions, got \(changeCount)")
+        }
+        try await awaitCondition("input controller deallocates cleanly") { weakController == nil }
+    }
+
+    func testRemoteToolsGrid1HzDiagnosticsTicksDoNotTriggerLayoutPasses() throws {
+        let lanContext = RemoteFeatureContext(
+            isLocal: true, scopes: nil,
+            deviceFeatures: ["screen.webrtc", "camera.live", "audio.playback", "files.streaming", "media.library", "terminal.pty"],
+            channels: ["control": .open, "pointer": .open, "pointer-motion": .open, "audio": .open],
+            connected: true
+        )
+        let addr = try LocalDeviceAddress("192.168.1.42:8080")
+        let path = RemoteAccessPathPresentation(.lan(addr))
+        let entries = RemoteToolEntryPresentation.all(in: lanContext)
+        var initialDiag = RctlRealtimeDiagnostics()
+        initialDiag.framesPerSecond = 60
+        initialDiag.bitsPerSecond = 4_000_000
+        initialDiag.roundTripMilliseconds = 12
+        initialDiag.route = .direct
+
+        let initial = RemoteToolsPresentation(
+            diagnostics: RemoteDiagnosticsPresentation(initialDiag, locale: us),
+            actionsEnabled: true,
+            tools: entries,
+            link: RemoteLinkHealth(level: .good, route: .lan, latency: "12 ms", summary: "Connected · Local network", reason: nil)
+        )
+
+        let host = ListsTraitHost(category: .large)
+        defer { host.tearDown() }
+        let vc = RemoteToolsViewController(deviceName: "Studio iPad", path: path, tools: initial)
+        vc.view.frame = CGRect(x: 0, y: 0, width: 393, height: 700)
+        host.host(vc.view)
+        vc.view.setNeedsLayout()
+        vc.view.layoutIfNeeded()
+
+        let baselineLayouts = vc.contentLayoutPassCountForTesting
+        for i in 1...60 {
+            var d = initialDiag
+            d.framesPerSecond = 58.0 + Double(i % 10) * 0.2
+            d.bitsPerSecond = 4_000_000 + Double(i * 10_000)
+            d.roundTripMilliseconds = 10.0 + Double(i % 9)
+            vc.update(RemoteToolsPresentation(
+                diagnostics: RemoteDiagnosticsPresentation(d, locale: us),
+                actionsEnabled: true,
+                tools: entries,
+                link: RemoteLinkHealth(level: .good, route: .lan, latency: "\(10 + (i % 9)) ms", summary: "Connected · Local network", reason: nil)
+            ))
+            vc.view.layoutIfNeeded()
+        }
+        XCTAssertEqual(vc.contentLayoutPassCountForTesting, baselineLayouts, "1 Hz diagnostics/latency ticks must not trigger full Tools sheet layout passes at standard text sizes")
+    }
+
+    func testScreenshotPreviewControllerDeallocatesAfterDismissalWithoutRetryCycle() async throws {
+        weak var weakPreview: CapturedImagePreviewViewController?
+        weak var weakShareFiles: TemporaryShareFiles?
+        do {
+            let context = RemoteFeatureContext(
+                isLocal: true, scopes: nil, deviceFeatures: ["screen.webrtc"],
+                channels: ["control": .open], connected: true
+            )
+            let services = RemoteDeviceServices(
+                http: nil, realtime: RctlRealtimeSession { _ in },
+                deviceName: "Screenshot iPad", featureContext: context, isDemo: true
+            )
+            defer { services.invalidate() }
+            let host = UIViewController()
+            let window = makeSceneWindow()
+            window.rootViewController = host
+            window.isHidden = false
+            defer {
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+            window.layoutIfNeeded()
+
+            let shareFiles = TemporaryShareFiles(
+                root: FileManager.default.temporaryDirectory.appendingPathComponent("rctl-screenshot-leak-\(UUID().uuidString)", isDirectory: true)
+            )
+            weakShareFiles = shareFiles
+            let preview = CapturedImagePreviewViewController(
+                initialState: .loading(title: "Screenshot", message: "Capturing…"),
+                photoSaver: DemoRemotePhotoLibrarySaver(),
+                shareFiles: shareFiles
+            )
+            weakPreview = preview
+            var activeTask: Task<Void, Never>?
+            let runCapture: @MainActor () -> Void = { [weak preview] in
+                guard let preview else { return }
+                activeTask?.cancel()
+                preview.update(state: .loading(title: "Screenshot", message: "Retrying…"))
+                activeTask = Task { @MainActor [weak preview] in
+                    preview?.update(state: .failed(title: "Screenshot", message: "Done"))
+                }
+            }
+            preview.onRetry = runCapture
+            preview.onDismissCleanup = {
+                activeTask?.cancel()
+                activeTask = nil
+                shareFiles.removeAll()
+            }
+            _ = preview.view
+            runCapture()
+            try await Task.sleep(seconds: 0.02)
+            preview.finishDismissal()
+            XCTAssertNil(preview.onRetry, "finishDismissal must break retry closure references")
+        }
+        try await awaitCondition("screenshot preview and shareFiles deallocate") {
+            weakPreview == nil && weakShareFiles == nil
+        }
+    }
+
+    func testRemoteSystemModelBoundsPackageMetaCacheAndFormatParity() async throws {
+        // Verify DevicePackage.isUserPackage case-insensitive role matching without allocation.
+        XCTAssertFalse(DevicePackage(id: "a", name: "A", role: "cydia").isUserPackage)
+        XCTAssertFalse(DevicePackage(id: "b", name: "B", role: "DEVELOPER").isUserPackage)
+        XCTAssertFalse(DevicePackage(id: "c", name: "C", role: "Hacker").isUserPackage)
+        XCTAssertTrue(DevicePackage(id: "d", name: "D", role: "enduser").isUserPackage)
+        XCTAssertTrue(DevicePackage(id: "e", name: "E", role: "").isUserPackage)
+
+        // Verify formatBytes exact parity with String(format: "%.1f MB").
+        for bytes: Int64 in [0, 512, 1024, 524_288, 1_048_576, 1_572_864, 12_345_678, 104_857_600] {
+            let expected: String
+            if bytes <= 0 { expected = "" }
+            else if bytes < 1024 { expected = "\(bytes) B" }
+            else if bytes < 1_048_576 { expected = "\(Int((Double(bytes) / 1024.0).rounded())) KB" }
+            else { expected = String(format: "%.1f MB", locale: Locale(identifier: "en_US_POSIX"), Double(bytes) / 1_048_576.0) }
+            XCTAssertEqual(RemoteSystemPresentation.formatBytes(bytes), expected, "Mismatch for \(bytes)")
+        }
+
+        // Verify packageMetaCache is bounded at maxPackageMetaCacheEntries.
+        let context = RemoteFeatureContext(
+            isLocal: true, scopes: nil, deviceFeatures: ["destructive.confirmation"],
+            channels: ["control": .open], connected: true
+        )
+        let services = RemoteDeviceServices(
+            http: nil, realtime: RctlRealtimeSession { _ in },
+            deviceName: "Sys iPad", featureContext: context, isDemo: true
+        )
+        defer { services.invalidate() }
+        let model = RemoteSystemModel(services: services, service: RegSystemService())
+        let total = RemoteSystemModel.maxPackageMetaCacheEntries + 25
+        for i in 0..<total {
+            _ = await model.loadPackageMeta(id: "com.example.pkg.\(i)")
+        }
+        XCTAssertLessThanOrEqual(
+            model.packageMetaCache.count,
+            RemoteSystemModel.maxPackageMetaCacheEntries,
+            "packageMetaCache must remain bounded"
+        )
+    }
+}
+
+private final class RegSystemService: RemoteSystemServicing, @unchecked Sendable {
+    func packages() async throws -> [DevicePackage] { [] }
+    func packageMeta(id: String) async throws -> DevicePackageMeta {
+        DevicePackageMeta(description: "Meta for \(id)")
+    }
+    func packageFiles(id: String) async throws -> [String] { [] }
+    func packageOwner(path: String) async throws -> String? { nil }
+    func removePackage(id: String) async throws -> DevicePackageRemoveResult {
+        DevicePackageRemoveResult(ok: true, output: "")
+    }
+    func tweaks() async throws -> [DeviceTweak] { [] }
+    func toggleTweak(path: String, enabled: Bool) async throws -> DeviceTweakToggleResult {
+        DeviceTweakToggleResult(ok: true, enabled: enabled)
+    }
+    func dylibs() async throws -> DeviceDylibList { DeviceDylibList(process: "SpringBoard", dylibs: []) }
+    func respring() async throws {}
+}
+
+@MainActor
+private final class RegPointerTransport: RemotePointerTransport {
+    var reliableOpen = true
+    var motionOpen = true
+    func sendReliable(_ data: Data) -> Bool { true }
+    func sendMotion(_ data: Data) -> Bool { true }
+}
+
+private final class SlowProgressPhotosService: RemotePhotosService, @unchecked Sendable {
+    private let items: [DeviceMediaAsset]
+    init(items: [DeviceMediaAsset]) { self.items = items }
+    func listMedia(filter: DeviceMediaFilter, query: String, cursor: Int, limit: Int, refresh: Bool) async throws -> DeviceMediaPage {
+        try DeviceMediaPage(items: items, total: items.count, next: nil)
+    }
+    func thumbnailData(id: String) async throws -> Data { Data() }
+    func previewData(id: String) async throws -> Data { Data() }
+    func downloadOriginal(asset: DeviceMediaAsset, motionResource: Bool, to destination: URL, maxBytes: Int, progress: (@Sendable (Int64, Int64?) -> Void)?) async throws -> Int64 {
+        for step in 1...5 {
+            progress?(Int64(step * 1024), 10_240)
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        while true { try await Task.sleep(nanoseconds: 50_000_000) }
+    }
+    func deleteAsset(id: String) async throws {}
 }

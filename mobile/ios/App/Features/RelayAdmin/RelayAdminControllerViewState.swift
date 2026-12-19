@@ -233,6 +233,12 @@ enum RelayAdminControllerCopy {
 
     static func revoked(name: String) -> AdminToast { AdminToast(title: "\(name) access revoked") }
 
+    /// A device that has not confirmed the disconnect gets the same warning as
+    /// for guests. A relay that does not report it gets the plain message.
+    static func revoked(name: String, result: RelayAdminControllerRevocation) -> AdminToast {
+        result.disconnectConfirmed == false ? accessBlocked : revoked(name: name)
+    }
+
     static func deleteConfirmation(name: String) -> AdminConfirmation {
         AdminConfirmation(
             title: "Delete controller from history?",
@@ -267,6 +273,17 @@ enum RelayAdminControllerCopy {
 
     static let renamed = AdminToast(title: "Controller renamed")
     static let permissionsSaved = AdminToast(title: "Permissions saved. Previous sessions are closing.")
+
+    static func permissionsSaved(_ result: RelayAdminControllerPermissions) -> AdminToast {
+        guard result.changed else { return AdminToast(title: RelayAdminGuestCopy.unchanged, tone: .info) }
+        switch result.disconnectConfirmed {
+        case true?: return AdminToast(title: "Permissions saved", message: "Previous sessions closed.")
+        case false?: return accessBlocked
+        case nil: return permissionsSaved
+        }
+    }
+
+    static let accessBlocked = AdminToast(title: "Access blocked", message: RelayAdminGuestCopy.disconnectUnconfirmed, tone: .warning)
 }
 
 // MARK: - Detail

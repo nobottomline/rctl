@@ -1,6 +1,8 @@
 #import <Foundation/Foundation.h>
 #import "net/GuestDispatcher.h"
+#include "net/OperationDispatch.h"
 #import "net/WebRTCBridge.h"
+#include "net/RootShell.h"
 #import "platform/Paths.h"
 #include "security/GuestFiles.h"
 #include <streambuf>
@@ -28,22 +30,16 @@ namespace {
 constexpr size_t chunkBytes = 24576;
 constexpr uint64_t uploadLimit = 512ULL << 20;
 static rctl_guest_device_action deviceAction;
-static double now() {
-    static const mach_timebase_info_data_t base = [] { mach_timebase_info_data_t b; mach_timebase_info(&b); return b; }();
-    return double(mach_continuous_time()) * base.numer / base.denom / 1e9;
-}
+static double now() { return rctl::ops::continuousSeconds(); }
 struct FD { int fd=-1; ~FD() { if(fd>=0) close(fd); } explicit FD(int value=-1):fd(value) {} FD(const FD&)=delete; };
-struct Context {
+// Admission, drain and confirmation lifecycles come from OperationDispatch.h;
+// guest limits (2 pending, 100 requests/s, 30 s tokens) stay local to this file.
+struct Context : rctl::ops::RequestGate {
     std::string owner;
     std::set<std::string> rights;
-    std::atomic<bool> ended{false};
     std::atomic<double> deadline{0};
-    std::atomic<unsigned> pending{0};
     std::mutex gate;
-    std::mutex drainMutex;
-    std::condition_variable drained;
-    double lastRequest=0;
-    unsigned requests=0;
+    rctl::ops::RateWindow rate;
     std::unique_ptr<rctl::GuestFiles> exchange;
     std::map<std::string,std::shared_ptr<FD>> reads;
     std::map<std::string,std::string> readPermission;
@@ -51,8 +47,7 @@ struct Context {
     std::string uploadTemp, uploadName;
     uint64_t uploadSize=0, uploadWritten=0;
     bool overwrite=false;
-    std::string confirmation, confirmationOperation, confirmationArguments;
-    double confirmationDeadline=0;
+    rctl::ops::ConfirmationSlot confirmation;
     std::shared_ptr<FD> pty;
     pid_t child=-1;
     bool has(const char *p) const { return rights.count(p); }
@@ -75,6 +70,7 @@ struct Context {
             kill(-child,SIGHUP); kill(-child,SIGKILL); kill(child,SIGKILL);
             int status; while(waitpid(child,&status,0)<0 && errno==EINTR) {}
             child=-1;
+            rctl_root_shell_release();
         }
     }
     ~Context() { abortUpload(); closeTerminal(); }
@@ -106,12 +102,6 @@ static bool write_all_fd(int fd, const void *buf, size_t len) {
         off += (size_t)w;
     }
     return true;
-}
-static bool constant_time_equal(const std::string &a, const std::string &b) {
-    if (a.size() != b.size() || a.empty()) return false;
-    unsigned char diff = 0;
-    for (size_t i = 0; i < a.size(); ++i) diff |= (unsigned char)(a[i] ^ b[i]);
-    return diff == 0;
 }
 std::string text(const json &args, const char *key, size_t limit=1024, bool optional=false) {
     if(!args.contains(key)) { if(optional) return ""; throw std::runtime_error("missing_argument"); }
@@ -209,22 +199,7 @@ std::vector<uint8_t> decode(const std::string &value) {
     }
     return out;
 }
-std::string resourceID() {
-    uint8_t b[16];
-    arc4random_buf(b, sizeof(b));
-    b[6] = (uint8_t)((b[6] & 0x0F) | 0x40);
-    b[8] = (uint8_t)((b[8] & 0x3F) | 0x80);
-    static const char kHex[] = "0123456789ABCDEF";
-    char buf[37];
-    int o = 0;
-    for (int i = 0; i < 16; ++i) {
-        if (i == 4 || i == 6 || i == 8 || i == 10) buf[o++] = '-';
-        buf[o++] = kHex[b[i] >> 4];
-        buf[o++] = kHex[b[i] & 0x0F];
-    }
-    buf[36] = '\0';
-    return std::string(buf, 36);
-}
+std::string resourceID() { return rctl::ops::opaqueToken(); }
 // Remove owner-only paths/identities from all nested metadata, not only tiles.
 void sanitize_in_place(json &value) {
     if(value.is_object()) {
@@ -270,7 +245,9 @@ json readMetadata(Context &context,std::shared_ptr<FD> file,const char *right,co
     auto id=resourceID(); context.reads[id]=file; context.readPermission[id]=right;
     return {{"transfer",id},{"size",st.st_size},{"name",name}};
 }
-json run(Context &context,const std::string &op,const json &args) {
+// `args` is the request's own value (moved out of the parsed message, never
+// copied): the confirmation step removes the token from it in place.
+json run(Context &context,const std::string &op,json args) {
     context.current();
     if(op=="capture.status") {
         if(!context.has("audio.microphone.record")&&!context.has("camera.record"))throw std::runtime_error("permission_denied");
@@ -287,9 +264,9 @@ json run(Context &context,const std::string &op,const json &args) {
         auto operation=text(args,"operation",64);
         const char *right=permission(operation);
         if(!right || (operation!="media.delete"&&operation!="files.delete"&&operation!="system.tweak_toggle"&&operation!="system.package_remove"&&operation!="system.respring") || !args.contains("args") || !args["args"].is_object()) throw std::runtime_error("invalid_confirmation");
-        context.require(right);context.confirmation=resourceID();context.confirmationOperation=operation;
-        context.confirmationArguments=args["args"].dump();context.confirmationDeadline=now()+30;
-        return {{"token",context.confirmation},{"expires_in",30}};
+        context.require(right);
+        auto token=context.confirmation.issue(operation,args["args"].dump(),now(),30);
+        return {{"token",token},{"expires_in",30}};
     }
     if(op=="transfer.close") {
         auto id=text(args,"transfer",64); context.reads.erase(id);context.readPermission.erase(id);return {{"ok",true}};
@@ -313,11 +290,9 @@ json run(Context &context,const std::string &op,const json &args) {
         if(mode!="mic") context.require("talk.speaker");
         if(mode!="speaker") context.require("talk.virtual_microphone");
     } else context.require(right);
-    json effectiveArgs=args;
     if(op=="media.delete"||op=="files.delete"||op=="system.tweak_toggle"||op=="system.package_remove"||op=="system.respring") {
-        auto token=text(args,"token",64);effectiveArgs.erase("token");
-        if(!constant_time_equal(token,context.confirmation)||op!=context.confirmationOperation||effectiveArgs.dump()!=context.confirmationArguments||now()>=context.confirmationDeadline)throw std::runtime_error("invalid_or_expired_confirmation");
-        context.confirmation.clear();context.confirmationArguments.clear();
+        auto token=text(args,"token",64);args.erase("token");
+        if(!context.confirmation.consume(token,op,args.dump(),now()))throw std::runtime_error("invalid_or_expired_confirmation");
     }
     if(op.rfind("files.",0)==0) {
         if(!context.exchange) {
@@ -422,6 +397,8 @@ json run(Context &context,const std::string &op,const json &args) {
                 for(int i=3;i<maxFD;i++)close(i);
                 chdir("/var/root");execve(shell,arguments,childEnv);_exit(127);
             }
+            // Counts toward the device-wide shell total; never refused by it.
+            rctl_root_shell_reserve(false);
             context.child=pid;context.pty=std::make_shared<FD>(fd);fcntl(fd,F_SETFL,O_NONBLOCK);fcntl(fd,F_SETFD,FD_CLOEXEC);
             return {{"ok",true}};
         }
@@ -445,7 +422,7 @@ json run(Context &context,const std::string &op,const json &args) {
     }
     if(!deviceAction) throw std::runtime_error("operation_unavailable");
     int status=200,length=0;const char *contentType="application/json";
-    std::unique_ptr<char,decltype(&free)> output(deviceAction(context.owner.c_str(),context.deadline,op.c_str(),effectiveArgs.dump().c_str(),&status,&length,&contentType),free);
+    std::unique_ptr<char,decltype(&free)> output(deviceAction(context.owner.c_str(),context.deadline,op.c_str(),args.dump().c_str(),&status,&length,&contentType),free);
     if(!output) throw std::runtime_error("operation_failed");
     if(length==0 && contentType && std::string(contentType)=="application/json") {
         auto result=json::parse(output.get());
@@ -474,15 +451,9 @@ json run(Context &context,const std::string &op,const json &args) {
     return readMetadata(context,file,right,contentType&&std::string(contentType)=="image/png"?"capture.png":"capture.jpg");
 }
 std::string serializeResponse(const json &result, uint64_t id) {
-    try {
-        auto value=result.dump();
-        if(value.size()>65536)return json{{"id",id},{"error","response_too_large"}}.dump();
-        return value;
-    } catch(const json::exception &) {
-        // Never let unencodable native metadata terminate the daemon or echo
-        // raw exception payloads. The caller still releases pending work.
-        return json{{"id",id},{"error","response_unavailable"}}.dump();
-    }
+    // Never let unencodable native metadata terminate the daemon or echo raw
+    // exception payloads. The caller still releases pending work.
+    return rctl::ops::serializeReply(result,id,65536);
 }
 void request(const char *owner,double deadline,const char *rights,const char *body,size_t length,rctl_guest_reply reply,void *raw) {
     std::shared_ptr<Context> context;
@@ -501,14 +472,9 @@ void request(const char *owner,double deadline,const char *rights,const char *bo
         context=slot;
     } catch (...) {reply(raw,"{\"error\":\"operation_unavailable\"}");return;}
     auto payload=std::make_shared<std::string>(body,length);
-    unsigned curPending=context->pending.load(std::memory_order_seq_cst);
-    for(;;) {
-        if(curPending>=2) {reply(raw,"{\"error\":\"busy\"}");return;}
-        if(context->pending.compare_exchange_weak(curPending,curPending+1,std::memory_order_seq_cst,std::memory_order_seq_cst)) break;
-    }
+    if(!context->admit(2)) {reply(raw,"{\"error\":\"busy\"}");return;}
     if(context->ended.load()) {
-        {std::lock_guard<std::mutex> dlk(context->drainMutex);context->pending.fetch_sub(1);}
-        context->drained.notify_all();
+        context->release();
         reply(raw,"{\"error\":\"access_ended\"}");
         return;
     }
@@ -518,18 +484,19 @@ void request(const char *owner,double deadline,const char *rights,const char *bo
             {
                 std::lock_guard<std::mutex> gate(context->gate);
                 try {
+                    // Refused before parsing: copying or serializing a deeply
+                    // nested value recurses past the worker's stack.
+                    if(!rctl::ops::nestingWithin(payload->data(),payload->size()))throw std::runtime_error("invalid_request");
                     context->current();auto message=json::parse(*payload);
                     id=integer(message,"id",9007199254740991ULL);
                     if(id==0||!message.contains("args")||!message["args"].is_object())throw std::runtime_error("invalid_request");
                     auto operation=text(message,"op",64);
-                    if(now()-context->lastRequest>1){context->lastRequest=now();context->requests=0;}
-                    if(++context->requests>100)throw std::runtime_error("rate_limited");
-                    result={{"id",id},{"result",run(*context,operation,message["args"])}};
+                    if(!context->rate.admit(now(),100))throw std::runtime_error("rate_limited");
+                    result={{"id",id},{"result",run(*context,operation,std::move(message["args"]))}};
                 } catch(const json::exception &) {result={{"id",id},{"error","invalid_request"}};}
                   catch(const std::exception &error) {result={{"id",id},{"error",error.what()}};}
             }
-            {std::lock_guard<std::mutex> dlk(context->drainMutex);context->pending.fetch_sub(1);}
-            context->drained.notify_all();
+            context->release();
             auto value=serializeResponse(result,id);
             reply(raw,value.c_str());
         }
@@ -542,11 +509,7 @@ bool end(const char *owner) {
     if(deviceAction){int status=200,length=0;const char *type=nullptr;free(deviceAction(owner,0,"session.cancel","{}",&status,&length,&type));}
     // Do not hold the bridge mutex while draining native work. A failed drain
     // stays pending and cannot produce a device retirement acknowledgement.
-    if(first) {
-        auto until=std::chrono::steady_clock::now()+std::chrono::milliseconds(1500);
-        std::unique_lock<std::mutex> dlk(context->drainMutex);
-        context->drained.wait_until(dlk,until,[&]{return context->pending.load()==0;});
-    }
+    if(first) context->drain(std::chrono::milliseconds(1500));
     if(context->pending.load()!=0)return false;
     {
         std::lock_guard<std::mutex> gate(context->gate);

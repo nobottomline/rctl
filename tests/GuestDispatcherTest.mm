@@ -120,6 +120,56 @@ int main() {
         assert(recovered["id"]==72&&recovered["result"].contains("items"));
         assert(response(malformed->owner.c_str(), R"({"id":73,"op":"files.list","args":null})")["error"]=="invalid_request");
         assert(end(malformed->owner.c_str()));
+        // A ~48 KB body nested ~24,000 deep used to overflow the dispatch
+        // worker's stack while its arguments were copied or serialized; it is
+        // refused before parsing now, and the session keeps working.
+        auto deep=std::make_shared<Context>();
+        deep->owner="deep-owner";deep->deadline=now()+20;
+        deep->rights={"files.list","files.delete"};
+        deep->exchange=std::make_unique<rctl::GuestFiles>(open(directory,O_RDONLY|O_DIRECTORY));
+        contexts[deep->owner]=deep;
+        const std::string open(24000,'['),close(24000,']');
+        for(const std::string &body:{
+                "{\"id\":81,\"op\":\"confirmation.issue\",\"args\":{\"operation\":\"files.delete\",\"args\":{\"z\":"+open+close+"}}}",
+                "{\"id\":82,\"op\":\"files.list\",\"args\":{\"z\":"+open+close+"}}",
+                "{\"id\":83,\"op\":\"files.list\",\"args\":{\"z\":"+std::string(16,'[')+std::string(16,']')+"}}"}) {
+            assert(body.size()<=49152);
+            auto refused=response(deep->owner.c_str(),body);
+            assert(refused["error"]=="invalid_request");
+        }
+        auto shallow=response(deep->owner.c_str(),"{\"id\":84,\"op\":\"files.list\",\"args\":{\"z\":"+std::string(14,'[')+std::string(14,']')+"}}");
+        assert(shallow["id"]==84&&shallow["result"].contains("items"));
+        assert(deep->pending==0&&end(deep->owner.c_str()));
+
+        // Owner input preemption reports input_in_use for input.text without
+        // ending the live guest session; non-input operations keep working and
+        // input.text recovers once the owner finishes.
+        static bool ownerInputBusy = true;
+        ownerInputBusy = true;
+        deviceAction = +[](const char *, double, const char *op, const char *, int *st, int *, const char **) -> char * {
+            if (!strcmp(op, "input.text")) {
+                if (ownerInputBusy) { *st = 409; return strdup("{\"error\":\"input_in_use\"}"); }
+                return strdup("{\"ok\":true}");
+            }
+            return strdup("{\"ok\":true}");
+        };
+        auto preempted = std::make_shared<Context>();
+        preempted->owner = "preempted-guest";
+        preempted->deadline = now() + 20;
+        preempted->rights = {"input.text", "files.list"};
+        preempted->exchange = std::make_unique<rctl::GuestFiles>(::open(directory, O_RDONLY | O_DIRECTORY));
+        contexts[preempted->owner] = preempted;
+        accessCurrent = true;
+        auto busyReply = response(preempted->owner.c_str(), R"({"id":90,"op":"input.text","args":{"text":"hi"}})");
+        assert(busyReply["id"] == 90 && busyReply["error"] == "input_in_use");
+        assert(!preempted->ended && preempted->pending == 0);
+        auto listWhileBusy = response(preempted->owner.c_str(), R"({"id":91,"op":"files.list","args":{}})");
+        assert(listWhileBusy["id"] == 91 && listWhileBusy["result"].contains("items"));
+        ownerInputBusy = false;
+        auto resumedReply = response(preempted->owner.c_str(), R"({"id":92,"op":"input.text","args":{"text":"hi"}})");
+        assert(resumedReply["id"] == 92 && resumedReply["result"]["ok"] == true);
+        assert(!preempted->ended && end(preempted->owner.c_str()));
+        deviceAction = nullptr;
         std::filesystem::remove_all(root);
     }
 }

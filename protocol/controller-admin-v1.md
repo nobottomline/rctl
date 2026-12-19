@@ -49,6 +49,14 @@ Revoking the controller, removing `relay.admin` or deleting the profile ends
 administrative access on the next request, because every request re-reads the
 controller's current scopes.
 
+Revoking a controller and a permission change that alters its scopes answer
+`disconnect_confirmed`, like guest revocation: `true` once every device that
+had a session of that controller acknowledged its retirement within the relay's
+bound (or there was none), `false` when access is denied at the relay but a
+device has not confirmed yet, in which case its lease ends the session within
+about 20 seconds. Relays that predate the field omit it; clients show nothing
+about the device for a missing field.
+
 ## Negotiation
 
 The relay advertises `controller.relay_admin_v1` in `/v1/capabilities`
@@ -86,7 +94,7 @@ for relay updates.
 | `GET controllers` | same | |
 | `POST controller-pairings` | same | `relay.admin` rejected, see Authority |
 | `POST controller-pairings/{id}/revoke` | same | |
-| `POST controllers/{id}/{rename,permissions,revoke,delete}`, `POST controllers/clear-history` | same | permission edits keep `relay.admin` membership |
+| `POST controllers/{id}/{rename,permissions,revoke,delete}`, `POST controllers/clear-history` | same | permission edits keep `relay.admin` membership; revoke and permissions report `disconnect_confirmed` |
 | `GET guest-grants` | same | |
 | `POST guest-grants`, `POST guest-grants/{id}/{permissions,revoke,delete}`, `POST guest-grants/revoke-all` | same | invitation URL returned once |
 | `GET devices/{id}/info` | `GET /proxy/devices/{id}/v1/deviceinfo` | typed, see below |

@@ -98,7 +98,7 @@ final class RelayAdminControllersScreenTests: XCTestCase {
 
         let segments = try XCTUnwrap(shown("admin-controllers-segments", in: section) as? RCSegmentedControl)
         segments.onChange?(1)
-        try await settle(0.4)
+        try await awaitCondition("revoked segment renders") { self.shown("admin-controller-ctl_demo_lost", in: section) != nil }
         XCTAssertNotNil(shown("admin-controller-ctl_demo_lost", in: section))
         XCTAssertNotNil(shown("admin-controllers-footnote", in: section))
         XCTAssertNotNil(shown("admin-controllers-clear-history", in: section))
@@ -111,7 +111,7 @@ final class RelayAdminControllersScreenTests: XCTestCase {
         try await show(section)
         try await harness.model.controllers.revoke(id: "ctl_demo_field")
         await harness.model.controllers.refresh()
-        try await settle()
+        try await awaitCondition("revoked controller leaves Authorized") { self.shown("admin-controller-ctl_demo_field", in: section) == nil }
         let segments = try XCTUnwrap(shown("admin-controllers-segments", in: section) as? RCSegmentedControl)
         XCTAssertEqual(segments.items.map(\.title), ["Authorized 2", "Revoked 2"])
         XCTAssertEqual(segments.selectedIndex, 0, "The chosen segment stays")
@@ -243,7 +243,7 @@ final class RelayAdminControllersScreenTests: XCTestCase {
         let editor = try await editor()
         try await harness.service.relay.revokeController(id: "ctl_demo_field")
         await harness.model.controllers.refresh()
-        try await settle()
+        try await awaitCondition("editor becomes unavailable") { self.shown("admin-permissions-unavailable", in: editor) != nil }
         XCTAssertNotNil(shown("admin-permissions-unavailable", in: editor))
         XCTAssertNil(shown("admin-permissions-save", in: editor))
     }
@@ -308,7 +308,10 @@ final class RelayAdminControllersScreenTests: XCTestCase {
         let (code, _) = try await codeScreen()
         harness.service.fail("revokeControllerPairing", with: ControllerClientError.http(status: 500, code: "pairing_revoke_failed"))
         tap(shown("admin-pairing-done", in: code))
-        try await settle(0.3)
+        try await awaitCondition("failed close settles") {
+            self.harness.service.count("revokeControllerPairing") == 1
+                && (self.shown("admin-pairing-done", in: code) as? UIControl)?.isEnabled == true
+        }
         XCTAssertTrue(navigation.topViewController === code, "An open code is not left behind unseen")
         tap(shown("admin-pairing-done", in: code))
         try await awaitCondition("closed on retry") { [navigation] in navigation?.topViewController !== code }
@@ -326,7 +329,7 @@ final class RelayAdminControllersScreenTests: XCTestCase {
         let (code, pairing) = try await codeScreen()
         harness.service.relay.claimPairing(id: pairing.pairingID, name: "Studio iPad", idiom: "pad")
         await harness.model.controllers.refresh()
-        try await settle()
+        try await awaitCondition("claimed confirmation shown") { self.shown("admin-pairing-paired", in: code) != nil }
         XCTAssertNotNil(shown("admin-pairing-paired", in: code))
         XCTAssertNil(shown("admin-pairing-qr", in: code), "The code is gone once claimed")
         XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled, "Nothing to scan: the screen may sleep again")

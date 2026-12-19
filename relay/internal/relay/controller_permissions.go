@@ -79,6 +79,7 @@ func (s *server) handleUpdateControllerPermissions(w http.ResponseWriter, r *htt
 		}
 	}
 	changed := string(oldJSON) != string(encoded)
+	var closing []*signalConnection
 	if changed {
 		res, err := s.db.ExecContext(r.Context(), `UPDATE controllers SET scopes_json=?,authorization_revision=authorization_revision+1 WHERE id=? AND status='active' AND authorization_revision=?`, string(encoded), id, revision)
 		if err != nil {
@@ -92,14 +93,17 @@ func (s *server) handleUpdateControllerPermissions(w http.ResponseWriter, r *htt
 			return
 		}
 		revision++
-		s.closeControllerSignals(id)
+		closing = s.closeControllerSignals(id)
 	}
 	s.controllerGrantsMu.Unlock()
+	// The grant is already denied at the relay; this reports whether every
+	// device has also retired the controller's existing sessions.
+	confirmed := waitSignalConnections(closing)
 	if changed {
 		s.audit(r, "controller_permissions_changed", "controller_id", id, "previous_scopes", normalizedOld, "scopes", scopes, "authorization_revision", revision)
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "scopes": scopes, "authorization_revision": revision, "changed": changed})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "scopes": scopes, "authorization_revision": revision, "changed": changed, "disconnect_confirmed": confirmed})
 }
 
 func (s *server) controllerGrantCurrent(ctx context.Context, id string, revision int64) bool {

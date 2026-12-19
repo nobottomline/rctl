@@ -93,7 +93,8 @@ final class RelayAdminControllersStore: RelayAdminStore<[RelayAdminController]> 
         return known + controller.unrecognizedScopes.filter { !known.contains($0) }
     }
 
-    func revoke(id: String) async throws {
+    @discardableResult
+    func revoke(id: String) async throws -> RelayAdminControllerRevocation {
         try await mutate("revoke:\(id)") { try await $0.revokeController(id: id) }
     }
 

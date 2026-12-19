@@ -46,9 +46,17 @@ When `/v1/audio_capture?on=1` is called, `rctld`:
 6. restarts `mediaserverd`;
 7. resumes video and sends a stream reset to the browser.
 
-When `/v1/audio_capture?on=0` is called, or when the last viewer disconnects,
-`rctld` removes active files and markers, restarts `mediaserverd` only if needed,
-and marks audio capture as inactive.
+Playback capture is shared among owner-class listeners: the LAN owner (one
+listener for every local client) and each scoped native controller session
+that called `audio.playback.start` over
+[controller operations](../protocol/controller-operations-v1.md).
+`/v1/audio_capture?on=1` still (re)starts capture. When `/v1/audio_capture?on=0`
+is called and no controller is listening, when the last controller listener
+stops or ends, or when the last viewer disconnects, `rctld` removes active files
+and markers, restarts `mediaserverd` only if needed, and marks audio capture as
+inactive. `on=0` never stops a capture a controller still listens to. The room
+microphone (`/v1/mic_capture`) follows the same rule. A guest reservation stays
+exclusive: owner-class starts are refused while a guest holds it.
 
 `postinst` also removes active audio payloads and markers during package install
 or upgrade. Audio capture must always start explicitly; it is never left active

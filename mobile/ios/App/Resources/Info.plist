@@ -26,6 +26,10 @@
 	<string>Confirm it is you before pairing controllers, approving devices or changing relay access.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Scan a one-time controller pairing code from your relay.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Talk sends your voice from this phone to the device you control, only while you hold Talk on.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Save screenshots, photos, videos and recordings from the device you control to your library.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Find rctl devices on your local network and connect to devices you select or add by address.</string>
 	<key>NSBonjourServices</key>

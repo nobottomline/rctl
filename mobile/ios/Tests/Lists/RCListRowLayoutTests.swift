@@ -258,6 +258,42 @@ final class RCListRowLayoutTests: XCTestCase {
         let row = RCListRow(content: .init(title: "Workshop iPad", glyph: .tablet, trailing: .badge(text: "Offline", tone: .neutral, busy: false), appearsEnabled: false))
         row.onTap = { taps += 1 }
         row.haptic = nil
+        XCTAssertFalse(row.accessibilityTraits.contains(.notEnabled), "appearsEnabled is visual only")
+        XCTAssertTrue(row.accessibilityActivate())
+        XCTAssertEqual(taps, 1)
+    }
+
+    func testDisabledRowExposesNotEnabledAndPreservesSelected() {
+        var taps = 0
+        let row = RCListRow(content: .init(title: "Warm", trailing: .check))
+        row.onTap = { taps += 1 }
+        row.haptic = nil
+
+        XCTAssertTrue(row.accessibilityTraits.contains(.button))
+        XCTAssertTrue(row.accessibilityTraits.contains(.selected))
+        XCTAssertFalse(row.accessibilityTraits.contains(.notEnabled))
+
+        row.isEnabled = false
+        XCTAssertTrue(row.accessibilityTraits.contains(.button))
+        XCTAssertTrue(row.accessibilityTraits.contains(.selected))
+        XCTAssertTrue(row.accessibilityTraits.contains(.notEnabled))
+        XCTAssertFalse(row.accessibilityActivate())
+        XCTAssertEqual(taps, 0)
+
+        // Reconfiguring a disabled row must keep `.notEnabled` and update `.selected`.
+        row.configure(.init(title: "Cool", trailing: .chevron))
+        XCTAssertTrue(row.accessibilityTraits.contains(.button))
+        XCTAssertFalse(row.accessibilityTraits.contains(.selected))
+        XCTAssertTrue(row.accessibilityTraits.contains(.notEnabled))
+
+        row.configure(.init(title: "Cool", trailing: .check, appearsEnabled: false))
+        XCTAssertTrue(row.accessibilityTraits.contains(.selected))
+        XCTAssertTrue(row.accessibilityTraits.contains(.notEnabled))
+
+        row.isEnabled = true
+        XCTAssertTrue(row.accessibilityTraits.contains(.button))
+        XCTAssertTrue(row.accessibilityTraits.contains(.selected))
+        XCTAssertFalse(row.accessibilityTraits.contains(.notEnabled), "Re-enabling clears .notEnabled even when appearsEnabled is false")
         XCTAssertTrue(row.accessibilityActivate())
         XCTAssertEqual(taps, 1)
     }

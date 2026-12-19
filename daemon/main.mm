@@ -41,6 +41,7 @@
 #import <stdlib.h>
 #import <mach-o/dyld.h>
 #import "net/HttpStreamServer.h"
+#include "net/AtomicFileWrite.h"
 #import "net/RelayClient.h"
 #import "config/LocalAccess.h"
 #import "config/RelayInstall.h"
@@ -50,6 +51,12 @@
 #include "input/PointerLease.h"
 #import "net/WebRTCBridge.h"
 #import "net/GuestDispatcher.h"
+#import "net/ControllerDispatcher.h"
+#include "net/CaptureResources.h"
+#include "net/ControllerTransfer.h"
+#include "net/QueryDecode.h"
+#include "security/ControllerFiles.h"
+#include "protocol/ControllerOperations.generated.h"
 #include <streambuf>
 #include <nlohmann/json.hpp>
 #include <mutex>
@@ -181,6 +188,8 @@ static pthread_mutex_t gAdaptLock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  gAdaptCond = PTHREAD_COND_INITIALIZER;
 static int gBitrateCeiling = 20000000;   // ceiling from the last /config preset
 static int gBitrateCurrent = 20000000;   // live adapted bitrate sent to SB
+static int gQualityFps = 30;             // last explicit encoder profile (SpringBoard defaults
+static double gQualityScale = 1.0;       // until the first one); guarded by gAdaptLock
 static rctl_ipc        *gSB    = NULL;                       // current SB connection
 static pthread_mutex_t  gSBLock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t  gAudioCtlLock = PTHREAD_MUTEX_INITIALIZER;
@@ -189,6 +198,7 @@ static bool             gAudioCaptureDesired = false;
 static pthread_mutex_t  gAudioOutputLock = PTHREAD_MUTEX_INITIALIZER;
 static bool             gDeviceAudioEnabled = true;
 static double           gSavedDeviceVolume = 0.5;
+static std::string      gDeviceAudioWriter;   // controller session that muted the speaker; gAudioOutputLock
 static std::mutex       gCamUploadMutex;
 static std::condition_variable gCamUploadCond;
 static uint64_t         gCamUploadGen = 0;
@@ -562,14 +572,24 @@ static void on_files_message(const uint8_t *data, size_t len, int is_binary, voi
     }
 }
 
-static void on_reconfigure(void *ctx, int fps, double scale, int bitrate) {
+// One shared encoder serves every viewer. LAN /config, the remote WebRTC
+// default and controller screen.quality.set all apply it here, so the last
+// explicit writer wins and every state channel learns the current profile.
+static void apply_encode_profile(int fps, double scale, int bitrate) {
     rctl_ipc_config m = { (int32_t)fps, scale, (int32_t)bitrate };
     send_to_sb(RCTL_MSG_CONFIG, &m, sizeof m);
     pthread_mutex_lock(&gAdaptLock);
     gBitrateCeiling = bitrate;       // the preset is the ceiling the loop adapts under
     gBitrateCurrent = bitrate;
+    gQualityFps = fps;
+    gQualityScale = scale;
     pthread_mutex_unlock(&gAdaptLock);
     rctl_http_signal_reset(gHttp);   // stream resolution/SPS will change
+    rctl_webrtc_set_quality(fps, scale, bitrate);
+}
+
+static void on_reconfigure(void *ctx, int fps, double scale, int bitrate) {
+    apply_encode_profile(fps, scale, bitrate);
 }
 
 // ---- REST automation plane (/v1/*) --------------------------------------
@@ -603,6 +623,11 @@ static bool gStreamViewers = false;             // any /stream client
 static bool gWebrtcViewers = false;             // any WebRTC video channel
 static bool gCameraWebrtcViewers = false;        // any WebRTC camera channel
 static bool gCameraLive = false;                 // camera owns the hardware encoder budget
+// A guest's typed camera.live reservation keeps the camera on independently of
+// WebRTC camera viewers; a viewer leaving must not stop a capture it does not
+// own. Only touched on gAuto.
+static bool gGuestCameraDemand = false;
+static void release_idle_playback(int generation);
 static int gCameraLeaseGen = 0;
 static void send_media_state(bool screen_capture, bool keep_awake) {
     uint8_t state[2] = { screen_capture ? (uint8_t)1 : (uint8_t)0,
@@ -623,7 +648,9 @@ static void apply_active(void) {
     else AFTER(4.0, ^{
         if (gen == gSessionGen) {
             send_media_state(false, false);
-            audio_capture_set(false, NULL, 0);
+            // Releasing the idle listen takes the capture reservation mutex,
+            // which a guest may hold while waiting on gAuto; never wait here.
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ release_idle_playback(gen); });
         }
     });
 }
@@ -662,6 +689,7 @@ static void on_camera_lease_expired(void) {
             return;
         }
         gCameraLive = false;
+        gGuestCameraDemand = false;   // the watchdog already stopped that capture
         // Let the foreground app tear down AVCapture/VideoToolbox before asking
         // SpringBoard to recreate its screen encoder. Re-enabling camera during
         // the grace period cancels the resume through the state check.
@@ -678,7 +706,7 @@ static void on_webrtc_camera_viewers(bool any) {
             apply_active();
             rctl_camera_set_active(true);
             renew_webrtc_camera_lease(generation);
-        } else {
+        } else if (!gGuestCameraDemand) {
             rctl_camera_set_active(false);
             gCameraLive = false;
             AFTER(0.75, ^{ if (!gCameraLive) apply_active(); });
@@ -698,12 +726,7 @@ static void on_webrtc_viewers(bool any) {
             // frames and NACK repairs loss, so this stays robust. RCTL_MSG_CONFIG
             // recreates the encoder; gate on !gStreamViewers so a LAN viewer (which
             // sends its own /config) always keeps full resolution.
-            rctl_ipc_config m = { 60, 0.5, 5000000 };
-            pthread_mutex_lock(&gAdaptLock);
-            gBitrateCeiling = 5000000;
-            gBitrateCurrent = 5000000;
-            pthread_mutex_unlock(&gAdaptLock);
-            send_to_sb(RCTL_MSG_CONFIG, &m, sizeof m);
+            apply_encode_profile(60, 0.5, 5000000);
             send_to_sb(RCTL_MSG_KEYFRAME, NULL, 0);
         }
     });
@@ -1054,13 +1077,18 @@ static void pump_audio_frames_fd(int fd) {
     }
 }
 
+// Lenient decoding for text parameters (typed text, alerts, URLs, read-only
+// listings). A '%' without two hex digits stays literal instead of becoming
+// a NUL that silently cuts the value; file writes use rctl::net::queryValue.
 static void url_decode(const char *in, char *out, size_t outsz) {
     size_t o = 0;
     for (size_t i = 0; in[i] && o + 1 < outsz; i++) {
         char c = in[i];
         if (c == '+') out[o++] = ' ';
-        else if (c == '%' && in[i+1] && in[i+2]) {
-            char h[3] = { in[i+1], in[i+2], 0 }; out[o++] = (char)strtol(h, NULL, 16); i += 2;
+        else if (c == '%' && rctl::net::hexNibble((unsigned char)in[i+1]) >= 0 && rctl::net::hexNibble((unsigned char)in[i+2]) >= 0) {
+            const char decoded = (char)((rctl::net::hexNibble((unsigned char)in[i+1]) << 4) | rctl::net::hexNibble((unsigned char)in[i+2]));
+            if (!decoded) break;   // an encoded NUL ends the value, as it always did
+            out[o++] = decoded; i += 2;
         } else out[o++] = c;
     }
     out[o] = 0;
@@ -1445,8 +1473,9 @@ static bool rctl_safe_id(const char *s) {
 // Enable/disable a tweak by renaming its .dylib + .plist to/from a .disabled
 // suffix (Substrate only loads *.dylib, so this cleanly stops injection without
 // the "no plist -> loads globally" footgun). Takes effect on the next respring.
-// Returns NULL for a path outside a tweak dir so the caller can 400.
-static char *rctl_tweak_toggle(const char *cpath, int on) {
+// Returns NULL for a path outside a tweak dir so the caller can 400; a failed
+// rename sets *status to 500 with {"ok":false}.
+static char *rctl_tweak_toggle(const char *cpath, int on, int *status) {
     NSString *path = [NSString stringWithUTF8String:cpath] ?: @"";
     if (!([path containsString:@"/DynamicLibraries/"] || [path containsString:@"/TweakInject/"])) return NULL;
     if (!([path hasSuffix:@".dylib"] || [path hasSuffix:@".dylib.disabled"])) return NULL;
@@ -1455,15 +1484,20 @@ static char *rctl_tweak_toggle(const char *cpath, int on) {
     NSString *pl = [[dy substringToIndex:dy.length - @".dylib".length] stringByAppendingString:@".plist"];
     NSString *plD = [pl stringByAppendingString:@".disabled"];
     NSFileManager *fm = [NSFileManager defaultManager];
-    if (on) {
-        if ([fm fileExistsAtPath:dyD]) [fm moveItemAtPath:dyD toPath:dy error:nil];
-        if ([fm fileExistsAtPath:plD]) [fm moveItemAtPath:plD toPath:pl error:nil];
-    } else {
-        if ([fm fileExistsAtPath:dy]) [fm moveItemAtPath:dy toPath:dyD error:nil];
-        if ([fm fileExistsAtPath:pl]) [fm moveItemAtPath:pl toPath:plD error:nil];
+    NSString *dylibFrom = on ? dyD : dy, *dylibTo = on ? dy : dyD;
+    NSString *plistFrom = on ? plD : pl, *plistTo = on ? pl : plD;
+    // A rename that fails is reported, not answered with ok; a half-renamed
+    // pair is put back so the tweak keeps a consistent state.
+    BOOL movedDylib = NO, ok = YES;
+    if ([fm fileExistsAtPath:dylibFrom]) ok = movedDylib = [fm moveItemAtPath:dylibFrom toPath:dylibTo error:nil];
+    if (ok && [fm fileExistsAtPath:plistFrom] && ![fm moveItemAtPath:plistFrom toPath:plistTo error:nil]) {
+        ok = NO;
+        if (movedDylib) [fm moveItemAtPath:dylibTo toPath:dylibFrom error:nil];
     }
-    NSData *jd = [NSJSONSerialization dataWithJSONObject:@{ @"ok": @YES, @"enabled": @(on != 0) } options:0 error:nil];
-    return copy_nsdata_cstr(jd, "{\"ok\":true}");
+    if (!ok) *status = 500;
+    NSDictionary *reply = ok ? @{ @"ok": @YES, @"enabled": @(on != 0) } : @{ @"ok": @NO, @"error": @"tweak_change_failed" };
+    NSData *jd = [NSJSONSerialization dataWithJSONObject:reply options:0 error:nil];
+    return copy_nsdata_cstr(jd, ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"tweak_change_failed\"}");
 }
 
 // Which installed package owns a file (dpkg's .list DB). Used to turn "remove this
@@ -1701,6 +1735,9 @@ static char *rctl_pkg_meta_json(const char *cid) {
 }
 
 #include "GuestCameraTicket.inc"
+// Owner-class capture ownership (LAN and controller sessions); guarded by
+// guestResourcesMutex together with the guest reservations it is checked against.
+static rctl::CaptureRegistry gCaptureRegistry;
 
 static char *rest_handler(void *ctx, const char *method, const char *content_type,
                           const char *path, const char *query, const char *body,
@@ -1720,6 +1757,13 @@ static char *rest_handler(void *ctx, const char *method, const char *content_typ
         captureReservation=std::unique_lock<std::mutex>(guestResourcesMutex);
         if(guestResources.count(captureResource) || (!strcmp(path,"/v1/cam_record") && guestResources.count("camera"))) {
             *status=409;return strdup("{\"error\":\"guest_resource_in_use; revoke guest access first\"}");
+        }
+        // A recording is one artifact; a controller session owns it until it
+        // discards it or ends. Status reads stay available.
+        const bool micRecord = !strcmp(path,"/v1/mic_record"), camRecord = !strcmp(path,"/v1/cam_record");
+        if((micRecord || camRecord) && (strstr(query,"on=") || strstr(query,"discard=")) &&
+           gCaptureRegistry.reserved(micRecord ? rctl::ExclusiveCapture::MicRecord : rctl::ExclusiveCapture::CameraRecord)) {
+            *status=409;return strdup("{\"error\":\"controller_resource_in_use\"}");
         }
     }
     const bool destructive = !strcmp(path, "/v1/confirmation") || !strcmp(path, "/v1/rm") ||
@@ -1843,7 +1887,19 @@ static char *rest_handler(void *ctx, const char *method, const char *content_typ
         }
         char err[128] = {0};
         bool on = strstr(query, "on=1") != NULL;
-        if (!audio_capture_set(on, err, sizeof(err))) {
+        // The LAN owner is one listener beside controller sessions: on=1 still
+        // (re)starts the capture, but on=0 stops it only if nobody else listens.
+        const auto lan = rctl::CaptureRegistry::lanPrincipal;
+        bool ok = true;
+        if (on) {
+            gCaptureRegistry.listen(rctl::SharedCapture::Playback, lan, audio_capture_desired());
+            ok = audio_capture_set(true, err, sizeof(err));
+            if (!ok && gCaptureRegistry.unlisten(rctl::SharedCapture::Playback, lan, audio_capture_desired()))
+                audio_capture_set(false, NULL, 0);
+        } else if (gCaptureRegistry.unlisten(rctl::SharedCapture::Playback, lan, audio_capture_desired())) {
+            ok = audio_capture_set(false, err, sizeof(err));
+        }
+        if (!ok) {
             *status = 500;
             char out[192];
             snprintf(out, sizeof(out), "{\"ok\":false,\"error\":\"%s\"}", err[0] ? err : "audio capture failed");
@@ -1859,6 +1915,9 @@ static char *rest_handler(void *ctx, const char *method, const char *content_typ
         if(guestResources.count("output")){*status=409;return strdup("{\"error\":\"guest_resource_in_use\"}");}
         bool deviceOn = strstr(query, "device=0") || strstr(query, "mode=browser") ? false : true;
         set_device_audio_enabled(deviceOn);
+        pthread_mutex_lock(&gAudioOutputLock);
+        gDeviceAudioWriter.clear();   // the LAN owner's choice is not restored by a controller's end
+        pthread_mutex_unlock(&gAudioOutputLock);
         return audio_output_status_json();
     } else if (!strcmp(path, "/v1/clipboard")) {
         if (body && body[0]) {            // POST body -> set the pasteboard
@@ -1934,7 +1993,7 @@ static char *rest_handler(void *ctx, const char *method, const char *content_typ
         if (!rctl_destructive_normalize_path(target.fileSystemRepresentation, normalized, sizeof(normalized))) {
             *status = 400; return rctl_json_error("invalid_tweak_path");
         }
-        char *r = rctl_tweak_toggle(normalized, enabled.boolValue ? 1 : 0);
+        char *r = rctl_tweak_toggle(normalized, enabled.boolValue ? 1 : 0, status);
         if (r) return r;
         *status = 400; return strdup("{\"error\":\"not a tweak path\"}");
     } else if (!strcmp(path, "/v1/owner")) {          // which package owns a file
@@ -1973,32 +2032,21 @@ static char *rest_handler(void *ctx, const char *method, const char *content_typ
         if (!get_param(query, "path", raw, sizeof raw)) { *status = 400; return strdup("{\"error\":\"path required\"}"); }
         url_decode(raw, dir, sizeof dir);
         return list_dir(dir, status);
-    } else if (!strcmp(path, "/v1/pull")) {       // download a file -> raw bytes
-        char raw[1024], file[1024];
-        if (!get_param(query, "path", raw, sizeof raw)) { *status = 400; return strdup("{\"error\":\"path required\"}"); }
-        url_decode(raw, file, sizeof file);
-        struct stat st;
-        if (stat(file, &st) != 0) { *status = 404; return strdup("{\"error\":\"not found\"}"); }
-        if (S_ISDIR(st.st_mode))  { *status = 400; return strdup("{\"error\":\"is a directory\"}"); }
-        if (st.st_size > (64 << 20)) { *status = 400; return strdup("{\"error\":\"too large (>64MB)\"}"); }
-        FILE *f = fopen(file, "rb");
-        if (!f) { *status = 500; return strdup("{\"error\":\"cannot open\"}"); }
-        long sz = st.st_size; char *buf = (char *)malloc(sz > 0 ? (size_t)sz : 1);
-        if (!buf) { fclose(f); *status = 500; return strdup("{\"error\":\"out_of_memory\"}"); }
-        size_t rd = fread(buf, 1, (size_t)sz, f); fclose(f);
-        *out_len = (int)rd; *out_ctype = "application/octet-stream";
-        return buf;
-    } else if (!strcmp(path, "/v1/push")) {       // upload: POST body bytes -> file
-        char raw[1024], file[1024];
-        if (!get_param(query, "path", raw, sizeof raw)) { *status = 400; return strdup("{\"error\":\"path required\"}"); }
-        url_decode(raw, file, sizeof file);
-        FILE *f = fopen(file, "wb");
-        if (!f) { *status = 500; return strdup("{\"error\":\"cannot write\"}"); }
-        bool write_ok = true;
-        if (body_len > 0) {
-            write_ok = (fwrite(body, 1, (size_t)body_len, f) == (size_t)body_len) && (ferror(f) == 0);
+    } else if (!strcmp(path, "/v1/pull")) {       // GET /v1/pull streams in HttpStreamServer.mm
+        *status = 405; return strdup("{\"error\":\"use_get\"}");
+    } else if (!strcmp(path, "/v1/push")) {       // upload: POST body bytes -> atomic file write
+        if (strcmp(method, "POST")) { *status = 405; return strdup("{\"error\":\"use_post\"}"); }
+        // Strict decoding shared with /v1/pull: an invalid escape, a NUL or a
+        // value that does not fit is refused instead of naming another file.
+        char file[1024];
+        switch (rctl::net::queryValue(query, "path", file, sizeof file)) {
+        case rctl::net::QueryValue::Missing: *status = 400; return strdup("{\"error\":\"path required\"}");
+        case rctl::net::QueryValue::Invalid: *status = 400; return strdup("{\"error\":\"invalid path\"}");
+        case rctl::net::QueryValue::Found: break;
         }
-        if (fclose(f) != 0 || !write_ok) { *status = 500; return strdup("{\"error\":\"write failed\"}"); }
+        const auto rc = rctl::fs::atomicWriteFile(file, body, body_len > 0 ? (size_t)body_len : 0);
+        if (rc == rctl::fs::AtomicWriteStatus::CannotOpen) { *status = 500; return strdup("{\"error\":\"cannot write\"}"); }
+        if (rc != rctl::fs::AtomicWriteStatus::Ok) { *status = 500; return strdup("{\"error\":\"write failed\"}"); }
         char out[96]; snprintf(out, sizeof out, "{\"ok\":true,\"bytes\":%d}", body_len);
         return strdup(out);
     } else if (!strcmp(path, "/v1/rm")) {
@@ -2145,8 +2193,18 @@ static char *rest_handler(void *ctx, const char *method, const char *content_typ
     } else if (!strcmp(path, "/v1/mic_capture")) {    // listen to the iPad mic ANYTIME (daemon-side RemoteIO capture)
         char onp[8]; int on = 0;
         if (get_param(query, "on", onp, sizeof onp) && onp[0] == '1') on = 1;
-        bool active = rctl_mic_set_listen(on != 0);
-        if (on && !active) { *status = 500; return strdup("{\"error\":\"mic capture failed (see /tmp/rctld.log)\"}"); }
+        // Shared with controller sessions like playback capture above.
+        const auto lan = rctl::CaptureRegistry::lanPrincipal;
+        if (on) {
+            gCaptureRegistry.listen(rctl::SharedCapture::RoomMic, lan, rctl_mic_listen_wanted());
+            if (!rctl_mic_set_listen(true)) {
+                gCaptureRegistry.unlisten(rctl::SharedCapture::RoomMic, lan, false);
+                if (!gCaptureRegistry.listenerCount(rctl::SharedCapture::RoomMic)) rctl_mic_set_listen(false);
+                *status = 500; return strdup("{\"error\":\"mic capture failed (see /tmp/rctld.log)\"}");
+            }
+        } else if (gCaptureRegistry.unlisten(rctl::SharedCapture::RoomMic, lan, rctl_mic_listen_wanted())) {
+            rctl_mic_set_listen(false);
+        }
         // -> default {"ok":true}
     } else if (!strcmp(path, "/v1/mic_record")) {     // record the iPad mic to a file; download later via the files channel
         char onp[8], dp[8];
@@ -2256,6 +2314,21 @@ static char *rest_handler(void *ctx, const char *method, const char *content_typ
     return strdup("{\"ok\":true}");
 }
 #include "GuestDeviceAdapter.inc"
+#include "ControllerDeviceAdapter.inc"
+
+// Runs after apply_active found no viewer for `generation`. A viewer that
+// arrived since, or a guest's exclusive playback reservation, keeps the
+// capture. Only the LAN owner's listen ends; a controller that still listens
+// keeps it (registry releaseIdle). Checked under the reservation mutex, then
+// on gAuto (the existing lock order), so a capture started in between is never
+// torn down.
+static void release_idle_playback(int generation) {
+    std::lock_guard<std::mutex> lock(guestResourcesMutex);
+    __block bool idle = false;
+    dispatch_sync(gAuto, ^{ idle = generation == gSessionGen; });
+    if (!idle || guestResources.count("playback")) return;
+    if (gCaptureRegistry.releaseIdle(rctl::SharedCapture::Playback, audio_capture_desired())) audio_capture_set(false, NULL, 0);
+}
 
 
 // Accept the SB agent, pump its messages to the HTTP server, re-accept on drop.
@@ -2802,7 +2875,6 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         configure_memory_limit();
         dlog("rctld started");
-        rctl_relay_start();
 
         // Port 8080 may briefly still be held by the old SpringBoard-hosted server
         // during an upgrade respring — retry the bind instead of dying.
@@ -2826,6 +2898,11 @@ int main(int argc, char **argv) {
         rctl_webrtc_set_pointer_cb(on_webrtc_pointer);
         rctl_webrtc_set_guest_input_cb(on_guest_input, on_guest_end);
         rctl_guest_dispatcher_init(guest_device_action);
+        // Temporary controller uploads a previous daemon left mid-transfer.
+        mkdir("/var/mobile/Library/Caches/com.greatlove.rctl", 0755);
+        rctl::transfer::setJournalDirectory("/var/mobile/Library/Caches/com.greatlove.rctl/controller-uploads");
+        if (unsigned orphans = rctl::transfer::recoverJournal()) NSLog(@"[rctld] removed %u interrupted controller uploads", orphans);
+        rctl_controller_dispatcher_init(controller_device_action);
         guest_recording_limits_init();
         rctl_webrtc_set_files_cb(on_files_message);                 // file transfer over the files DataChannel
         dlog(localAccessEnabled ? "http listening on LAN :8080" : "http listening on loopback :8080");
@@ -2850,6 +2927,10 @@ int main(int argc, char **argv) {
         // Publish policy-changing REST only after discovery startup, so an early
         // Relay-only request cannot be followed by a stale LAN advertisement.
         rctl_http_set_rest(gHttp, rest_handler, NULL);
+        // The relay starts last: its first session must find gAuto, the upload
+        // journal recovered and every guest/controller dispatcher installed,
+        // since the device already advertises those features.
+        rctl_relay_start();
         dispatch_main();
     }
     return 0;

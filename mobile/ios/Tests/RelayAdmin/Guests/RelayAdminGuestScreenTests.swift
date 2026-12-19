@@ -82,6 +82,7 @@ final class RelayAdminGuestScreenTests: XCTestCase {
         let section = RelayAdminGuestAccessViewController(environment: environment, presentation: .pushed)
         _ = host([section])
         try await awaitCondition("grants load") { section.listState != nil }
+        section.renderer.renderNow()
         settle()
         XCTAssertTrue(isShown(find("admin-guest-gst_demo_support", in: section.view)))
         XCTAssertTrue(isShown(find("admin-guest-gst_demo_neighbor", in: section.view)))
@@ -94,6 +95,7 @@ final class RelayAdminGuestScreenTests: XCTestCase {
         let segmented = try XCTUnwrap(find("guest-segment", in: section.view, as: RCSegmentedControl.self))
         segmented.onChange?(1)
         try await awaitCondition("ended segment shows") { section.segment == .ended }
+        section.renderer.renderNow()
         settle()
         XCTAssertTrue(isShown(find("admin-guest-gst_demo_weekend", in: section.view)))
         XCTAssertTrue(isShown(find("admin-guest-gst_demo_contractor", in: section.view)))
@@ -126,6 +128,7 @@ final class RelayAdminGuestScreenTests: XCTestCase {
         let section = RelayAdminGuestAccessViewController(environment: environment, presentation: .pushed)
         _ = host([section])
         try await awaitCondition("grants load") { section.listState != nil }
+        section.renderer.renderNow()
         let before = try XCTUnwrap(find("admin-guest-gst_demo_neighbor", in: section.view))
         await environment.relayAdmin.guests.refresh()
         section.renderer.renderNow()
