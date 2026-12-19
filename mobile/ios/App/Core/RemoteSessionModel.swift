@@ -284,19 +284,33 @@ final class RemoteSessionModel: ObservableObject {
     }
 
     func connect() async {
+        await connect(handover: false)
+    }
+
+    /// `handover`: a media switch. The connected peer stays open, detached,
+    /// until the new one connects (make before break), so the device never
+    /// sees this controller without a session in between: a recording the
+    /// controller owns survives the switch instead of being discarded with
+    /// its last peer. The old peer ends when the new one connects or fails,
+    /// on any stop, or after the session's bound.
+    private func connect(handover: Bool) async {
         cancelReconnect()
         reconnectAttempt = 0
         wantsConnection = true
-        await startConnection()
+        await startConnection(handover: handover)
     }
 
-    private func startConnection() async {
+    private func startConnection(handover: Bool = false) async {
         preparationTask?.cancel()
         suspended = false
         connectionAttempt &+= 1
         let currentAttempt = connectionAttempt
         endControl()
-        session.stop(notify: false)
+        if handover, state == .connected {
+            session.retainCurrentPeerForHandover(limit: Self.handoverLimit)
+        } else {
+            session.stop(notify: false)
+        }
         state = .signaling
         videoAvailable = false
         videoHealth = .waiting
@@ -346,9 +360,12 @@ final class RemoteSessionModel: ObservableObject {
             try session.start(with: request, localAddress: localAddress)
         } catch is CancellationError {
             guard !suspended, connectionAttempt == currentAttempt else { return }
+            session.releaseRetainedPeer()
             handle(.connection(.closed))
         } catch {
             guard !suspended, connectionAttempt == currentAttempt else { return }
+            // The switch failed before its peer started: nothing to hand over to.
+            session.releaseRetainedPeer()
             state = .failed
             if case .local = target { errorMessage = LocalDevicesModel.message(for: error) }
             else { errorMessage = ControllerAppModel.message(for: error) }
@@ -406,8 +423,12 @@ final class RemoteSessionModel: ObservableObject {
         interactionMode = .view
         cancelKeyboardInput()
         media = value
-        await connect()
+        await connect(handover: true)
     }
+
+    /// The longest two peers are held for one switch: the new peer's
+    /// connection timeout plus signaling preparation.
+    static let handoverLimit: TimeInterval = 25
 
     func setInteractionMode(_ value: RemoteInteractionMode) {
         let resolvedValue: RemoteInteractionMode = value == .control && canControl ? .control : .view

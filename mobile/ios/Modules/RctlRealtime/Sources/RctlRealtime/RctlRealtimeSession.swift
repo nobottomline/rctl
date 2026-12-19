@@ -56,6 +56,9 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
     private var freshness = VideoFreshness()
     private var videoHealth: RctlVideoHealth = .waiting
     private var connectedAt: TimeInterval?
+    /// The previous peer of a media switch, open but detached from the app
+    /// until the next peer connects (`retainCurrentPeerForHandover`).
+    private var retained: RetainedPeer?
     private var statistics = VideoStatisticsAccumulator()
     private var statisticsPending = false
     private var lastStatisticsAt: TimeInterval = 0
@@ -106,9 +109,43 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
                 guard let self else { return }
                 self.eventRevision = revision
                 self.stopLocked(emitClosed: false)
+                self.releaseRetainedLocked()
                 if notify { self.emit(.connection(.closed)) }
             }
         }
+    }
+
+    /// Make before break for a media switch. Detaches the current peer from
+    /// the app exactly like `stop(notify: false)` (no channel, packet, track
+    /// or event reaches it, and pending operations fail at once), but leaves
+    /// its connection and signaling open, so the device keeps this
+    /// controller's session, and what it owns such as an unexported
+    /// recording, until the next peer is up. The retained peer closes when
+    /// the next `start` connects or fails, on `stop()`,
+    /// `releaseRetainedPeer()`, or after `limit`, whichever is first. At most
+    /// one peer is retained: a peer that never connected is stopped instead
+    /// of replacing an established one.
+    public func retainCurrentPeerForHandover(limit: TimeInterval = 20) {
+        controlBuffer.reset(open: false)
+        auxiliary.reset()
+        eventDelivery.advance { revision in
+            queue.async { [weak self] in
+                guard let self else { return }
+                self.eventRevision = revision
+                self.retainLocked(limit: limit)
+            }
+        }
+    }
+
+    /// Closes a peer kept by `retainCurrentPeerForHandover` now, for a switch
+    /// that ended before its next peer started.
+    public func releaseRetainedPeer() {
+        queue.async { [weak self] in self?.releaseRetainedLocked() }
+    }
+
+    /// Whether a previous peer is kept open. Tests and diagnostics.
+    var hasRetainedPeer: Bool {
+        queue.sync { retained != nil }
     }
 
 #if canImport(UIKit)
@@ -572,17 +609,58 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
         emit(.connection(.failed))
     }
 
-    private func stopLocked(emitClosed: Bool) {
+    private func stopLocked(emitClosed: Bool, keepingRetained: Bool = false) {
         guard running || peerConnection != nil || webSocket != nil else { return }
         generation &+= 1
         running = false
-        stopResources()
+        stopResources(keepingRetained: keepingRetained)
         if emitClosed {
             emit(.connection(.closed))
         }
     }
 
-    private func stopResources(emitChannelClosed: Bool = true) {
+    private func retainLocked(limit: TimeInterval) {
+        let connected = connectedAt != nil
+        guard running, peerConnection != nil || webSocket != nil, connected || retained == nil else {
+            // Nothing to keep, or a peer still connecting would replace an
+            // established one: stop it and keep the retained peer.
+            stopLocked(emitClosed: false, keepingRetained: true)
+            return
+        }
+        releaseRetainedLocked()
+        // Nothing stays pressed on a peer that lives on for the switch.
+        releasePressedControlLocked(failOnError: false)
+        let peer = peerConnection
+        let socket = webSocket
+        let kept = Array(channels.values)
+        for label in channels.keys { emit(.channel(label: label, state: .closed)) }
+        // Detached before teardown, so stopResources closes none of them.
+        kept.forEach { $0.delegate = nil }
+        channels.removeAll(keepingCapacity: false)
+        peer?.delegate = nil
+        videoTrack?.isEnabled = false
+        peerConnection = nil
+        webSocket = nil
+        generation &+= 1
+        running = false
+        stopResources(emitChannelClosed: false, keepingRetained: true)
+        let expiry = DispatchWorkItem { [weak self] in self?.releaseRetainedLocked() }
+        retained = RetainedPeer(peer: peer, channels: kept, socket: socket, expiry: expiry)
+        queue.asyncAfter(deadline: .now() + max(0, limit), execute: expiry)
+    }
+
+    private func releaseRetainedLocked() {
+        guard let previous = retained else { return }
+        retained = nil
+        previous.expiry.cancel()
+        previous.channels.forEach { $0.close() }
+        previous.peer?.close()
+        previous.socket?.cancel(with: .goingAway, reason: nil)
+    }
+
+    private func stopResources(emitChannelClosed: Bool = true, keepingRetained: Bool = false) {
+        // A failed or stopped switch also ends the peer kept for it.
+        if !keepingRetained { releaseRetainedLocked() }
         controlBuffer.reset(open: false)
         cancelControlTimerLocked()
         monitorTimer?.cancel()
@@ -821,6 +899,8 @@ extension RctlRealtimeSession: LKRTCPeerConnectionDelegate {
                 self.disconnectWorkItem = nil
                 self.emit(.connection(.connected))
                 self.startMonitorLocked()
+                // The new peer is up: the previous one can go.
+                self.releaseRetainedLocked()
             case .disconnected:
                 self.emit(.connection(.disconnected))
                 if self.disconnectWorkItem == nil {
@@ -990,4 +1070,13 @@ extension RctlRealtimeSession: LKRTCDataChannelDelegate {
         @unknown default: .closed
         }
     }
+}
+
+/// A peer kept open during a media switch: its connection, signaling and
+/// channels, none of them attached to the session any more.
+private struct RetainedPeer {
+    let peer: LKRTCPeerConnection?
+    let channels: [LKRTCDataChannel]
+    let socket: URLSessionWebSocketTask?
+    let expiry: DispatchWorkItem
 }
