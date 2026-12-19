@@ -122,9 +122,10 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
     /// controller's session, and what it owns such as an unexported
     /// recording, until the next peer is up. The retained peer closes when
     /// the next `start` connects or fails, on `stop()`,
-    /// `releaseRetainedPeer()`, or after `limit`, whichever is first. At most
-    /// one peer is retained: a peer that never connected is stopped instead
-    /// of replacing an established one.
+    /// `releaseRetainedPeer()`, or after `limit`, whichever is first. Only a
+    /// connected peer is retained, and at most one: a peer that never
+    /// connected is stopped and an earlier retained peer stays, so callers
+    /// may call this for every switch.
     public func retainCurrentPeerForHandover(limit: TimeInterval = 20) {
         controlBuffer.reset(open: false)
         auxiliary.reset()
@@ -620,10 +621,10 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
     }
 
     private func retainLocked(limit: TimeInterval) {
-        let connected = connectedAt != nil
-        guard running, peerConnection != nil || webSocket != nil, connected || retained == nil else {
-            // Nothing to keep, or a peer still connecting would replace an
-            // established one: stop it and keep the retained peer.
+        // Only a connected peer carries the device session worth keeping. A
+        // peer still connecting (a second switch before the first finished)
+        // is stopped, and a peer retained earlier stays.
+        guard running, connectedAt != nil, peerConnection != nil || webSocket != nil else {
             stopLocked(emitClosed: false, keepingRetained: true)
             return
         }
@@ -637,6 +638,12 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
         // Detached before teardown, so stopResources closes none of them.
         kept.forEach { $0.delegate = nil }
         channels.removeAll(keepingCapacity: false)
+        // The device stops streaming a channel that is not open: bulk bytes
+        // and terminal output end now rather than flowing into a detached
+        // peer for the rest of the switch. It releases their descriptors and
+        // the shell with the session, when this peer is released.
+        let bulk: Set<String> = [RealtimeAuxiliaryChannels.transferLabel, RealtimeAuxiliaryChannels.terminalLabel]
+        kept.filter { bulk.contains($0.label) }.forEach { $0.close() }
         peer?.delegate = nil
         videoTrack?.isEnabled = false
         peerConnection = nil

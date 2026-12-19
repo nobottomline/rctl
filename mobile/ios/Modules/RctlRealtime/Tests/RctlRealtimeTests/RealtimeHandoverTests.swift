@@ -101,6 +101,42 @@ final class RealtimeHandoverTests: XCTestCase {
         session.stop()
     }
 
+    /// S2-I3: the retained peer stops carrying bulk bytes at once. The device
+    /// stops streaming a channel that is not open; the PeerConnection (and
+    /// with it the controller's session and recording) stays.
+    func testTheRetainedPeerClosesItsTransferChannelButStaysConnected() async throws {
+        let screen = try LoopbackSignalingDevice()
+        let camera = try LoopbackSignalingDevice(holdOffer: true)
+        defer { screen.stop(); camera.stop() }
+        let session = makeSession()
+        defer { session.stop() }
+        try session.start(with: URLRequest(url: try await screen.start()))
+        try await waitUntil("the screen peer") { connectedCount == 1 && screen.peerConnected && screen.transferChannelOpen }
+        session.retainCurrentPeerForHandover(limit: 15)
+        try session.start(with: URLRequest(url: try await camera.start()))
+        try await waitUntil("the transfer channel to close") { screen.transferChannelClosed }
+        XCTAssertTrue(screen.peerConnected, "The PeerConnection and its other channels stay")
+        XCTAssertTrue(screen.signalingOpen)
+        camera.releaseOffer()
+        try await waitUntil("the camera peer") { connectedCount == 2 }
+        try await waitUntil("the screen peer to close") { !screen.signalingOpen }
+    }
+
+    /// S2-I7: the model asks to retain on every switch; a peer that is still
+    /// connecting is stopped, never retained.
+    func testRetainingAPeerThatNeverConnectedStopsIt() async throws {
+        let silent = try LoopbackSignalingDevice(offers: false)
+        defer { silent.stop() }
+        let session = makeSession()
+        defer { session.stop() }
+        try session.start(with: URLRequest(url: try await silent.start()))
+        try await waitUntil("the silent device") { silent.signalingOpen }
+        session.retainCurrentPeerForHandover(limit: 15)
+        XCTAssertFalse(session.hasRetainedPeer)
+        try await waitUntil("the unconnected peer to stop") { !silent.signalingOpen }
+    }
+
+    /// S2-I7: a second switch before the first connected keeps the retained peer.
     func testANeverConnectedPeerDoesNotReplaceTheRetainedOne() async throws {
         let screen = try LoopbackSignalingDevice()
         let silent = try LoopbackSignalingDevice(offers: false)
@@ -164,6 +200,15 @@ private final class LoopbackSignalingDevice: NSObject, LKRTCPeerConnectionDelega
     private lazy var channelObserver = ChannelObserver { [weak self] state in
         self?.lock.withLock { self?.channelOpen = state == .open }
     }
+    /// The device's `controller-transfer` channel, as rctld opens it on a
+    /// screen peer.
+    private var transferChannel: LKRTCDataChannel?
+    private var transferState: LKRTCDataChannelState = .connecting
+    private lazy var transferObserver = ChannelObserver { [weak self] state in
+        self?.lock.withLock { self?.transferState = state }
+    }
+    var transferChannelOpen: Bool { lock.withLock { transferState == .open } }
+    var transferChannelClosed: Bool { lock.withLock { transferState == .closed || transferState == .closing } }
 
     func start() async throws -> URL {
         try await withCheckedThrowingContinuation { continuation in
@@ -243,6 +288,8 @@ private final class LoopbackSignalingDevice: NSObject, LKRTCPeerConnectionDelega
         configuration.isOrdered = true
         channel = peer.dataChannel(forLabel: "state", configuration: configuration)
         channel?.delegate = channelObserver
+        transferChannel = peer.dataChannel(forLabel: "controller-transfer", configuration: configuration)
+        transferChannel?.delegate = transferObserver
         let constraints = LKRTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
         peer.offer(for: constraints) { [weak self] description, _ in
             guard let self, let description else { return }

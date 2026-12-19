@@ -306,7 +306,10 @@ final class RemoteSessionModel: ObservableObject {
         connectionAttempt &+= 1
         let currentAttempt = connectionAttempt
         endControl()
-        if handover, state == .connected {
+        if handover {
+            // The session keeps only a connected peer, and keeps a peer it
+            // already holds when a second switch comes before the first
+            // connected; stopping here would release it.
             session.retainCurrentPeerForHandover(limit: Self.handoverLimit)
         } else {
             session.stop(notify: false)
