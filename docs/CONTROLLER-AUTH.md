@@ -36,6 +36,14 @@ relay.admin
 
 Device scopes are enforced by the relay and again by the device. `relay.admin`
 is relay authority only; see [Relay Administration](#relay-administration).
+
+`files.read` reads the whole filesystem except protected files and trees.
+`files.write` uploads, overwrites and deletes only inside the user data tree
+(`/var/mobile`), judged after symlinks are resolved. Writing anywhere else also
+needs `terminal`, which is root-equivalent already, and a confirmation token
+for that exact target, like opening the terminal; protected files and trees
+stay refused for everyone. `media.delete` goes through Photos and is not a path
+write.
 Unknown scopes are rejected when a pairing is created; a newer client hides
 features whose scopes or capabilities are absent, and ignores scope strings it
 does not recognize instead of rejecting its profile.
@@ -163,13 +171,29 @@ not advertise `controller.scoped_sessions`; silently trusting an older daemon
 would expose every P2P DataChannel regardless of scope.
 
 The device creates `control` only for `device.control`, `audio` and `room-mic`
-only for `audio.listen`, and `mic-in` only for `microphone.talk`. Scoped native
-sessions do not yet receive the legacy `files` DataChannel: its device reply
-path has process-global transfer ownership and cannot safely isolate concurrent
-controllers. `files.read` and `files.write` are reserved for the session-owned
-native file protocol increment; until then they fail closed. Missing, malformed,
-unknown, or self-asserted scopes grant nothing. Admin-browser and local-LAN
-sessions omit the scopes field and preserve their existing full-access behavior.
+only for `audio.listen`, and `mic-in` only for `microphone.talk`. A lease-bound
+scoped screen or camera session also gets `controller-operations` (device
+feature `controller.operations_v1`, contract
+[controller-operations-v1](../protocol/controller-operations-v1.md)). Each typed
+operation there is authorized by exactly one scope from the generated table, so
+every device scope is meaningful on the device, including `terminal` and
+`system.destructive`; destructive operations additionally need a single-use
+confirmation token. `device.update` and `relay.admin` grant nothing on these
+channels. Scoped native sessions never receive the legacy `files` DataChannel:
+its replies are routed to the requesting channel, but v1 keeps one
+process-global upload slot and has no transfer ids. Native files use the
+session-owned `controller-transfer` v2 channel instead (device feature
+`controller.transfer_v2`): descriptors and temporary uploads belong to the
+session, and protected paths are refused after symlinks are resolved. The root
+terminal uses `controller-terminal` v1 (`controller.terminal_v1`), a channel
+the device creates only for a session holding `terminal`; no shell exists
+until `terminal.open` succeeds with its confirmation token. Both exist only on
+the screen PeerConnection. A device that does not advertise one of these
+features, and the camera PeerConnection, answer `operation_unavailable` for
+their operations. A scoped open without `authorization_revision` (a
+relay without leases) gets no operations channel. Missing, malformed, unknown,
+or self-asserted scopes grant nothing. Admin-browser and local-LAN sessions omit
+the scopes field and preserve their existing full-access behavior.
 
 Refresh uses the same proof format with the refresh token id. On success every
 previous access token is removed before a new access token is returned together
@@ -221,7 +245,9 @@ controller (`actor_kind: controller`, its name at write time).
 
 Administrators can list, rename, change permissions, revoke, and delete controllers independently.
 Revoke invalidates all of that controller's tokens and cancels its active native
-signaling WebSockets immediately. Future long-lived native tunnel routes must
+signaling WebSockets immediately. Revoke and a real permission change then wait,
+bounded, for every closed device session's `closed` acknowledgement and report
+`disconnect_confirmed` (see Transport loss and grants). Future long-lived native tunnel routes must
 join the same controller-owned cancellation registry before release. Revoke
 does not modify device enrollment, `DeviceSecret`, browser sessions, or another
 controller.
@@ -294,6 +320,44 @@ callbacks from a replaced transport are ignored by connection generation.
 If relay delivery of a signaling `close` fails, the server closes that exact
 device WebSocket so the daemon fails closed instead of leaving P2P running.
 
+The device answers `close` for a controller session with `closed` only after
+its operations have drained, its transfers are closed (descriptors closed,
+temporary uploads deleted), its terminal shell is hung up and reaped, and the
+session's capture listeners, recordings, camera control and speaker mute are
+released; until then it answers `close` and retries. A package removal already
+running is waited for, not killed. A terminal PeerConnection state retires the controller's lease at once
+instead of waiting for expiry.
+
+Revocation and a real permission change commit first, release the grant lock,
+then tell each affected device `close` before the controller's 1008 close
+handshake (a phone that never answers it cannot delay the device). The relay
+waits up to two seconds for each session's `closed`, four in total, and answers
+`disconnect_confirmed: true` only when every device confirmed; no session to
+close, including one revoked before its open reached the device, counts as
+confirmed. A device answering `close` (cleanup pending) or not
+answering leaves it `false`: access is already denied at the relay and the
+lease ends the session within about 20 seconds. Unlike guests, a slow
+controller cleanup does not drop the device transport, which would cut every
+other session on it; only a failed `close` write does. The relay never writes
+to the device with the revoked session's context: a websocket write that sees a
+cancelled context closes the whole connection. Delete applies only to
+revoked controllers, whose sessions revocation already closed, so it reports
+nothing about them. Relays before this behavior omit the field; clients treat a
+missing field as unknown, not as confirmed.
+
+### Controller identity on the device
+
+A relay and device that both advertise `controller.identity_v1` put the
+controller's relay id in the protected open envelope of each of its sessions
+([signaling](../protocol/signaling-v1.md#controller-identity-v1)). The id is
+the stable, non-secret row id: never a token, key or name, and never supplied by
+the phone. The device keys camera control and recordings to that controller and
+grant revision, so a recording started on the camera PeerConnection can be
+exported over the same controller's screen PeerConnection, and both are released
+when the controller's last session ends. Scopes still authorize every operation;
+the identity grants nothing by itself. Without it, as with older relays or
+devices, each session owns its resources alone.
+
 The admin controller detail has a Permissions editor backed by
 `POST /api/admin/controllers/{id}/permissions` with
 `{"scopes":["screen.view"],"expected_revision":1}`. Lists, pairing responses and
@@ -352,6 +416,8 @@ these results; upgrade the devices before rolling out the new relay.
 Include held touches and modifier keys in physical revocation qualification.
 The legacy touch/key injector is process-global, not session-owned; closing a
 PeerConnection is not proof that previously injected held input was released.
+`input.text` over controller operations presses and releases each key inside
+the request, so it leaves nothing held; the `control` channel does not.
 Do not add a global release on controller revocation: it could interrupt another
 controller or LAN input. Owner-aware input cleanup is a separate remaining
 hardening task. Already dispatched actions are not rolled back by grant changes.

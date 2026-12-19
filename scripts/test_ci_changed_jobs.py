@@ -79,6 +79,10 @@ class ClassifyPathsTests(unittest.TestCase):
             {"mobile_ios", "mobile_ios_app"},
         )
         self.assert_enabled(
+            ["scripts/publish-libghostty-vt.sh"],
+            {"mobile_ios", "mobile_ios_app"},
+        )
+        self.assert_enabled(
             ["scripts/test-mobile-ios.sh"],
             {"mobile_ios", "mobile_ios_app"},
         )

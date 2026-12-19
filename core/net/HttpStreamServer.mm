@@ -8,6 +8,7 @@
 
 #import "net/HttpStreamServer.h"
 #import "net/HttpHeaders.h"
+#include "net/QueryDecode.h"
 #import "platform/Paths.h"
 #import "net/Term.h"
 #import <pthread.h>
@@ -255,33 +256,35 @@ static bool stream_file_with_header(int sock_fd, int file_fd, off_t file_size,
     return ok;
 }
 
+static const char kSecurityHeadersFmt[] =
+    "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
+    "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
+    "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; "
+    "style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ws: wss: stun: turn: turns:; "
+    "img-src 'self' data: blob: https:; media-src 'self' blob:; frame-ancestors 'none'; "
+    "base-uri 'none'; form-action 'self'\r\n"
+    "Connection: close\r\n\r\n";
+
+// The same strict decoder as /v1/push (net/QueryDecode.h).
 static bool decode_query_value(const char *source, size_t source_len, char *out, size_t out_cap) {
-    if (!out_cap) return false;
-    size_t oi = 0;
-    for (size_t i = 0; i < source_len; i++) {
-        unsigned char value = (unsigned char)source[i];
-        if (value == '%') {
-            if (i + 2 >= source_len) return false;
-            char hex[3] = { source[i + 1], source[i + 2], 0 };
-            char *end = NULL;
-            long decoded = strtol(hex, &end, 16);
-            if (!end || *end || decoded <= 0 || decoded > 255) return false;
-            value = (unsigned char)decoded;
-            i += 2;
-        }
-        if (oi + 1 >= out_cap) return false;
-        out[oi++] = (char)value;
-    }
-    out[oi] = 0;
-    return oi > 0;
+    return rctl::net::decodeQueryValue(source, source_len, out, out_cap);
 }
 
-static bool pull_stream_path(const char *request, char *out, size_t out_cap) {
-    static const char prefix[] = "GET /v1/pull_stream?";
-    if (strncmp(request, prefix, sizeof(prefix) - 1) != 0) return false;
-    const char *target_end = strchr(request + sizeof(prefix) - 1, ' ');
-    if (!target_end) return false;
-    const char *query = request + sizeof(prefix) - 1;
+enum class PullPathStatus {
+    Ok,
+    Missing,
+    Invalid,
+};
+
+static PullPathStatus extract_pull_path(const char *request, const char *route_prefix,
+                                        size_t route_prefix_len, char *out, size_t out_cap) {
+    if (strncmp(request, route_prefix, route_prefix_len) != 0) return PullPathStatus::Missing;
+    const char sep = request[route_prefix_len];
+    if (sep == ' ') return PullPathStatus::Missing;
+    if (sep != '?') return PullPathStatus::Missing;
+    const char *query = request + route_prefix_len + 1;
+    const char *target_end = strchr(query, ' ');
+    if (!target_end) return PullPathStatus::Invalid;
     while (query < target_end) {
         const char *pair_end = (const char *)memchr(query, '&', (size_t)(target_end - query));
         if (!pair_end) pair_end = target_end;
@@ -290,11 +293,13 @@ static bool pull_stream_path(const char *request, char *out, size_t out_cap) {
             memcmp(query, key, sizeof(key) - 1) == 0) {
             return decode_query_value(query + sizeof(key) - 1,
                                       (size_t)(pair_end - query - (sizeof(key) - 1)),
-                                      out, out_cap);
+                                      out, out_cap)
+                ? PullPathStatus::Ok
+                : PullPathStatus::Invalid;
         }
         query = pair_end + (pair_end < target_end ? 1 : 0);
     }
-    return false;
+    return PullPathStatus::Missing;
 }
 
 static void download_name(const char *path, char *out, size_t out_cap) {
@@ -310,38 +315,83 @@ static void download_name(const char *path, char *out, size_t out_cap) {
     out[oi] = 0;
 }
 
-static void stream_file_download(int fd, const char *request) {
+static constexpr off_t kLegacyPullMaxBytes = (off_t)(64 << 20);
+
+static void stream_file_download(int fd, const char *request, bool legacy_pull) {
     char path[1024];
-    if (!pull_stream_path(request, path, sizeof(path))) {
-        send_text(fd, "400 Bad Request", "application/json", "{\"error\":\"invalid path\"}");
+    const char *prefix = legacy_pull ? "GET /v1/pull" : "GET /v1/pull_stream";
+    const size_t prefix_len = legacy_pull ? 12 : 19;
+    const PullPathStatus ps = extract_pull_path(request, prefix, prefix_len, path, sizeof(path));
+    if (ps != PullPathStatus::Ok) {
+        const char *err = (legacy_pull && ps == PullPathStatus::Missing)
+            ? "{\"error\":\"path required\"}"
+            : "{\"error\":\"invalid path\"}";
+        send_text(fd, "400 Bad Request", "application/json", err);
         return;
     }
 
-    int file_fd = open(path, O_RDONLY | O_CLOEXEC);
+    int file_fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (file_fd < 0) {
-        send_text(fd, errno == ENOENT ? "404 Not Found" : "403 Forbidden",
-                  "application/json", "{\"error\":\"cannot open\"}");
+        if (legacy_pull) {
+            const int err = errno;
+            struct stat st = {};
+            if (err == EACCES && stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+                send_text(fd, "400 Bad Request", "application/json", "{\"error\":\"is a directory\"}");
+            } else if (err == ENOENT || err == ENOTDIR || err == ELOOP || err == ENAMETOOLONG) {
+                send_text(fd, "404 Not Found", "application/json", "{\"error\":\"not found\"}");
+            } else {
+                send_text(fd, "500 Internal Server Error", "application/json", "{\"error\":\"cannot open\"}");
+            }
+        } else {
+            send_text(fd, errno == ENOENT ? "404 Not Found" : "403 Forbidden",
+                      "application/json", "{\"error\":\"cannot open\"}");
+        }
         return;
     }
     struct stat st;
-    if (fstat(file_fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+    if (fstat(file_fd, &st) != 0) {
+        close(file_fd);
+        if (legacy_pull) {
+            send_text(fd, "500 Internal Server Error", "application/json", "{\"error\":\"cannot open\"}");
+        } else {
+            send_text(fd, "400 Bad Request", "application/json", "{\"error\":\"not a regular file\"}");
+        }
+        return;
+    }
+    if (legacy_pull && S_ISDIR(st.st_mode)) {
+        close(file_fd);
+        send_text(fd, "400 Bad Request", "application/json", "{\"error\":\"is a directory\"}");
+        return;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < 0) {
         close(file_fd);
         send_text(fd, "400 Bad Request", "application/json", "{\"error\":\"not a regular file\"}");
         return;
     }
+    if (legacy_pull && st.st_size > kLegacyPullMaxBytes) {
+        close(file_fd);
+        send_text(fd, "400 Bad Request", "application/json", "{\"error\":\"too large (>64MB)\"}");
+        return;
+    }
 
-    char name[192];
-    download_name(path, name, sizeof(name));
     struct timeval timeout = { 30, 0 };
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
 
     char header[896];
-    int header_len = snprintf(header, sizeof(header),
-        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
-        "Content-Disposition: attachment; filename=\"%s\"\r\n"
-        "Content-Length: %lld\r\nCache-Control: no-store\r\n"
-        "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
-        "Connection: close\r\n\r\n", name, (long long)st.st_size);
+    int header_len = 0;
+    if (legacy_pull) {
+        header_len = snprintf(header, sizeof(header), kSecurityHeadersFmt,
+                              "200 OK", "application/octet-stream", (size_t)st.st_size);
+    } else {
+        char name[192];
+        download_name(path, name, sizeof(name));
+        header_len = snprintf(header, sizeof(header),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+            "Content-Disposition: attachment; filename=\"%s\"\r\n"
+            "Content-Length: %lld\r\nCache-Control: no-store\r\n"
+            "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
+            "Connection: close\r\n\r\n", name, (long long)st.st_size);
+    }
     if (header_len > 0 && header_len < (int)sizeof(header)) {
         (void)stream_file_with_header(fd, file_fd, st.st_size, header, (size_t)header_len);
     }
@@ -691,15 +741,6 @@ static void *audio_test_loop(void *arg) {
     return NULL;
 }
 
-static const char kSecurityHeadersFmt[] =
-    "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
-    "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
-    "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; "
-    "style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ws: wss: stun: turn: turns:; "
-    "img-src 'self' data: blob: https:; media-src 'self' blob:; frame-ancestors 'none'; "
-    "base-uri 'none'; form-action 'self'\r\n"
-    "Connection: close\r\n\r\n";
-
 static void send_data(int fd, const char *status, const char *ctype,
                       const void *body, size_t len) {
     // Ship the same security headers the relay sets on the control page, so the
@@ -742,8 +783,9 @@ static void log_control_client_unavailable(rctl_http_server *s) {
 static void route_request(rctl_http_server *s, int fd, char *req, ssize_t n, char *hdr_end);
 
 // Total buffered POST body bytes across all connection threads. rctld runs
-// under a 128 MB jetsam limit (kRctldMemoryLimitMB) and /v1/pull can hold a
-// 64 MB file in memory at the same time, so buffered uploads share 32 MiB.
+// under a 128 MB jetsam limit (kRctldMemoryLimitMB); /v1/pull and
+// /v1/pull_stream stream in bounded 256 KiB chunks, while buffered uploads
+// share 32 MiB so WebRTC and media workers keep headroom.
 static long g_body_buffered;
 #define RCTL_MAX_BODY_BUFFERED (32 << 20)
 #define RCTL_MAX_HEADER_BYTES (16 * 1024)
@@ -812,7 +854,10 @@ static void handle_client(rctl_http_server *s, int fd, char *req) {
 
 static void route_request(rctl_http_server *s, int fd, char *req, ssize_t n, char *hdr_end) {
     if (strncmp(req, "GET /v1/pull_stream?", 20) == 0) {
-        stream_file_download(fd, req);
+        stream_file_download(fd, req, false);
+        close(fd);
+    } else if (strncmp(req, "GET /v1/pull?", 13) == 0 || strncmp(req, "GET /v1/pull ", 13) == 0) {
+        stream_file_download(fd, req, true);
         close(fd);
     } else if ((strncmp(req, "GET /ws/term", 12) == 0 || strncmp(req, "GET /ws/signal", 14) == 0) &&
                !rctl_http_ws_origin_allowed(req, hdr_end)) {

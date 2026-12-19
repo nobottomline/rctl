@@ -39,7 +39,7 @@ the native WebRTC implementation:
 
 ## Packages
 
-The app consumes three local Swift packages:
+The app consumes four local Swift packages:
 
 - `Modules/RctlProtocol`: bounded native models for the shared wire contracts;
 - `Modules/RctlClient`: QR pairing validation, P-256 request proofs,
@@ -47,6 +47,9 @@ The app consumes three local Swift packages:
 - `Modules/RctlRealtime`: vendor-isolated signaling, PeerConnection lifecycle,
   bounded DataChannels, and hardware-accelerated video rendering backed by an
   exact, checksum-verified XCFramework.
+- `Modules/RctlTerminal`: the terminal's VT engine (a wrapper over
+  libghostty-vt, built by `make deps-mobile`) and its bounded PTY connection,
+  over the LAN WebSocket or the relay's `controller-terminal` channel.
 
 Ordinary contributors need Xcode and the repository only. The sole generated
 media dependency is fetched at an exact revision as a checksum-verified
@@ -64,10 +67,28 @@ and GHCR coordinates.
 
 ## Build and test
 
-From the repository root:
+Before the first build, from the repository root:
 
 ```sh
-make mobile-ios-test       # protocol fixtures and the three package test suites
+make deps-mobile           # installs or builds the terminal's VT engine (libghostty-vt), once
+```
+
+It needs only Xcode. When a prebuilt archive is published for the pinned
+inputs, it is downloaded from this repository's GitHub releases, checked
+against the SHA-256 pinned in `scripts/build-libghostty-vt.sh`, and unpacked
+into `.derivedData/libghostty-vt`. Otherwise, or if anything about the
+download does not match, the pinned Ghostty commit is fetched and built there
+from source (a few minutes the first time), with a pinned Zig downloaded into
+`.derivedData/tools` when a matching one is not on `PATH`.
+`RCTL_GHOSTTY_PREBUILT=0` forces the source build. The commands below run it
+first and return at once when it is current; Xcode shows "libghostty-vt is not
+built. Run `make deps-mobile`" until it has run. Maintainers prepare the
+archive with `scripts/publish-libghostty-vt.sh`;
+[TERMINAL.md](../../docs/TERMINAL.md#prebuilt-archive) describes the checks
+and the publishing steps.
+
+```sh
+make mobile-ios-test       # protocol fixtures and the package test suites
 make mobile-ios-build      # Debug simulator + Release device builds, no signing
 make mobile-ios-app-test   # unit, lifecycle and UI tests on a disposable simulator
 make mobile-ios-typecheck-ios13  # API availability against the iOS 13 target
@@ -76,7 +97,7 @@ make mobile-test           # all of the above
 
 Current Xcode refuses an iOS 13 deployment target, so the builds above run at
 iOS 15 and would accept an API introduced in iOS 14 or 15 without complaint.
-`scripts/typecheck-mobile-ios13.sh` closes that gap: it builds the three
+`scripts/typecheck-mobile-ios13.sh` closes that gap: it builds the four
 packages for `arm64-apple-ios13.0-simulator` with `swiftc` and type-checks all
 of `App/` in Debug and Release with warnings as errors, using the WebRTC
 framework resolved in `.derivedData`. It proves that every API used without an

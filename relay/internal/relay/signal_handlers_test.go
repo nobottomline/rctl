@@ -129,12 +129,12 @@ func TestRevokingControllerCancelsItsSignalSessions(t *testing.T) {
 	first := false
 	second := false
 	other := false
-	s.registerControllerSignal("ctl_1", "sig_1", func() { first = true })
-	s.registerControllerSignal("ctl_1", "sig_2", func() { second = true })
-	s.registerControllerSignal("ctl_2", "sig_3", func() { other = true })
+	s.registerControllerSignal("ctl_1", "sig_1", confirmingSignal(func() { first = true }))
+	s.registerControllerSignal("ctl_1", "sig_2", confirmingSignal(func() { second = true }))
+	s.registerControllerSignal("ctl_2", "sig_3", confirmingSignal(func() { other = true }))
 
-	s.closeControllerSignals("ctl_1")
-	if !first || !second || other {
+	closing := s.closeControllerSignals("ctl_1")
+	if !first || !second || other || len(closing) != 2 || !waitSignalConnections(closing) {
 		t.Fatalf("unexpected cancellation first=%t second=%t other=%t", first, second, other)
 	}
 	s.controllerSignalsMu.Lock()
@@ -144,6 +144,17 @@ func TestRevokingControllerCancelsItsSignalSessions(t *testing.T) {
 	if revokedStillRegistered || !otherStillRegistered {
 		t.Fatalf("unexpected registry state revoked=%t other=%t", revokedStillRegistered, otherStillRegistered)
 	}
+}
+
+// confirmingSignal is a registered session whose device acknowledges its
+// retirement as soon as it is cancelled.
+func confirmingSignal(cancel context.CancelFunc) *signalConnection {
+	connection := &signalConnection{done: make(chan struct{})}
+	connection.cancel = func() {
+		cancel()
+		connection.finish(true)
+	}
+	return connection
 }
 
 func newSignalDeviceConn() *deviceConn {

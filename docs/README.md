@@ -62,6 +62,7 @@ Versioned schemas, fixtures, and generated constants live in
 - [discovery-v1.md](../protocol/discovery-v1.md) and [local-auth-v1.md](../protocol/local-auth-v1.md): Bonjour discovery and gated local-auth proposal.
 - [controller-lifecycle-v1.md](../protocol/controller-lifecycle-v1.md) and [controller-admin-v1.md](../protocol/controller-admin-v1.md): native controller presence, self-revocation, and `relay.admin` wire contract.
 - [guest-operations-v1.md](../protocol/guest-operations-v1.md): protected guest DataChannel operations and cancellation.
+- [controller-operations-v1.md](../protocol/controller-operations-v1.md): native controller operations over the relay, with the [transfer](../protocol/datachannel/controller-transfer-v2.md) and [terminal](../protocol/datachannel/controller-terminal-v1.md) channels.
 
 ## Records (Version-Scoped, Historical)
 

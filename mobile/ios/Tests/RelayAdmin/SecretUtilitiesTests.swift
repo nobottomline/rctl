@@ -249,6 +249,9 @@ final class SecretUtilitiesTests: XCTestCase {
     func testOwnerPromptResults() {
         func error(_ code: LAErrorCodeValue) -> NSError { NSError(domain: "com.apple.LocalAuthentication", code: code.rawValue) }
         XCTAssertEqual(LocalDeviceOwnerAuthentication.result(for: error(.passcodeNotSet)), .authorized, "No passcode: the gate adds nothing")
+        guard case .failed = LocalDeviceOwnerAuthentication.result(for: error(.passcodeNotSet), requiringPasscode: true) else {
+            return XCTFail("Root access over the relay must refuse a phone without a passcode")
+        }
         XCTAssertEqual(LocalDeviceOwnerAuthentication.result(for: error(.userCancel)), .cancelled)
         XCTAssertEqual(LocalDeviceOwnerAuthentication.result(for: error(.systemCancel)), .cancelled)
         guard case .failed = LocalDeviceOwnerAuthentication.result(for: error(.authenticationFailed)) else {

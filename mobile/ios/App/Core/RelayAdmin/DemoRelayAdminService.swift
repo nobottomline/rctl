@@ -437,12 +437,13 @@ final class DemoRelayAdminService: RelayAdminService {
             record("controller_permissions_changed", detail: ["controller_id": id, "scopes": String(scopes.count)])
         }
         var result = RelayAdminControllerPermissions(scopes: controller.scopes, authorizationRevision: controller.authorizationRevision ?? expectedRevision,
-                                                     changed: changed)
+                                                     changed: changed, disconnectConfirmed: true)
         result.unrecognizedScopes = controller.unrecognizedScopes
         return result
     }
 
-    func revokeController(id: String) async throws {
+    @discardableResult
+    func revokeController(id: String) async throws -> RelayAdminControllerRevocation {
         try await pause()
         let index = try controllerIndex(id)
         controllerList[index].status = .revoked
@@ -450,6 +451,7 @@ final class DemoRelayAdminService: RelayAdminService {
         controllerList[index].presence = nil
         controllerList[index].openSessions = 0
         record("controller_revoked", detail: ["controller_id": id, "controller_name": controllerList[index].name])
+        return RelayAdminControllerRevocation(disconnectConfirmed: true)
     }
 
     func deleteController(id: String) async throws {

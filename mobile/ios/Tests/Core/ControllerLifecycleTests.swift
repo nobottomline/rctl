@@ -674,3 +674,49 @@ private extension URLRequest {
         return data
     }
 }
+
+extension ControllerLifecycleTests {
+    func testRevokedScopeLeavesTheFeatureContextAtOnce() async throws {
+        let fixture = try ProfileFixture()
+        defer { fixture.close() }
+        let restore = Task { await fixture.model.restore() }
+        try await request("/api/controller/token/refresh").respond(fixture.tokens)
+        try await request("/api/controller/devices").respond(Self.devices)
+        await restore.value
+        let remote = RemoteSessionModel(appModel: fixture.model, deviceID: "test-device")
+        remote.handle(.connection(.connected))
+        remote.handle(.channel(label: "control", state: .open))
+        XCTAssertEqual(remote.services.featureContext.scopes, ["screen.view", "device.control"])
+
+        let refresh = Task { await fixture.model.refreshDevices() }
+        try await request("/api/controller/me").respond(#"{"controller":{"id":"ctl_test","name":"Test","platform":"ios","scopes":["screen.view"],"authorization_revision":2}}"#)
+        try await request("/api/controller/devices").respond(Self.devices)
+        await refresh.value
+
+        XCTAssertEqual(remote.state, .closed)
+        XCTAssertEqual(remote.services.featureContext.scopes, ["screen.view"], "a revoked scope never stays in the context")
+        XCTAssertEqual(remote.services.availability(of: RemoteCapability.keyboard), .unavailable(.missingScope("device.control")))
+    }
+
+    func testRelayDeviceFeaturesFollowTheDeviceList() async throws {
+        let fixture = try ProfileFixture()
+        defer { fixture.close() }
+        let restore = Task { await fixture.model.restore() }
+        try await request("/api/controller/token/refresh").respond(fixture.tokens)
+        try await request("/api/controller/devices").respond(Self.devices)
+        await restore.value
+        let remote = RemoteSessionModel(appModel: fixture.model, deviceID: "test-device")
+        XCTAssertEqual(remote.deviceFeatures, ["screen.webrtc", "controller.scoped_sessions"])
+
+        let refresh = Task { await fixture.model.refreshDevices() }
+        try await request("/api/controller/devices").respond(#"{"devices":[{"id":"test-device","name":"Test iPad","status":"approved","online":true,"features":["screen.webrtc","controller.scoped_sessions","camera.live"],"compatible":true}]}"#)
+        await refresh.value
+
+        let deadline = CoreTestDeadline(seconds: 3)
+        while remote.deviceFeatures?.contains("camera.live") != true, deadline.hasTimeRemaining {
+            try await Task.sleep(seconds: 0.01)
+        }
+        XCTAssertEqual(remote.deviceFeatures, ["screen.webrtc", "controller.scoped_sessions", "camera.live"])
+        XCTAssertEqual(remote.services.featureContext.deviceFeatures, remote.deviceFeatures)
+    }
+}

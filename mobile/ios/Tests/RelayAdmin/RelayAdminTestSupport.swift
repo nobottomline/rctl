@@ -81,7 +81,11 @@ final class ScriptedRelayAdminService: RelayAdminService {
         lastPermissionScopes = scopes
         return try await relay.updateControllerPermissions(id: id, scopes: scopes, expectedRevision: expectedRevision)
     }
-    func revokeController(id: String) async throws { try await enter("revokeController"); try await relay.revokeController(id: id) }
+    @discardableResult
+    func revokeController(id: String) async throws -> RelayAdminControllerRevocation {
+        try await enter("revokeController")
+        return try await relay.revokeController(id: id)
+    }
     func deleteController(id: String) async throws { try await enter("deleteController"); try await relay.deleteController(id: id) }
     func clearControllerHistory() async throws -> Int { try await enter("clearControllerHistory"); return try await relay.clearControllerHistory() }
     func guestGrants() async throws -> [RelayAdminGuestGrant] { try await enter("guestGrants"); return try await relay.guestGrants() }
@@ -106,7 +110,7 @@ final class HeldDeviceOwnerAuthentication: DeviceOwnerAuthenticating {
 
     var isPrompting: Bool { pending != nil }
 
-    func authenticate(reason: String) async -> DeviceOwnerAuthenticationResult {
+    func authenticate(reason: String, requiringPasscode: Bool) async -> DeviceOwnerAuthenticationResult {
         reasons.append(reason)
         return await withTaskCancellationHandler {
             await withCheckedContinuation { pending = $0 }

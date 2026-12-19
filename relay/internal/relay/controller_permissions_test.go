@@ -23,8 +23,8 @@ func TestControllerPermissionsLifecycle(t *testing.T) {
 	other, cancelOther := context.WithCancel(context.Background())
 	defer cancel()
 	defer cancelOther()
-	ts.relay.registerControllerSignal(id, "screen", cancel)
-	ts.relay.registerControllerSignal("ctl_other", "screen", cancelOther)
+	ts.relay.registerControllerSignal(id, "screen", confirmingSignal(cancel))
+	ts.relay.registerControllerSignal("ctl_other", "screen", confirmingSignal(cancelOther))
 	update := func(body string, want int) {
 		t.Helper()
 		resp := controllerRequest(t, ts, admin.cookie, "POST", path, strings.NewReader(body))

@@ -10,6 +10,7 @@
 		E10000000000000000000001 /* RctlClient in Frameworks */ = {isa = PBXBuildFile; productRef = E90000000000000000000001 /* RctlClient */; };
 		E10000000000000000000002 /* RctlProtocol in Frameworks */ = {isa = PBXBuildFile; productRef = E90000000000000000000002 /* RctlProtocol */; };
 		E10000000000000000000003 /* RctlRealtime in Frameworks */ = {isa = PBXBuildFile; productRef = E90000000000000000000003 /* RctlRealtime */; };
+		E10000000000000000000004 /* RctlTerminal in Frameworks */ = {isa = PBXBuildFile; productRef = E90000000000000000000004 /* RctlTerminal */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -77,6 +78,7 @@
 				E10000000000000000000001 /* RctlClient in Frameworks */,
 				E10000000000000000000002 /* RctlProtocol in Frameworks */,
 				E10000000000000000000003 /* RctlRealtime in Frameworks */,
+				E10000000000000000000004 /* RctlTerminal in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -151,6 +153,7 @@
 				E90000000000000000000001 /* RctlClient */,
 				E90000000000000000000002 /* RctlProtocol */,
 				E90000000000000000000003 /* RctlRealtime */,
+				E90000000000000000000004 /* RctlTerminal */,
 			);
 			productName = Rctl;
 			productReference = E20000000000000000000001 /* rctl.app */;
@@ -234,6 +237,7 @@
 				EA0000000000000000000001 /* XCLocalSwiftPackageReference "Modules/RctlClient" */,
 				EA0000000000000000000002 /* XCLocalSwiftPackageReference "Modules/RctlProtocol" */,
 				EA0000000000000000000003 /* XCLocalSwiftPackageReference "Modules/RctlRealtime" */,
+				EA0000000000000000000004 /* XCLocalSwiftPackageReference "Modules/RctlTerminal" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = E40000000000000000000003 /* Products */;
@@ -511,6 +515,10 @@
 			isa = XCLocalSwiftPackageReference;
 			relativePath = Modules/RctlRealtime;
 		};
+		EA0000000000000000000004 /* XCLocalSwiftPackageReference "Modules/RctlTerminal" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Modules/RctlTerminal;
+		};
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -528,6 +536,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = EA0000000000000000000003 /* XCLocalSwiftPackageReference "Modules/RctlRealtime" */;
 			productName = RctlRealtime;
+		};
+		E90000000000000000000004 /* RctlTerminal */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = EA0000000000000000000004 /* XCLocalSwiftPackageReference "Modules/RctlTerminal" */;
+			productName = RctlTerminal;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

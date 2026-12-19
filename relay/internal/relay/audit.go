@@ -40,18 +40,10 @@ func (s *server) auditAs(r *http.Request, actor auditActor, event string, args .
 	if verified, ok := adminSessionFromContext(r.Context()); ok && actor.Kind == "admin" && actor.ID == verified {
 		sessionID = verified
 	}
+	// Keep identifiers, request data and event details in the admin audit
+	// history. Process logs may be forwarded to a separate operator.
 	if s.log != nil {
-		fields := []any{
-			"event", event,
-			"remote", ip,
-			"method", r.Method,
-			"path", r.URL.Path,
-		}
-		if actor.Kind != "" {
-			fields = append(fields, "actor_kind", actor.Kind, "actor_id", actor.ID)
-		}
-		fields = append(fields, args...)
-		s.log.Info("audit", fields...)
+		s.log.Info("audit", "event", event, "actor_kind", actor.Kind)
 	}
 	s.persistAudit(event, ip, sessionID, r.Method, r.URL.Path, actor, args...)
 }
@@ -171,7 +163,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 // housekeeping): no request, no session, actor "system".
 func (s *server) auditSystem(event string, args ...any) {
 	if s.log != nil {
-		s.log.Info("audit", append([]any{"event", event, "actor_kind", "system"}, args...)...)
+		s.log.Info("audit", "event", event, "actor_kind", "system")
 	}
 	s.persistAudit(event, "", "", "", "", auditActor{Kind: "system", ID: "relay"}, args...)
 }

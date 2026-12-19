@@ -25,21 +25,33 @@ func TestAuditLogsAdminLoginWithoutSecrets(t *testing.T) {
 	for _, want := range []string{
 		"admin_login_failed",
 		"admin_login_succeeded",
-		"invalid_secret",
-		"session_id",
+		"actor_kind",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("audit log missing %q:\n%s", want, got)
 		}
 	}
-	if strings.Contains(got, "admin-secret-0123456789abcdef") || strings.Contains(got, "wrong-secret") {
-		t.Fatalf("audit log leaked secret:\n%s", got)
+	for _, key := range []string{"session_id", "actor_id", "invalid_secret", "admin-secret-0123456789abcdef", "wrong-secret"} {
+		if strings.Contains(got, key) {
+			t.Error("process log contains private audit details")
+		}
+	}
+	var failures, sessions int
+	if err := ts.db.QueryRow(`SELECT count(*) FROM audit_log WHERE event='admin_login_failed' AND detail LIKE '%invalid_secret%'`).Scan(&failures); err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.db.QueryRow(`SELECT count(*) FROM audit_log WHERE event='admin_login_succeeded' AND detail LIKE '%session_id%'`).Scan(&sessions); err != nil {
+		t.Fatal(err)
+	}
+	if failures != 1 || sessions != 1 {
+		t.Fatal("admin audit history lost login details")
 	}
 }
 
 type auditTestServer struct {
 	*httptest.Server
 	client *http.Client
+	db     *sql.DB
 }
 
 func newAuditTestServer(t *testing.T, logs *bytes.Buffer) auditTestServer {
@@ -68,7 +80,7 @@ func newAuditTestServer(t *testing.T, logs *bytes.Buffer) auditTestServer {
 	s.routes(mux)
 	httpServer := httptest.NewServer(s.securityHeaders(mux))
 	t.Cleanup(httpServer.Close)
-	return auditTestServer{Server: httpServer, client: httpServer.Client()}
+	return auditTestServer{Server: httpServer, client: httpServer.Client(), db: db}
 }
 
 func postJSON(t *testing.T, client *http.Client, url string, body string) *http.Response {

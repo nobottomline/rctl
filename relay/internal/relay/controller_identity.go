@@ -623,8 +623,9 @@ func (s *server) revokeController(w http.ResponseWriter, r *http.Request, id, ev
 	}
 	committed = true
 	s.controllerKeys.delete(id)
-	s.closeControllerSignals(id)
+	closing := s.closeControllerSignals(id)
 	s.controllerGrantsMu.Unlock()
+	confirmed := waitSignalConnections(closing)
 	s.audit(r, event, "controller_id", id)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "disconnect_confirmed": confirmed})
 }

@@ -14,11 +14,12 @@ work and local operator configuration intact.
 | Web and protocol | Node.js and npm; use the Node version in [CI](../.github/workflows/ci.yml) and each component's lockfile. |
 | Relay and wizard | Go; [go.mod](../relay/go.mod) declares the minimum, CI and [Dockerfile](../relay/Dockerfile) pin build toolchains. |
 | Device runtime | macOS, Xcode command-line tools, Python 3, `dpkg`/`dpkg-deb`, Theos configured through `THEOS`, and pinned [native dependencies](../third_party/webrtc/README.md). SDK/deployment targets live in [native-target.mk](../mk/native-target.mk). |
-| Native iOS controller | Xcode and an available iOS simulator runtime; see [mobile/ios](../mobile/ios/README.md). This is not the jailbroken device runtime. |
+| Native iOS controller | Xcode and an available iOS simulator runtime; run `make deps-mobile` once (it installs the checksum-pinned prebuilt VT engine, or builds it from source with a pinned Zig); see [mobile/ios](../mobile/ios/README.md). This is not the jailbroken device runtime. |
 
 Run `npm ci` in the affected web/protocol directory after checkout or a lockfile
 change. Do not regenerate lockfiles merely to match a different local toolchain.
-Build native dependencies with `make deps` before the first device package.
+Build native dependencies with `make deps` before the first build: `make
+deps-device` for the device package, `make deps-mobile` for the iOS controller.
 Package tooling and rootless prerequisites are described in
 [ROOTLESS.md](ROOTLESS.md) and [PORTABILITY.md](PORTABILITY.md).
 
@@ -35,7 +36,7 @@ or package for the change, then run the relevant row before delivery.
 | Shared wire contracts | `node protocol/generate.mjs --check` and `(cd protocol && npm ci && npm test)`; test affected receivers too. |
 | Native device code | Focused `make test-*` target from the [Makefile](../Makefile), then `make test` for shared native behavior. |
 | Package staging | `python3 scripts/test_stage_package.py`; audit the built artifact as described below. |
-| Native iOS packages | `swift test --package-path mobile/ios/Modules/RctlRealtime` (or the affected sibling module). |
+| Native iOS packages | `swift test --package-path mobile/ios/Modules/RctlRealtime` (or the affected sibling module; RctlTerminal needs `make deps-mobile` first). |
 | iOS controller | `make mobile-ios-build` (Debug simulator and Release device), `make mobile-ios-typecheck-ios13`, then `bash scripts/test-mobile-ios.sh` for unit, lifecycle, and real-touch UI tests. The script creates and removes its own simulator; set `RCTL_IOS_TEST_RUNTIME=15.5` to test the oldest installed runtime. |
 | Relay integration | `./scripts/smoke_relay.sh`; inspect its prerequisites and use disposable state. |
 | Release and deploy scripts | `bash scripts/test_release_scripts.sh`, also part of `make test`. It runs `bash -n`, `shellcheck` when installed, and offline tests against a temporary repository and a fake relay host. |

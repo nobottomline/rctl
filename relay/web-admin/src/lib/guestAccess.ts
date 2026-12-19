@@ -1,4 +1,5 @@
 import { request } from './api'
+import type { DisconnectResult } from './disconnect'
 import type { GuestPermission } from './guestPermissions.generated'
 
 /*
@@ -36,9 +37,8 @@ export interface GuestInvitation {
  * did not answer in time, access is still blocked at the relay and the
  * device's own lease ends it within about 20 seconds.
  */
-export interface GuestDisconnectResult {
+export interface GuestDisconnectResult extends DisconnectResult {
   ok: boolean
-  disconnect_confirmed: boolean
 }
 
 export interface NewGuestGrant {

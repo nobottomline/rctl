@@ -1,3 +1,4 @@
+import AVFoundation
 import Darwin
 import Foundation
 import RctlProtocol
@@ -255,5 +256,247 @@ struct RctlRealtimeOptimizationRegressionTests {
             DispatchQueue.main.async { cont.resume() }
         }
         #expect(received == [.connection(.connected)])
+    }
+
+    @Test("Audio scratch decode, stereo gain/clamp/peak, and streaming chunker match reference behavior")
+    func audioDecodeStereoAndChunkerParity() throws {
+        // 1. Streaming UnsafeBufferPointer chunker matches array-returning append across odd sizes and overflow
+        var refChunker = RctlAudioFrameChunker(frameLength: 960, capacity: 4)
+        var fastChunker = RctlAudioFrameChunker(frameLength: 960, capacity: 4)
+        var counter: Float = 0
+        for size in [100, 1_000, 960, 5, 2_000, 960 * 8 + 77, 333, 1, 960 * 2] {
+            let block = (0..<size).map { _ -> Float in counter += 1; return counter }
+            let expected = refChunker.append(block)
+            var actual: [[Float]] = []
+            block.withUnsafeBufferPointer { ptr in
+                fastChunker.append(ptr) { frame in
+                    actual.append(Array(frame))
+                }
+            }
+            #expect(actual == expected)
+            #expect(fastChunker.pendingSamples == refChunker.pendingSamples)
+            #expect(fastChunker.discardedSamples == refChunker.discardedSamples)
+        }
+
+        // 2. RctlAudioLevel.peak matches scalar behavior on normal, saturated, NaN, and +/-Inf
+        let normal: [Float] = [-0.25, 0.75, -0.5]
+        #expect(normal.withUnsafeBufferPointer { RctlAudioLevel.peak($0) } == 0.75)
+        let withNaN: [Float] = [0.2, .nan, -0.6, 0.1]
+        #expect(withNaN.withUnsafeBufferPointer { RctlAudioLevel.peak($0) } == 0.6)
+        let withInf: [Float] = [0.2, .infinity, 0.3]
+        #expect(withInf.withUnsafeBufferPointer { RctlAudioLevel.peak($0) } == 0)
+
+        // 3. decodeIntoScratch reuses the same AVAudioPCMBuffer instance and matches public decode
+        let encoder = try RctlOpusEncoder()
+        let refDecoder = try RctlOpusDecoder(channels: 1)
+        let scratchDecoder = try RctlOpusDecoder(channels: 1)
+        let stereoFormat = try #require(RctlOpus.pcmFormat(channels: 2))
+        let stereoOut = try #require(AVAudioPCMBuffer(pcmFormat: stereoFormat, frameCapacity: AVAudioFrameCount(RctlOpus.framesPerPacket * 2)))
+        var firstScratchPtr: ObjectIdentifier?
+        for index in 0..<10 {
+            let tone = (0..<RctlOpus.framesPerPacket).map { i in
+                Float(0.6 * sin(2 * Double.pi * 440 * Double(i + index * RctlOpus.framesPerPacket) / RctlOpus.sampleRate))
+            }
+            guard let pkt = try tone.withUnsafeBufferPointer({ try encoder.encode($0) }) else { continue }
+            let refPCM = try refDecoder.decode(pkt)
+            let scratchPCM = try pkt.withUnsafeBytes { try scratchDecoder.decodeIntoScratch($0) }
+            #expect((refPCM == nil) == (scratchPCM == nil))
+            guard let refPCM, let scratchPCM else { continue }
+            let id = ObjectIdentifier(scratchPCM)
+            if let existing = firstScratchPtr {
+                #expect(id == existing, "decodeIntoScratch must reuse its scratch AVAudioPCMBuffer")
+            } else {
+                firstScratchPtr = id
+            }
+            #expect(refPCM.frameLength == scratchPCM.frameLength)
+            let peak = try #require(RctlAudioPlayback.fillStereoAndPeak(from: scratchPCM, into: stereoOut, gain: 3.0))
+            #expect(peak > 0 && peak <= 1)
+            let frames = Int(stereoOut.frameLength)
+            let l = stereoOut.floatChannelData![0]
+            let r = stereoOut.floatChannelData![1]
+            let src = refPCM.floatChannelData![0]
+            for i in 0..<frames {
+                let expected = min(1, max(-1, src[i] * 3.0))
+                #expect(abs(l[i] - expected) < 1e-5)
+                #expect(abs(r[i] - expected) < 1e-5)
+            }
+        }
+        #expect(firstScratchPtr != nil)
+    }
+
+    @Test("Talk capture pooled ingest is TSan-clean across concurrent tap callbacks and stops")
+    func talkCapturePooledIngestStress() async throws {
+        let capture = RctlTalkCapture { _ in true }
+        let fmt48 = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
+        let buf48 = AVAudioPCMBuffer(pcmFormat: fmt48, frameCapacity: 480)!
+        buf48.frameLength = 480
+        let fmt44 = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1)!
+        let buf44 = AVAudioPCMBuffer(pcmFormat: fmt44, frameCapacity: 441)!
+        buf44.frameLength = 441
+
+        for cycle in 0..<4 {
+            let gen = try capture.armForTesting()
+            let buf = cycle % 2 == 0 ? buf48 : buf44
+            for _ in 0..<40 {
+                capture.ingestForTesting(buf, generation: gen)
+            }
+            await capture.drain()
+            capture.stop()
+            await capture.drain()
+        }
+        #expect(!capture.isRunning)
+    }
+
+    @Test("LocalDeviceHTTP buffered file writer preserves exact bytes, 0600 mode, and throttles progress")
+    func localDeviceHTTPBufferedWriteAndThrottledProgress() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rctl-http-reg-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dest = dir.appendingPathComponent("streamed.bin")
+        let addr = try LocalDeviceAddress("10.0.88.1:8080")
+        let client = LocalDeviceHTTP(address: addr)
+        defer { client.invalidate() }
+        let url = try client.url(for: LocalDeviceRequest(.get, "/v1/pull"))
+
+        let chunkCount = 512
+        let chunkSize = 8_192
+        let totalBytes = Int64(chunkCount * chunkSize)
+        let response = HTTPURLResponse(
+            url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Length": "\(totalBytes)"]
+        )!
+
+        final class ProgressLog: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [(Int64, Int64?)] = []
+            func append(_ pair: (Int64, Int64?)) { lock.lock(); items.append(pair); lock.unlock() }
+            var snapshot: [(Int64, Int64?)] { lock.lock(); defer { lock.unlock() }; return items }
+        }
+        let log = ProgressLog()
+        let op = TaskOperation(
+            sink: .file(dest, limit: totalBytes + 1024, progress: { r, e in log.append((r, e)) }),
+            expectedURL: url,
+            isUpload: false,
+            uploadProgress: nil
+        )
+        let result = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<TaskResult, Error>) in
+            _ = op.install(cont)
+            _ = op.response(response)
+            for idx in 0..<chunkCount {
+                let byte = UInt8(idx & 0xFF)
+                op.receive(Data(repeating: byte, count: chunkSize))
+            }
+            op.complete(nil)
+        }
+        #expect(result.bytes == totalBytes)
+        let recorded = log.snapshot
+        #expect(recorded.first?.0 == 0)
+        #expect(recorded.last?.0 == totalBytes)
+        #expect(recorded.last?.1 == totalBytes)
+        #expect(recorded.count <= 25, "Progress callbacks must be throttled, got \(recorded.count)")
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: dest.path)
+        let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(mode == 0o600)
+
+        let written = try Data(contentsOf: dest)
+        #expect(written.count == Int(totalBytes))
+        // Spot-check first, middle, and final chunk bytes across buffer flush boundaries.
+        for idx in [0, 1, 31, 32, 33, 255, 256, 511] {
+            let offset = idx * chunkSize
+            let expectedByte = UInt8(idx & 0xFF)
+            #expect(written[offset] == expectedByte)
+            #expect(written[offset + chunkSize - 1] == expectedByte)
+        }
+    }
+
+    @Test("MpegTsDemuxer Annex-B 3-byte skip scanner and arbitrary chunk-split boundaries match reference")
+    func mpegTsDemuxerEdgeCasesAndChunkBoundaries() throws {
+        // 1. Annex-B start-code edge cases: 3-byte, 4-byte, extra leading zero, false 0x00 0x00 0x02, trailing zeros
+        let annexB = Data([
+            0x00, 0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x00, 0x02, 0xAA, // 4-byte start code after extra 00 + non-start 00 00 02
+            0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, // 3-byte start code
+            0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00, 0x00, // trailing 00 00
+        ])
+        let nals = MpegTsDemuxer.extractAnnexBNALUnits(from: annexB)
+        #expect(nals.count == 3)
+        #expect(nals[0] == Data([0x67, 0x42, 0x00, 0x00, 0x02, 0xAA]))
+        #expect(nals[1] == Data([0x68, 0xCE, 0x3C]))
+        #expect(nals[2] == Data([0x65, 0x88, 0x84, 0x00, 0x00]))
+
+        // 2. Arbitrary chunk sizes (including 1, 7, 187, 188, 189, 377) must demux identically
+        var ts = Data()
+        // PAT (PID 0 -> PMT 0x0100)
+        var pat = [UInt8](repeating: 0xFF, count: 188)
+        pat[0] = 0x47; pat[1] = 0x40; pat[2] = 0x00; pat[3] = 0x10; pat[4] = 0x00
+        let patSec: [UInt8] = [0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xE1, 0x00, 0, 0, 0, 0]
+        for (i, b) in patSec.enumerated() { pat[5 + i] = b }
+        ts.append(contentsOf: pat)
+
+        // PMT (PID 0x0100 -> H.264 video PID 0x0101)
+        var pmt = [UInt8](repeating: 0xFF, count: 188)
+        pmt[0] = 0x47; pmt[1] = 0x41; pmt[2] = 0x00; pmt[3] = 0x10; pmt[4] = 0x00
+        let pmtSec: [UInt8] = [0x02, 0xB0, 0x12, 0x00, 0x01, 0xC1, 0x00, 0x00, 0xE1, 0x01, 0xF0, 0x00, 0x1B, 0xE1, 0x01, 0xF0, 0x00, 0, 0, 0, 0]
+        for (i, b) in pmtSec.enumerated() { pmt[5 + i] = b }
+        ts.append(contentsOf: pmt)
+
+        // Two video PES packets (keyframe + delta) with AUD + SPS/PPS + VCL
+        let payloads: [Data] = [
+            Data([0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x80, 0x05, 0x21, 0x00, 0x01, 0x00, 0x01,
+                  0x00, 0x00, 0x00, 0x01, 0x09, 0xF0,
+                  0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E,
+                  0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80,
+                  0x00, 0x00, 0x00, 0x01, 0x65]) + Data(repeating: 0x55, count: 300),
+            Data([0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x80, 0x05, 0x21, 0x00, 0x01, 0x46, 0x51,
+                  0x00, 0x00, 0x00, 0x01, 0x09, 0xF0,
+                  0x00, 0x00, 0x00, 0x01, 0x41]) + Data(repeating: 0x77, count: 250),
+        ]
+        var cc: UInt8 = 0
+        for pes in payloads {
+            var off = 0
+            var first = true
+            while off < pes.count {
+                let rem = pes.count - off
+                var pkt = [UInt8](repeating: 0xFF, count: 188)
+                pkt[0] = 0x47; pkt[1] = (first ? 0x40 : 0x00) | 0x01; pkt[2] = 0x01
+                if rem >= 184 {
+                    pkt[3] = 0x10 | (cc & 0x0F); cc &+= 1
+                    pes.copyBytes(to: &pkt[4], from: off..<(off + 184))
+                    off += 184
+                } else {
+                    let afTotal = 184 - rem
+                    pkt[3] = 0x30 | (cc & 0x0F); cc &+= 1
+                    pkt[4] = UInt8(afTotal - 1)
+                    if afTotal > 1 { pkt[5] = 0x00 }
+                    pes.copyBytes(to: &pkt[4 + afTotal], from: off..<(off + rem))
+                    off += rem
+                }
+                first = false
+                ts.append(contentsOf: pkt)
+            }
+        }
+
+        let refDemuxer = MpegTsDemuxer()
+        var refUnits: [H264AccessUnit] = []
+        try refDemuxer.push(ts) { refUnits.append($0) }
+        try refDemuxer.finish { refUnits.append($0) }
+        #expect(refUnits.count == 2)
+        #expect(refUnits[0].isKeyframe)
+        #expect(!refUnits[1].isKeyframe)
+
+        for splitSize in [1, 7, 13, 187, 188, 189, 377] {
+            let demuxer = MpegTsDemuxer()
+            var units: [H264AccessUnit] = []
+            var pos = 0
+            while pos < ts.count {
+                let end = min(pos + splitSize, ts.count)
+                try demuxer.push(ts.subdata(in: pos..<end)) { units.append($0) }
+                pos = end
+            }
+            try demuxer.finish { units.append($0) }
+            #expect(units == refUnits, "Chunk split size \(splitSize) must match whole-buffer demux")
+        }
     }
 }

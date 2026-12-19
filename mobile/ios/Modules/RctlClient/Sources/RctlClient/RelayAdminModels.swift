@@ -1403,11 +1403,15 @@ public struct RelayAdminControllerPermissions: Decodable, Equatable, Sendable {
     public var unrecognizedScopes: [String] = []
     public var authorizationRevision: Int64
     public var changed: Bool
+    /// Whether every device confirmed it closed the controller's previous
+    /// sessions. Nil from relays that do not report it.
+    public var disconnectConfirmed: Bool?
 
-    public init(scopes: [ControllerScope], authorizationRevision: Int64, changed: Bool) {
+    public init(scopes: [ControllerScope], authorizationRevision: Int64, changed: Bool, disconnectConfirmed: Bool? = nil) {
         self.scopes = scopes
         self.authorizationRevision = authorizationRevision
         self.changed = changed
+        self.disconnectConfirmed = disconnectConfirmed
     }
 
     public init(from decoder: Decoder) throws {
@@ -1417,11 +1421,34 @@ public struct RelayAdminControllerPermissions: Decodable, Equatable, Sendable {
         unrecognizedScopes = scopes.unrecognized
         authorizationRevision = c.lenient(.authorizationRevision, 0)
         changed = c.lenient(.changed, true)
+        disconnectConfirmed = c.lenient(.disconnectConfirmed)
     }
 
     private enum CodingKeys: String, CodingKey {
         case scopes, changed
         case authorizationRevision = "authorization_revision"
+        case disconnectConfirmed = "disconnect_confirmed"
+    }
+}
+
+/// Revoking a controller closes its sessions. When a device has not confirmed
+/// the disconnect, access is still blocked at the relay and the device lease
+/// ends the session within 20 seconds.
+public struct RelayAdminControllerRevocation: Decodable, Equatable, Sendable {
+    /// Nil from relays that do not report it.
+    public var disconnectConfirmed: Bool?
+
+    public init(disconnectConfirmed: Bool?) {
+        self.disconnectConfirmed = disconnectConfirmed
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        disconnectConfirmed = c.lenient(.disconnectConfirmed)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case disconnectConfirmed = "disconnect_confirmed"
     }
 }
 

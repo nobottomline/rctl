@@ -23,6 +23,19 @@ final class RemoteKeyboardPanelView: RCSurfaceView, UITextViewDelegate {
         }
     }
 
+    /// The session can deliver non-ASCII text (LAN, through the device
+    /// pasteboard). Otherwise the field offers an ASCII keyboard.
+    var allowsUnicode = false {
+        didSet {
+            guard allowsUnicode != oldValue else { return }
+            textView.keyboardType = allowsUnicode ? .default : .asciiCapable
+            if textView.isFirstResponder { textView.reloadInputViews() }
+        }
+    }
+
+    /// A send is on its way; the draft stays until it lands.
+    private var sendPending = false
+
     private let inputWell = UIView()
     private let textView = UITextView()
     private let placeholderLabel = RCLabel("Type on the device", style: .body, color: RCColor.textQuaternary)
@@ -148,8 +161,27 @@ final class RemoteKeyboardPanelView: RCSurfaceView, UITextViewDelegate {
     private var draft: String { textView.text ?? "" }
 
     private func sendDraft() {
-        guard !draft.isEmpty, let onSendText else { return }
-        switch onSendText(draft) {
+        guard !draft.isEmpty, !sendPending, let onSendText else { return }
+        let result = onSendText(draft)
+        if result == .pending {
+            sendPending = true
+            updateSendButton()
+        } else {
+            apply(result)
+        }
+        focus()
+    }
+
+    /// The final result of a `.pending` send.
+    func completePendingSend(_ result: RemoteTextInputResult) {
+        guard sendPending, result != .pending else { return }
+        sendPending = false
+        apply(result)
+        updateSendButton()
+    }
+
+    private func apply(_ result: RemoteTextInputResult) {
+        switch result {
         case .sent:
             RCHaptics.play(.light)
             textView.text = ""
@@ -158,8 +190,9 @@ final class RemoteKeyboardPanelView: RCSurfaceView, UITextViewDelegate {
         case let .rejected(message):
             RCHaptics.play(.warning)
             setMessage(message)
+        case .pending:
+            break
         }
-        focus()
     }
 
     private func sendKey(_ key: RemoteKeyboardKey) {
@@ -215,14 +248,17 @@ final class RemoteKeyboardPanelView: RCSurfaceView, UITextViewDelegate {
             }
         }
         placeholderLabel.isHidden = !draft.isEmpty
-        let hasText = !draft.isEmpty
-        if sendButton.isEnabled != hasText {
-            sendButton.isEnabled = hasText
-            sendButton.variant = hasText ? .accent : .stage
-        }
+        updateSendButton()
         if abs(inputHeight(for: bounds.width) - lastInputHeight) > 0.5 {
             onHeightChange?()
         }
+    }
+
+    private func updateSendButton() {
+        let enabled = !draft.isEmpty && !sendPending
+        guard sendButton.isEnabled != enabled else { return }
+        sendButton.isEnabled = enabled
+        sendButton.variant = enabled ? .accent : .stage
     }
 
     private func setMessage(_ message: String?) {

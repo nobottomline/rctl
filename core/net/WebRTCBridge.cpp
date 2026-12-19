@@ -17,6 +17,9 @@
 #include "net/ControllerAuthorizationLease.h"
 #include "net/GuestInputState.h"
 #include "net/GuestOperations.h"
+#include "net/ControllerOperations.h"
+#include "net/OperationDispatch.h"
+#include "protocol/ControllerOperations.generated.h"
 #include <mach/mach_time.h>
 #include <cstdlib>
 #include "net/VirtualMicServer.h"
@@ -49,8 +52,18 @@ static std::atomic<void (*)(const char *)> g_send{nullptr};
 // Per-session outbound signaling override: local /ws/signal sessions route their
 // offer/ICE to their own WebSocket via (fn,ctx) instead of the global relay
 // sender g_send. Guarded by g_mtx.
-struct SessionSender { void (*fn)(void *ctx, const char *json); void *ctx; };
+// `relay` marks a route a relay client installed for its protected
+// envelopes. Local /ws/signal routes carry only owner-trust LAN sessions:
+// scoped, guest, controller-identity and authorization messages are refused
+// on them, so a local peer can never hold a leased session or a principal.
+struct SessionSender { void (*fn)(void *ctx, const char *json); void *ctx; bool relay = false; };
 static std::map<std::string, SessionSender> g_session_send;
+// An opaque number per live route owner (a relay client), so a controller
+// principal is scoped to the relay connection that attested it: two relays
+// that happen to use the same controller id and revision never share. A
+// number is never reused, also when a new owner gets a freed address.
+static std::map<void *, uint64_t> g_routeOwners;
+static uint64_t g_nextRouteOwner = 1;
 static std::atomic<void (*)(bool)> g_viewer_cb{nullptr};
 static std::atomic<void (*)(bool)> g_camera_viewer_cb{nullptr};
 static std::atomic<void (*)(void)> g_keyframe_cb{nullptr};
@@ -69,6 +82,25 @@ extern "C" void rctl_webrtc_set_guest_operations(rctl_guest_request request,
     g_guest_operations_end.store(end, std::memory_order_release);
     g_guest_operations_renew.store(renew, std::memory_order_release);
 }
+static std::atomic<rctl_controller_request> g_controller_request_cb{nullptr};
+static std::atomic<bool (*)(const char *)> g_controller_operations_end{nullptr};
+extern "C" void rctl_webrtc_set_controller_operations(rctl_controller_request request, bool (*end)(const char *)) {
+    g_controller_request_cb.store(request, std::memory_order_release);
+    g_controller_operations_end.store(end, std::memory_order_release);
+}
+static std::atomic<rctl_controller_channel_message> g_controller_channel_message{nullptr};
+static std::atomic<rctl_controller_channel_writable> g_controller_channel_writable{nullptr};
+static std::atomic<rctl_controller_channel_closed> g_controller_channel_closed{nullptr};
+extern "C" void rctl_webrtc_set_controller_channel_closed(rctl_controller_channel_closed closed) {
+    g_controller_channel_closed.store(closed, std::memory_order_release);
+}
+static std::atomic<size_t> g_controller_channel_low_water{64 * 1024};
+extern "C" void rctl_webrtc_set_controller_channels(rctl_controller_channel_message message,
+    rctl_controller_channel_writable writable, size_t low_water) {
+    g_controller_channel_low_water.store(low_water, std::memory_order_release);
+    g_controller_channel_writable.store(writable, std::memory_order_release);
+    g_controller_channel_message.store(message, std::memory_order_release);
+}
 static std::mutex g_mtx;
 static std::condition_variable g_authWatchCv;
 
@@ -80,6 +112,9 @@ struct AuthorizedOpen {
     std::shared_ptr<rctl::ControllerAuthorizationLease> lease;
     json payload;
     bool guest = false;
+    // Controller identity v1: the relay-attested principal of a native
+    // controller open, or empty (the session owns its resources alone).
+    std::string principal;
 };
 static std::map<std::string, AuthorizedOpen> g_authorizations;
 static void authorization_tick(double now);
@@ -94,6 +129,11 @@ struct Session {
     // Drains in-flight media sends before retirement is acknowledged. Never
     // take this gate while holding g_mtx or while detaching callbacks.
     std::mutex sendGate;
+    // libdatachannel hands the offer out before setLocalDescription() has
+    // started ICE gathering, and libjuice must not take a remote description
+    // while gathering starts. The offer holds this until setLocalDescription()
+    // returns; the answer and candidates take it, whatever thread they arrive on.
+    std::mutex negotiation;
     std::shared_ptr<rctl::ControllerAuthorizationLease> lease;
     std::shared_ptr<rtc::PeerConnection> pc;
     std::shared_ptr<rtc::Track> track;
@@ -110,6 +150,30 @@ struct Session {
     // later channel, unlike a pointer whose address may be reused.
     uint64_t filesId = 0;
     std::shared_ptr<rtc::DataChannel> guestOperations;
+    // Scoped native controller operations (controller-operations v1). Only a
+    // lease-bound controller screen session has one; its scopes come from the
+    // protected open envelope.
+    std::shared_ptr<rtc::DataChannel> controllerOperations;
+    // controller-transfer v2 and, with the terminal scope, controller-terminal
+    // v1. Set before the session is published and never replaced.
+    std::shared_ptr<rtc::DataChannel> controllerTransfer;
+    std::shared_ptr<rtc::DataChannel> controllerTerminal;
+    // Bits (1 << RCTL_CONTROLLER_*) set from onClosed/onError without taking
+    // g_mtx: libdatachannel's isClosed() does not cover onError.
+    std::atomic<unsigned> controllerClosedChannels{0};
+    std::string controllerScopes;
+    // The relay-attested controller principal shared with the same
+    // controller's other session (screen or camera), or empty. Set before the
+    // session is published and never changed.
+    std::string controllerPrincipal;
+    // -1 follows the device-wide Talk route; a controller may choose its own.
+    std::atomic<int> controllerTalkRoute{-1};
+    // Audio sends are fenced separately from sendGate: the room microphone is
+    // pushed from a realtime render callback that must not wait behind Talk
+    // playback. destroy_session sets mediaRetired (under g_mtx) and then takes
+    // audioGate, so no audio packet leaves after retirement is confirmed.
+    std::mutex audioGate;
+    std::atomic<bool> mediaRetired{false};
     bool guest = false;
     std::atomic<int> talkRoute{0};
     bool talkSpeaker = false, talkVirtualMic = false;
@@ -122,15 +186,96 @@ static std::map<std::string, std::shared_ptr<Session>> g_sessions;
 static std::string g_guestInputOwner;
 static std::set<std::string> g_guestRetiring;
 static std::set<std::string> g_guestOperationsRetiring;
-static std::map<std::string, unsigned> g_guestDestroying;
+// Controller operations whose drain or resource release is unconfirmed. Like
+// guest operations, a session listed here cannot be acknowledged as closed.
+static std::set<std::string> g_controllerOperationsRetiring;
+static std::map<std::string, unsigned> g_operationsDestroying;
+// The relay asked to close these ids and was answered `close`: teardown was
+// still running or unconfirmed. The watchdog sends `closed` once it is done.
+static std::set<std::string> g_closedOwed;
+// The device retired these ids on its own (expiry, terminal PeerConnection,
+// SpringBoard loss) while cleanup was still running or unconfirmed. Because
+// the relay treats a device-initiated `close` as confirmed cleanup, the device
+// withholds `close` until teardown, operations cleanup and any guest-input
+// fence have succeeded (unless the relay sends `close` first, which moves the
+// id to `g_closedOwed`, or the transport drops).
+static std::set<std::string> g_closePending;
+// The relay unrouted these ids while their `closed` (or deferred `close`) was
+// still pending. Their route stays until it is sent (or the transport drops).
+static std::set<std::string> g_unrouteAfterClosed;
+static bool has_pending_cleanup_locked(const std::string &id) {
+    return g_operationsDestroying.count(id) || g_sessions.count(id) ||
+           g_guestRetiring.count(id) || g_guestOperationsRetiring.count(id) ||
+           g_controllerOperationsRetiring.count(id);
+}
+// Controller principals of published controller sessions, kept until the
+// session's end is confirmed: the device adapter resolves an ending session's
+// principal to release what it owns, or leave it to the principal's other live
+// session.
+static std::map<std::string, std::string> g_controllerPrincipals;
+// After a confirmed controller end. A successor published under the same id
+// keeps its own entry.
+static void forget_controller_principal_locked(const std::string &id) {
+    if (!g_sessions.count(id)) g_controllerPrincipals.erase(id);
+}
+// Bytes a controller-transfer/-terminal send may find queued above the
+// transport's own buffer; beyond it the message is dropped, never queued.
+static constexpr size_t kControllerChannelQueueBytes = 1u << 20;
 extern "C" bool rctl_webrtc_guest_operations_current(const char *owner) {
     std::lock_guard<std::mutex> lock(g_mtx);
     auto it=g_sessions.find(owner?owner:"");
     return it!=g_sessions.end() && it->second->guest && it->second->lease && it->second->lease->authorized(authorization_now());
 }
+extern "C" bool rctl_webrtc_controller_operations_current(const char *owner) {
+    std::lock_guard<std::mutex> lock(g_mtx);
+    auto it = g_sessions.find(owner ? owner : "");
+    return it != g_sessions.end() && !it->second->guest && it->second->controllerOperations &&
+           it->second->lease && it->second->lease->authorized(authorization_now());
+}
+extern "C" bool rctl_webrtc_controller_principal(const char *owner, char *out, size_t size) {
+    if (!owner || !out || !size) return false;
+    std::lock_guard<std::mutex> lock(g_mtx);
+    auto it = g_controllerPrincipals.find(owner);
+    if (it == g_controllerPrincipals.end() || it->second.size() >= size) return false;
+    memcpy(out, it->second.c_str(), it->second.size() + 1);
+    return true;
+}
+// Every ending session is out of g_sessions or lease-retired before its end
+// runs, so of two sessions of one principal that end together, the later end
+// sees no live sibling and releases.
+extern "C" bool rctl_webrtc_controller_principal_last(const char *owner) {
+    std::lock_guard<std::mutex> lock(g_mtx);
+    auto it = g_controllerPrincipals.find(owner ? owner : "");
+    if (it == g_controllerPrincipals.end()) return true;
+    const double now = authorization_now();
+    for (const auto &entry : g_sessions) {
+        const Session &other = *entry.second;
+        if (entry.first != it->first && other.controllerPrincipal == it->second && other.lease && other.lease->authorized(now))
+            return false;
+    }
+    return true;
+}
+// Another live session of this session's principal is a camera session: the
+// principal still watches the camera it may control.
+extern "C" bool rctl_webrtc_controller_principal_camera_live(const char *owner) {
+    std::lock_guard<std::mutex> lock(g_mtx);
+    auto it = g_controllerPrincipals.find(owner ? owner : "");
+    if (it == g_controllerPrincipals.end()) return false;
+    const double now = authorization_now();
+    for (const auto &entry : g_sessions) {
+        const Session &other = *entry.second;
+        if (entry.first != it->first && other.camera && other.controllerPrincipal == it->second && other.lease &&
+            other.lease->authorized(now))
+            return true;
+    }
+    return false;
+}
 static double g_ownerInputBusyUntil = 0;
 static std::set<int> g_ownerContacts;
 static std::set<std::pair<int,int>> g_ownerKeys;
+// Permanent retirement during real session teardown: fences SpringBoard via
+// RCTL_MSG_GUEST_END / RCTL_Q_GUEST_END and marks the session retiring so
+// `closed` is acknowledged only after held input is confirmed released.
 static void release_guest_input_locked(const std::shared_ptr<Session> &session) {
     if (!session || !session->guestInput) return;
     g_guestRetiring.insert(session->id);
@@ -138,6 +283,25 @@ static void release_guest_input_locked(const std::shared_ptr<Session> &session) 
     if (auto endCb = g_guest_end_cb.load(std::memory_order_acquire)) (void)endCb(session->id.c_str(), false);
     session->guestInput->release([](int,int,double,double){}, [](int,int,int){});
     if (g_guestInputOwner == session->id) g_guestInputOwner.clear();
+}
+// Temporary preemption when owner input takes priority over a live guest
+// session: releases only this guest's held touches/keys through the normal
+// guest-input IPC stream without retiring, tombstoning, or closing the session.
+static void preempt_guest_input_locked(const std::shared_ptr<Session> &session, double now) {
+    if (!session || !session->guestInput) return;
+    auto eventCb = g_guest_event_cb.load(std::memory_order_acquire);
+    const bool forward = eventCb && session->lease && session->lease->authorized(now);
+    const double deadline = forward ? session->lease->expiresAt : 0;
+    const std::string &id = session->id;
+    session->guestInput->releaseHeld(
+        [&](int phase, int finger, double x, double y) {
+            if (forward) eventCb(id.c_str(), deadline, 0, phase, finger, 0, x, y);
+        },
+        [&](int page, int usage, int down) {
+            if (forward) eventCb(id.c_str(), deadline, 1, page, usage, down, 0, 0);
+        });
+    session->guestInput->feedbackAt = now;
+    if (g_guestInputOwner == id) g_guestInputOwner.clear();
 }
 // A successful exact-generation IPC fence also proves earlier queued guest
 // releases. Snapshot before issuing it: concurrent later retirements remain pending.
@@ -150,18 +314,26 @@ static bool guest_input_fence(const std::string &id) {
     return true;
 }
 extern "C" void rctl_webrtc_owner_input_override(void) {
-    std::vector<std::shared_ptr<rtc::DataChannel>> feedback;
+    std::shared_ptr<Session> preempted;
     {
         std::lock_guard<std::mutex> lk(g_mtx);
-        g_ownerInputBusyUntil = authorization_now() + 2;
+        const double now = authorization_now();
+        g_ownerInputBusyUntil = now + 2;
         auto it = g_sessions.find(g_guestInputOwner);
-        if (it != g_sessions.end()) {
-            if (it->second->stateDc) feedback.push_back(it->second->stateDc);
-            release_guest_input_locked(it->second);
+        if (it != g_sessions.end() && it->second && it->second->guestInput) {
+            preempt_guest_input_locked(it->second, now);
+            if (it->second->stateDc) preempted = it->second;
         }
     }
-    for (auto &channel : feedback) {
-        try { if (channel->isOpen() && channel->bufferedAmount() < 4096) channel->send(std::string("{\"input_blocked\":true}")); } catch (...) {}
+    if (preempted) {
+        std::lock_guard<std::mutex> gate(preempted->sendGate);
+        if (authorized(preempted->lease) && preempted->stateDc) {
+            try {
+                if (preempted->stateDc->isOpen() && preempted->stateDc->bufferedAmount() < 4096) {
+                    preempted->stateDc->send(std::string("{\"input_busy\":true}"));
+                }
+            } catch (...) {}
+        }
     }
 }
 extern "C" void rctl_webrtc_owner_input_event(int kind, int a, int b, int c) {
@@ -178,10 +350,16 @@ extern "C" void rctl_webrtc_owner_input_event(int kind, int a, int b, int c) {
 // Open send tracks across all sessions (one browser may watch per session).
 static std::vector<std::shared_ptr<rtc::Track>> g_tracks;
 static std::vector<std::shared_ptr<rtc::Track>> g_camera_tracks;
-static std::vector<std::shared_ptr<rtc::DataChannel>> g_audio_dcs;
+// An audio target pairs an open channel with its session, so every packet is
+// checked against that session's lease and retirement fence.
+struct AudioTarget {
+    std::shared_ptr<Session> session;
+    std::shared_ptr<rtc::DataChannel> channel;
+};
+static std::vector<AudioTarget> g_audio_dcs;
 // Room-mic (listen to the iPad mic): device->browser over its own channel + its own
 // Opus encoder, kept separate from the system-output "audio" path.
-static std::vector<std::shared_ptr<rtc::DataChannel>> g_microom_dcs;
+static std::vector<AudioTarget> g_microom_dcs;
 static std::vector<std::shared_ptr<rtc::DataChannel>> g_state_dcs;
 // Atomic mirror counts updated under g_mtx so hot media paths return lock-free
 // with zero allocations when no WebRTC subscriber is attached.
@@ -190,6 +368,16 @@ static std::atomic<size_t> g_camera_track_count{0};
 static std::atomic<size_t> g_audio_dc_count{0};
 static std::atomic<size_t> g_microom_dc_count{0};
 static uint8_t g_orientation = 1;
+// Shared screen encoder profile, published on the state channel once known.
+struct QualityState { bool known = false; int fps = 0; double scale = 0; int bitrate = 0; };
+static QualityState g_quality;
+// Complete state message; the iOS decoder bounds it to 256 bytes. Under g_mtx.
+static std::string state_message_locked() {
+    json message = {{"v", 1}, {"orientation", g_orientation}};
+    if (g_quality.known)
+        message["quality"] = {{"scale", g_quality.scale}, {"fps", g_quality.fps}, {"bitrate", g_quality.bitrate}};
+    return message.dump();
+}
 static OpusEncoder *g_micEnc = nullptr;
 static std::vector<int16_t> g_micPcm;
 static size_t g_micPcm_off = 0;
@@ -228,22 +416,30 @@ static void wlog(const std::string &m) {
     close(fd);
 }
 
-static void send_signal(const std::string &id, const std::string &kind, const json &payload) {
+static SessionSender take_sender_locked(const std::string &id) {
+    auto it = g_session_send.find(id);
+    if (it != g_session_send.end()) return it->second;
+    return SessionSender{nullptr, nullptr, false};
+}
+
+static void dispatch_signal(const SessionSender &sender, const std::string &id, const std::string &kind, const json &payload) {
     json m = {{"type", "webrtc_signal"}, {"id", id}, {"kind", kind}};
     if (!payload.is_null()) m["payload"] = payload;
     std::string s = m.dump();
+    if (sender.fn) sender.fn(sender.ctx, s.c_str());
+    else if (auto sendCb = g_send.load(std::memory_order_acquire)) sendCb(s.c_str());
+}
+
+static void send_signal(const std::string &id, const std::string &kind, const json &payload) {
     // Route to the session's own sender (local /ws/signal) if registered, else the
     // global relay sender. Copy the target under the lock, then call it unlocked
     // (the sender may block on a socket write).
-    void (*fn)(void *, const char *) = nullptr;
-    void *ctx = nullptr;
+    SessionSender sender;
     {
         std::lock_guard<std::mutex> lk(g_mtx);
-        auto it = g_session_send.find(id);
-        if (it != g_session_send.end()) { fn = it->second.fn; ctx = it->second.ctx; }
+        sender = take_sender_locked(id);
     }
-    if (fn) fn(ctx, s.c_str());
-    else if (auto sendCb = g_send.load(std::memory_order_acquire)) sendCb(s.c_str());
+    dispatch_signal(sender, id, kind, payload);
 }
 
 // A PLI/FIR from the browser asks for an intra frame (it lost reference frames
@@ -350,47 +546,67 @@ static void add_ice_servers(rtc::Configuration &config, const json &arr) {
 // it here would deadlock resetCallbacks().
 [[maybe_unused]] static void mic_teardown();
 static void mic_teardown_owner(const std::string &owner);
-static void destroy_session(std::shared_ptr<Session> dead) {
+// Removes a published session and claims its destroying slot in the same
+// g_mtx critical section, so a `close` that arrives before destroy_session()
+// starts already sees the id as being torn down. Pass the result to
+// destroy_session(..., true), which releases the slot after pc->close().
+static std::shared_ptr<Session> take_session_locked(std::map<std::string, std::shared_ptr<Session>>::iterator it) {
+    ++g_operationsDestroying[it->first];
+    auto session = std::move(it->second);
+    g_sessions.erase(it);
+    return session;
+}
+static void destroy_session(std::shared_ptr<Session> dead, bool claimed = false) {
     if (!dead) return;
     auto opsEnd = g_guest_operations_end.load(std::memory_order_acquire);
     const bool needsOpsEnd = (dead->guest && opsEnd != nullptr);
+    auto controllerEnd = g_controller_operations_end.load(std::memory_order_acquire);
+    const bool needsControllerEnd = (dead->controllerOperations && controllerEnd != nullptr);
     struct DestroyingGuard {
         const std::string &id;
         bool active = false;
-        bool drained = false;
+        bool guestDrained = true;
+        bool controllerDrained = true;
         void finish() {
             if (!active) return;
             active = false;
             std::lock_guard<std::mutex> lk(g_mtx);
-            auto dit = g_guestDestroying.find(id);
-            if (dit != g_guestDestroying.end() && --dit->second == 0) g_guestDestroying.erase(dit);
-            if (drained) {
-                g_guestOperationsRetiring.erase(id);
+            auto dit = g_operationsDestroying.find(id);
+            if (dit != g_operationsDestroying.end() && --dit->second == 0) g_operationsDestroying.erase(dit);
+            if (guestDrained) g_guestOperationsRetiring.erase(id);
+            if (controllerDrained) {
+                g_controllerOperationsRetiring.erase(id);
+                forget_controller_principal_locked(id);
             }
-            if (!drained || g_guestRetiring.count(id)) {
+            if (!guestDrained || !controllerDrained || g_guestRetiring.count(id) || g_closedOwed.count(id) || g_closePending.count(id)) {
                 g_authWatchCv.notify_one();
             }
         }
         ~DestroyingGuard() { finish(); }
-    } destroyingGuard{dead->id, false, false};
+    } destroyingGuard{dead->id};
     {
         std::lock_guard<std::mutex> lk(g_mtx);
-        // Mark operations retiring and in-flight destruction BEFORE releasing
-        // guest input (which wakes g_authWatchCv), so authorization_tick()
-        // cannot emit a premature "closed" ack before resetCallbacks()+opsEnd()
-        // finish draining.
-        if (needsOpsEnd) {
-            g_guestOperationsRetiring.insert(dead->id);
-            ++g_guestDestroying[dead->id];
-            destroyingGuard.active = true;
-        }
+        // Every teardown holds a destroying slot until pc->close(), whether or
+        // not it has operations to end. Callers that unpublished the session
+        // claimed it together with the removal (take_session_locked); mark
+        // operations retiring BEFORE releasing guest input (which wakes
+        // g_authWatchCv), so authorization_tick() cannot emit a premature
+        // "closed" ack before resetCallbacks() and the end callbacks finish.
+        if (needsOpsEnd) g_guestOperationsRetiring.insert(dead->id);
+        if (needsControllerEnd) g_controllerOperationsRetiring.insert(dead->id);
+        if (!claimed) ++g_operationsDestroying[dead->id];
+        destroyingGuard.active = true;
         release_guest_input_locked(dead);
     }
     if (dead->guestOperations) dead->guestOperations->resetCallbacks();
-    if (needsOpsEnd) {
-        destroyingGuard.drained = opsEnd(dead->id.c_str());
-    }
-    destroyingGuard.finish();
+    // No request or frame can enter the controller dispatcher once these return.
+    if (dead->controllerOperations) dead->controllerOperations->resetCallbacks();
+    if (dead->controllerTransfer) dead->controllerTransfer->resetCallbacks();
+    if (dead->controllerTerminal) dead->controllerTerminal->resetCallbacks();
+    if (needsOpsEnd) destroyingGuard.guestDrained = opsEnd(dead->id.c_str());
+    if (needsControllerEnd) destroyingGuard.controllerDrained = controllerEnd(dead->id.c_str());
+    // The destroying mark stays until the end of teardown: `closed` must not
+    // be acknowledged while media is still retiring or the PeerConnection open.
     if (dead->control) dead->control->resetCallbacks();
     if (dead->pointer) dead->pointer->resetCallbacks();
     if (dead->pointerMotion) dead->pointerMotion->resetCallbacks();
@@ -421,20 +637,13 @@ static void destroy_session(std::shared_ptr<Session> dead) {
             (dead->camera ? g_camera_track_count : g_screen_track_count).store(tracks.size(), std::memory_order_release);
             lastGone = (before > 0 && tracks.empty());
         }
-        if (dead->audioDc) {
-            rtc::DataChannel *ap = dead->audioDc.get();
-            g_audio_dcs.erase(std::remove_if(g_audio_dcs.begin(), g_audio_dcs.end(),
-                                  [ap](const std::shared_ptr<rtc::DataChannel> &d) { return d.get() == ap; }),
-                              g_audio_dcs.end());
-            g_audio_dc_count.store(g_audio_dcs.size(), std::memory_order_release);
-        }
-        if (dead->roomMic) {
-            rtc::DataChannel *rp = dead->roomMic.get();
-            g_microom_dcs.erase(std::remove_if(g_microom_dcs.begin(), g_microom_dcs.end(),
-                                  [rp](const std::shared_ptr<rtc::DataChannel> &d) { return d.get() == rp; }),
-                              g_microom_dcs.end());
-            g_microom_dc_count.store(g_microom_dcs.size(), std::memory_order_release);
-        }
+        dead->mediaRetired = true;
+        Session *sp = dead.get();
+        auto ownedBy = [sp](const AudioTarget &target) { return target.session.get() == sp; };
+        g_audio_dcs.erase(std::remove_if(g_audio_dcs.begin(), g_audio_dcs.end(), ownedBy), g_audio_dcs.end());
+        g_audio_dc_count.store(g_audio_dcs.size(), std::memory_order_release);
+        g_microom_dcs.erase(std::remove_if(g_microom_dcs.begin(), g_microom_dcs.end(), ownedBy), g_microom_dcs.end());
+        g_microom_dc_count.store(g_microom_dcs.size(), std::memory_order_release);
         if (dead->stateDc) {
             rtc::DataChannel *sp = dead->stateDc.get();
             g_state_dcs.erase(std::remove_if(g_state_dcs.begin(), g_state_dcs.end(),
@@ -446,9 +655,23 @@ static void destroy_session(std::shared_ptr<Session> dead) {
                                  : g_viewer_cb.load(std::memory_order_acquire);
     if (lastGone && viewerCb) viewerCb(false);
     if (dead->micIn) mic_teardown_owner(dead->id);   // its onClosed is detached above
-    std::lock_guard<std::mutex> drain(dead->sendGate);
-    if (dead->pc) dead->pc->close();  // revoke even while another worker holds a shared_ptr
+    { std::lock_guard<std::mutex> audioDrain(dead->audioGate); }  // in-flight audio sends finish
+    {
+        std::lock_guard<std::mutex> drain(dead->sendGate);
+        // An offer being made (publish_and_offer) finishes first, then sees
+        // the retired session and makes none afterwards.
+        std::lock_guard<std::mutex> negotiation(dead->negotiation);
+        if (dead->pc) dead->pc->close();  // revoke even while another worker holds a shared_ptr
+    }
+    destroyingGuard.finish();
     // `dead` drops at the caller: callbacks detached + none in flight -> safe.
+}
+
+static void owe_closed(const std::string &id) {
+    std::lock_guard<std::mutex> lk(g_mtx);
+    g_closePending.erase(id);
+    g_closedOwed.insert(id);
+    g_authWatchCv.notify_one();
 }
 
 extern "C" void rctl_webrtc_guest_input_unavailable(void) {
@@ -461,15 +684,35 @@ extern "C" void rctl_webrtc_guest_input_unavailable(void) {
             it->second.lease->retired = true;
             auto session = g_sessions.find(it->first);
             std::shared_ptr<Session> dead;
-            if (session != g_sessions.end()) { dead = session->second; g_sessions.erase(session); }
+            if (session != g_sessions.end()) dead = take_session_locked(session);
+            if (g_session_send.count(it->first) && !g_closedOwed.count(it->first)) {
+                g_closePending.insert(it->first);
+                g_authWatchCv.notify_one();
+            }
             closing.emplace_back(it->first, std::move(dead));
             it = g_authorizations.erase(it);
         }
     }
     for (auto &entry : closing) {
-        destroy_session(std::move(entry.second));
-        // Resource completion is not confirmed while its owner is unavailable.
-        send_signal(entry.first, "close", nullptr);
+        destroy_session(std::move(entry.second), true);
+        // The relay treats a device-initiated `close` as confirmed cleanup.
+        // Emit it now only when every cleanup step is already confirmed (for
+        // example a view-only guest with no SpringBoard input or pending
+        // operations) and no relay `close` has already claimed `g_closedOwed`.
+        // Otherwise keep the id in `g_closePending` so the watchdog retries
+        // until SpringBoard and operations cleanup succeed.
+        SessionSender sender;
+        bool emitClose = false;
+        {
+            std::lock_guard<std::mutex> lk(g_mtx);
+            if (!has_pending_cleanup_locked(entry.first) && !g_closedOwed.count(entry.first) &&
+                g_closePending.erase(entry.first)) {
+                sender = take_sender_locked(entry.first);
+                if (g_unrouteAfterClosed.erase(entry.first)) g_session_send.erase(entry.first);
+                emitClose = true;
+            }
+        }
+        if (emitClose) dispatch_signal(sender, entry.first, "close", nullptr);
     }
 }
 
@@ -710,6 +953,143 @@ extern "C" bool rctl_webrtc_guest_talk_route(const char *owner, int route) {
     return true;
 }
 
+extern "C" bool rctl_webrtc_controller_talk_route(const char *owner, int route) {
+    std::lock_guard<std::mutex> lk(g_mtx);
+    auto it = g_sessions.find(owner ? owner : "");
+    if (it == g_sessions.end() || it->second->guest || !it->second->controllerOperations || !it->second->micIn ||
+        !it->second->lease || !it->second->lease->authorized(authorization_now())) return false;
+    if (route != -1 && route != RCTL_TALK_SPEAKER && route != RCTL_TALK_VIRTUAL_MIC && route != RCTL_TALK_BOTH) return false;
+    auto &session = it->second;
+    if (session->controllerTalkRoute.exchange(route) != route) {
+        // A changed destination must not play PCM already queued for the old one.
+        std::lock_guard<std::mutex> lock(g_micMtx);
+        if (g_micOwner == session->id) { mic_reset_queue(); rctl_vmic_clear(); }
+    }
+    return true;
+}
+extern "C" int rctl_webrtc_controller_talk_route_get(const char *owner) {
+    std::lock_guard<std::mutex> lk(g_mtx);
+    auto it = g_sessions.find(owner ? owner : "");
+    return it == g_sessions.end() ? -1 : it->second->controllerTalkRoute.load();
+}
+
+// Controller replies are fenced like media: a retired or expired session never
+// sends one, and the dispatcher's bound is enforced again before the send.
+struct ControllerReply { std::weak_ptr<Session> session; };
+static void send_controller_reply(const std::shared_ptr<Session> &session, const char *body) {
+    std::lock_guard<std::mutex> gate(session->sendGate);
+    if (!body || !authorized(session->lease) || !session->controllerOperations) return;
+    const size_t length = strnlen(body, rctl::controller::replyBytes + 1);
+    if (length > rctl::controller::replyBytes) return;
+    try {
+        auto &channel = session->controllerOperations;
+        // Six in-flight replies of at most 64 KiB stay far below this bound; a
+        // peer that stops reading loses replies instead of growing a queue.
+        if (channel->isOpen() && channel->bufferedAmount() < (1u << 20)) channel->send(std::string(body, length));
+    } catch (...) {}
+}
+static void controller_reply(void *raw, const char *body) {
+    std::unique_ptr<ControllerReply> reply(static_cast<ControllerReply *>(raw));
+    if (auto session = reply->session.lock()) send_controller_reply(session, body);
+}
+
+static std::shared_ptr<rtc::DataChannel> controller_channel(const Session &session, int which) {
+    if (which != RCTL_CONTROLLER_TRANSFER && which != RCTL_CONTROLLER_TERMINAL) return nullptr;
+    if (session.controllerClosedChannels.load(std::memory_order_acquire) & (1u << which)) return nullptr;
+    return which == RCTL_CONTROLLER_TRANSFER ? session.controllerTransfer : session.controllerTerminal;
+}
+// Shared handler for controller-transfer / controller-terminal onClosed and
+// onError. Runs on a libdatachannel thread, possibly under transport locks:
+// never takes g_mtx and never blocks.
+static void controller_channel_closed(const std::weak_ptr<Session> &weakSession, const std::string &id, int which) {
+    const unsigned bit = 1u << which;
+    if (auto session = weakSession.lock()) {
+        if (session->controllerClosedChannels.fetch_or(bit, std::memory_order_acq_rel) & bit) return;
+    }
+    if (auto closedCb = g_controller_channel_closed.load(std::memory_order_acquire)) closedCb(id.c_str(), which);
+}
+static std::shared_ptr<Session> current_controller_session(const char *owner) {
+    std::lock_guard<std::mutex> lk(g_mtx);
+    auto it = g_sessions.find(owner ? owner : "");
+    if (it == g_sessions.end() || it->second->guest || !it->second->lease || !it->second->lease->authorized(authorization_now())) return nullptr;
+    return it->second;
+}
+// Transfer and terminal bytes are fenced like replies: nothing leaves a retired
+// or expired session, and destroy_session's sendGate drain waits for a send in
+// progress. libdatachannel queues instead of blocking; callers bound the queue.
+extern "C" unsigned rctl_webrtc_controller_channels(const char *owner) {
+    std::lock_guard<std::mutex> lk(g_mtx);
+    auto it = g_sessions.find(owner ? owner : "");
+    if (it == g_sessions.end() || it->second->guest) return 0;
+    const Session &session = *it->second;
+    const unsigned closedMask = session.controllerClosedChannels.load(std::memory_order_acquire);
+    // A channel the controller already closed or that errored is not reported:
+    // a session the dispatcher creates afterwards must not start what it would
+    // carry.
+    return (session.controllerTransfer && !(closedMask & (1u << RCTL_CONTROLLER_TRANSFER)) && !session.controllerTransfer->isClosed() ? 1u << RCTL_CONTROLLER_TRANSFER : 0) |
+           (session.controllerTerminal && !(closedMask & (1u << RCTL_CONTROLLER_TERMINAL)) && !session.controllerTerminal->isClosed() ? 1u << RCTL_CONTROLLER_TERMINAL : 0) |
+           (session.audioDc ? 1u << RCTL_CONTROLLER_AUDIO : 0) | (session.roomMic ? 1u << RCTL_CONTROLLER_ROOM_MIC : 0);
+}
+extern "C" bool rctl_webrtc_controller_channel_send(const char *owner, int which, const void *data, size_t len, bool binary) {
+    auto session = current_controller_session(owner);
+    if (!session || !data) return false;
+    std::lock_guard<std::mutex> gate(session->sendGate);
+    if (session->mediaRetired.load() || !authorized(session->lease)) return false;
+    auto channel = controller_channel(*session, which);
+    if (!channel) return false;
+    try {
+        // Data frames wait for an empty queue; this bounds everything else a
+        // peer can provoke (acks, error frames) when it stops reading.
+        if (!channel->isOpen() || channel->bufferedAmount() > kControllerChannelQueueBytes) return false;
+        if (binary) channel->send(reinterpret_cast<const rtc::byte *>(data), len);
+        else channel->send(std::string(static_cast<const char *>(data), len));
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+extern "C" size_t rctl_webrtc_controller_channel_buffered(const char *owner, int which) {
+    auto session = current_controller_session(owner);
+    if (!session) return SIZE_MAX;
+    auto channel = controller_channel(*session, which);
+    try {
+        return channel && channel->isOpen() ? channel->bufferedAmount() : SIZE_MAX;
+    } catch (...) {
+        return SIZE_MAX;
+    }
+}
+
+// The last step of start_session(). The lease is re-checked, the fully built
+// session replaces any stale one under the same id, and only then does the
+// device make its single offer, which also starts ICE gathering. So nothing of
+// a rejected session reaches the controller, and an answer that comes back at
+// once finds the session it belongs to.
+static void publish_and_offer(const std::string &id, const std::shared_ptr<Session> &sess) {
+    std::shared_ptr<Session> prior;
+    bool rejected = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        if (sess->lease && !sess->lease->authorized(authorization_now())) {
+            rejected = true;
+        } else {
+            auto it = g_sessions.find(id);
+            if (it != g_sessions.end()) { prior = it->second; ++g_operationsDestroying[id]; }
+            g_sessions[id] = sess;
+            if (!sess->controllerPrincipal.empty()) g_controllerPrincipals[id] = sess->controllerPrincipal;
+        }
+    }
+    if (rejected) {
+        destroy_session(sess);
+        return;
+    }
+    destroy_session(prior, true);   // safe teardown if a stale session reused this id
+    // A teardown that has claimed the session meanwhile (retired lease,
+    // retired media) gets no offer, and so no ICE gathering or candidates.
+    std::lock_guard<std::mutex> negotiation(sess->negotiation);
+    if (sess->mediaRetired.load() || !authorized(sess->lease)) return;
+    sess->pc->setLocalDescription(rtc::Description::Type::Offer);
+}
+
 static void start_session(const std::string &id, const json &ice, bool camera,
                           const rctl::WebRTCPermissions &permissions,
                           std::shared_ptr<rctl::ControllerAuthorizationLease> lease = nullptr) {
@@ -726,6 +1106,12 @@ static void start_session(const std::string &id, const json &ice, bool camera,
     sess->camera = camera;
     rtc::Configuration config;
     add_ice_servers(config, ice);
+    // Otherwise libdatachannel offers, and starts gathering candidates, on the
+    // first createDataChannel() below: before the session is complete,
+    // authorized and published. publish_and_offer() makes the only offer. This
+    // also stops libdatachannel from answering a remote offer by itself; the
+    // device is always the offerer (rctl_webrtc_handle_signal()).
+    config.disableAutoNegotiation = true;
     if (permissions.guest) {
         std::lock_guard<std::mutex> lk(g_mtx);
         auto it=g_authorizations.find(id);
@@ -735,11 +1121,12 @@ static void start_session(const std::string &id, const json &ice, bool camera,
     auto pc = std::make_shared<rtc::PeerConnection>(config);
     sess->pc = pc;
 
-    pc->onLocalDescription([id](rtc::Description d) {
-        send_signal(id, d.typeString(), json{{"sdp", std::string(d)}});
+    // Nothing of a retired or expired session reaches the controller.
+    pc->onLocalDescription([id, lease](rtc::Description d) {
+        if (authorized(lease)) send_signal(id, d.typeString(), json{{"sdp", std::string(d)}});
     });
-    pc->onLocalCandidate([id](rtc::Candidate c) {
-        send_signal(id, "candidate", json{{"candidate", std::string(c)}, {"mid", c.mid()}});
+    pc->onLocalCandidate([id, lease](rtc::Candidate c) {
+        if (authorized(lease)) send_signal(id, "candidate", json{{"candidate", std::string(c)}, {"mid", c.mid()}});
     });
     pc->onStateChange([id](rtc::PeerConnection::State s) {
         wlog("session " + id + " state " + std::to_string((int)s));
@@ -750,7 +1137,12 @@ static void start_session(const std::string &id, const json &ice, bool camera,
             // resetCallbacks never waits on the callback currently executing.
             { std::lock_guard<std::mutex> lk(g_mtx);
               auto it=g_sessions.find(id);
-              if(it!=g_sessions.end() && it->second->guest && it->second->lease) {
+              // Guests retire on any loss. A scoped controller retires once the
+              // transport is terminal (Disconnected may still recover), so its
+              // operations stop and owned resources drain without waiting for
+              // lease expiry.
+              if(it!=g_sessions.end() && it->second->lease &&
+                 (it->second->guest || s != rtc::PeerConnection::State::Disconnected)) {
                   it->second->lease->retired=true;
                   g_authWatchCv.notify_one();
               }
@@ -885,6 +1277,79 @@ static void start_session(const std::string &id, const json &ice, bool camera,
             }, reply);
         });
     }
+    // Native controller operations exist only for a lease-bound scoped
+    // controller session (screen or camera PeerConnection, each with its own
+    // lease) once the dispatcher is installed; legacy scoped opens from relays
+    // without leases do not get them. Old controllers close this unknown label
+    // without affecting the session.
+    if (permissions.scoped && !permissions.guest && lease && g_controller_request_cb.load(std::memory_order_acquire)) {
+        auto operations = pc->createDataChannel(std::string(rctl::controller::operationsChannel));
+        sess->controllerOperations = operations;
+        sess->controllerScopes = json(permissions.controllerScopes).dump();
+        {
+            std::lock_guard<std::mutex> lk(g_mtx);
+            auto open = g_authorizations.find(id);
+            if (open != g_authorizations.end() && open->second.lease == lease) sess->controllerPrincipal = open->second.principal;
+        }
+        std::weak_ptr<Session> weakSession = sess;
+        const auto scopes = sess->controllerScopes;
+        operations->onMessage([weakSession, scopes, id, lease](rtc::message_variant message) {
+            auto requestCb = g_controller_request_cb.load(std::memory_order_acquire);
+            if (!authorized(lease) || !requestCb) return;
+            auto session = weakSession.lock();
+            if (!session) return;
+            if (!std::holds_alternative<std::string>(message)) {
+                send_controller_reply(session, R"({"error":"invalid_request"})");
+                return;
+            }
+            const auto &body = std::get<std::string>(message);
+            requestCb(id.c_str(), scopes.c_str(), body.data(), body.size(), controller_reply, new ControllerReply{weakSession});
+        });
+        // Bulk bytes and the root terminal, once the dispatcher serves them,
+        // on the screen PeerConnection only. controller-terminal exists only
+        // for a session holding `terminal`.
+        if (!camera && g_controller_channel_message.load(std::memory_order_acquire)) {
+            auto open = [&](std::string_view label, int which) {
+                auto channel = pc->createDataChannel(std::string(label));
+                channel->setBufferedAmountLowThreshold(g_controller_channel_low_water.load(std::memory_order_acquire));
+                channel->onMessage([weakSession, id, lease, which](rtc::message_variant message) {
+                    auto messageCb = g_controller_channel_message.load(std::memory_order_acquire);
+                    if (!authorized(lease) || !messageCb) return;
+                    auto session = weakSession.lock();
+                    if (!session || (session->controllerClosedChannels.load(std::memory_order_acquire) & (1u << which))) return;
+                    if (const auto *bytes = std::get_if<rtc::binary>(&message))
+                        messageCb(id.c_str(), which, reinterpret_cast<const uint8_t *>(bytes->data()), bytes->size(), true);
+                    else if (const auto *text = std::get_if<std::string>(&message))
+                        messageCb(id.c_str(), which, reinterpret_cast<const uint8_t *>(text->data()), text->size(), false);
+                });
+                // libdatachannel calls the low-water callback synchronously
+                // under its transport send lock, so this must not take g_mtx
+                // (a thread holding g_mtx may be sending on the same
+                // transport). The dispatcher only reschedules; every send it
+                // then makes is fenced by the lease.
+                auto writable = [weakSession, id, which]() {
+                    auto session = weakSession.lock();
+                    if (!session || (session->controllerClosedChannels.load(std::memory_order_acquire) & (1u << which))) return;
+                    if (auto writableCb = g_controller_channel_writable.load(std::memory_order_acquire)) writableCb(id.c_str(), which);
+                };
+                channel->onOpen(writable);
+                channel->onBufferedAmountLow(writable);
+                // The controller closed the channel (an SCTP stream reset, on
+                // a transport thread, possibly under its locks) or it errored:
+                // mark it closed atomically without taking g_mtx before
+                // notifying the dispatcher, so rctl_webrtc_controller_channels
+                // covers onError as well as onClosed and duplicate callbacks
+                // fire once. destroy_session() detaches this before closing
+                // the PeerConnection, so teardown never reaches it.
+                auto closed = [weakSession, id, which]() { controller_channel_closed(weakSession, id, which); };
+                channel->onClosed(closed);
+                channel->onError([closed](std::string) { closed(); });
+                return channel;
+            };
+            sess->controllerTransfer = open(rctl::controller::transferChannel, RCTL_CONTROLLER_TRANSFER);
+            if (permissions.terminal) sess->controllerTerminal = open(rctl::controller::terminalChannel, RCTL_CONTROLLER_TERMINAL);
+        }
+    }
     // Runtime state is separate from encoded media because this H.264 sender
     // works with fixed portrait buffers and RTP therefore reports rotation=0.
     // A small ordered channel makes orientation explicit for native clients and
@@ -894,16 +1359,16 @@ static void start_session(const std::string &id, const json &ice, bool camera,
     rtc::DataChannel *sptr = stateDc.get();
     stateDc->onOpen([id, sptr]() {
         std::shared_ptr<rtc::DataChannel> dc;
-        uint8_t orientation = 1;
+        std::string state;
         {
             std::lock_guard<std::mutex> lk(g_mtx);
             auto it = g_sessions.find(id);
             if (it == g_sessions.end() || !it->second->stateDc || it->second->stateDc.get() != sptr) return;
             dc = it->second->stateDc;
             g_state_dcs.push_back(dc);
-            orientation = g_orientation;
+            state = state_message_locked();
         }
-        try { dc->send(json{{"v", 1}, {"orientation", orientation}}.dump()); } catch (...) {}
+        try { dc->send(state); } catch (...) {}
         wlog("session " + id + " state channel open");
     });
     stateDc->onClosed([sptr]() {
@@ -917,24 +1382,7 @@ static void start_session(const std::string &id, const json &ice, bool camera,
     // proven unreliable with a second media SSRC on the screen connection; one
     // H.264 track per connection keeps native RTP/NACK/PLI without that failure.
     if (camera) {
-        std::shared_ptr<Session> prior;
-        bool rejected = false;
-        {
-            std::lock_guard<std::mutex> lk(g_mtx);
-            if (lease && !lease->authorized(authorization_now())) {
-                rejected = true;
-            } else {
-                auto it = g_sessions.find(id);
-                if (it != g_sessions.end()) prior = it->second;
-                g_sessions[id] = sess;
-            }
-        }
-        if (rejected) {
-            destroy_session(sess);
-            return;
-        }
-        destroy_session(prior);
-        pc->setLocalDescription();
+        publish_and_offer(id, sess);
         return;
     }
 
@@ -952,14 +1400,14 @@ static void start_session(const std::string &id, const json &ice, bool camera,
             std::lock_guard<std::mutex> lk(g_mtx);
             auto it = g_sessions.find(id);
             if (it == g_sessions.end() || !it->second->audioDc || it->second->audioDc.get() != adptr) return;
-            g_audio_dcs.push_back(it->second->audioDc);
+            g_audio_dcs.push_back(AudioTarget{it->second, it->second->audioDc});
             g_audio_dc_count.store(g_audio_dcs.size(), std::memory_order_release);
             wlog("session " + id + " audio channel open");
         });
         audioDc->onClosed([adptr]() {
             std::lock_guard<std::mutex> lk(g_mtx);
             g_audio_dcs.erase(std::remove_if(g_audio_dcs.begin(), g_audio_dcs.end(),
-                                  [adptr](const std::shared_ptr<rtc::DataChannel> &d) { return d.get() == adptr; }),
+                                  [adptr](const AudioTarget &t) { return t.channel.get() == adptr; }),
                               g_audio_dcs.end());
             g_audio_dc_count.store(g_audio_dcs.size(), std::memory_order_release);
         });
@@ -976,14 +1424,14 @@ static void start_session(const std::string &id, const json &ice, bool camera,
             std::lock_guard<std::mutex> lk(g_mtx);
             auto it = g_sessions.find(id);
             if (it == g_sessions.end() || !it->second->roomMic || it->second->roomMic.get() != rmptr) return;
-            g_microom_dcs.push_back(it->second->roomMic);
+            g_microom_dcs.push_back(AudioTarget{it->second, it->second->roomMic});
             g_microom_dc_count.store(g_microom_dcs.size(), std::memory_order_release);
             wlog("session " + id + " room-mic channel open");
         });
         roomMic->onClosed([rmptr]() {
             std::lock_guard<std::mutex> lk(g_mtx);
             g_microom_dcs.erase(std::remove_if(g_microom_dcs.begin(), g_microom_dcs.end(),
-                                  [rmptr](const std::shared_ptr<rtc::DataChannel> &d) { return d.get() == rmptr; }),
+                                  [rmptr](const AudioTarget &t) { return t.channel.get() == rmptr; }),
                               g_microom_dcs.end());
             g_microom_dc_count.store(g_microom_dcs.size(), std::memory_order_release);
         });
@@ -1170,46 +1618,52 @@ static void start_session(const std::string &id, const json &ice, bool camera,
             auto session = weakMic.lock(); if (!session) return;
             std::lock_guard<std::mutex> gate(session->sendGate);
             if (!authorized(lease)) return;
-            mic_play_opus(reinterpret_cast<const uint8_t *>(b.data()), b.size(), session->guest ? session->talkRoute.load() : -1, id, session->guest);
+            mic_play_opus(reinterpret_cast<const uint8_t *>(b.data()), b.size(),
+                          session->guest ? session->talkRoute.load() : session->controllerTalkRoute.load(), id, session->guest);
         });
         micIn->onClosed([id]() { mic_teardown_owner(id); });
     }
 
-    std::shared_ptr<Session> prior;
-    bool rejected = false;
-    {
-        std::lock_guard<std::mutex> lk(g_mtx);
-        if (lease && !lease->authorized(authorization_now())) {
-            rejected = true;
-        } else {
-            auto it = g_sessions.find(id);
-            if (it != g_sessions.end()) prior = it->second;
-            g_sessions[id] = sess;
-        }
-    }
-    if (rejected) {
-        destroy_session(sess);
-        return;
-    }
-    destroy_session(prior);     // safe teardown if a stale session reused this id
-    pc->setLocalDescription();  // device offers
+    publish_and_offer(id, sess);
 }
 
-extern "C" void rctl_webrtc_route_session(const char *id, void (*send)(void *ctx, const char *json), void *ctx) {
+static void route_session(const char *id, void (*send)(void *ctx, const char *json), void *ctx, bool relay) {
     if (!id || !send) return;
     std::lock_guard<std::mutex> lk(g_mtx);
-    g_session_send[std::string(id)] = SessionSender{send, ctx};
+    g_session_send[std::string(id)] = SessionSender{send, ctx, relay};
+    if (relay && ctx && !g_routeOwners.count(ctx)) g_routeOwners[ctx] = g_nextRouteOwner++;
+}
+extern "C" void rctl_webrtc_route_session(const char *id, void (*send)(void *ctx, const char *json), void *ctx) {
+    route_session(id, send, ctx, false);
+}
+extern "C" void rctl_webrtc_route_relay_session(const char *id, void (*send)(void *ctx, const char *json), void *ctx) {
+    route_session(id, send, ctx, true);
+}
+// The route owner's number for a relay-routed id, or 0 (none, or a local route).
+static uint64_t relay_route_owner_locked(const std::string &id) {
+    auto route = g_session_send.find(id);
+    if (route == g_session_send.end() || !route->second.relay) return 0;
+    auto owner = g_routeOwners.find(route->second.ctx);
+    return owner == g_routeOwners.end() ? 0 : owner->second;
 }
 
 extern "C" void rctl_webrtc_unroute_session(const char *id) {
     if (!id) return;
     std::lock_guard<std::mutex> lk(g_mtx);
-    g_session_send.erase(std::string(id));
     auto auth = g_authorizations.find(id);
     if (auth != g_authorizations.end()) {
         auth->second.lease->retired = true;
         g_authorizations.erase(auth);
     }
+    // A retirement that is still running or unconfirmed keeps its route, so
+    // the `closed` it owes reaches the relay. The owner's disconnect
+    // (rctl_webrtc_close_owner) still removes it unconditionally.
+    const std::string key(id);
+    const bool awaitingClosed = g_closedOwed.count(key) || g_closePending.count(key) || g_operationsDestroying.count(key) ||
+                                g_guestRetiring.count(key) || g_guestOperationsRetiring.count(key) ||
+                                g_controllerOperationsRetiring.count(key);
+    if (awaitingClosed && g_session_send.count(key)) g_unrouteAfterClosed.insert(key);
+    else g_session_send.erase(key);
 }
 
 extern "C" void rctl_webrtc_close_owner(void *ctx) {
@@ -1225,25 +1679,37 @@ extern "C" void rctl_webrtc_close_owner(void *ctx) {
                 g_authorizations.erase(auth);
             }
             auto session = g_sessions.find(it->first);
-            if (session != g_sessions.end()) {
-                closing.push_back(std::move(session->second));
-                g_sessions.erase(session);
-            }
+            if (session != g_sessions.end()) closing.push_back(take_session_locked(session));
+            // Nothing can reach this transport any more.
+            g_closedOwed.erase(it->first);
+            g_closePending.erase(it->first);
+            g_unrouteAfterClosed.erase(it->first);
             it = g_session_send.erase(it);
         }
+        // A later owner, even at the same address, gets a new number.
+        g_routeOwners.erase(ctx);
     }
     // Callback draining and PeerConnection destruction must run outside g_mtx.
-    for (auto &session : closing) destroy_session(std::move(session));
+    for (auto &session : closing) destroy_session(std::move(session), true);
 }
 
 // The local browser sends {kind, payload}; wrap it with the session id into the
-// {type, id, kind, payload} envelope handle_signal expects, and dispatch.
+// {type, id, kind, payload} envelope handle_signal expects, and dispatch. The
+// local socket opened and owns its session itself (core/net/Term.mm), so only
+// the browser's answer and candidates are forwarded: never an open, close,
+// authorization reply or offer, with which a LAN peer (or a local process
+// without an Origin in Relay-only mode) could replace its session by a scoped
+// one under another controller's identity.
 extern "C" void rctl_webrtc_handle_local_signal(const char *id, const char *browser_json) {
     if (!id || !browser_json) return;
+    // Copying the payload below recurses once per nesting level.
+    if (!rctl::ops::nestingWithin(browser_json, strlen(browser_json))) return;
     json b;
     try { b = json::parse(browser_json); } catch (...) { return; }
-    json m = {{"type", "webrtc_signal"}, {"id", std::string(id)}};
-    if (b.contains("kind")) m["kind"] = b["kind"];
+    if (!b.is_object() || !b.contains("kind") || !b["kind"].is_string()) return;
+    const auto kind = b["kind"].get<std::string>();
+    if (kind != "answer" && kind != "candidate") return;
+    json m = {{"type", "webrtc_signal"}, {"id", std::string(id)}, {"kind", kind}};
     if (b.contains("payload")) m["payload"] = b["payload"];
     rctl_webrtc_handle_signal(m.dump().c_str());
 }
@@ -1257,10 +1723,12 @@ extern "C" void rctl_webrtc_set_sender(void (*send)(const char *)) {
             for (;;) {
                 {
                     std::unique_lock<std::mutex> lk(g_mtx);
-                    if (g_authorizations.empty() && g_guestRetiring.empty() && g_guestOperationsRetiring.empty()) {
-                        g_authWatchCv.wait(lk, [] {
-                            return !g_authorizations.empty() || !g_guestRetiring.empty() || !g_guestOperationsRetiring.empty();
-                        });
+                    auto idle = [] {
+                        return g_authorizations.empty() && g_guestRetiring.empty() && g_guestOperationsRetiring.empty() &&
+                               g_controllerOperationsRetiring.empty() && g_closedOwed.empty() && g_closePending.empty();
+                    };
+                    if (idle()) {
+                        g_authWatchCv.wait(lk, [&] { return !idle(); });
                     } else {
                         g_authWatchCv.wait_for(lk, std::chrono::seconds(1));
                     }
@@ -1307,20 +1775,40 @@ extern "C" void rctl_webrtc_set_files_cb(void (*cb)(const uint8_t *, size_t, int
     g_files_cb.store(cb, std::memory_order_release);
 }
 
+static void broadcast_state(std::vector<std::shared_ptr<rtc::DataChannel>> channels, const std::string &message) {
+    for (const auto &dc : channels) {
+        if (!dc || !dc->isOpen()) continue;
+        try { dc->send(message); } catch (...) {}
+    }
+}
+
 extern "C" void rctl_webrtc_set_orientation(uint8_t orientation) {
     if (orientation < 1 || orientation > 4) return;
     std::vector<std::shared_ptr<rtc::DataChannel>> channels;
+    std::string message;
     {
         std::lock_guard<std::mutex> lk(g_mtx);
         g_orientation = orientation;
         if (g_state_dcs.empty()) return;
         channels = g_state_dcs;
+        message = state_message_locked();
     }
-    const std::string message = json{{"v", 1}, {"orientation", orientation}}.dump();
-    for (const auto &dc : channels) {
-        if (!dc || !dc->isOpen()) continue;
-        try { dc->send(message); } catch (...) {}
+    broadcast_state(std::move(channels), message);
+}
+
+extern "C" void rctl_webrtc_set_quality(int fps, double scale, int bitrate) {
+    if (fps <= 0 || !(scale > 0) || bitrate <= 0) return;
+    std::vector<std::shared_ptr<rtc::DataChannel>> channels;
+    std::string message;
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        if (g_quality.known && g_quality.fps == fps && g_quality.scale == scale && g_quality.bitrate == bitrate) return;
+        g_quality = QualityState{true, fps, scale, bitrate};
+        if (g_state_dcs.empty()) return;
+        channels = g_state_dcs;
+        message = state_message_locked();
     }
+    broadcast_state(std::move(channels), message);
 }
 
 // A retired or closed channel resolves to nothing. There is deliberately no
@@ -1377,7 +1865,10 @@ static void authorization_tick(double now) {
                 lease.retired = true;
                 std::shared_ptr<Session> dead;
                 auto session = g_sessions.find(it->first);
-                if (session != g_sessions.end()) { dead = std::move(session->second); g_sessions.erase(session); }
+                if (session != g_sessions.end()) dead = take_session_locked(session);
+                if (g_session_send.count(it->first) && !g_closedOwed.count(it->first)) {
+                    g_closePending.insert(it->first);
+                }
                 expired.emplace_back(it->first, std::move(dead));
                 it = g_authorizations.erase(it);
                 continue;
@@ -1398,35 +1889,82 @@ static void authorization_tick(double now) {
             ++it;
         }
     }
+    // Tear down expired sessions first; do not emit unsolicited `close` yet
+    // because the relay treats a device-initiated `close` as confirmed cleanup.
+    // The retiring loop below sends `close` (or `closed` if a relay `close`
+    // arrived meanwhile) only after operations cleanup and any guest-input
+    // fence succeed.
+    std::set<std::string> attemptedEnd;
     for (auto &entry : expired) {
-        destroy_session(std::move(entry.second));
-        send_signal(entry.first, "close", nullptr);
-        rctl_webrtc_unroute_session(entry.first.c_str());
+        if (entry.second) attemptedEnd.insert(entry.first);
+        destroy_session(std::move(entry.second), true);
     }
     for (auto &entry : challenges) send_signal(entry.first, "authorization_challenge", entry.second);
     std::set<std::string> retiring;
-    {std::lock_guard<std::mutex> lock(g_mtx);retiring=g_guestRetiring;retiring.insert(g_guestOperationsRetiring.begin(),g_guestOperationsRetiring.end());}
-    for(const auto &id:retiring) {
-        bool operationsPending=false,inputPending=false,destroying=false;
+    {
+        std::lock_guard<std::mutex> lock(g_mtx);
+        retiring = g_guestRetiring;
+        retiring.insert(g_guestOperationsRetiring.begin(), g_guestOperationsRetiring.end());
+        retiring.insert(g_controllerOperationsRetiring.begin(), g_controllerOperationsRetiring.end());
+        retiring.insert(g_closedOwed.begin(), g_closedOwed.end());
+        retiring.insert(g_closePending.begin(), g_closePending.end());
+    }
+    for (const auto &id : retiring) {
+        bool operationsPending = false, controllerPending = false, inputPending = false;
+        bool destroying = false, owed = false, closePending = false, alive = false;
         {
             std::lock_guard<std::mutex> lock(g_mtx);
-            destroying=g_guestDestroying.count(id)!=0;
-            operationsPending=g_guestOperationsRetiring.count(id)!=0;
-            inputPending=g_guestRetiring.count(id)!=0;
+            destroying = g_operationsDestroying.count(id) != 0;
+            alive = g_sessions.count(id) != 0;
+            operationsPending = g_guestOperationsRetiring.count(id) != 0;
+            controllerPending = g_controllerOperationsRetiring.count(id) != 0;
+            inputPending = g_guestRetiring.count(id) != 0;
+            owed = g_closedOwed.count(id) != 0;
+            closePending = g_closePending.count(id) != 0;
         }
-        if(destroying || (!operationsPending && !inputPending))continue;
-        if(operationsPending) {
+        if (destroying || alive || (!operationsPending && !controllerPending && !inputPending && !owed && !closePending)) continue;
+        // destroy_session() just attempted opsEnd/controllerEnd in this tick;
+        // if either is still pending, defer its retry to the next tick (or a
+        // relay `close`) instead of retrying twice back-to-back.
+        if (attemptedEnd.count(id) && (operationsPending || controllerPending)) continue;
+        if (operationsPending) {
             auto opsEnd = g_guest_operations_end.load(std::memory_order_acquire);
-            if(!opsEnd || !opsEnd(id.c_str()))continue;
-            std::lock_guard<std::mutex> lock(g_mtx);g_guestOperationsRetiring.erase(id);
+            if (!opsEnd || !opsEnd(id.c_str())) continue;
+            std::lock_guard<std::mutex> lock(g_mtx);
+            g_guestOperationsRetiring.erase(id);
         }
-        if(inputPending && !guest_input_fence(id))continue;
-        send_signal(id,"closed",nullptr);
+        if (controllerPending) {
+            auto controllerEnd = g_controller_operations_end.load(std::memory_order_acquire);
+            if (!controllerEnd || !controllerEnd(id.c_str())) continue;
+            std::lock_guard<std::mutex> lock(g_mtx);
+            g_controllerOperationsRetiring.erase(id);
+            forget_controller_principal_locked(id);
+        }
+        if (inputPending && !guest_input_fence(id)) continue;
+        SessionSender sender;
+        const char *finalKind = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(g_mtx);
+            if (has_pending_cleanup_locked(id)) continue;
+            if (g_closedOwed.erase(id)) {
+                finalKind = "closed";
+                sender = take_sender_locked(id);
+                if (g_unrouteAfterClosed.erase(id)) g_session_send.erase(id);
+            } else if (g_closePending.erase(id)) {
+                finalKind = "close";
+                sender = take_sender_locked(id);
+                if (g_unrouteAfterClosed.erase(id)) g_session_send.erase(id);
+            }
+        }
+        if (finalKind) dispatch_signal(sender, id, finalKind, nullptr);
     }
 }
 
 extern "C" void rctl_webrtc_handle_signal(const char *jsonStr) {
     if (!jsonStr) return;
+    // Payloads are copied below; a deeply nested one would recurse past the
+    // relay or signaling thread's stack.
+    if (!rctl::ops::nestingWithin(jsonStr, strlen(jsonStr))) return;
     json m;
     try { m = json::parse(jsonStr); } catch (...) { return; }
     if (!m.is_object() || !m.contains("id") || !m["id"].is_string() ||
@@ -1436,6 +1974,7 @@ extern "C" void rctl_webrtc_handle_signal(const char *jsonStr) {
     if (id.empty() || id.size() > 256) return;
 
     if (kind == "authorization_renew") {
+        { std::lock_guard<std::mutex> lk(g_mtx); if (!relay_route_owner_locked(id)) return; }
         const auto p = m.value("payload", json::object());
         if (!p.is_object() || !p.contains("authorization_revision") || !p["authorization_revision"].is_number_integer() ||
             !p.contains("nonce") || !p["nonce"].is_string()) return;
@@ -1477,8 +2016,32 @@ extern "C" void rctl_webrtc_handle_signal(const char *jsonStr) {
                 }
                 start_session(id, pending.value("ice", json::array()), pending.value("role", std::string("screen")) == "camera", permissions, lease);
             } catch (...) {
-                rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "close"}}.dump().c_str());
-                send_signal(id, "close", nullptr);
+                std::shared_ptr<Session> dead;
+                {
+                    std::lock_guard<std::mutex> lk(g_mtx);
+                    auto auth = g_authorizations.find(id);
+                    if (auth != g_authorizations.end()) {
+                        auth->second.lease->retired = true;
+                        g_authorizations.erase(auth);
+                    }
+                    auto it = g_sessions.find(id);
+                    if (it != g_sessions.end()) dead = take_session_locked(it);
+                    if (g_session_send.count(id) && !g_closedOwed.count(id)) {
+                        g_closePending.insert(id);
+                        g_authWatchCv.notify_one();
+                    }
+                }
+                destroy_session(std::move(dead), true);
+                SessionSender sender;
+                bool emitClose = false;
+                {
+                    std::lock_guard<std::mutex> lk(g_mtx);
+                    if (!has_pending_cleanup_locked(id) && !g_closedOwed.count(id) && g_closePending.erase(id)) {
+                        sender = take_sender_locked(id);
+                        emitClose = true;
+                    }
+                }
+                if (emitClose) dispatch_signal(sender, id, "close", nullptr);
                 rctl_webrtc_unroute_session(id.c_str());
                 wlog("authorized session setup failed " + id);
             }
@@ -1492,6 +2055,19 @@ extern "C" void rctl_webrtc_handle_signal(const char *jsonStr) {
         json ice = payload;
         bool camera = false;
         rctl::WebRTCPermissions permissions = rctl::legacyWebRTCPermissions();
+        // Scopes, guest grants, controller identity and leases are relay
+        // assertions: an open that carries any of them is honored only on a
+        // route a relay client installed, never on a local /ws/signal route.
+        if (payload.is_object()) {
+            static const char *const relayOnly[] = {"access_mode", "permissions", "allow_direct", "scopes",
+                                                    "authorization_revision", "controller_id"};
+            bool asserted = false;
+            for (const char *field : relayOnly) asserted = asserted || payload.contains(field);
+            if (asserted) {
+                std::lock_guard<std::mutex> lk(g_mtx);
+                if (!relay_route_owner_locked(id)) { wlog("session open with relay fields refused on a local route " + id); return; }
+            }
+        }
         if (payload.is_object()) {
             if (payload.contains("role") && (!payload["role"].is_string() || (payload["role"]!="screen" && payload["role"]!="camera" && payload["role"]!="operations"))) return;
             ice = payload.contains("ice") ? payload["ice"] : json::array();
@@ -1519,20 +2095,51 @@ extern "C" void rctl_webrtc_handle_signal(const char *jsonStr) {
             wlog("session open rejected by scoped media permission " + id);
             return;
         }
+        // Controller identity v1 exists only on a revision-bearing native
+        // controller open; anywhere else the envelope is malformed.
+        const bool identified = payload.is_object() && payload.contains("controller_id");
+        if (identified && (!permissions.scoped || permissions.guest || !payload.contains("authorization_revision"))) return;
         if (permissions.scoped && payload.contains("authorization_revision")) {
             if (!payload["authorization_revision"].is_number_integer()) return;
             int64_t revision = payload["authorization_revision"].get<int64_t>();
             if (revision < 1 || revision > 9007199254740991LL) return;
+            std::string principal;
+            if (identified) {
+                if (!payload["controller_id"].is_string()) return;
+                principal = rctl::controllerPrincipal(payload["controller_id"].get<std::string>(), revision);
+                if (principal.empty()) return;
+            }
             {
                 std::lock_guard<std::mutex> lk(g_mtx);
-                if (!g_session_send.count(id) || g_authorizations.count(id) || g_sessions.count(id) || g_guestRetiring.count(id) || g_guestOperationsRetiring.count(id) || g_authorizations.size() + g_guestRetiring.size() + g_guestOperationsRetiring.size() >= 512) return;
-                g_authorizations.emplace(id, AuthorizedOpen{std::make_shared<rctl::ControllerAuthorizationLease>(revision, authorization_now()), payload, permissions.guest});
+                // A principal is the relay connection's: the same controller
+                // id and revision from another relay is another principal.
+                const uint64_t routeOwner = relay_route_owner_locked(id);
+                if (!routeOwner) return;
+                if (!principal.empty()) principal = "relay-" + std::to_string(routeOwner) + "/" + principal;
+                if (!g_session_send.count(id) || g_authorizations.count(id) || g_sessions.count(id) || g_guestRetiring.count(id) ||
+                    g_guestOperationsRetiring.count(id) || g_controllerOperationsRetiring.count(id) ||
+                    g_operationsDestroying.count(id) || g_closedOwed.count(id) || g_closePending.count(id) ||
+                    g_authorizations.size() + g_guestRetiring.size() + g_guestOperationsRetiring.size() + g_controllerOperationsRetiring.size() +
+                    g_closedOwed.size() + g_closePending.size() >= 512) return;
+                g_authorizations.emplace(id, AuthorizedOpen{std::make_shared<rctl::ControllerAuthorizationLease>(revision, authorization_now()), payload, permissions.guest, std::move(principal)});
                 g_authWatchCv.notify_one();
             }
             authorization_tick(authorization_now());
             return; // No SDP, media or input before a current-grant challenge reply.
         }
-        start_session(id, ice, camera, permissions);
+        // libdatachannel throws on setup failures; an exception must not leave
+        // this extern "C" entry point and take rctld (and LAN control) down.
+        try {
+            start_session(id, ice, camera, permissions);
+        } catch (const std::exception &e) {
+            rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "close"}}.dump().c_str());
+            send_signal(id, "close", nullptr);
+            wlog(std::string("session setup failed ") + id + ": " + e.what());
+        } catch (...) {
+            rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "close"}}.dump().c_str());
+            send_signal(id, "close", nullptr);
+            wlog("session setup failed " + id);
+        }
         return;
     }
     if (kind == "close") {
@@ -1542,42 +2149,84 @@ extern "C" void rctl_webrtc_handle_signal(const char *jsonStr) {
         std::shared_ptr<Session> dead;
         {
             std::lock_guard<std::mutex> lk(g_mtx);
+            g_closePending.erase(id);
             auto auth = g_authorizations.find(id);
             if (auth != g_authorizations.end()) {
                 auth->second.lease->retired = true;
                 g_authorizations.erase(auth);
             }
             auto it = g_sessions.find(id);
-            if (it != g_sessions.end()) { dead = it->second; g_sessions.erase(it); }
+            if (it != g_sessions.end()) dead = take_session_locked(it);
         }
-        destroy_session(dead);
-        bool needsFence = false;
-        { std::lock_guard<std::mutex> lk(g_mtx); needsFence = g_guestRetiring.count(id) != 0; }
-        bool operationsReleased = true;
-        { std::lock_guard<std::mutex> lk(g_mtx); operationsReleased = !g_guestOperationsRetiring.count(id); }
+        destroy_session(dead, true);
+        bool needsFence = false, destroying = false;
+        bool operationsReleased = true, controllerReleased = true;
+        {
+            std::lock_guard<std::mutex> lk(g_mtx);
+            needsFence = g_guestRetiring.count(id) != 0;
+            destroying = g_operationsDestroying.count(id) != 0;
+            operationsReleased = !g_guestOperationsRetiring.count(id);
+            controllerReleased = !g_controllerOperationsRetiring.count(id);
+        }
+        // Another thread (an expiry, a replaced session) is still tearing this
+        // id down and owns its end calls. Answer `close`; the watchdog sends
+        // `closed` when that teardown has finished.
+        if (destroying) {
+            owe_closed(id);
+            send_signal(id, "close", nullptr);
+            return;
+        }
         auto opsEnd = g_guest_operations_end.load(std::memory_order_acquire);
         if (!operationsReleased && opsEnd && opsEnd(id.c_str())) {
             std::lock_guard<std::mutex> lk(g_mtx); g_guestOperationsRetiring.erase(id); operationsReleased = true;
         }
-        const bool released = operationsReleased && (!needsFence || guest_input_fence(id));
-        send_signal(id, released ? "closed" : "close", nullptr);
+        auto controllerEnd = g_controller_operations_end.load(std::memory_order_acquire);
+        if (!controllerReleased && controllerEnd && controllerEnd(id.c_str())) {
+            std::lock_guard<std::mutex> lk(g_mtx);
+            g_controllerOperationsRetiring.erase(id);
+            forget_controller_principal_locked(id);
+            controllerReleased = true;
+        }
+        const bool released = operationsReleased && controllerReleased && (!needsFence || guest_input_fence(id));
+        SessionSender sender;
+        bool confirmNow = false;
+        {
+            std::lock_guard<std::mutex> lk(g_mtx);
+            g_closePending.erase(id);
+            if (released && !has_pending_cleanup_locked(id)) {
+                confirmNow = true;
+                g_closedOwed.erase(id);
+                sender = take_sender_locked(id);
+                if (g_unrouteAfterClosed.erase(id)) g_session_send.erase(id);
+            } else {
+                g_closedOwed.insert(id);
+                g_authWatchCv.notify_one();
+                sender = take_sender_locked(id);
+            }
+        }
+        dispatch_signal(sender, id, confirmNow ? "closed" : "close", nullptr);
         return;
     }
 
-    std::shared_ptr<rtc::PeerConnection> pc;
+    std::shared_ptr<Session> session;
     {
         std::lock_guard<std::mutex> lk(g_mtx);
         auto it = g_sessions.find(id);
-        if (it != g_sessions.end()) pc = it->second->pc;
+        if (it != g_sessions.end()) session = it->second;
     }
-    if (!pc) return;
+    if (!session || !session->pc) return;
+    const auto &pc = session->pc;
 
     json p = m.contains("payload") ? m["payload"] : json::object();
     try {
-        if (kind == "answer" || kind == "offer") {
-            // The device offers, so the browser normally replies with "answer";
-            // accept "offer" too for robustness against a renegotiation.
+        std::lock_guard<std::mutex> negotiation(session->negotiation);
+        if (kind == "answer") {
             pc->setRemoteDescription(rtc::Description(p.value("sdp", std::string()), kind));
+        } else if (kind == "offer") {
+            // The device is the only offerer and nothing renegotiates. Applying
+            // a controller offer would roll back the device's own offer, and
+            // with auto-negotiation off nothing would answer it.
+            wlog("session " + id + " ignored a controller offer");
         } else if (kind == "candidate") {
             pc->addRemoteCandidate(
                 rtc::Candidate(p.value("candidate", std::string()), p.value("mid", std::string())));
@@ -1644,30 +2293,35 @@ extern "C" void rctl_webrtc_push_camera_au(const uint8_t *data, size_t len, bool
 // needs fixed 20ms frames (960 samples/channel @ 48kHz), so accumulate and drain.
 // Wire format per message: [1B channels][Opus frame] -- the browser configures a
 // WebCodecs Opus decoder from the channel count, then decodes each frame.
-static void send_opus_packet(const std::vector<std::shared_ptr<rtc::DataChannel>> &dcs,
+// Each packet is sent under its session's audioGate after re-checking the
+// retirement fence. destroy_session marks the session retired before taking
+// the gate, so a send either completes before the drain or is skipped.
+static void send_opus_packet(const std::vector<AudioTarget> &targets,
                              int channels, const unsigned char *out, int n,
                              size_t maxBuffered) {
-    if (n <= 0) return;
-    // Snapshot eligible recipients once so volatile isOpen()/bufferedAmount()
-    // changes cannot drift across passes or send a moved-from binary payload.
-    thread_local std::vector<rtc::DataChannel *> targets;
-    struct ClearTargets {
-        std::vector<rtc::DataChannel *> &v;
-        ~ClearTargets() { v.clear(); }
-    } clearTargets{targets};
-    targets.clear();
-    for (const auto &d : dcs) {
-        if (d->isOpen() && d->bufferedAmount() <= maxBuffered) targets.push_back(d.get());
-    }
-    if (targets.empty()) return;
+    if (n <= 0 || targets.empty()) return;
     rtc::binary msg(1 + (size_t)n);
     msg[0] = static_cast<std::byte>(channels);
     std::memcpy(msg.data() + 1, out, (size_t)n);
-    for (size_t i = 0; i < targets.size(); ++i) {
+    for (const auto &target : targets) {
+        std::lock_guard<std::mutex> gate(target.session->audioGate);
+        if (target.session->mediaRetired.load(std::memory_order_acquire)) continue;
+        const auto &channel = target.channel;
         try {
-            if (i + 1 == targets.size()) targets[i]->send(std::move(msg));
-            else targets[i]->send(msg);
+            if (channel->isOpen() && channel->bufferedAmount() <= maxBuffered) channel->send(msg);
         } catch (...) {}
+    }
+}
+
+// Copies the listeners whose lease is current. LAN sessions have no lease.
+// Called with g_mtx held, so the lease fields are read consistently.
+static void authorized_audio_targets_locked(const std::vector<AudioTarget> &all, std::vector<AudioTarget> &out) {
+    const double now = authorization_now();
+    for (const auto &target : all) {
+        const auto &session = target.session;
+        if (session->mediaRetired.load(std::memory_order_acquire)) continue;
+        if (session->lease && !session->lease->authorized(now)) continue;
+        out.push_back(target);
     }
 }
 
@@ -1675,17 +2329,18 @@ extern "C" void rctl_webrtc_push_mic(const int16_t *pcm, int frames, int channel
     if (!pcm || frames <= 0 || channels != 1 || rate != 48000) return;
     if (g_microom_dc_count.load(std::memory_order_acquire) == 0) return;
 
-    thread_local std::vector<std::shared_ptr<rtc::DataChannel>> dcs;
+    thread_local std::vector<AudioTarget> dcs;
     struct ClearGuard {
-        std::vector<std::shared_ptr<rtc::DataChannel>> &v;
+        std::vector<AudioTarget> &v;
         ~ClearGuard() { v.clear(); }
     } clearDcs{dcs};
     dcs.clear();
     {
         std::lock_guard<std::mutex> lk(g_mtx);
         if (g_microom_dcs.empty()) return;   // nobody listening
-        dcs = g_microom_dcs;
+        authorized_audio_targets_locked(g_microom_dcs, dcs);
     }
+    if (dcs.empty()) return;                 // only expired or retired listeners
     if (!g_micEnc) {
         int err = 0;
         g_micEnc = opus_encoder_create(48000, 1, OPUS_APPLICATION_VOIP, &err);
@@ -1739,17 +2394,18 @@ extern "C" void rctl_webrtc_push_audio(const int16_t *pcm, int frames, int chann
     if (!pcm || frames <= 0 || channels < 1 || channels > 2 || rate != 48000) return;
     if (g_audio_dc_count.load(std::memory_order_acquire) == 0) return;
 
-    thread_local std::vector<std::shared_ptr<rtc::DataChannel>> dcs;
+    thread_local std::vector<AudioTarget> dcs;
     struct ClearGuard {
-        std::vector<std::shared_ptr<rtc::DataChannel>> &v;
+        std::vector<AudioTarget> &v;
         ~ClearGuard() { v.clear(); }
     } clearDcs{dcs};
     dcs.clear();
     {
         std::lock_guard<std::mutex> lk(g_mtx);
         if (g_audio_dcs.empty()) return;  // nobody listening
-        dcs = g_audio_dcs;
+        authorized_audio_targets_locked(g_audio_dcs, dcs);
     }
+    if (dcs.empty()) return;              // only expired or retired listeners
 
     // The encoder state is only touched here (single IPC thread) -> no lock needed.
     if (!g_opus || g_opus_channels != channels) {

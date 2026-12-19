@@ -116,6 +116,7 @@ RELAY_GO_SCRIPT_PATHS: frozenset[str] = frozenset(
 MOBILE_IOS_SCRIPT_PATHS: frozenset[str] = frozenset(
     {
         "scripts/build-libghostty-vt.sh",
+        "scripts/publish-libghostty-vt.sh",
         "scripts/test-mobile-ios.sh",
         "scripts/typecheck-mobile-ios13.sh",
     }

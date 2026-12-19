@@ -345,8 +345,10 @@ final class RelayAdminDevicesScreenTests: XCTestCase {
         let screen = RelayAdminDevicesViewController(environment: makeEnvironment(), presentation: .pushed)
         _ = host(screen)
         let (sheet, detail) = try makeSheet("dev-studio", host: screen)
-        try await awaitCondition("the current mode loads") { detail.localAccess.hasLoaded }
         let lan = try XCTUnwrap(views(in: sheet.view).first { $0.accessibilityIdentifier == "admin-local-access-lan" })
+        try await awaitCondition("the current mode loads and selects LAN") {
+            detail.localAccess.hasLoaded && lan.accessibilityTraits.contains(.selected)
+        }
         XCTAssertTrue(lan.accessibilityTraits.contains(.selected), "The current mode starts selected")
         try tap("admin-local-access-apply", in: sheet)
         try await Task.sleep(seconds: 0.05)
@@ -419,6 +421,8 @@ final class RelayAdminDevicesScreenTests: XCTestCase {
         try await awaitCondition("reread finished") { detail.localAccess.state.failure != nil && !detail.localAccess.state.isLoading }
         // Picking the mode the store still remembers must send, not close.
         try tap(stored ? "admin-local-access-lan" : "admin-local-access-relay-only", in: sheet)
+        let apply = try XCTUnwrap(views(in: sheet.view).first { $0.accessibilityIdentifier == "admin-local-access-apply" } as? UIControl)
+        try await awaitCondition("Apply is offered again") { apply.isEnabled }
         try tap("admin-local-access-apply", in: sheet)
         try await awaitCondition("sent again") { self.harness.service.count("setDeviceLocalAccess") == 2 }
     }

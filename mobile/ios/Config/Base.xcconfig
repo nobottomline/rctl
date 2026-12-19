@@ -1,6 +1,11 @@
 // Shared build settings for the iOS controller. Signing stays machine-local:
 // Debug/Release include the ignored Local.xcconfig when present.
 IPHONEOS_DEPLOYMENT_TARGET = 13.0
+// Xcode 27 SDKs accept deployment targets from 15.0 only. Builds with those
+// SDKs run at 15.0; scripts/typecheck-mobile-ios13.sh keeps checking API use
+// against the iOS 13 baseline the app ships for.
+IPHONEOS_DEPLOYMENT_TARGET[sdk=iphoneos27*] = 15.0
+IPHONEOS_DEPLOYMENT_TARGET[sdk=iphonesimulator27*] = 15.0
 TARGETED_DEVICE_FAMILY = 1,2
 SUPPORTED_PLATFORMS = iphoneos iphonesimulator
 SUPPORTS_MACCATALYST = NO

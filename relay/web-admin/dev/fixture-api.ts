@@ -499,13 +499,13 @@ route('POST', '/api/admin/controllers/:id/permissions', (ctx) => {
       authorization_revision: c.authorization_revision,
     })
   }
-  return { ok: true, scopes: c.scopes, authorization_revision: c.authorization_revision, changed }
+  return { ok: true, scopes: c.scopes, authorization_revision: c.authorization_revision, changed, disconnect_confirmed: !ctx.state.unconfirmed }
 })
 route('POST', '/api/admin/controllers/:id/revoke', (ctx) => {
   const c = find(ctx.state.controllers, ctx.params.id, 'controller')
   Object.assign(c, { status: 'revoked', revoked_at: now(), presence: 'offline', open_sessions: 0 })
   record(ctx.state, ctx, 'controller_revoked', { controller_id: c.id })
-  return ok
+  return { ok: true, disconnect_confirmed: !ctx.state.unconfirmed }
 })
 route('POST', '/api/admin/controllers/:id/delete', (ctx) => {
   if (find(ctx.state.controllers, ctx.params.id, 'controller').status === 'active')
@@ -705,8 +705,9 @@ const CONTROL_PAGE = `<!doctype html><meta charset="utf-8"><meta name="viewport"
  *                                  match=update-vanish makes its job file
  *                                  vanish mid-install (idle, no last word);
  *                                  no match clears pending failures
- *   /__fixture/unconfirmed?on=1    guest revoke and permission changes report
- *                                  a disconnect the device did not confirm
+ *   /__fixture/unconfirmed?on=1    guest and controller revoke and permission
+ *                                  changes report a disconnect the device
+ *                                  did not confirm
  */
 export function fixtureApi(options: { latency?: number } = {}): Plugin {
   const state = createFixtureState()

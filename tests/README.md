@@ -12,4 +12,7 @@ libdatachannel for macOS and tests the production session registry with real
 PeerConnections. It needs CMake, Homebrew OpenSSL 3 and Opus, and the sources
 populated by `make deps`. It checks owner-scoped cleanup, retained worker
 references, incomplete routes, repeated disconnect and preservation of LAN and
-other relay sessions. It never installs a package or captures device media.
+other relay sessions. It also connects every session type to an in-process
+controller and checks that the device offers once, only after the session is
+authorized and published, and ignores controller offers. It never installs a
+package or captures device media.

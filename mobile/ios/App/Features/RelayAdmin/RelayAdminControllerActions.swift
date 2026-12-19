@@ -85,7 +85,7 @@ final class RelayAdminControllerActions {
         guard let host, let store else { return }
         let name = controller.name
         await host.perform(confirmation: RelayAdminControllerCopy.revokeConfirmation(name: name),
-                           success: { _ in RelayAdminControllerCopy.revoked(name: name) }) {
+                           success: { result in RelayAdminControllerCopy.revoked(name: name, result: result) }) {
             try await store.revoke(id: controller.id)
         }
     }

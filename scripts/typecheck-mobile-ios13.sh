@@ -5,7 +5,7 @@
 # Recent Xcode releases refuse IPHONEOS_DEPLOYMENT_TARGET=13.0 in xcodebuild,
 # so the regular builds run at 15.0 and would accept an API introduced in
 # iOS 14 or 15 without complaint. swiftc still accepts an iOS 13 target: this
-# script builds the three local packages as modules for
+# script builds the four local packages as modules for
 # arm64-apple-ios13.0-simulator (Swift 6, as SwiftPM builds them) and
 # type-checks every file under App/ in Debug (-D DEBUG) and Release
 # configurations with Swift 6 and warnings as errors, like the app target.
@@ -17,11 +17,14 @@
 # The WebRTC binary framework (a dependency of RctlRealtime) is taken from
 # the resolved Swift package in mobile/ios/.derivedData/SourcePackages, from
 # build products under mobile/ios/.derivedData, or from
-# RCTL_WEBRTC_XCFRAMEWORK when set.
+# RCTL_WEBRTC_XCFRAMEWORK when set. libghostty-vt (a dependency of
+# RctlTerminal) is built first by scripts/build-libghostty-vt.sh, which returns
+# at once when the pinned artifact exists.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 ios="mobile/ios"
+bash scripts/build-libghostty-vt.sh
 target="arm64-apple-ios13.0-simulator"
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/rctl-ios13.XXXXXX")
@@ -58,9 +61,16 @@ if [[ -z "$slice" || ! -d "$slice/LiveKitWebRTC.framework" ]]; then
     exit 1
 fi
 
+ghostty_slice=$(find "$ios/.derivedData/libghostty-vt/GhosttyVt.xcframework" -maxdepth 1 -type d -name "ios-*simulator" -print -quit)
+ghostty_headers="$ghostty_slice/Headers"
+if [[ -z "$ghostty_slice" || ! -f "$ghostty_headers/module.modulemap" ]]; then
+    echo "GhosttyVt.xcframework has no iOS simulator headers. Run: make deps-mobile" >&2
+    exit 1
+fi
+
 common=(
     -target "$target" -sdk "$sdk" -swift-version 6
-    -module-cache-path "$work/module-cache" -I "$work/modules" -F "$slice"
+    -module-cache-path "$work/module-cache" -I "$work/modules" -F "$slice" -I "$ghostty_headers"
 )
 mkdir -p "$work/modules"
 
@@ -80,6 +90,7 @@ build_module() {
 build_module RctlProtocol
 build_module RctlClient
 build_module RctlRealtime
+build_module RctlTerminal
 
 app=()
 while IFS= read -r file; do app+=("$file"); done < <(sources "$ios/App")

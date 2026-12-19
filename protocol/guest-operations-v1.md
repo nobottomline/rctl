@@ -19,7 +19,9 @@ Responses correlate the positive, JavaScript-safe integer ID:
 ```
 
 A failure uses `{"id":1,"error":"permission_denied"}`. Messages are limited to
-49,152 request bytes and 65,536 reply bytes. At most two native requests are in
+49,152 request bytes and 65,536 reply bytes. A request nested deeper than 16
+levels of objects and arrays (the envelope included) is refused before it is
+parsed with `invalid_request` and id 0. At most two native requests are in
 flight, with 100 accepted requests per second and a bounded browser queue.
 No browser-controlled owner, revision, rights, deadline or device ID is accepted.
 Unknown operations fail closed. Each operation checks its exact permission.

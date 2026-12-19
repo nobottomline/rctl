@@ -33,6 +33,19 @@
     { "schema": "files-control.schema.json", "path": "files/future-field.json", "valid": true },
     { "schema": "files-control.schema.json", "path": "files/invalid-empty-path.json", "valid": false },
     { "schema": "state.schema.json", "path": "state/orientation.json", "valid": true },
-    { "schema": "state.schema.json", "path": "state/invalid-orientation.json", "valid": false }
+    { "schema": "state.schema.json", "path": "state/invalid-orientation.json", "valid": false },
+    { "schema": "controller-operations-fixtures.schema.json", "path": "controller-operations-v1.json", "valid": true },
+    { "schema": "controller-transfer-fixtures.schema.json", "path": "controller-transfer-v2.json", "valid": true },
+    { "schema": "controller-terminal-fixtures.schema.json", "path": "controller-terminal-v1.json", "valid": true },
+    { "schema": "controller-operations.schema.json", "path": "controller-operations/request.json", "valid": true },
+    { "schema": "controller-operations.schema.json", "path": "controller-operations/result.json", "valid": true },
+    { "schema": "controller-operations.schema.json", "path": "controller-operations/error.json", "valid": true },
+    { "schema": "controller-operations.schema.json", "path": "controller-operations/uncorrelated-error.json", "valid": true },
+    { "schema": "controller-operations.schema.json", "path": "controller-operations/future-field.json", "valid": true },
+    { "schema": "controller-operations.schema.json", "path": "controller-operations/invalid-id-zero.json", "valid": false },
+    { "schema": "controller-operations.schema.json", "path": "controller-operations/invalid-id-fraction.json", "valid": false },
+    { "schema": "controller-operations.schema.json", "path": "controller-operations/invalid-args-array.json", "valid": false },
+    { "schema": "controller-operations.schema.json", "path": "controller-operations/invalid-result-and-error.json", "valid": false },
+    { "schema": "controller-operations.schema.json", "path": "controller-operations/invalid-op-case.json", "valid": false }
   ]
 }

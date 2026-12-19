@@ -2,7 +2,8 @@ import Foundation
 import LocalAuthentication
 
 enum DeviceOwnerAuthenticationResult: Equatable, Sendable {
-    /// The owner confirmed, or the phone has no passcode (the gate adds nothing then).
+    /// The owner confirmed, or the phone has no passcode and the caller did
+    /// not require one (the gate adds nothing then).
     case authorized
     /// The user or the system cancelled. Abort without a message.
     case cancelled
@@ -16,8 +17,17 @@ enum DeviceOwnerAuthenticationResult: Equatable, Sendable {
 @MainActor
 protocol DeviceOwnerAuthenticating: AnyObject {
     /// `reason` completes "rctl needs to …" in the system prompt, e.g.
-    /// "approve “Hall iPad”".
-    func authenticate(reason: String) async -> DeviceOwnerAuthenticationResult
+    /// "approve “Hall iPad”". With `requiringPasscode`, a phone without a
+    /// passcode is refused instead of passing: root-equivalent actions over
+    /// the relay (terminal, writes outside /var/mobile) must not open on a
+    /// phone anyone can pick up.
+    func authenticate(reason: String, requiringPasscode: Bool) async -> DeviceOwnerAuthenticationResult
+}
+
+extension DeviceOwnerAuthenticating {
+    func authenticate(reason: String) async -> DeviceOwnerAuthenticationResult {
+        await authenticate(reason: reason, requiringPasscode: false)
+    }
 }
 
 /// LocalAuthentication with `.deviceOwnerAuthentication` (biometrics with
@@ -32,11 +42,11 @@ final class LocalDeviceOwnerAuthentication: DeviceOwnerAuthenticating {
         self.makeContext = makeContext
     }
 
-    func authenticate(reason: String) async -> DeviceOwnerAuthenticationResult {
+    func authenticate(reason: String, requiringPasscode: Bool) async -> DeviceOwnerAuthenticationResult {
         let context = makeContext()
         var availability: NSError?
         guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &availability) else {
-            return Self.result(for: availability)
+            return Self.result(for: availability, requiringPasscode: requiringPasscode)
         }
         guard !Task.isCancelled else { return .cancelled }
         let prompt = PromptContext(context)
@@ -51,16 +61,18 @@ final class LocalDeviceOwnerAuthentication: DeviceOwnerAuthenticating {
             prompt.context.invalidate()
         }
         if Task.isCancelled { return .cancelled }
-        return outcome.0 ? .authorized : Self.result(for: outcome.1)
+        return outcome.0 ? .authorized : Self.result(for: outcome.1, requiringPasscode: requiringPasscode)
     }
 
-    nonisolated static func result(for error: NSError?) -> DeviceOwnerAuthenticationResult {
+    nonisolated static func result(for error: NSError?, requiringPasscode: Bool = false) -> DeviceOwnerAuthenticationResult {
         guard let error, error.domain == LAError.errorDomain, let code = LAError.Code(rawValue: error.code) else {
             return .failed("This phone could not confirm it is you. Try again.")
         }
         switch code {
         case .passcodeNotSet:
-            return .authorized
+            return requiringPasscode
+                ? .failed("Set a passcode on this phone first. Root access over the relay needs it.")
+                : .authorized
         case .userCancel, .appCancel, .systemCancel, .userFallback:
             return .cancelled
         case .biometryLockout:
@@ -91,8 +103,11 @@ final class StubDeviceOwnerAuthentication: DeviceOwnerAuthenticating {
         self.result = result
     }
 
-    func authenticate(reason: String) async -> DeviceOwnerAuthenticationResult {
+    private(set) var requiredPasscode: [Bool] = []
+
+    func authenticate(reason: String, requiringPasscode: Bool) async -> DeviceOwnerAuthenticationResult {
         reasons.append(reason)
+        requiredPasscode.append(requiringPasscode)
         return result
     }
 }

@@ -121,6 +121,40 @@ int main() {
     require(!controls.filesRead && !controls.filesWrite,
             "unknown scopes must not grant file access");
 
+    // Every native device scope is parsed; operation dispatch authorizes
+    // against the sorted known set and never sees unknown or relay strings.
+    const auto owner = rctl::scopedWebRTCPermissions(
+        {"terminal", "system.destructive", "device.update", "screen.view", "relay.admin", "terminal", "", "future.scope"});
+    require(owner.terminal && owner.systemDestructive && owner.deviceUpdate && owner.screenView,
+            "terminal, destructive and update scopes are parsed");
+    require(!owner.deviceControl && !owner.filesRead && !owner.audioListen,
+            "parsing one scope does not imply another");
+    require(owner.controllerScopes == std::vector<std::string>({"device.update", "screen.view", "system.destructive", "terminal"}),
+            "controller scopes are known, unique and sorted");
+    const auto viewer = rctl::scopedWebRTCPermissions({"screen.view"});
+    require(!viewer.terminal && !viewer.systemDestructive && !viewer.deviceUpdate &&
+                viewer.controllerScopes == std::vector<std::string>({"screen.view"}),
+            "view-only scope grants no administrative scope");
+    require(rctl::legacyWebRTCPermissions().controllerScopes.empty(),
+            "LAN and admin sessions carry no controller scopes");
+    rctl::WebRTCPermissions guestTerminal;
+    require(rctl::guestWebRTCPermissions({"terminal.root"}, guestTerminal) && !guestTerminal.terminal &&
+                guestTerminal.controllerScopes.empty(),
+            "guest rights never become native controller scopes");
+
+    // Controller identity v1: an opaque relay id and a grant revision name the
+    // principal; anything else fails closed (empty).
+    require(rctl::controllerPrincipal("ctl_AbC-12_xyz", 3) == "controller-id:ctl_AbC-12_xyz/3",
+            "a relay controller id and revision name the principal");
+    require(rctl::controllerPrincipal("ctl_a", 3) != rctl::controllerPrincipal("ctl_a", 4),
+            "a changed grant revision is a different principal");
+    for (const char *bad : {"", "ctl a", "ctl/a", "ctl:a", "ctl.a", "ctl\na", "caf\xc3\xa9"})
+        require(rctl::controllerPrincipal(bad, 1).empty(), "a malformed controller id has no principal");
+    require(rctl::controllerPrincipal(std::string(64, 'a'), 1).size() > 64 && rctl::controllerPrincipal(std::string(65, 'a'), 1).empty(),
+            "controller ids are bounded to 64 characters");
+    require(rctl::controllerPrincipal("ctl_a", 0).empty() && rctl::controllerPrincipal("ctl_a", 9007199254740992LL).empty(),
+            "the revision must be a positive JS-safe integer");
+
     std::cout << "WebRTC permission tests passed\n";
     return 0;
 }

@@ -47,7 +47,10 @@ final class AppEnvironment {
         Task { await appModel.restore() }
         // Share files from a run that ended mid-share; file I/O stays off the main thread.
         let shareFiles = shareFiles
-        Task.detached(priority: .utility) { shareFiles.sweep() }
+        Task.detached(priority: .utility) {
+            shareFiles.sweep()
+            RemoteTemporaryRoots.sweepEarlierRuns()
+        }
         DebugLaunch.apply(to: self)
     }
 
@@ -71,7 +74,8 @@ final class AppEnvironment {
                                sceneActive: lifecycle.$isActive.eraseToAnyPublisher())
     }
 
-    private static func makeDeviceOwnerAuthentication() -> DeviceOwnerAuthenticating {
+    /// Remote tools build their own (a fresh context per prompt either way).
+    static func makeDeviceOwnerAuthentication() -> DeviceOwnerAuthenticating {
 #if DEBUG
         switch DebugLaunch.argument("rctl-device-auth") {
         case "allow": return StubDeviceOwnerAuthentication(result: .authorized)
