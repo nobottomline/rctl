@@ -631,6 +631,9 @@ static void destroy_session(std::shared_ptr<Session> dead, bool claimed = false)
     { std::lock_guard<std::mutex> audioDrain(dead->audioGate); }  // in-flight audio sends finish
     {
         std::lock_guard<std::mutex> drain(dead->sendGate);
+        // An offer being made (publish_and_offer) finishes first, then sees
+        // the retired session and makes none afterwards.
+        std::lock_guard<std::mutex> negotiation(dead->negotiation);
         if (dead->pc) dead->pc->close();  // revoke even while another worker holds a shared_ptr
     }
     destroyingGuard.finish();
@@ -1025,9 +1028,10 @@ static void publish_and_offer(const std::string &id, const std::shared_ptr<Sessi
         return;
     }
     destroy_session(prior, true);   // safe teardown if a stale session reused this id
-    // A teardown that has already claimed the session leaves a closed
-    // PeerConnection, on which this is a no-op.
+    // A teardown that has claimed the session meanwhile (retired lease,
+    // retired media) gets no offer, and so no ICE gathering or candidates.
     std::lock_guard<std::mutex> negotiation(sess->negotiation);
+    if (sess->mediaRetired.load() || !authorized(sess->lease)) return;
     sess->pc->setLocalDescription(rtc::Description::Type::Offer);
 }
 
@@ -1062,11 +1066,12 @@ static void start_session(const std::string &id, const json &ice, bool camera,
     auto pc = std::make_shared<rtc::PeerConnection>(config);
     sess->pc = pc;
 
-    pc->onLocalDescription([id](rtc::Description d) {
-        send_signal(id, d.typeString(), json{{"sdp", std::string(d)}});
+    // Nothing of a retired or expired session reaches the controller.
+    pc->onLocalDescription([id, lease](rtc::Description d) {
+        if (authorized(lease)) send_signal(id, d.typeString(), json{{"sdp", std::string(d)}});
     });
-    pc->onLocalCandidate([id](rtc::Candidate c) {
-        send_signal(id, "candidate", json{{"candidate", std::string(c)}, {"mid", c.mid()}});
+    pc->onLocalCandidate([id, lease](rtc::Candidate c) {
+        if (authorized(lease)) send_signal(id, "candidate", json{{"candidate", std::string(c)}, {"mid", c.mid()}});
     });
     pc->onStateChange([id](rtc::PeerConnection::State s) {
         wlog("session " + id + " state " + std::to_string((int)s));
