@@ -419,7 +419,17 @@ static void add_ice_servers(rtc::Configuration &config, const json &arr) {
 // it here would deadlock resetCallbacks().
 [[maybe_unused]] static void mic_teardown();
 static void mic_teardown_owner(const std::string &owner);
-static void destroy_session(std::shared_ptr<Session> dead) {
+// Removes a published session and claims its destroying slot in the same
+// g_mtx critical section, so a `close` that arrives before destroy_session()
+// starts already sees the id as being torn down. Pass the result to
+// destroy_session(..., true), which releases the slot after pc->close().
+static std::shared_ptr<Session> take_session_locked(std::map<std::string, std::shared_ptr<Session>>::iterator it) {
+    ++g_operationsDestroying[it->first];
+    auto session = std::move(it->second);
+    g_sessions.erase(it);
+    return session;
+}
+static void destroy_session(std::shared_ptr<Session> dead, bool claimed = false) {
     if (!dead) return;
     auto opsEnd = g_guest_operations_end.load(std::memory_order_acquire);
     const bool needsOpsEnd = (dead->guest && opsEnd != nullptr);
@@ -446,16 +456,16 @@ static void destroy_session(std::shared_ptr<Session> dead) {
     } destroyingGuard{dead->id};
     {
         std::lock_guard<std::mutex> lk(g_mtx);
-        // Mark operations retiring and in-flight destruction BEFORE releasing
-        // guest input (which wakes g_authWatchCv), so authorization_tick()
-        // cannot emit a premature "closed" ack before resetCallbacks() and the
-        // operations end callbacks finish draining.
+        // Every teardown holds a destroying slot until pc->close(), whether or
+        // not it has operations to end. Callers that unpublished the session
+        // claimed it together with the removal (take_session_locked); mark
+        // operations retiring BEFORE releasing guest input (which wakes
+        // g_authWatchCv), so authorization_tick() cannot emit a premature
+        // "closed" ack before resetCallbacks() and the end callbacks finish.
         if (needsOpsEnd) g_guestOperationsRetiring.insert(dead->id);
         if (needsControllerEnd) g_controllerOperationsRetiring.insert(dead->id);
-        if (needsOpsEnd || needsControllerEnd) {
-            ++g_operationsDestroying[dead->id];
-            destroyingGuard.active = true;
-        }
+        if (!claimed) ++g_operationsDestroying[dead->id];
+        destroyingGuard.active = true;
         release_guest_input_locked(dead);
     }
     if (dead->guestOperations) dead->guestOperations->resetCallbacks();
@@ -548,13 +558,13 @@ extern "C" void rctl_webrtc_guest_input_unavailable(void) {
             it->second.lease->retired = true;
             auto session = g_sessions.find(it->first);
             std::shared_ptr<Session> dead;
-            if (session != g_sessions.end()) { dead = session->second; g_sessions.erase(session); }
+            if (session != g_sessions.end()) dead = take_session_locked(session);
             closing.emplace_back(it->first, std::move(dead));
             it = g_authorizations.erase(it);
         }
     }
     for (auto &entry : closing) {
-        destroy_session(std::move(entry.second));
+        destroy_session(std::move(entry.second), true);
         // Resource completion is not confirmed while its owner is unavailable.
         send_signal(entry.first, "close", nullptr);
     }
@@ -1158,7 +1168,7 @@ static void start_session(const std::string &id, const json &ice, bool camera,
                 rejected = true;
             } else {
                 auto it = g_sessions.find(id);
-                if (it != g_sessions.end()) prior = it->second;
+                if (it != g_sessions.end()) { prior = it->second; ++g_operationsDestroying[id]; }
                 g_sessions[id] = sess;
             }
         }
@@ -1166,7 +1176,7 @@ static void start_session(const std::string &id, const json &ice, bool camera,
             destroy_session(sess);
             return;
         }
-        destroy_session(prior);
+        destroy_session(prior, true);
         pc->setLocalDescription();
         return;
     }
@@ -1417,7 +1427,7 @@ static void start_session(const std::string &id, const json &ice, bool camera,
             rejected = true;
         } else {
             auto it = g_sessions.find(id);
-            if (it != g_sessions.end()) prior = it->second;
+            if (it != g_sessions.end()) { prior = it->second; ++g_operationsDestroying[id]; }
             g_sessions[id] = sess;
         }
     }
@@ -1425,7 +1435,7 @@ static void start_session(const std::string &id, const json &ice, bool camera,
         destroy_session(sess);
         return;
     }
-    destroy_session(prior);     // safe teardown if a stale session reused this id
+    destroy_session(prior, true);   // safe teardown if a stale session reused this id
     pc->setLocalDescription();  // device offers
 }
 
@@ -1466,10 +1476,7 @@ extern "C" void rctl_webrtc_close_owner(void *ctx) {
                 g_authorizations.erase(auth);
             }
             auto session = g_sessions.find(it->first);
-            if (session != g_sessions.end()) {
-                closing.push_back(std::move(session->second));
-                g_sessions.erase(session);
-            }
+            if (session != g_sessions.end()) closing.push_back(take_session_locked(session));
             // Nothing can reach this transport any more.
             g_closedOwed.erase(it->first);
             g_unrouteAfterClosed.erase(it->first);
@@ -1477,7 +1484,7 @@ extern "C" void rctl_webrtc_close_owner(void *ctx) {
         }
     }
     // Callback draining and PeerConnection destruction must run outside g_mtx.
-    for (auto &session : closing) destroy_session(std::move(session));
+    for (auto &session : closing) destroy_session(std::move(session), true);
 }
 
 // The local browser sends {kind, payload}; wrap it with the session id into the
@@ -1645,7 +1652,7 @@ static void authorization_tick(double now) {
                 lease.retired = true;
                 std::shared_ptr<Session> dead;
                 auto session = g_sessions.find(it->first);
-                if (session != g_sessions.end()) { dead = std::move(session->second); g_sessions.erase(session); }
+                if (session != g_sessions.end()) dead = take_session_locked(session);
                 expired.emplace_back(it->first, std::move(dead));
                 it = g_authorizations.erase(it);
                 continue;
@@ -1669,7 +1676,7 @@ static void authorization_tick(double now) {
     // The relay answers the device's `close` with its own; that close is
     // acknowledged over this session's route, which the relay removes after it.
     for (auto &entry : expired) {
-        destroy_session(std::move(entry.second));
+        destroy_session(std::move(entry.second), true);
         send_signal(entry.first, "close", nullptr);
     }
     for (auto &entry : challenges) send_signal(entry.first, "authorization_challenge", entry.second);
@@ -1837,9 +1844,9 @@ extern "C" void rctl_webrtc_handle_signal(const char *jsonStr) {
                 g_authorizations.erase(auth);
             }
             auto it = g_sessions.find(id);
-            if (it != g_sessions.end()) { dead = it->second; g_sessions.erase(it); }
+            if (it != g_sessions.end()) dead = take_session_locked(it);
         }
-        destroy_session(dead);
+        destroy_session(dead, true);
         bool needsFence = false, destroying = false;
         bool operationsReleased = true, controllerReleased = true;
         {
