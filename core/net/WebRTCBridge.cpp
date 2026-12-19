@@ -860,10 +860,14 @@ static std::shared_ptr<Session> current_controller_session(const char *owner) {
 // Transfer and terminal bytes are fenced like replies: nothing leaves a retired
 // or expired session, and destroy_session's sendGate drain waits for a send in
 // progress. libdatachannel queues instead of blocking; callers bound the queue.
-extern "C" bool rctl_webrtc_controller_has_channel(const char *owner, int which) {
+extern "C" unsigned rctl_webrtc_controller_channels(const char *owner) {
     std::lock_guard<std::mutex> lk(g_mtx);
     auto it = g_sessions.find(owner ? owner : "");
-    return it != g_sessions.end() && !it->second->guest && controller_channel(*it->second, which) != nullptr;
+    if (it == g_sessions.end() || it->second->guest) return 0;
+    const Session &session = *it->second;
+    return (session.controllerTransfer ? 1u << RCTL_CONTROLLER_TRANSFER : 0) |
+           (session.controllerTerminal ? 1u << RCTL_CONTROLLER_TERMINAL : 0) |
+           (session.audioDc ? 1u << RCTL_CONTROLLER_AUDIO : 0) | (session.roomMic ? 1u << RCTL_CONTROLLER_ROOM_MIC : 0);
 }
 extern "C" bool rctl_webrtc_controller_channel_send(const char *owner, int which, const void *data, size_t len, bool binary) {
     auto session = current_controller_session(owner);

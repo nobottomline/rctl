@@ -490,8 +490,9 @@ Invariants:
   session (LAN HTTP, relay operations, or the demo). Tools check
   capabilities, never the access path.
 - Operations use the current peer's channel, whatever it shows. Devices open
-  `controller-operations` on the camera peer too (its own lease, no transfer
-  or terminal channel, and `talk.route.set` is screen-only); the channel
+  `controller-operations` on the camera peer too (its own lease, no transfer,
+  terminal, `audio` or `room-mic` channel; `talk.route.set`, listening starts
+  and recordings answer `operation_unavailable` there); the channel
   opening is the signal, no feature is advertised. Older devices open it only
   on the screen peer: while a relay session shows the camera without that
   channel, operation-backed capabilities report "Screen view only".

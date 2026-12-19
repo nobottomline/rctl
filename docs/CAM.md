@@ -126,8 +126,12 @@ are unaffected. A controller switches position or records only after taking
 exclusive camera control; it never starts the camera itself, the camera
 PeerConnection does. Those operations travel on `controller-operations`,
 which the device offers on the camera PeerConnection too (with its own lease),
-so a controller watching only the camera can switch and record; transfers such
-as recording downloads still need the screen PeerConnection. A switch is
+so a controller watching only the camera can switch it. Recording stays on the
+screen PeerConnection: a recording belongs to the session that started it and
+leaves the device only over that session's controller-transfer channel, which
+the camera PeerConnection does not have, so `camera.record.*` answers
+`operation_unavailable` there. The relay gives the device no controller
+identity that would tie the two sessions together. A switch is
 decided on the same queue as viewer changes, so it never restarts a camera
 whose last viewer has just left. When the last WebRTC camera viewer leaves, the
 camera stays on if a guest's `camera.live` reservation owns it; that guest's

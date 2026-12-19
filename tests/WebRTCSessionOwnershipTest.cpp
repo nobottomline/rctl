@@ -257,6 +257,8 @@ static void testControllerOperations() {
     auto session = openController(id, &owner, R"(["audio.listen","microphone.talk","relay.admin","screen.view"])");
     assert(session->controllerOperations && !session->guestOperations && session->audioDc && session->micIn);
     assert(session->controllerScopes == R"(["audio.listen","microphone.talk","screen.view"])");
+    // Media channels follow the scopes; transfer/terminal are not served yet.
+    assert(rctl_webrtc_controller_channels(id) == ((1u << RCTL_CONTROLLER_AUDIO) | (1u << RCTL_CONTROLLER_ROOM_MIC)));
     assert(rctl_webrtc_controller_operations_current(id) && !rctl_webrtc_guest_operations_current(id));
 
     // Talk route belongs to this session and is validated.
@@ -318,8 +320,9 @@ static void testControllerOperations() {
 
     // Lease-bound scoped sessions get the channel, on the camera PeerConnection
     // too (its own lease), but without transfer or terminal channels.
-    auto camera = openController("controller-camera", &owner, R"(["camera","screen.view"])", true);
+    auto camera = openController("controller-camera", &owner, R"(["audio.listen","camera","screen.view"])", true);
     assert(camera->controllerOperations && !camera->controllerTransfer && !camera->controllerTerminal);
+    assert(!camera->audioDc && !camera->roomMic && rctl_webrtc_controller_channels("controller-camera") == 0);
     assert(rctl_webrtc_controller_operations_current("controller-camera"));
     assert(!rctl_webrtc_controller_talk_route("controller-camera", RCTL_TALK_SPEAKER));   // no mic-in there
     rctl_webrtc_route_session("controller-legacy", discard, &owner);
@@ -405,10 +408,8 @@ static void testControllerChannels() {
     // session still has controller-operations.
     auto camera = openController("channels-camera", &owner, R"(["camera","screen.view","terminal"])", true);
     assert(camera->controllerOperations && !camera->controllerTransfer && !camera->controllerTerminal);
-    assert(!rctl_webrtc_controller_has_channel("channels-camera", RCTL_CONTROLLER_TRANSFER) &&
-           !rctl_webrtc_controller_has_channel("channels-camera", RCTL_CONTROLLER_TERMINAL));
-    assert(rctl_webrtc_controller_has_channel("channels-viewer", RCTL_CONTROLLER_TRANSFER) &&
-           !rctl_webrtc_controller_has_channel("channels-viewer", RCTL_CONTROLLER_TERMINAL));
+    assert(rctl_webrtc_controller_channels("channels-camera") == 0);
+    assert(rctl_webrtc_controller_channels("channels-viewer") == 1u << RCTL_CONTROLLER_TRANSFER);
     rctl_webrtc_route_session("channels-legacy", discard, &owner);
     rctl_webrtc_handle_signal(R"({"id":"channels-legacy","kind":"open","payload":{"role":"screen","scopes":["screen.view","terminal"],"ice":[]}})");
     assert(!g_sessions.at("channels-legacy")->controllerTransfer && !g_sessions.at("channels-legacy")->controllerTerminal);

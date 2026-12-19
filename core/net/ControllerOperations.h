@@ -29,16 +29,19 @@ void rctl_webrtc_set_controller_operations(rctl_controller_request request, bool
 // the dispatcher has installed these callbacks; controller-terminal also needs
 // the `terminal` scope. Payloads are borrowed for the call.
 enum { RCTL_CONTROLLER_TRANSFER = 0, RCTL_CONTROLLER_TERMINAL = 1 };
+// Media channels a session may carry: only for rctl_webrtc_controller_channels().
+enum { RCTL_CONTROLLER_AUDIO = 2, RCTL_CONTROLLER_ROOM_MIC = 3 };
 typedef void (*rctl_controller_channel_message)(const char *owner, int channel,
     const uint8_t *data, size_t len, bool binary);
 // The channel opened or drained below its buffered-amount threshold.
 typedef void (*rctl_controller_channel_writable)(const char *owner, int channel);
 void rctl_webrtc_set_controller_channels(rctl_controller_channel_message message,
     rctl_controller_channel_writable writable, size_t low_water);
-// True when the session was created with that channel. A screen session of a
-// device whose dispatcher serves the channels has controller-transfer (and,
-// with `terminal`, controller-terminal); a camera session has neither.
-bool rctl_webrtc_controller_has_channel(const char *owner, int channel);
+// The channels the session was created with, as a mask of 1 << RCTL_CONTROLLER_*.
+// A screen session of a device whose dispatcher serves the channels has
+// controller-transfer (and, with `terminal`, controller-terminal), and `audio`
+// and `room-mic` with `audio.listen`; a camera session has none of them.
+unsigned rctl_webrtc_controller_channels(const char *owner);
 // Fenced like replies: false once the session is retired or expired, or the
 // channel is not open. Never blocks on the peer, and refuses to queue once the
 // peer stops reading (more than 1 MiB above the transport's own buffer).

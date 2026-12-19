@@ -24,11 +24,16 @@ for admin-browser or LAN sessions, or for a scoped open without
 
 The screen and camera PeerConnections are separate sessions, each with its
 own lease, limits and confirmation slot; the same scopes authorize the same
-operations on both. The camera PeerConnection has no transfer or terminal
-channel, so the operations of those features answer `operation_unavailable`
-there, and `talk.route.set` does too (it has no `mic-in` channel). A client
-recognizes a device that serves operations on the camera PeerConnection by
-the channel opening there; no separate feature is advertised.
+operations on both. The camera PeerConnection has no transfer, terminal,
+`audio`, `room-mic` or `mic-in` channel. There the operations of the transfer
+and terminal features answer `operation_unavailable`, and so do
+`audio.playback.start` and `audio.microphone.start` (no channel would carry
+the packets), every `audio.record.*` and `camera.record.*` operation (a
+recording could never be exported and would be discarded with that session)
+and `talk.route.set`. Stopping and status reads of listening, camera status
+and `camera.live.position` work on both. A client recognizes a device that
+serves operations on the camera PeerConnection by the channel opening there;
+no separate feature is advertised.
 
 A device advertises a feature only when it serves that channel. A client offers
 a relay capability only when the feature is advertised in the relay device
@@ -210,8 +215,9 @@ the output reservation causes `resource_in_use`.
 Listening is shared among owner-class principals (the LAN owner and each
 controller session): capture starts with the first listener and stops only when
 the last one leaves. Audio arrives on the existing `audio` and `room-mic`
-channels; a listener whose lease is expired or retired receives no packet.
-When no screen or camera viewer is left, the LAN owner's listen ends with it; a controller that
+channels; a listener whose lease is expired or retired receives no packet, and
+a session without those channels cannot start listening. When no screen or
+camera viewer is left, the LAN owner's listen ends with it; a controller that
 still listens keeps the capture running.
 Recording is exclusive: one session owns the single recording artifact until it
 discards it or ends. Starting fails with `resource_in_use` while a guest,
@@ -249,7 +255,10 @@ first session to switch or record takes camera control, and another controller
 can watch but receives `resource_in_use` for both until that session ends.
 `camera_not_live` means no camera is running; a switch never restarts a camera
 whose last viewer has left. `camera.record.start` while this session records
-keeps the recording. A guest's camera reservation refuses control.
+keeps the recording. Recordings belong to the session that made them, so they
+are made on the screen PeerConnection, whose controller-transfer channel can
+export them; on the camera PeerConnection `camera.record.*` answers
+`operation_unavailable`. A guest's camera reservation refuses control.
 
 ### `files.read`, `files.write`, `system.destructive`, `terminal`
 
