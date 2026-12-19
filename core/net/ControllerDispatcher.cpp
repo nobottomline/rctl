@@ -100,6 +100,9 @@ struct Session : rctl::ops::RequestGate {
     std::string owner;
     std::set<std::string> scopes;
     unsigned channels = 0;   // 1 << RCTL_CONTROLLER_*, fixed when the session is created
+    // The relay attested the controller's identity: its screen and camera
+    // sessions share one principal, which owns camera control and recordings.
+    bool identified = false;
     std::mutex state;                 // rate window and confirmation slot
     rctl::ops::RateWindow rate;
     rctl::ops::ConfirmationSlot confirmation;
@@ -355,13 +358,15 @@ std::string_view requiredScope(const spec::Operation &operation, const json &arg
 
 // Operations whose effect needs a channel beyond controller-operations on this
 // PeerConnection: listening delivers packets on `audio`/`room-mic`, and a
-// recording can only leave the device over controller-transfer, so it is not
-// started where it could not be exported (the camera PeerConnection has none
-// of them; a recording there would be discarded with that session).
-int requiredChannel(std::string_view op) {
+// recording can only leave the device over controller-transfer. The camera
+// PeerConnection has none of them. With a relay-attested identity the
+// recording belongs to the controller principal, whose screen PeerConnection
+// exports it, so the camera PeerConnection may record; without one a
+// recording there would be discarded with that session, so it is refused.
+int requiredChannel(std::string_view op, bool identified) {
     if (op == "audio.playback.start") return RCTL_CONTROLLER_AUDIO;
     if (op == "audio.microphone.start") return RCTL_CONTROLLER_ROOM_MIC;
-    if (op.rfind("audio.record.", 0) == 0 || op.rfind("camera.record.", 0) == 0) return RCTL_CONTROLLER_TRANSFER;
+    if (!identified && (op.rfind("audio.record.", 0) == 0 || op.rfind("camera.record.", 0) == 0)) return RCTL_CONTROLLER_TRANSFER;
     return -1;
 }
 
@@ -499,7 +504,7 @@ json run(const std::shared_ptr<Session> &owned, const Envelope &request) {
     auto scope = requiredScope(*operation, request.args);
     if (!session.has(scope)) fail("permission_denied");
     if (!session.serves(operation->feature)) fail("operation_unavailable");
-    if (const int channel = requiredChannel(request.op); channel >= 0 && !session.carries(channel)) fail("operation_unavailable");
+    if (const int channel = requiredChannel(request.op, session.identified); channel >= 0 && !session.carries(channel)) fail("operation_unavailable");
     // Arguments before confirmation (contract order of checks). The raw
     // arguments are never copied or serialized: the canonical ones are flat,
     // bounded, and what a confirmation token binds.
@@ -581,10 +586,11 @@ void execute(void *raw) {
     task->reply(task->context, value.c_str());
 }
 
-// `channels` are the channels the bridge created for this session. They are
-// queried before sessionsMutex is taken: the bridge's lock is held around
-// transport sends, whose callbacks reach liveSession().
-std::shared_ptr<Session> sessionFor(const char *owner, const char *scopes, unsigned channels, bool &created) {
+// `channels` are the channels the bridge created for this session and
+// `identified` whether it has a controller principal. They are queried before
+// sessionsMutex is taken: the bridge's lock is held around transport sends,
+// whose callbacks reach liveSession().
+std::shared_ptr<Session> sessionFor(const char *owner, const char *scopes, unsigned channels, bool identified, bool &created) {
     created = false;
     std::lock_guard<std::mutex> lock(sessionsMutex);
     auto &slot = sessions[owner];
@@ -597,6 +603,7 @@ std::shared_ptr<Session> sessionFor(const char *owner, const char *scopes, unsig
         for (const auto &scope : parsed)
             if (scope.is_string()) slot->scopes.insert(scope.get<std::string>());
         slot->channels = channels;
+        slot->identified = identified;
         slot->transferSink = std::make_unique<TransferSink>(owner);
         slot->pumpQueue = dispatch_queue_create("com.greatlove.rctl.controller-transfer", DISPATCH_QUEUE_SERIAL);
         if (slot->carries(RCTL_CONTROLLER_TERMINAL) && slot->has("terminal")) slot->terminal = std::make_shared<rctl::terminal::Terminal>(std::make_shared<TerminalSink>(owner));
@@ -613,7 +620,9 @@ void request(const char *owner, const char *scopes, const char *body, size_t len
     // Check the lease before creating state: a retired owner gets no session.
     if (!rctl_webrtc_controller_operations_current(owner)) { reply(context, errorReply(envelope.id, "access_ended").c_str()); return; }
     bool created = false;
-    auto session = sessionFor(owner, scopes, rctl_webrtc_controller_channels(owner), created);
+    char principal[128];
+    const bool identified = rctl_webrtc_controller_principal(owner, principal, sizeof principal);
+    auto session = sessionFor(owner, scopes, rctl_webrtc_controller_channels(owner), identified, created);
     if (!session) { reply(context, errorReply(envelope.id, "busy").c_str()); return; }
     // The lease may have been retired, and end() may have found no session to
     // end, between the check above and the insertion. The bridge retires the
@@ -655,16 +664,29 @@ void request(const char *owner, const char *scopes, const char *body, size_t len
     dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), task, execute);
 }
 
+// The device adapter releases what the owner holds. A failure keeps
+// retirement pending.
+bool endOnDevice(const char *owner) {
+    if (!deviceAction) return true;
+    int status = 200;
+    free(deviceAction(owner, "session.end", "{}", &status));
+    return status < 400;
+}
+
 // Retire first (no new admissions), drain admitted work, then release what the
 // owner holds. Any unconfirmed step keeps the session for a later retry.
 bool end(const char *owner) {
+    if (!owner) return true;
     std::shared_ptr<Session> session;
     {
         std::lock_guard<std::mutex> lock(sessionsMutex);
-        auto it = sessions.find(owner ? owner : "");
-        if (it == sessions.end()) return true;
-        session = it->second;
+        auto it = sessions.find(owner);
+        if (it != sessions.end()) session = it->second;
     }
+    // No request reached this session, but it may be the last session of a
+    // controller principal whose other session acquired camera control or a
+    // recording; the adapter decides.
+    if (!session) return endOnDevice(owner);
     if (!session->ended.exchange(true)) {
         // Work that waits on the device (a camera still) is told to stop
         // first, so the drain does not wait for its whole timeout.
@@ -679,11 +701,7 @@ bool end(const char *owner) {
     // deleted and the shell's process group is hung up and reaped.
     if (session->terminal) session->terminal->close();
     if (!session->transfers.closeAll()) return false;
-    if (deviceAction) {
-        int status = 200;
-        free(deviceAction(owner, "session.end", "{}", &status));
-        if (status >= 400) return false;
-    }
+    if (!endOnDevice(owner)) return false;
     {
         std::lock_guard<std::mutex> lock(session->state);
         session->confirmation.clear();

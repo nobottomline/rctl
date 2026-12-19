@@ -69,6 +69,18 @@ extern "C" unsigned rctl_webrtc_controller_channels(const char *owner) {
     return (1u << RCTL_CONTROLLER_TRANSFER) | (1u << RCTL_CONTROLLER_TERMINAL) | (1u << RCTL_CONTROLLER_AUDIO) | (1u << RCTL_CONTROLLER_ROOM_MIC);
 }
 
+// Controller identity v1: owners whose relay open carried a controller id,
+// with the principal the bridge derived from it.
+static std::map<std::string, std::string> principalOwners;
+extern "C" bool rctl_webrtc_controller_principal(const char *owner, char *out, size_t size) {
+    std::lock_guard<std::mutex> lock(currentMutex);
+    auto it = principalOwners.find(owner ? owner : "");
+    if (it == principalOwners.end() || it->second.size() >= size) return false;
+    memcpy(out, it->second.c_str(), it->second.size() + 1);
+    return true;
+}
+extern "C" bool rctl_webrtc_controller_principal_last(const char *) { return true; }
+
 #include "../core/net/ControllerDispatcher.cpp"
 #include "net/RootShell.h"
 #include "security/ControllerFiles.h"
@@ -532,7 +544,8 @@ void testLeaseAndDrain() {
     assert(installedEnd(owner.c_str()));
     assert(sessionEnds(owner) == 1);
     { std::lock_guard<std::mutex> lock(sessionsMutex); assert(!sessions.count(owner)); }
-    assert(installedEnd(owner.c_str()) && sessionEnds(owner) == 1);   // repeated end is idempotent
+    // A repeated end is harmless: the adapter's release finds nothing left.
+    assert(installedEnd(owner.c_str()) && sessionEnds(owner) == 2);
 
     // Unconfirmed resource release keeps retirement pending until it succeeds.
     const std::string sticky = "sticky";
@@ -599,6 +612,10 @@ void testGoldenCases(const char *path) {
             std::lock_guard<std::mutex> lock(currentMutex);
             cameraOwners.insert(first);
             cameraOwners.insert(second);
+        }
+        if (testCase.value("identified", false)) {
+            std::lock_guard<std::mutex> lock(currentMutex);
+            principalOwners[first] = principalOwners[second] = "controller-id:ctl_golden/1";
         }
         setCurrent(first, true);
         setCurrent(second, true);
@@ -960,6 +977,61 @@ void testCancelBeforeDrain() {
     std::cout << "session.cancel reaches the device before the drain\n";
 }
 
+// With a relay-attested identity the camera PeerConnection records: the
+// recording belongs to the controller principal, and the same controller's
+// screen PeerConnection exports it. Exporting stays on the screen side.
+void testIdentifiedCameraSession() {
+    enableFeatures({spec::Feature::OperationsV1, spec::Feature::TransferV2});
+    const std::string camera = "identified-camera", screen = "identified-screen";
+    {
+        std::lock_guard<std::mutex> lock(currentMutex);
+        cameraOwners.insert(camera);
+        principalOwners[camera] = principalOwners[screen] = "controller-id:ctl_test/2";
+    }
+    setCurrent(camera, true);
+    setCurrent(screen, true);
+    const json scopes = {"audio.listen", "camera", "screen.view"};
+    for (const char *op : {"camera.record.start", "camera.record.status", "camera.record.stop",
+                           "audio.record.start", "audio.record.status", "audio.record.stop"})
+        assert(call(camera, scopes, op, json::object()).contains("result"));
+    assert(deviceCalls(camera) == 6);
+    // Listening still needs this session's own packet channels, and export the
+    // transfer channel the camera PeerConnection does not have.
+    assert(call(camera, scopes, "audio.playback.start", json::object())["error"] == "operation_unavailable");
+    assert(call(camera, scopes, "capture.download", {{"kind", "camera"}})["error"] == "operation_unavailable");
+    assert(call(screen, scopes, "capture.download", {{"kind", "camera"}}).contains("result"));
+    assert(deviceCalls(screen, "capture.download") == 1);
+    // The scope still decides: identity adds no authority.
+    const std::string viewer = "identified-viewer";
+    { std::lock_guard<std::mutex> lock(currentMutex); cameraOwners.insert(viewer); principalOwners[viewer] = "controller-id:ctl_test/2"; }
+    setCurrent(viewer, true);
+    assert(call(viewer, {"screen.view"}, "camera.record.start", json::object(), 2)["error"] == "permission_denied");
+    finish(camera);
+    finish(screen);
+    finish(viewer);
+    {
+        std::lock_guard<std::mutex> lock(currentMutex);
+        for (const auto &owner : {camera, viewer}) cameraOwners.erase(owner);
+        for (const auto &owner : {camera, screen, viewer}) principalOwners.erase(owner);
+    }
+    std::cout << "identified camera session records; export stays on the screen session\n";
+}
+
+// A session no request reached still ends on the device: it may be the last
+// session of a controller principal whose other session took camera control
+// or recorded.
+void testEndWithoutRequests() {
+    enableFeatures({spec::Feature::OperationsV1});
+    const std::string owner = "quiet-sibling";
+    assert(!sessionOf(owner));
+    assert(installedEnd(owner.c_str()) && sessionEnds(owner) == 1);
+    { std::lock_guard<std::mutex> lock(device.mutex); device.failSessionEndFor = owner; }
+    assert(!installedEnd(owner.c_str()));   // an unconfirmed release stays pending
+    { std::lock_guard<std::mutex> lock(device.mutex); device.failSessionEndFor.clear(); }
+    assert(installedEnd(owner.c_str()) && sessionEnds(owner) == 3);
+    std::cout << "a session without requests still releases on the device\n";
+}
+
 // A camera PeerConnection session has controller-operations only: transfer and
 // terminal operations are unavailable there, the rest is the same dispatcher.
 void testCameraSession() {
@@ -1031,6 +1103,8 @@ int main(int argc, char **argv) {
     testStaleSessionCreation();
     testCancelBeforeDrain();
     testCameraSession();
+    testIdentifiedCameraSession();
+    testEndWithoutRequests();
     testStrangerFloodBound();
     (void)system(("rm -rf '" + sandbox + "'").c_str());
     std::cout << "controller dispatcher tests passed\n";

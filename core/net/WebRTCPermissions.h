@@ -39,5 +39,12 @@ WebRTCPermissions scopedWebRTCPermissions(const std::vector<std::string> &scopes
 bool webRTCFilesMessageAllowed(const WebRTCPermissions &permissions,
                                bool binary,
                                std::string_view operation);
+// Controller identity v1 (protocol/signaling-v1.md). The principal that owns a
+// native controller's camera control and recordings, shared by the screen and
+// camera sessions it opens under one grant revision: a changed grant never
+// inherits what the previous one acquired. Empty when `controllerID` is not an
+// opaque relay id (1-64 characters of [A-Za-z0-9_-]) or `revision` is not a
+// positive JS-safe integer.
+std::string controllerPrincipal(std::string_view controllerID, int64_t revision);
 
 } // namespace rctl

@@ -3,7 +3,10 @@
 // performs the device effect for the bridge-supplied owner. Controllers are
 // owner-class principals: they use the owner IPC paths, share listening with
 // the LAN owner through gCaptureRegistry, and never take a guest's
-// reservation. Each effect re-checks the session lease immediately before it
+// reservation. A session listens and takes stills as itself; camera control
+// and recordings belong to its controller principal (ctl_owner), which the
+// same controller's screen and camera sessions share when the relay attests
+// its identity. Each effect re-checks the session lease immediately before it
 // touches the device. Never a generic HTTP proxy.
 //
 // Transfer openers (files.open, media.*, screen.snapshot, camera.snapshot,
@@ -16,7 +19,14 @@ using CtlJSON = nlohmann::json;
 struct ControllerError : std::runtime_error { using std::runtime_error::runtime_error; };
 [[noreturn]] static void ctl_fail(const char *code) { throw ControllerError(code); }
 
+// The session itself: listening, stills.
 static std::string ctl_principal(const char *owner) { return std::string("controller:") + owner; }
+// Who owns the session's camera control and recordings: its relay-attested
+// controller principal, or the session alone.
+static std::string ctl_owner(const char *owner) {
+    char principal[128];
+    return rctl_webrtc_controller_principal(owner, principal, sizeof principal) ? std::string(principal) : ctl_principal(owner);
+}
 static void ctl_current(const char *owner) {
     if (!rctl_webrtc_controller_operations_current(owner)) ctl_fail("access_ended");
 }
@@ -191,7 +201,7 @@ static char *ctl_listen_status(const char *owner, rctl::SharedCapture resource) 
 }
 
 static char *ctl_mic_record(const char *owner, const std::string &op) {
-    const std::string principal = ctl_principal(owner);
+    const std::string principal = ctl_owner(owner);
     const auto resource = rctl::ExclusiveCapture::MicRecord;
     std::lock_guard<std::mutex> lock(guestResourcesMutex);
     const bool owned = gCaptureRegistry.holds(resource, principal);
@@ -230,7 +240,7 @@ static char *ctl_mic_record(const char *owner, const std::string &op) {
 }
 
 static char *ctl_camera(const char *owner, const std::string &op, const CtlJSON &args) {
-    const std::string principal = ctl_principal(owner);
+    const std::string principal = ctl_owner(owner);
     std::lock_guard<std::mutex> lock(guestResourcesMutex);
     if (op == "camera.live.status") return ctl_reply(ctl_camera_status(principal));
     if (op == "camera.record.status") {
@@ -241,7 +251,8 @@ static char *ctl_camera(const char *owner, const std::string &op, const CtlJSON 
     }
     ctl_current(owner);
     // A viewer's camera track is the live lease; control and recording are an
-    // exclusive right of one session so two controllers cannot fight over it.
+    // exclusive right of one controller principal so two controllers cannot
+    // fight over it.
     // Whether the camera runs is decided on gAuto, where viewer transitions
     // start and stop it (lock order: guestResourcesMutex, then gAuto), so a
     // switch never restarts a camera its last viewer has just stopped.
@@ -415,9 +426,11 @@ static char *ctl_camera_snapshot(const char *owner, const CtlJSON &args) {
     return ctl_descriptor(fd, "camera.jpg");
 }
 
-// The session's own recording artifact, stopped (finalized) first.
+// The principal's own recording artifact, stopped (finalized) first. A
+// recording made on the camera PeerConnection leaves over the same
+// controller's screen PeerConnection.
 static char *ctl_capture_download(const char *owner, const CtlJSON &args) {
-    const std::string principal = ctl_principal(owner);
+    const std::string principal = ctl_owner(owner);
     const bool microphone = args["kind"].get<std::string>() == "microphone";
     std::lock_guard<std::mutex> lock(guestResourcesMutex);
     ctl_current(owner);
@@ -477,8 +490,9 @@ static char *ctl_session_cancel(const char *owner) {
     return strdup("{\"ok\":true}");
 }
 
-// Release everything this session owns. Confirmed only when every step ran;
-// none of these local calls can leave work pending.
+// Release everything this session owns, and what its controller principal
+// owns once no other live session of that principal is left. Confirmed only
+// when every step ran; none of these local calls can leave work pending.
 static char *ctl_session_end(const char *owner) {
     const std::string principal = ctl_principal(owner);
     // A still the app has not finished handing back keeps retirement pending.
@@ -503,7 +517,10 @@ static char *ctl_session_end(const char *owner) {
     }
     {
         std::lock_guard<std::mutex> lock(guestResourcesMutex);
-        auto retired = gCaptureRegistry.retire(principal, audio_capture_desired(), rctl_mic_listen_wanted());
+        // Decided under the capture lock: a sibling that acquires resources
+        // takes it too, and is live (lease-current) while it does.
+        const std::string releasing = rctl_webrtc_controller_principal_last(owner) ? ctl_owner(owner) : std::string();
+        auto retired = gCaptureRegistry.retire(principal, releasing, audio_capture_desired(), rctl_mic_listen_wanted());
         if (retired.stopPlayback) audio_capture_set(false, nullptr, 0);
         if (retired.stopRoomMic) rctl_mic_set_listen(false);
         if (retired.micRecord) rctl_mic_set_record(false, true);

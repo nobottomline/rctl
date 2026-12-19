@@ -138,6 +138,12 @@
        {"request": {"id": 69, "op": "audio.record.start", "args": {}}, "expect": {"id": 69, "error": "operation_unavailable"}, "device_calls": 1},
        {"request": {"id": 70, "op": "camera.record.start", "args": {}}, "expect": {"id": 70, "error": "operation_unavailable"}, "device_calls": 1},
        {"request": {"id": 71, "op": "files.list", "args": {"path": "/var/mobile"}}, "expect": {"id": 71, "error": "operation_unavailable"}, "device_calls": 1},
-       {"request": {"id": 72, "op": "audio.playback.stop", "args": {}}, "expect": {"id": 72, "result": true}, "device_calls": 2}]}
+       {"request": {"id": 72, "op": "audio.playback.stop", "args": {}}, "expect": {"id": 72, "result": true}, "device_calls": 2}]},
+    {"name": "identified-camera-peer-records", "scopes": ["audio.listen", "camera", "screen.view"], "features": ["controller.operations_v1", "controller.transfer_v2"], "executor": "dispatcher", "peer": "camera", "identified": true,
+     "steps": [
+       {"request": {"id": 73, "op": "camera.record.start", "args": {}}, "expect": {"id": 73, "result": true}, "device_calls": 1},
+       {"request": {"id": 74, "op": "audio.record.status", "args": {}}, "expect": {"id": 74, "result": true}, "device_calls": 2},
+       {"request": {"id": 75, "op": "audio.playback.start", "args": {}}, "expect": {"id": 75, "error": "operation_unavailable"}, "device_calls": 2},
+       {"request": {"id": 76, "op": "capture.download", "args": {"kind": "camera"}}, "expect": {"id": 76, "error": "operation_unavailable"}, "device_calls": 2}]}
   ]
 }
