@@ -195,10 +195,11 @@ final class RelayAdminControllerPermissionsViewController: AdminPageViewControll
             saveButton.setLoading(true, animated: true)
             do {
                 let admin = admin
-                _ = try await admin.run(on: relay) { try await admin.controllers.updatePermissions(of: target, deviceScopes: scopes) }
+                let result = try await admin.run(on: relay) { try await admin.controllers.updatePermissions(of: target, deviceScopes: scopes) }
                 isSaving = false
-                RCHaptics.play(.success)
-                showToast(RelayAdminControllerCopy.permissionsSaved)
+                let toast = RelayAdminControllerCopy.permissionsSaved(result)
+                RCHaptics.play(toast.tone == .warning ? .warning : .success)
+                showToast(toast)
                 if navigationController?.topViewController === self { environment.router.pop() }
             } catch {
                 isSaving = false

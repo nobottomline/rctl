@@ -99,7 +99,10 @@ final class LiveRelayAdminService: RelayAdminService {
         try await call { try await $0.updateControllerPermissions(id: id, scopes: scopes, expectedRevision: expectedRevision) }
     }
 
-    func revokeController(id: String) async throws { try await call { try await $0.revokeController(id: id) } }
+    @discardableResult
+    func revokeController(id: String) async throws -> RelayAdminControllerRevocation {
+        try await call { try await $0.revokeController(id: id) }
+    }
     func deleteController(id: String) async throws { try await call { try await $0.deleteController(id: id) } }
     func clearControllerHistory() async throws -> Int { try await call { try await $0.clearControllerHistory().deleted } }
 

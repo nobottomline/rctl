@@ -57,6 +57,8 @@ final class RemoteSessionViewController: RCViewController, AppRoutable, RemoteIn
     )
     private(set) lazy var demoClipboardService = DemoRemoteClipboardService()
     private(set) lazy var demoQualityService = DemoRemoteQualityService()
+    /// The relay demo device's terminal channel, set with its operations peer.
+    private(set) var demoRelayTerminal: RemoteRelayDemoTerminal?
 #endif
 
     var currentMediaRole: ControllerMediaRole {
@@ -94,17 +96,22 @@ final class RemoteSessionViewController: RCViewController, AppRoutable, RemoteIn
     private var compatibilityDismissed = false
 
     private func makeToolCoordinator() -> RemoteToolCoordinator? {
-        if let model { return RemoteToolCoordinator(services: model.services, model: model, host: self) }
+        let authentication = environment.deviceOwnerAuthentication
+        if let model {
+            return RemoteToolCoordinator(services: model.services, model: model, host: self, authentication: authentication)
+        }
 #if DEBUG
         if demo != nil, let context = currentFeatureContext {
-            // The relay demo talks to an in-memory device behind both channels.
-            let relay = context.isLocal ? nil : RemoteRelayDemoOperations.makeClients()
+            // The relay demo talks to an in-memory device behind the
+            // operations, transfer and terminal channels.
+            let device = context.isLocal ? nil : RemoteRelayDemoOperations.makeDevice()
+            demoRelayTerminal = device?.terminal
             let services = RemoteDeviceServices(
-                http: nil, operations: relay?.operations, transfers: relay?.transfers,
+                http: nil, operations: device?.client, transfers: device?.transfers,
                 realtime: RctlRealtimeSession { _ in }, deviceName: deviceName,
                 featureContext: context, isDemo: true
             )
-            return RemoteToolCoordinator(services: services, model: nil, host: self)
+            return RemoteToolCoordinator(services: services, model: nil, host: self, authentication: authentication)
         }
 #endif
         return nil
@@ -421,17 +428,19 @@ final class RemoteSessionViewController: RCViewController, AppRoutable, RemoteIn
             let open: RctlRealtimeChannelState = .open
             return RemoteFeatureContext(
                 isLocal: local,
-                scopes: local ? nil : ["screen.view", "device.control", "audio.listen", "microphone.talk", "camera",
+                scopes: local ? nil : ["screen.view", "device.control", "audio.listen", "microphone.talk", "camera", "terminal",
                                        "files.read", "files.write", "system.destructive"],
                 deviceFeatures: ["screen.webrtc", "camera.live", "audio.playback", "audio.room_mic", "audio.virtual_mic",
                                  "files.streaming", "media.library", "terminal.pty", "destructive.confirmation",
-                                 "controller.operations_v1", "controller.transfer_v2"],
+                                 "controller.operations_v1", "controller.transfer_v2", "controller.terminal_v1",
+                                 RemoteFeatureContext.controllerIdentityFeature],
                 // Like a device, the camera peer has no transfer channel.
                 channels: ["control": open, "audio": open, "room-mic": open, "mic-in": open, "pointer": open, "pointer-motion": open,
-                           "state": open, "controller-operations": open]
+                           "state": open, "controller-operations": open, "controller-terminal": open]
                     .merging(demo.snapshot.media == .camera ? [:] : ["controller-transfer": open]) { $1 },
                 connected: demo.snapshot.state == .connected,
-                showsCamera: demo.snapshot.media == .camera
+                showsCamera: demo.snapshot.media == .camera,
+                relayFeatures: local ? nil : [RemoteFeatureContext.controllerIdentityFeature]
             )
         }
 #endif

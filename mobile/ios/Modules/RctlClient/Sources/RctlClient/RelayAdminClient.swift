@@ -234,8 +234,16 @@ public struct RelayAdminClient: Sendable {
         try await updateControllerPermissions(id: id, scopes: scopes.map(\.rawValue), expectedRevision: expectedRevision)
     }
 
-    public func revokeController(id: String) async throws {
-        try await acknowledge(try path("controllers", id, "revoke"))
+    /// Revokes the controller and reports whether its devices confirmed the
+    /// disconnect. An empty acknowledgement, like a relay that predates the
+    /// confirmation, says nothing about the devices.
+    @discardableResult
+    public func revokeController(id: String) async throws -> RelayAdminControllerRevocation {
+        guard let data = try await acknowledged(try path("controllers", id, "revoke")) else {
+            return RelayAdminControllerRevocation(disconnectConfirmed: nil)
+        }
+        return (try? ControllerAPIClient.decoder.decode(RelayAdminControllerRevocation.self, from: data))
+            ?? RelayAdminControllerRevocation(disconnectConfirmed: nil)
     }
 
     public func deleteController(id: String) async throws {
@@ -329,14 +337,20 @@ public struct RelayAdminClient: Sendable {
     /// `RelayAdminAcknowledgement`), so an HTML page from a proxy is never
     /// taken for success.
     private func acknowledge(_ suffix: String) async throws {
+        _ = try await acknowledged(suffix)
+    }
+
+    /// `acknowledge`, returning the accepted body, or nil for an empty one.
+    private func acknowledged(_ suffix: String) async throws -> Data? {
         let (data, response) = try await api.perform(try makeRequest("POST", suffix), limit: Self.responseLimit)
         guard (200..<300).contains(response.statusCode) else {
             throw ControllerAPIClient.httpError(status: response.statusCode, body: data)
         }
-        guard data.contains(where: { !Self.isJSONWhitespace($0) }) else { return }
+        guard data.contains(where: { !Self.isJSONWhitespace($0) }) else { return nil }
         guard (try? ControllerAPIClient.decoder.decode(RelayAdminAcknowledgement.self, from: data)) != nil else {
             throw ControllerClientError.invalidResponse
         }
+        return data
     }
 
     private static func isJSONWhitespace(_ byte: UInt8) -> Bool {

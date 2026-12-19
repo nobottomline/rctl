@@ -11,6 +11,8 @@ final class RemoteRelayDemoOperations: ControllerOperationsTransport, @unchecked
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "com.greatlove.rctl.demo-operations")
     private weak var client: ControllerOperationsClient?
+    /// The same device's `controller-terminal` channel and shell.
+    let terminal = RemoteRelayDemoTerminal()
 
     private var clipboard = "https://example.invalid/relay-notes"
     private var quality: (scale: Double, fps: Int, bitrate: Int) = (0.5, 30, 2_500_000)
@@ -24,6 +26,8 @@ final class RemoteRelayDemoOperations: ControllerOperationsTransport, @unchecked
     private var recordingOwned = true
     private var cameraPosition = "back"
     private var cameraRecording = false
+    /// A stopped recording stays on the device, owned, until it is discarded.
+    private var cameraRecordingKept = false
 
     /// The transfer side: files, Photos, snapshots, recordings and the
     /// confirmed destructive operations.
@@ -31,17 +35,19 @@ final class RemoteRelayDemoOperations: ControllerOperationsTransport, @unchecked
 
     /// A client bound to a fresh demo device.
     static func makeClient() -> ControllerOperationsClient {
-        makeClients().operations
+        makeDevice().client
     }
 
-    /// Operations and transfer clients bound to one fresh demo device.
-    static func makeClients() -> (operations: ControllerOperationsClient, transfers: ControllerTransferClient) {
+    /// Operations and transfer clients bound to one fresh demo device, and
+    /// that device's terminal channel.
+    static func makeDevice() -> (client: ControllerOperationsClient, transfers: ControllerTransferClient,
+                                 terminal: RemoteRelayDemoTerminal) {
         let peer = RemoteRelayDemoOperations()
         let client = ControllerOperationsClient(transport: peer)
         peer.client = client
         let transfers = ControllerTransferClient(operations: client, transport: peer.transfers)
         peer.transfers.client = transfers
-        return (client, transfers)
+        return (client, transfers, peer.terminal)
     }
 
     func sendControllerOperation(_ request: Data) -> ControllerOperationsSendResult {
@@ -49,12 +55,19 @@ final class RemoteRelayDemoOperations: ControllerOperationsTransport, @unchecked
               let id = (object["id"] as? NSNumber)?.uint64Value,
               let op = object["op"] as? String,
               let args = object["args"] as? [String: Any] else { return .closed }
-        if RemoteRelayDemoTransfers.operations.contains(op) {
+        // The terminal answers its own confirmation (`terminal.open`); the
+        // transfer side every other confirmed or transfer operation.
+        let terminalConfirmation = op == "confirmation.issue" && args["operation"] as? String == "terminal.open"
+        if !terminalConfirmation, RemoteRelayDemoTransfers.operations.contains(op) {
             transfers.handle(id: id, op, args) { [weak self] reply in self?.client?.receive(reply) }
             return .sent
         }
         lock.lock()
-        let reply = answer(op, args)
+        let reply: Reply = switch terminal.answer(op, args) {
+        case let .success(result)?: .success(result)
+        case let .failure(refusal)?: .failure(refusal.code)
+        case nil: answer(op, args)
+        }
         lock.unlock()
         let body: [String: Any] = switch reply {
         case let .success(result): ["id": id, "result": result]
@@ -155,15 +168,18 @@ final class RemoteRelayDemoOperations: ControllerOperationsTransport, @unchecked
             return .success(cameraState)
         case "camera.record.start":
             cameraRecording = true
+            cameraRecordingKept = true
             return .success(cameraState)
         case "camera.record.stop":
             cameraRecording = false
             return .success(cameraState)
         case "camera.record.discard":
             cameraRecording = false
+            cameraRecordingKept = false
             return .success(["ok": true])
         case "camera.record.status":
-            return .success(["owned": true, "recording": cameraRecording, "record_ms": 0, "record_bytes": 0])
+            return .success(["owned": cameraRecordingKept, "recording": cameraRecording,
+                             "record_ms": cameraRecordingKept ? 4_000 : 0, "record_bytes": cameraRecordingKept ? 73_728 : 0])
         default:
             return .failure("operation_unavailable")
         }
@@ -195,8 +211,8 @@ final class RemoteRelayDemoOperations: ControllerOperationsTransport, @unchecked
     /// recording can be tried from the screen view.
     private var cameraState: [String: Any] {
         ["enabled": true, "state": "live", "position": cameraPosition, "fps": 10, "bitrate": 1_500_000,
-         "recording": cameraRecording, "record_ms": cameraRecording ? 4_000 : 0, "record_bytes": cameraRecording ? 73_728 : 0,
-         "controlled": true, "available": true, "recording_owned": cameraRecording]
+         "recording": cameraRecording, "record_ms": cameraRecordingKept ? 4_000 : 0, "record_bytes": cameraRecordingKept ? 73_728 : 0,
+         "controlled": true, "available": true, "recording_owned": cameraRecordingKept]
     }
 
     // MARK: Invented fixtures

@@ -313,6 +313,19 @@ final class RCListRow: RCControl, RCListGroupRow {
 
     // MARK: Accessibility
 
+    override var isEnabled: Bool {
+        didSet {
+            guard isEnabled != oldValue else { return }
+            if !isEnabled {
+                NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(showPendingHighlight), object: nil)
+                NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(hideFlashedHighlight), object: nil)
+                isFlashingHighlight = false
+                setHighlightVisible(false)
+            }
+            updateAccessibility()
+        }
+    }
+
     private func updateAccessibility() {
         accessibilityLabel = content.title
         let status = content.trailing.badgeValue?.text ?? content.trailing.captionText
@@ -320,7 +333,10 @@ final class RCListRow: RCControl, RCListGroupRow {
         let accessory = content.detail?.isEmpty == false ? content.detailAccessory : nil
         let value = [content.detail, accessory, status].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
         accessibilityValue = value.isEmpty ? nil : value
-        accessibilityTraits = content.trailing == .check ? [.button, .selected] : .button
+        var traits: UIAccessibilityTraits = .button
+        if content.trailing == .check { traits.insert(.selected) }
+        if !isEnabled { traits.insert(.notEnabled) }
+        accessibilityTraits = traits
     }
 
     override var accessibilityCustomActions: [UIAccessibilityCustomAction]? {

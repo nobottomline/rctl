@@ -14,7 +14,7 @@ work and local operator configuration intact.
 | Web and protocol | Node.js and npm; use the Node version in [CI](../.github/workflows/ci.yml) and each component's lockfile. |
 | Relay and wizard | Go; [go.mod](../relay/go.mod) declares the minimum, CI and [Dockerfile](../relay/Dockerfile) pin build toolchains. |
 | Device runtime | macOS, Xcode command-line tools, Python 3, `dpkg`/`dpkg-deb`, Theos configured through `THEOS`, and pinned [native dependencies](../third_party/webrtc/README.md). SDK/deployment targets live in [native-target.mk](../mk/native-target.mk). |
-| Native iOS controller | Xcode and an available iOS simulator runtime; run `make deps-mobile` once (it fetches a pinned Zig if needed); see [mobile/ios](../mobile/ios/README.md). This is not the jailbroken device runtime. |
+| Native iOS controller | Xcode and an available iOS simulator runtime; run `make deps-mobile` once (it installs the checksum-pinned prebuilt VT engine, or builds it from source with a pinned Zig); see [mobile/ios](../mobile/ios/README.md). This is not the jailbroken device runtime. |
 
 Run `npm ci` in the affected web/protocol directory after checkout or a lockfile
 change. Do not regenerate lockfiles merely to match a different local toolchain.

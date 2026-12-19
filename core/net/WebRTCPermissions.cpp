@@ -178,4 +178,14 @@ bool webRTCFilesMessageAllowed(const WebRTCPermissions &permissions,
     return false;
 }
 
+std::string controllerPrincipal(std::string_view controllerID, int64_t revision) {
+    if (controllerID.empty() || controllerID.size() > 64 || revision < 1 || revision > 9007199254740991LL) return {};
+    for (unsigned char c : controllerID) {
+        const bool allowed = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!allowed) return {};
+    }
+    // Distinct from the per-session "controller:<session id>" and "lan" keys.
+    return "controller-id:" + std::string(controllerID) + "/" + std::to_string(revision);
+}
+
 } // namespace rctl

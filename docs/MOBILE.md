@@ -449,10 +449,10 @@ the screen, decides what a tool may do:
 | Talk (phone microphone to iPad) | yes | `microphone.talk` (`mic-in`); the route is per session (`talk.route.*`) |
 | Live camera | yes, with front/back switch | `camera`; the track is the lease |
 | Listen (iPad playback), room microphone | yes | `audio.listen`: `audio.playback.*` / `audio.microphone.*` join shared capture, packets on `audio` / `room-mic` |
-| Microphone recording | yes, with download | `audio.listen`: start, stop, discard, status; saving is `capture.download` on the transfer channel |
+| Microphone recording | yes, with download | `audio.listen`: start, stop, discard, status, also while showing the camera when relay and device support controller identity; saving is `capture.download` on the screen peer's transfer channel |
 | iPad speaker | yes | `device.control` (`audio.output.*`) |
 | Camera switch | yes | `camera`; also while showing the camera on current devices |
-| Camera recording | yes, with download | not yet: a recording must be made on the screen peer, but the camera is live only while the app shows it |
+| Camera recording | yes, with download | `camera`: start, stop, discard, status while showing the camera, when the relay and the device both advertise `controller.identity_v1`; saving is `capture.download` on the screen peer's transfer channel |
 | Camera stills | yes | `camera`: `camera.snapshot` on the transfer channel; refused while the camera is live |
 | Console: device info, diagnostics | yes | `screen.view` |
 | Console: apps, URLs, typed text, alerts, effects, brightness | yes | `device.control`; typed text is US-ASCII only |
@@ -462,9 +462,9 @@ the screen, decides what a tool may do:
 | System inventory (packages, tweaks, libraries, owners) | yes | `device.control`, read-only |
 | Tweak toggle, package removal, respring | yes | `system.destructive`: confirmed operations, one single-use token each; rctl and protected packages are refused |
 | Files: browse, download | yes | `files.read`: the whole filesystem except protected paths |
-| Files: upload, replace, delete | yes | `files.write`, inside /var/mobile; replace and delete need a token. Outside /var/mobile also `terminal`, then Face ID or passcode before the token |
+| Files: upload, replace, delete | yes | `files.write`, inside /var/mobile; replace and delete need a token. Outside /var/mobile also `terminal`, then Face ID or the passcode (a phone passcode is required) before the token |
 | Photos | yes | `files.read`: browse, thumbnails, previews, originals; search matches names on the phone. `files.write`: delete with a token |
-| Terminal | yes | no (terminal channel) |
+| Terminal | yes (`/ws/term`) | `terminal` on `controller-terminal`; every open needs Face ID, Touch ID or the passcode, then a single-use token |
 | Screenshot | full-resolution PNG | full-resolution PNG (`screen.snapshot`); the latest decoded frame on devices without the transfer channel |
 
 Relay controllers have no generic device tunnel (see
@@ -487,6 +487,18 @@ unavailable with that reason. The transfer rows are implemented in the app
 and host-tested against an in-memory device; they are not yet qualified on a
 physical iPad over a real relay.
 
+The relay terminal also needs `controller.terminal_v1` in the device list
+and the `controller-terminal` channel open on the screen peer (the camera
+peer has none: "Screen view only"). Its operations still travel on
+`controller-operations`, so `controller.operations_v1` is required as well.
+Each open runs LocalAuthentication (`.deviceOwnerAuthentication`) at the
+point of use, then `confirmation.issue` for `terminal.open {cols, rows}`
+and `terminal.open` with that token; cancelling the prompt sends nothing.
+`TerminalSocket` runs the unchanged LAN framing over the channel. Closing
+the screen, backgrounding and session end detach from the channel at once
+and send `terminal.close`; reconnecting is an explicit tap with a new prompt
+and token.
+
 Invariants:
 
 - The table is a UI gate only. The relay and `rctld` enforce authorization
@@ -499,12 +511,23 @@ Invariants:
   capabilities, never the access path.
 - Operations use the current peer's channel, whatever it shows. Devices open
   `controller-operations` on the camera peer too (its own lease, no transfer,
-  terminal, `audio` or `room-mic` channel; `talk.route.set`, listening starts,
-  recordings and every transfer operation answer `operation_unavailable`
+  terminal, `audio` or `room-mic` channel; `talk.route.set`, listening starts
+  and every transfer and terminal operation answer `operation_unavailable`
   there); the channel opening is the signal, no feature is advertised. Older
   devices open it only on the screen peer: while a relay session shows the
   camera without that channel, operation-backed capabilities report "Screen
   view only", and transfer rows report it on every device.
+- Recordings work on the camera peer only when the relay (`/v1/capabilities`)
+  and the device (relay device list) both advertise `controller.identity_v1`:
+  the relay then names this controller to the device, and the recording
+  belongs to the controller across its screen and camera peers. Otherwise
+  camera recording over the relay says it is not on the relay yet (older
+  relay) or not supported (older device), and microphone recording stays on
+  the screen peer. The device releases a controller's recording when its last
+  peer closes, so switching between screen and camera connects the new peer
+  before the old one is stopped (make before break); the old peer is kept no
+  longer than the switch and the new one is released if it fails. The
+  recording is exported with `capture.download` on the screen peer.
 - `ControllerTransferClient` (RctlRealtime) moves the bytes. Downloads go
   straight to an owner-only temporary file through one serial write queue
   with a bounded backlog (a transfer that outruns the disk fails instead of
@@ -530,9 +553,10 @@ Invariants:
   is told so before anything is sent (the device also refuses links out of
   the area). With `terminal`, every write that needs a token (replace,
   delete, outside /var/mobile) asks for Face ID, Touch ID or the passcode
-  first, because only the device can tell whether a link makes a path inside
-  /var/mobile a system path; an upload the device answers with
-  `confirmation_required` asks then and retries with a token.
+  first, and refuses a phone without a passcode, because only the device can
+  tell whether a link makes a path inside /var/mobile a system path; an
+  upload the device answers with `confirmation_required` asks then and
+  retries with a token.
 - The operations client mirrors the contract's limits (six outstanding, 120
   per second, request and reply size) and refuses locally instead of
   queueing. A timed-out or cancelled request keeps its slot until the late
@@ -581,8 +605,9 @@ PhotoKit transaction on the controlled device.
 
 Use an established terminal emulator component after a license, maintenance and
 malformed-sequence review. A terminal is not a styled text view. Keep the PTY
-WebSocket protocol unchanged and require biometric confirmation before opening
-an unrestricted root terminal when the user enables that policy.
+framing unchanged on every transport. Over the relay, every root shell open
+requires Face ID, Touch ID or the passcode before the app asks the device for
+its confirmation token; a direct LAN session keeps the trusted-LAN contract.
 
 ## Product UI
 

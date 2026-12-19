@@ -11,6 +11,7 @@ import { Spinner } from "@/components/ui/spinner"
 import { PairDialog } from "@/features/controllers/pair-dialog"
 import { useAdminData } from "@/lib/admin-data"
 import { api, ApiError } from "@/lib/api"
+import { reportDisconnect } from "@/lib/disconnect"
 import { fmtDurationLong } from "@/lib/format"
 import { closeRecord, currentRouteNow } from "@/lib/router"
 import { toast } from "@/lib/toast"
@@ -91,11 +92,13 @@ export function ControllerDialogs() {
   const revokedCount = controllers.filter((c) => c.status !== "active").length
   const retention = status?.history_retention_seconds ?? 0
 
-  async function run(work: () => Promise<string>) {
+  // `work` returns its success message, or nothing when it reported the
+  // outcome itself.
+  async function run(work: () => Promise<string | void>) {
     setPending(true)
     try {
       const message = await work()
-      toast.success(message)
+      if (message) toast.success(message)
       set(null)
       void reload({ silent: true })
       reloadAudit()
@@ -137,8 +140,7 @@ export function ControllerDialogs() {
         onConfirm={async () => {
           if (!target) return
           await run(async () => {
-            await api.revokeController(target.id)
-            return "Access revoked"
+            reportDisconnect(await api.revokeController(target.id), "Access revoked")
           })
         }}
       />

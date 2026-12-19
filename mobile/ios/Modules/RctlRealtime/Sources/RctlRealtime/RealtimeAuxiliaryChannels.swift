@@ -28,11 +28,15 @@ public protocol RctlPointerReplyReceiver: AnyObject, Sendable {
 /// frames go straight to their clients for the same reason. The registry
 /// holds only channels the current peer adopted; `reset()` detaches all of
 /// them synchronously, so a replaced peer can neither deliver nor accept a
-/// packet, pending operations fail with it and transfers stop receiving.
+/// packet, pending operations fail with it and transfers stop receiving. The
+/// `controller-terminal` lane follows the same generation (see
+/// `RealtimeTerminalLane`).
 final class RealtimeAuxiliaryChannels: @unchecked Sendable {
     static let operationsLabel = ControllerOperationsContract.operationsChannel
     static let transferLabel = ControllerOperationsContract.transferChannel
-    static let labels: Set<String> = ["audio", "room-mic", "mic-in", "pointer", "pointer-motion", operationsLabel, transferLabel]
+    static let terminalLabel = RealtimeTerminalLane.label
+    static let labels: Set<String> = ["audio", "room-mic", "mic-in", "pointer", "pointer-motion",
+                                      operationsLabel, transferLabel, terminalLabel]
 
     /// Talk is realtime: a backlog beyond ~160 ms of Opus is stale, so new
     /// frames are dropped instead of queued behind it.
@@ -59,6 +63,7 @@ final class RealtimeAuxiliaryChannels: @unchecked Sendable {
     private weak var pointerReceiver: (any RctlPointerReplyReceiver)?
     private weak var operations: ControllerOperationsClient?
     private weak var transfers: ControllerTransferClient?
+    let terminal = RealtimeTerminalLane()
 
     enum Adoption: Equatable {
         case adopted
@@ -76,10 +81,19 @@ final class RealtimeAuxiliaryChannels: @unchecked Sendable {
     }
 
     func adopt(_ channel: LKRTCDataChannel, generation expected: UInt64) -> Adoption {
-        lock.lock(); defer { lock.unlock() }
-        guard expected == generation else { return .stale }
-        guard channel.readyState != .closed else { return .closed }
+        lock.lock()
+        guard expected == generation else {
+            lock.unlock()
+            return .stale
+        }
+        guard channel.readyState != .closed else {
+            lock.unlock()
+            return .closed
+        }
         channels[channel.label] = channel
+        let displaced = channel.label == Self.terminalLabel ? terminal.adopt(channel) : nil
+        lock.unlock()
+        displaced?.laneDidClose()
         return .adopted
     }
 
@@ -94,9 +108,11 @@ final class RealtimeAuxiliaryChannels: @unchecked Sendable {
         if removed { channels.removeValue(forKey: channel.label) }
         let operations = removed && channel.label == Self.operationsLabel ? operations : nil
         let transfers = removed && channel.label == Self.transferLabel ? transfers : nil
+        let terminalAttachment = removed && channel.label == Self.terminalLabel ? terminal.remove(channel) : nil
         lock.unlock()
         operations?.transportDidClose()
         transfers?.transportDidClose()
+        terminalAttachment?.laneDidClose()
     }
 
     func reset() {
@@ -105,9 +121,11 @@ final class RealtimeAuxiliaryChannels: @unchecked Sendable {
         channels.removeAll(keepingCapacity: false)
         let operations = operations
         let transfers = transfers
+        let terminalAttachment = terminal.reset()
         lock.unlock()
         operations?.transportDidClose()
         transfers?.transportDidClose()
+        terminalAttachment?.laneDidClose()
     }
 
     /// An adopted channel reached `open`.
@@ -116,15 +134,6 @@ final class RealtimeAuxiliaryChannels: @unchecked Sendable {
         let transfers = channel.label == Self.transferLabel && channels[channel.label] === channel ? transfers : nil
         lock.unlock()
         transfers?.transportDidOpen()
-    }
-
-    /// The channel's send buffer changed. Only the transfer lane paces on it.
-    func bufferedAmountDidChange(_ channel: LKRTCDataChannel) {
-        guard channel.label == Self.transferLabel else { return }
-        lock.lock()
-        let transfers = channels[channel.label] === channel ? transfers : nil
-        lock.unlock()
-        transfers?.transportBufferedAmountDidChange()
     }
 
     func setOperationsClient(_ client: ControllerOperationsClient?) {
@@ -182,10 +191,28 @@ final class RealtimeAuxiliaryChannels: @unchecked Sendable {
             guard buffer.isBinary, !buffer.data.isEmpty,
                   buffer.data.count <= Self.maximumTransferMessageBytes else { return true }
             transfers?.receive(buffer.data)
+        case Self.terminalLabel:
+            terminal.deliver(buffer.data, binary: buffer.isBinary, from: channel)
         default:
             break
         }
         return true
+    }
+
+    /// A channel's send buffer changed. The transfer and terminal lanes pace
+    /// on it; other channels ignore it.
+    func bufferedAmountDidChange(on channel: LKRTCDataChannel) {
+        switch channel.label {
+        case Self.terminalLabel:
+            terminal.bufferedAmountDidChange(on: channel)
+        case Self.transferLabel:
+            lock.lock()
+            let transfers = channels[channel.label] === channel ? transfers : nil
+            lock.unlock()
+            transfers?.transportBufferedAmountDidChange()
+        default:
+            break
+        }
     }
 
     func isOpen(_ label: String) -> Bool {

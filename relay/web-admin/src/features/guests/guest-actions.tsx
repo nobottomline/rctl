@@ -2,7 +2,8 @@ import { useState } from "react"
 import { BanIcon, Trash2Icon } from "lucide-react"
 import { ConfirmDialog } from "@/components/app/confirm-dialog"
 import { useAdminData } from "@/lib/admin-data"
-import { guestAPI, type GuestDisconnectResult, type GuestGrant } from "@/lib/guestAccess"
+import { reportDisconnect } from "@/lib/disconnect"
+import { guestAPI, type GuestGrant } from "@/lib/guestAccess"
 import { toast } from "@/lib/toast"
 import { grantTitle } from "./guest-state"
 
@@ -14,18 +15,6 @@ import { grantTitle } from "./guest-state"
 type Asking =
   | { kind: "revoke" | "delete"; grant: GuestGrant }
   | { kind: "revoke-all"; count: number }
-
-/**
- * Says what the relay could confirm. Access is blocked at the relay either
- * way; without the device's word, its lease is what ends the session.
- */
-export function reportDisconnect(result: GuestDisconnectResult, done: string) {
-  if (result.disconnect_confirmed) toast.success(done)
-  else
-    toast.warning("Access blocked. The device hasn’t confirmed the disconnect yet", {
-      description: "Its lease ends the session within about 20 seconds.",
-    })
-}
 
 export function useGuestActions({ onDeleted }: { onDeleted?: (id: string) => void } = {}) {
   const { reload, reloadAudit, handleError } = useAdminData()

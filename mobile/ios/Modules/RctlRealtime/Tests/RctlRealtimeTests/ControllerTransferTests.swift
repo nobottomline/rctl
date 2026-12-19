@@ -48,10 +48,10 @@ final class ControllerTransferTests: XCTestCase {
                 var bytes: Data
                 var from = direction == "device_to_controller" ? ControllerTransferReceiver.Side.device : .controller
                 if let hex = frame as? String {
-                    bytes = try XCTUnwrap(Data(hex: hex), name)
+                    bytes = try XCTUnwrap(Data(transferHex: hex), name)
                 } else {
                     let object = try XCTUnwrap(frame as? [String: Any], name)
-                    bytes = try XCTUnwrap(Data(hex: object["hex"] as? String ?? ""), name)
+                    bytes = try XCTUnwrap(Data(transferHex: object["hex"] as? String ?? ""), name)
                     if let fill = object["payload_fill"] as? [String: Any] {
                         let byte = (fill["byte"] as? NSNumber)?.uint8Value ?? 0
                         let count = (fill["count"] as? NSNumber)?.intValue ?? 0
@@ -76,11 +76,11 @@ final class ControllerTransferTests: XCTestCase {
 
     func testEncodingMatchesTheGoldenHeader() throws {
         let frame = ControllerTransferFrame.data(number: 7, offset: 5, payload: Data("world".utf8), eof: true)
-        XCTAssertEqual(frame.encoded(), Data(hex: "02010000000700000000000000050000776f726c64"))
+        XCTAssertEqual(frame.encoded(), Data(transferHex: "02010000000700000000000000050000776f726c64"))
         let ack = ControllerTransferFrame(flags: .ack, number: 9, offset: 3)
-        XCTAssertEqual(ack.encoded(), Data(hex: "02040000000900000000000000030000"))
+        XCTAssertEqual(ack.encoded(), Data(transferHex: "02040000000900000000000000030000"))
         let error = ControllerTransferFrame.error(.fileUnavailable, number: 2, offset: 3)
-        XCTAssertEqual(error.encoded(), Data(hex: "0202000000020000000000000003000066696c655f756e617661696c61626c65"))
+        XCTAssertEqual(error.encoded(), Data(transferHex: "0202000000020000000000000003000066696c655f756e617661696c61626c65"))
         XCTAssertEqual(try ControllerTransferFrame.parse(error.encoded()).get(), error)
     }
 
@@ -628,7 +628,7 @@ final class ProgressLog: @unchecked Sendable {
 }
 
 extension Data {
-    init?(hex: String) {
+    init?(transferHex hex: String) {
         guard hex.count.isMultiple(of: 2) else { return nil }
         var bytes: [UInt8] = []
         var index = hex.startIndex

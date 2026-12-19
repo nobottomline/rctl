@@ -76,16 +76,20 @@ enum RemoteRelayTestContext {
 
     /// `operationsChannelOpen: false` models an older device whose camera
     /// peer carries no operations channel.
+    /// `controllerIdentity: true` models a relay and device that both
+    /// advertise controller identity (recordings shared across peers).
     static func relay(scopes: Set<String> = allScopes,
                       showsCamera: Bool = false,
-                      operationsChannelOpen: Bool = true) -> RemoteFeatureContext {
+                      operationsChannelOpen: Bool = true,
+                      controllerIdentity: Bool = false) -> RemoteFeatureContext {
         var channels: [String: RctlRealtimeChannelState] = [
             "control": .open, "audio": .open, "room-mic": .open, "mic-in": .open, "state": .open,
         ]
         if operationsChannelOpen { channels[ControllerOperationsContract.operationsChannel] = .open }
+        let identity: Set<String> = controllerIdentity ? [RemoteFeatureContext.controllerIdentityFeature] : []
         return RemoteFeatureContext(
-            isLocal: false, scopes: scopes, deviceFeatures: features,
-            channels: channels, connected: true, showsCamera: showsCamera
+            isLocal: false, scopes: scopes, deviceFeatures: features.union(identity),
+            channels: channels, connected: true, showsCamera: showsCamera, relayFeatures: identity
         )
     }
 

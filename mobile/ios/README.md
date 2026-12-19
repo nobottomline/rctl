@@ -47,8 +47,9 @@ The app consumes four local Swift packages:
 - `Modules/RctlRealtime`: vendor-isolated signaling, PeerConnection lifecycle,
   bounded DataChannels, and hardware-accelerated video rendering backed by an
   exact, checksum-verified XCFramework.
-- `Modules/RctlTerminal`: the LAN terminal's VT engine (a wrapper over
-  libghostty-vt, built by `make deps-mobile`) and its bounded PTY WebSocket.
+- `Modules/RctlTerminal`: the terminal's VT engine (a wrapper over
+  libghostty-vt, built by `make deps-mobile`) and its bounded PTY connection,
+  over the LAN WebSocket or the relay's `controller-terminal` channel.
 
 Ordinary contributors need Xcode and the repository only. The sole generated
 media dependency is fetched at an exact revision as a checksum-verified
@@ -69,17 +70,22 @@ and GHCR coordinates.
 Before the first build, from the repository root:
 
 ```sh
-make deps-mobile           # builds the terminal's VT engine (libghostty-vt), once
+make deps-mobile           # installs or builds the terminal's VT engine (libghostty-vt), once
 ```
 
-It needs only Xcode: a pinned Zig is downloaded into `.derivedData/tools` when
-a matching one is not on `PATH`, and the pinned Ghostty commit is fetched and
-built into `.derivedData/libghostty-vt` (a few minutes the first time). The
-commands below run it first and return at once when it is current; Xcode shows
-"libghostty-vt is not built. Run `make deps-mobile`" until it has run. A
-published, checksum-pinned prebuilt artifact could replace the local build
-later; [TERMINAL.md](../../docs/TERMINAL.md#native-ios-client) records the
-decision.
+It needs only Xcode. When a prebuilt archive is published for the pinned
+inputs, it is downloaded from this repository's GitHub releases, checked
+against the SHA-256 pinned in `scripts/build-libghostty-vt.sh`, and unpacked
+into `.derivedData/libghostty-vt`. Otherwise, or if anything about the
+download does not match, the pinned Ghostty commit is fetched and built there
+from source (a few minutes the first time), with a pinned Zig downloaded into
+`.derivedData/tools` when a matching one is not on `PATH`.
+`RCTL_GHOSTTY_PREBUILT=0` forces the source build. The commands below run it
+first and return at once when it is current; Xcode shows "libghostty-vt is not
+built. Run `make deps-mobile`" until it has run. Maintainers prepare the
+archive with `scripts/publish-libghostty-vt.sh`;
+[TERMINAL.md](../../docs/TERMINAL.md#prebuilt-archive) describes the checks
+and the publishing steps.
 
 ```sh
 make mobile-ios-test       # protocol fixtures and the package test suites

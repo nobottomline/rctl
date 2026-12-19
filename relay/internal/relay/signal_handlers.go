@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"sort"
+	"sync"
 	"time"
 
 	"nhooyr.io/websocket"
@@ -36,6 +37,75 @@ type signalOpenPayload struct {
 	Role                  string          `json:"role"`
 	ICE                   json.RawMessage `json:"ice"`
 	Scopes                []string        `json:"scopes,omitempty"`
+	// ControllerID is the authenticated controller's relay id: opaque, stable
+	// and not a credential. It reaches only devices advertising
+	// controllerIdentityFeature, which share controller-owned resources
+	// between that controller's screen and camera sessions.
+	ControllerID string `json:"controller_id,omitempty"`
+}
+
+// controllerIdentityFeature is advertised by a device that accepts
+// controller_id in the open envelope and by a relay that sends it.
+const controllerIdentityFeature = "controller.identity_v1"
+
+// signalConnection is one revocable signaling session: a guest's or a native
+// controller's. Grant mutation and registration share the grant's mutex;
+// waits for done happen after releasing it, so a closing session can finish
+// its own database checks.
+type signalConnection struct {
+	cancel    context.CancelFunc
+	done      chan struct{}
+	confirmed bool // written before done closes
+	once      sync.Once
+}
+
+// finish publishes the outcome. Safe to call more than once.
+func (c *signalConnection) finish() { c.once.Do(func() { close(c.done) }) }
+
+// waitSignalConnections reports whether the device acknowledged every
+// session's retirement within the administrative bound.
+func waitSignalConnections(connections []*signalConnection) bool {
+	deadline := time.NewTimer(4 * time.Second)
+	defer deadline.Stop()
+	confirmed := true
+	for _, c := range connections {
+		select {
+		case <-c.done:
+			confirmed = confirmed && c.confirmed
+		case <-deadline.C:
+			return false
+		}
+	}
+	return confirmed
+}
+
+// awaitDeviceClosed reads a session's device events until its `closed`
+// acknowledgement or the deadline. A device `close` means its cleanup is
+// still pending; the relay's route ends with it, so the later `closed`
+// cannot arrive here.
+func awaitDeviceClosed(events <-chan signalTunnelEvent, deadline time.Time) bool {
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	for {
+		var event signalTunnelEvent
+		var ok bool
+		// An acknowledgement already queued wins over an elapsed deadline.
+		select {
+		case event, ok = <-events:
+		default:
+			select {
+			case event, ok = <-events:
+			case <-timer.C:
+				return false
+			}
+		}
+		if !ok || event.Kind == "close" {
+			return false
+		}
+		if event.Kind == "closed" {
+			return true
+		}
+	}
 }
 
 const (
@@ -163,13 +233,17 @@ func (s *server) handleSignalWS(w http.ResponseWriter, r *http.Request) {
 
 	sessionID := randomPrefixedID("sig_", 12)
 	sessionContext := r.Context()
-	var guestConn *guestConnection
+	// A guest's or native controller's session can be revoked; the device's
+	// `closed` acknowledgement is reported to the administrator who did it.
+	var revocable *signalConnection
+	// Nothing exists on the device for this session before its open is sent.
+	openSent := false
 	if isGuest {
 		var cancel context.CancelFunc
 		sessionContext, cancel = context.WithDeadline(r.Context(), time.Unix(guest.ExpiresAt, 0))
-		guestConn = &guestConnection{cancel: cancel, done: make(chan struct{}), device: dc, signalID: sessionID}
+		revocable = &signalConnection{cancel: cancel, done: make(chan struct{})}
 		s.guestGrantsMu.Lock()
-		registered := s.registerGuestConnection(guest, sessionID, guestConn)
+		registered := s.registerGuestConnection(guest, sessionID, revocable)
 		current := s.guestGrantCurrent(sessionContext, guest)
 		s.guestGrantsMu.Unlock()
 		defer func() {
@@ -177,7 +251,10 @@ func (s *server) handleSignalWS(w http.ResponseWriter, r *http.Request) {
 			if registered {
 				s.unregisterGuestConnection(guest.GrantID, sessionID)
 			}
-			close(guestConn.done)
+			if !openSent {
+				revocable.confirmed = true
+			}
+			revocable.finish()
 		}()
 		if !registered || !current {
 			_ = ws.Close(websocket.StatusPolicyViolation, "guest access ended")
@@ -187,8 +264,9 @@ func (s *server) handleSignalWS(w http.ResponseWriter, r *http.Request) {
 	if controllerID != "" {
 		var cancelControllerSignal context.CancelFunc
 		sessionContext, cancelControllerSignal = context.WithCancel(r.Context())
+		revocable = &signalConnection{cancel: cancelControllerSignal, done: make(chan struct{})}
 		s.controllerGrantsMu.Lock()
-		s.registerControllerSignal(controllerID, sessionID, cancelControllerSignal)
+		s.registerControllerSignal(controllerID, sessionID, revocable)
 		current := s.controllerGrantCurrent(sessionContext, controllerID, principal.AuthorizationRevision)
 		s.controllerGrantsMu.Unlock()
 		defer func() {
@@ -197,6 +275,10 @@ func (s *server) handleSignalWS(w http.ResponseWriter, r *http.Request) {
 				_ = ws.Close(websocket.StatusPolicyViolation, "controller authorization changed")
 			}
 			cancelControllerSignal()
+			if !openSent {
+				revocable.confirmed = true
+			}
+			revocable.finish()
 		}()
 		// A revocation can commit between request authentication and registration.
 		// Once registered, later revocations cancel this context as usual.
@@ -210,33 +292,39 @@ func (s *server) handleSignalWS(w http.ResponseWriter, r *http.Request) {
 		_ = ws.Close(websocket.StatusGoingAway, "device offline")
 		return
 	}
+	// The device hears `close` once: from the revocation branch below, ahead
+	// of the controller's close handshake, or when the handler returns.
+	var closeOnce sync.Once
+	var closeErr error
+	var closeDeadline time.Time
+	sendDeviceClose := func() {
+		closeOnce.Do(func() {
+			closeDeadline = time.Now().Add(min(s.writeTimeout(), 2*time.Second))
+			ctx, cancel := context.WithDeadline(context.Background(), closeDeadline)
+			closeErr = dc.writeJSON(ctx, signalTunnelEvent{Type: "webrtc_signal", ID: sessionID, Kind: "close"})
+			cancel()
+		})
+	}
+	// Set once the device's answer to `close` has been awaited, or it said
+	// `closed` (confirmed) or `close` (cleanup pending) on its own.
+	answered := false
 	defer func() {
 		defer dc.unregisterSignal(sessionID)
-		cancelCtx, cancel := context.WithTimeout(context.Background(), min(s.writeTimeout(), 2*time.Second))
-		err := dc.writeJSON(cancelCtx, signalTunnelEvent{Type: "webrtc_signal", ID: sessionID, Kind: "close"})
-		if err == nil && guestConn != nil {
+		sendDeviceClose()
+		err := closeErr
+		if err == nil && revocable != nil && !answered {
 			// The device confirms retirement after input/channel teardown. Never mark a
 			// cancelled relay socket as proof that a P2P device session has closed.
-			for !guestConn.confirmed {
-				select {
-				case event, ok := <-eventCh:
-					if !ok {
-						err = context.Canceled
-					} else if event.Kind == "closed" {
-						guestConn.confirmed = true
-					}
-				case <-cancelCtx.Done():
-					err = cancelCtx.Err()
-				}
-				if err != nil {
-					break
-				}
-			}
+			revocable.confirmed = awaitDeviceClosed(eventCh, closeDeadline)
 		}
-		cancel()
+		if err == nil && isGuest && !revocable.confirmed {
+			err = context.DeadlineExceeded
+		}
 		if err != nil && dc.ws != nil {
 			// This exact transport can no longer deliver revocations. Disconnect
 			// it so the daemon drops all sessions owned by it, not a replacement.
+			// A native controller's cleanup may legitimately outlast the wait (a
+			// package removal finishes); only a failed write drops the transport.
 			_ = dc.ws.CloseNow()
 		}
 	}()
@@ -255,7 +343,11 @@ func (s *server) handleSignalWS(w http.ResponseWriter, r *http.Request) {
 		open.AllowDirect = &guest.AllowDirect
 		open.Scopes = nil
 	}
+	if controllerID != "" && hasFeature(dc.features, controllerIdentityFeature) {
+		open.ControllerID = controllerID
+	}
 	openPayload, _ := json.Marshal(open)
+	openSent = true
 	err = dc.writeJSON(openCtx, signalTunnelEvent{Type: "webrtc_signal", ID: sessionID, Kind: "open", Payload: openPayload})
 	cancel()
 	if err != nil {
@@ -312,19 +404,46 @@ func (s *server) handleSignalWS(w http.ResponseWriter, r *http.Request) {
 			<-heartbeatDone
 		}
 	}()
+	// retireRevoked ends a session whose grant was cancelled (or whose request
+	// context ended).
+	retireRevoked := func() {
+		if isGuest {
+			// Do not wait for a peer to cooperate with a closing handshake before
+			// delivering retirement to the device. The guest ends on any close.
+			_ = ws.CloseNow()
+			return
+		}
+		// The controller learns why (1008 stops its automatic retry), but its
+		// close handshake waits for a cooperative peer, so the device hears
+		// `close` first and its acknowledgement is published without waiting
+		// for the handshake. The reader must keep running until the handshake
+		// ends: cancelling it drops the socket without a close frame.
+		sendDeviceClose()
+		handshake := make(chan struct{})
+		go func() {
+			defer close(handshake)
+			_ = ws.Close(websocket.StatusPolicyViolation, "authorization changed")
+		}()
+		if closeErr == nil && revocable != nil {
+			revocable.confirmed = awaitDeviceClosed(eventCh, closeDeadline)
+			answered = true
+			revocable.finish()
+		}
+		<-handshake
+	}
 	for {
 		select {
 		case event, ok := <-eventCh:
 			if !ok {
 				return
 			}
-			if event.Kind == "closed" {
-				if guestConn != nil {
-					guestConn.confirmed = true
+			if event.Kind == "closed" || event.Kind == "close" {
+				// `close` is a pending cleanup: its route ends here, so the
+				// later `closed` cannot be awaited.
+				answered = true
+				if revocable != nil {
+					revocable.confirmed = event.Kind == "closed"
 				}
-				return
-			}
-			if event.Kind == "close" {
 				return
 			}
 			if event.Kind == "authorization_challenge" {
@@ -362,16 +481,16 @@ func (s *server) handleSignalWS(w http.ResponseWriter, r *http.Request) {
 		case <-readDone:
 			return
 		case <-heartbeatDone:
-			_ = ws.CloseNow()
+			// The heartbeat also stops when the grant is cancelled; that is a
+			// revocation, not a dead peer.
+			if sessionContext.Err() == nil {
+				_ = ws.CloseNow()
+				return
+			}
+			retireRevoked()
 			return
 		case <-sessionContext.Done():
-			if isGuest {
-				// Do not wait for a peer to cooperate with a closing handshake before
-				// delivering retirement to the device. The guest ends on any close.
-				_ = ws.CloseNow()
-			} else {
-				_ = ws.Close(websocket.StatusPolicyViolation, "authorization changed")
-			}
+			retireRevoked()
 			return
 		}
 	}
@@ -422,16 +541,16 @@ func parseAuthorizationChallenge(payload json.RawMessage) (authorizationChalleng
 	return value, err == nil && len(decoded) == 32
 }
 
-func (s *server) registerControllerSignal(controllerID, sessionID string, cancel context.CancelFunc) {
+func (s *server) registerControllerSignal(controllerID, sessionID string, connection *signalConnection) {
 	s.controllerSignalsMu.Lock()
 	defer s.controllerSignalsMu.Unlock()
 	if s.controllerSignals == nil {
-		s.controllerSignals = make(map[string]map[string]context.CancelFunc)
+		s.controllerSignals = make(map[string]map[string]*signalConnection)
 	}
 	if s.controllerSignals[controllerID] == nil {
-		s.controllerSignals[controllerID] = make(map[string]context.CancelFunc)
+		s.controllerSignals[controllerID] = make(map[string]*signalConnection)
 	}
-	s.controllerSignals[controllerID][sessionID] = cancel
+	s.controllerSignals[controllerID][sessionID] = connection
 }
 
 func (s *server) unregisterControllerSignal(controllerID, sessionID string) {
@@ -444,14 +563,20 @@ func (s *server) unregisterControllerSignal(controllerID, sessionID string) {
 	}
 }
 
-func (s *server) closeControllerSignals(controllerID string) {
+// closeControllerSignals cancels the controller's signaling sessions and
+// returns them for waitSignalConnections, which callers run after releasing
+// controllerGrantsMu.
+func (s *server) closeControllerSignals(controllerID string) []*signalConnection {
 	s.controllerSignalsMu.Lock()
 	sessions := s.controllerSignals[controllerID]
 	delete(s.controllerSignals, controllerID)
 	s.controllerSignalsMu.Unlock()
-	for _, cancel := range sessions {
-		cancel()
+	closing := make([]*signalConnection, 0, len(sessions))
+	for _, connection := range sessions {
+		connection.cancel()
+		closing = append(closing, connection)
 	}
+	return closing
 }
 
 // An admin-authenticated browser has the legacy full-trust path and therefore

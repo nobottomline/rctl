@@ -13,13 +13,18 @@ import UIKit
 @MainActor
 final class RemoteToolCoordinator {
     let services: RemoteDeviceServices
+    /// Face ID, Touch ID or the passcode before a tool asks the device for a
+    /// confirmation token (the relay terminal).
+    let authentication: DeviceOwnerAuthenticating
     private(set) weak var model: RemoteSessionModel?
     private(set) weak var host: UIViewController?
     /// Screenshot share files of this session, cleaned up once when it ends.
     lazy var screenshotShareFiles: TemporaryShareFiles = makeScreenshotShareFiles()
 
-    init(services: RemoteDeviceServices, model: RemoteSessionModel?, host: UIViewController) {
+    init(services: RemoteDeviceServices, model: RemoteSessionModel?, host: UIViewController,
+         authentication: DeviceOwnerAuthenticating = LocalDeviceOwnerAuthentication()) {
         self.services = services
+        self.authentication = authentication
         self.model = model
         self.host = host
     }
@@ -65,7 +70,7 @@ final class RemoteToolCoordinator {
 #if DEBUG
         if services.isDemo, let sessionHost = host as? RemoteSessionViewController {
             factory.demo = .init(camera: sessionHost.demoCameraService, clipboard: sessionHost.demoClipboardService,
-                                 quality: sessionHost.demoQualityService)
+                                 quality: sessionHost.demoQualityService, terminal: sessionHost.demoRelayTerminal)
         }
 #endif
         return factory

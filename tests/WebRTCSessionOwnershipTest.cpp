@@ -56,12 +56,18 @@ static void testVideoPacketBudget() {
     }
     puts("Screen/camera RTP packets fit the IPv6/TURN/SRTP budget without losing NAL bytes");
 }
+static std::mutex challengeMutex;
 static std::string challengeNonce;
 static std::string lastSignalKind;
+static std::string getChallengeNonce() { std::lock_guard<std::mutex> lock(challengeMutex); return challengeNonce; }
+static std::string getLastSignalKind() { std::lock_guard<std::mutex> lock(challengeMutex); return lastSignalKind; }
+static void clearLastSignalKind() { std::lock_guard<std::mutex> lock(challengeMutex); lastSignalKind.clear(); }
 static void captureChallenge(void *, const char *raw) {
     auto message = json::parse(raw);
-    lastSignalKind = message.value("kind", std::string());
-    if (message["kind"] == "authorization_challenge") challengeNonce = message["payload"]["nonce"].get<std::string>();
+    const auto kind = message.value("kind", std::string());
+    std::lock_guard<std::mutex> lock(challengeMutex);
+    lastSignalKind = kind;
+    if (kind == "authorization_challenge") challengeNonce = message["payload"]["nonce"].get<std::string>();
 }
 
 static bool endConfirmed = true;
@@ -93,7 +99,7 @@ static void testGuestPolicyAndRetirement() {
         rctl_webrtc_handle_signal(open.c_str());
         assert(!g_sessions.count(id) && g_authorizations.count(id));
         auto renew = json{{"id", id}, {"kind", "authorization_renew"}, {"payload", {
-            {"nonce", challengeNonce}, {"authorization_revision", 1}
+            {"nonce", getChallengeNonce()}, {"authorization_revision", 1}
         }}};
         // Guest renewals cannot inherit the native controller's default budget.
         rctl_webrtc_handle_signal(renew.dump().c_str());
@@ -112,14 +118,14 @@ static void testGuestPolicyAndRetirement() {
         assert(!g_sessions.count(id) && !g_authorizations.count(id));
         assert(session->pc->state() == rtc::PeerConnection::State::Closed);
         assert(session->guestInput->disabled && session->guestInput->keys.empty() && g_guestInputOwner.empty());
-        assert(lastSignalKind == (confirm ? "closed" : "close"));
+        assert(getLastSignalKind() == (confirm ? "closed" : "close"));
         if (!confirm) {
             assert(g_guestRetiring.count(id));
             rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "close"}}.dump().c_str());
-            assert(lastSignalKind == "close" && g_guestRetiring.count(id));
+            assert(getLastSignalKind() == "close" && g_guestRetiring.count(id));
             endConfirmed = true;
             rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "close"}}.dump().c_str());
-            assert(lastSignalKind == "closed" && !g_guestRetiring.count(id));
+            assert(getLastSignalKind() == "closed" && !g_guestRetiring.count(id));
         }
         rctl_webrtc_unroute_session(id.c_str());
     }
@@ -135,7 +141,7 @@ static void testGuestPolicyAndRetirement() {
     rctl_webrtc_route_session("owner-survives", discard, &owner);
     rctl_webrtc_route_session("guest-sb-loss", captureChallenge, &owner);
     rctl_webrtc_handle_signal(R"({"id":"guest-sb-loss","kind":"open","payload":{"role":"screen","access_mode":"guest-v1","allow_direct":true,"authorization_revision":1,"permissions":["screen.view"],"ice":[]}})");
-    rctl_webrtc_handle_signal(json{{"id","guest-sb-loss"},{"kind","authorization_renew"},{"payload",{{"nonce",challengeNonce},{"authorization_revision",1},{"remaining_ms",20000}}}}.dump().c_str());
+    rctl_webrtc_handle_signal(json{{"id","guest-sb-loss"},{"kind","authorization_renew"},{"payload",{{"nonce",getChallengeNonce()},{"authorization_revision",1},{"remaining_ms",20000}}}}.dump().c_str());
     auto view = g_sessions.at("guest-sb-loss");
     assert(view->track && !view->control && !view->guestInput);
     rctl_webrtc_guest_input_unavailable();
@@ -185,9 +191,9 @@ static bool racingOperationsEnd(const char *id) {
     // must neither re-enter opsEnd() nor emit a premature "closed" ack.
     if (!operationsTickChecked) {
         operationsTickChecked = true;
-        lastSignalKind.clear();
+        clearLastSignalKind();
         authorization_tick(authorization_now());
-        if (lastSignalKind == "closed" || !g_guestOperationsRetiring.count(id)) {
+        if (getLastSignalKind() == "closed" || !g_guestOperationsRetiring.count(id)) {
             operationsTickSawPrematureClose = true;
         }
     }
@@ -199,14 +205,14 @@ static void testGuestOperationsRetirement() {
     const char *id="guest-data-only";
     rctl_webrtc_route_session(id,captureChallenge,&owner);
     rctl_webrtc_handle_signal(R"({"id":"guest-data-only","kind":"open","payload":{"role":"operations","access_mode":"guest-v1","allow_direct":true,"authorization_revision":1,"permissions":["files.list","audio.microphone.listen"],"ice":[]}})");
-    rctl_webrtc_handle_signal(json{{"id",id},{"kind","authorization_renew"},{"payload",{{"nonce",challengeNonce},{"authorization_revision",1},{"remaining_ms",20000}}}}.dump().c_str());
+    rctl_webrtc_handle_signal(json{{"id",id},{"kind","authorization_renew"},{"payload",{{"nonce",getChallengeNonce()},{"authorization_revision",1},{"remaining_ms",20000}}}}.dump().c_str());
     auto session=g_sessions.at(id);
     assert(!session->track&&!session->audioDc&&!session->control&&!session->filesDc&&!session->micIn&&session->roomMic&&session->guestOperations);
     assert(rctl_webrtc_guest_operations_current(id));
     rctl_webrtc_handle_signal(json{{"id",id},{"kind","close"}}.dump().c_str());
-    assert(!rctl_webrtc_guest_operations_current(id)&&g_guestOperationsRetiring.count(id)&&lastSignalKind=="close");
+    assert(!rctl_webrtc_guest_operations_current(id)&&g_guestOperationsRetiring.count(id)&&getLastSignalKind()=="close");
     operationsConfirmed=true;authorization_tick(authorization_now());
-    assert(!g_guestOperationsRetiring.count(id)&&lastSignalKind=="closed");
+    assert(!g_guestOperationsRetiring.count(id)&&getLastSignalKind()=="closed");
     rctl_webrtc_unroute_session(id);
 
     // Concurrent watchdog wakeup during destroy_session() opsEnd() drain must
@@ -220,13 +226,13 @@ static void testGuestOperationsRetirement() {
     const char *raceId = "guest-ops-drain-race";
     rctl_webrtc_route_session(raceId, captureChallenge, &owner);
     rctl_webrtc_handle_signal(R"({"id":"guest-ops-drain-race","kind":"open","payload":{"role":"screen","access_mode":"guest-v1","allow_direct":true,"authorization_revision":1,"permissions":["screen.view","input.keyboard","files.list"],"ice":[]}})");
-    rctl_webrtc_handle_signal(json{{"id",raceId},{"kind","authorization_renew"},{"payload",{{"nonce",challengeNonce},{"authorization_revision",1},{"remaining_ms",20000}}}}.dump().c_str());
+    rctl_webrtc_handle_signal(json{{"id",raceId},{"kind","authorization_renew"},{"payload",{{"nonce",getChallengeNonce()},{"authorization_revision",1},{"remaining_ms",20000}}}}.dump().c_str());
     rctl_webrtc_handle_signal(json{{"id",raceId},{"kind","close"}}.dump().c_str());
     assert(operationsTickChecked && !operationsTickSawPrematureClose);
-    assert(g_guestOperationsRetiring.count(raceId) && lastSignalKind == "close");
+    assert(g_guestOperationsRetiring.count(raceId) && getLastSignalKind() == "close");
     operationsConfirmed = true;
     authorization_tick(authorization_now());
-    assert(!g_guestOperationsRetiring.count(raceId) && !g_guestRetiring.count(raceId) && lastSignalKind == "closed");
+    assert(!g_guestOperationsRetiring.count(raceId) && !g_guestRetiring.count(raceId) && getLastSignalKind() == "closed");
     rctl_webrtc_unroute_session(raceId);
     rctl_webrtc_set_guest_input_cb(nullptr, nullptr);
     rctl_webrtc_set_guest_operations(nullptr,nullptr,nullptr);
@@ -246,8 +252,125 @@ static std::shared_ptr<Session> openController(const char *id, void *owner, cons
     auto open = json{{"id", id}, {"kind", "open"}, {"payload", {{"role", camera ? "camera" : "screen"},
         {"scopes", json::parse(scopes)}, {"authorization_revision", 4}, {"ice", json::array()}}}};
     rctl_webrtc_handle_signal(open.dump().c_str());
-    rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "authorization_renew"}, {"payload", {{"nonce", challengeNonce}, {"authorization_revision", 4}}}}.dump().c_str());
+    rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "authorization_renew"}, {"payload", {{"nonce", getChallengeNonce()}, {"authorization_revision", 4}}}}.dump().c_str());
     return g_sessions.at(id);
+}
+
+// Controller identity v1. The screen and camera sessions one controller opens
+// under one grant share a principal; it stays resolvable while an end is
+// pending and is forgotten once the end is confirmed. A malformed or misplaced
+// identity rejects the open instead of falling back to a session-owned grant.
+// Per-session record of the device's answers: ICE candidates of the other
+// sessions arrive on libdatachannel threads, so a single "last kind" races.
+static std::mutex principalSignalsMutex;
+static std::string principalNonce;
+static std::map<std::string, std::string> retirementSignal;   // id -> last close/closed
+static void principalSignal(void *, const char *raw) {
+    auto message = json::parse(raw);
+    const auto kind = message.value("kind", std::string());
+    std::lock_guard<std::mutex> lock(principalSignalsMutex);
+    if (kind == "authorization_challenge") principalNonce = message["payload"]["nonce"].get<std::string>();
+    if (kind == "close" || kind == "closed") retirementSignal[message["id"].get<std::string>()] = kind;
+}
+static std::string retirementOf(const char *id) {
+    std::lock_guard<std::mutex> lock(principalSignalsMutex);
+    return retirementSignal[id];
+}
+static std::shared_ptr<Session> openIdentified(const char *id, void *owner, const json &controller, bool camera, int64_t revision = 4) {
+    rctl_webrtc_route_session(id, principalSignal, owner);
+    auto open = json{{"id", id}, {"kind", "open"}, {"payload", {{"role", camera ? "camera" : "screen"},
+        {"scopes", {"camera", "screen.view"}}, {"authorization_revision", revision}, {"controller_id", controller}, {"ice", json::array()}}}};
+    rctl_webrtc_handle_signal(open.dump().c_str());
+    std::string nonce;
+    {
+        std::lock_guard<std::mutex> lock(g_mtx);
+        if (!g_authorizations.count(id)) return nullptr;
+    }
+    { std::lock_guard<std::mutex> lock(principalSignalsMutex); nonce = principalNonce; }
+    rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "authorization_renew"}, {"payload", {{"nonce", nonce}, {"authorization_revision", revision}}}}.dump().c_str());
+    std::lock_guard<std::mutex> lock(g_mtx);
+    return g_sessions.count(id) ? g_sessions.at(id) : nullptr;
+}
+static std::string principalOf(const char *id) {
+    char buffer[128];
+    return rctl_webrtc_controller_principal(id, buffer, sizeof buffer) ? std::string(buffer) : std::string();
+}
+// What the device adapter sees when the bridge ends a session.
+struct EndSeen { std::string owner, principal; bool last; };
+static std::vector<EndSeen> endsSeen;
+static bool principalEndsDrain = true;
+static bool recordingEnd(const char *owner) {
+    endsSeen.push_back({owner, principalOf(owner), rctl_webrtc_controller_principal_last(owner)});
+    return principalEndsDrain;
+}
+static void closeSignal(const char *id) { rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "close"}}.dump().c_str()); }
+
+static void testControllerPrincipals() {
+    int owner;
+    rctl_webrtc_set_controller_operations(controllerRequest, recordingEnd);
+    auto screen = openIdentified("principal-screen", &owner, "ctl_phone", false);
+    auto camera = openIdentified("principal-camera", &owner, "ctl_phone", true);
+    assert(screen && camera && screen->controllerOperations && camera->controllerOperations);
+    const std::string phone = "controller-id:ctl_phone/4";
+    assert(principalOf("principal-screen") == phone && principalOf("principal-camera") == phone);
+    char tiny[8];
+    assert(!rctl_webrtc_controller_principal("principal-screen", tiny, sizeof tiny));   // refused, never truncated
+    assert(!rctl_webrtc_controller_principal_last("principal-screen") && !rctl_webrtc_controller_principal_last("principal-camera"));
+    // Another controller, and the same controller under a changed grant, are
+    // other principals; a session without an identity owns alone.
+    auto other = openIdentified("principal-other", &owner, "ctl_tablet", false);
+    auto regranted = openIdentified("principal-regranted", &owner, "ctl_phone", false, 5);
+    auto plain = openController("principal-plain", &owner, R"(["screen.view"])");
+    assert(other && regranted && plain);
+    assert(principalOf("principal-other") == "controller-id:ctl_tablet/4" && principalOf("principal-regranted") == "controller-id:ctl_phone/5");
+    assert(principalOf("principal-plain").empty() && rctl_webrtc_controller_principal_last("principal-plain"));
+    assert(rctl_webrtc_controller_principal_last("principal-other") && rctl_webrtc_controller_principal_last("principal-regranted"));
+
+    // The camera session ends first: the adapter resolves its principal and
+    // leaves the resources to the live screen session. A pending end keeps the
+    // principal resolvable until the watchdog confirms it.
+    principalEndsDrain = false;
+    closeSignal("principal-camera");
+    // Teardown ends it, and the close handler retries the pending end once.
+    assert(retirementOf("principal-camera") == "close" && !endsSeen.empty());
+    for (const auto &seen : endsSeen) assert(seen.owner == "principal-camera" && seen.principal == phone && !seen.last);
+    assert(principalOf("principal-camera") == phone);
+    principalEndsDrain = true;
+    authorization_tick(authorization_now());
+    assert(retirementOf("principal-camera") == "closed" && principalOf("principal-camera").empty());
+    assert(endsSeen.back().owner == "principal-camera" && endsSeen.back().principal == phone);
+    rctl_webrtc_unroute_session("principal-camera");
+    // The last session of the principal releases, also with the same
+    // controller's new grant still live.
+    assert(rctl_webrtc_controller_principal_last("principal-screen"));
+    closeSignal("principal-screen");
+    assert(retirementOf("principal-screen") == "closed" && endsSeen.back().owner == "principal-screen" && endsSeen.back().principal == phone && endsSeen.back().last);
+    assert(principalOf("principal-screen").empty());
+    rctl_webrtc_unroute_session("principal-screen");
+    // A lease that expires ends like a close: its principal is released when it is the last.
+    authorization_tick(regranted->lease->expiresAt);
+    assert(!g_sessions.count("principal-regranted") && endsSeen.back().owner == "principal-regranted" && endsSeen.back().last);
+    assert(principalOf("principal-regranted").empty());
+
+    // Misplaced or malformed identities reject the open.
+    assert(!openIdentified("principal-malformed", &owner, "ctl phone", false));
+    assert(!openIdentified("principal-number", &owner, 42, false));
+    assert(!openIdentified("principal-long", &owner, std::string(65, 'a'), false));
+    rctl_webrtc_route_session("principal-legacy", discard, &owner);
+    rctl_webrtc_handle_signal(R"({"id":"principal-legacy","kind":"open","payload":{"role":"screen","scopes":["screen.view"],"controller_id":"ctl_phone","ice":[]}})");
+    assert(!g_sessions.count("principal-legacy") && !g_authorizations.count("principal-legacy"));
+    rctl_webrtc_route_session("principal-admin", discard, &owner);
+    rctl_webrtc_handle_signal(R"({"id":"principal-admin","kind":"open","payload":{"role":"screen","controller_id":"ctl_phone","ice":[]}})");
+    assert(!g_sessions.count("principal-admin"));
+    rctl_webrtc_route_session("principal-guest", discard, &owner);
+    rctl_webrtc_handle_signal(R"({"id":"principal-guest","kind":"open","payload":{"role":"screen","access_mode":"guest-v1","permissions":["screen.view"],"authorization_revision":1,"allow_direct":true,"controller_id":"ctl_phone","ice":[]}})");
+    assert(!g_authorizations.count("principal-guest") && !g_sessions.count("principal-guest"));
+
+    rctl_webrtc_close_owner(&owner);
+    assert(principalOf("principal-other").empty() && principalOf("principal-plain").empty());
+    rctl_webrtc_set_controller_operations(controllerRequest, controllerEnd);
+    endsSeen.clear();
+    puts("controller identity: screen and camera share a principal released with the last session; misplaced identities rejected");
 }
 
 static void testControllerOperations() {
@@ -287,22 +410,22 @@ static void testControllerOperations() {
     controllerDrained = false;
     const unsigned endsBefore = controllerEnds;
     rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "close"}}.dump().c_str());
-    assert(lastSignalKind == "close" && g_controllerOperationsRetiring.count(id) && controllerEnds > endsBefore);
+    assert(getLastSignalKind() == "close" && g_controllerOperationsRetiring.count(id) && controllerEnds > endsBefore);
     assert(!rctl_webrtc_controller_operations_current(id) && session->mediaRetired.load());
     {
         std::lock_guard<std::mutex> lk(g_mtx);
         assert(std::none_of(g_audio_dcs.begin(), g_audio_dcs.end(), [&](const AudioTarget &t) { return t.session == session; }));
     }
     assert(session->pc->state() == rtc::PeerConnection::State::Closed);
-    lastSignalKind.clear();
+    clearLastSignalKind();
     authorization_tick(authorization_now());
-    assert(lastSignalKind.empty() && g_controllerOperationsRetiring.count(id));
+    assert(getLastSignalKind().empty() && g_controllerOperationsRetiring.count(id));
     // A retiring id cannot be reopened while its cleanup is pending.
     rctl_webrtc_handle_signal(R"({"id":"controller-ops","kind":"open","payload":{"role":"screen","scopes":["screen.view"],"authorization_revision":5,"ice":[]}})");
     assert(!g_authorizations.count(id));
     controllerDrained = true;
     authorization_tick(authorization_now());
-    assert(lastSignalKind == "closed" && !g_controllerOperationsRetiring.count(id));
+    assert(getLastSignalKind() == "closed" && !g_controllerOperationsRetiring.count(id));
     rctl_webrtc_unroute_session(id);
 
     // A terminal transport state retires the controller lease without waiting
@@ -359,6 +482,68 @@ struct LoopbackController {
     std::vector<std::string> transferBytes, operationReplies;
     bool stopReading = false;   // a controller that no longer reads controller-transfer
     std::string id, nonce;
+    std::mutex offerMutex;
+    bool offerApplied = false;
+    std::vector<std::pair<std::string, std::string>> pendingOfferCandidates;
+    std::mutex answerMutex;
+    bool answerSent = false;
+    std::vector<std::string> pendingCandidates;
+
+    void applyOffer(const std::string &sdp) {
+        pc->setRemoteDescription(rtc::Description(sdp, "offer"));
+        std::vector<std::pair<std::string, std::string>> queued;
+        {
+            std::lock_guard<std::mutex> lock(offerMutex);
+            offerApplied = true;
+            queued.swap(pendingOfferCandidates);
+        }
+        for (const auto &c : queued) pc->addRemoteCandidate(rtc::Candidate(c.first, c.second));
+    }
+
+    void applyRemoteCandidate(const std::string &cand, const std::string &mid) {
+        {
+            std::lock_guard<std::mutex> lock(offerMutex);
+            if (!offerApplied) {
+                pendingOfferCandidates.emplace_back(cand, mid);
+                return;
+            }
+        }
+        pc->addRemoteCandidate(rtc::Candidate(cand, mid));
+    }
+
+    void attachAnswerSignaling() {
+        pc->onLocalDescription([this](rtc::Description description) {
+            // libdatachannel auto-offers on the first createDataChannel() before
+            // start_session() inserts g_sessions[id]; wait for registration so an
+            // in-process loopback answer under TSan cannot arrive early and drop.
+            for (int i = 0; i < 5000; ++i) {
+                {
+                    std::lock_guard<std::mutex> lk(g_mtx);
+                    if (g_sessions.count(id)) break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "answer"}, {"payload", {{"sdp", std::string(description)}}}}.dump().c_str());
+            std::vector<std::string> queued;
+            {
+                std::lock_guard<std::mutex> lock(answerMutex);
+                answerSent = true;
+                queued.swap(pendingCandidates);
+            }
+            for (const auto &msg : queued) rctl_webrtc_handle_signal(msg.c_str());
+        });
+        pc->onLocalCandidate([this](rtc::Candidate candidate) {
+            std::string msg = json{{"id", id}, {"kind", "candidate"}, {"payload", {{"candidate", std::string(candidate)}, {"mid", candidate.mid()}}}}.dump();
+            {
+                std::lock_guard<std::mutex> lock(answerMutex);
+                if (!answerSent) {
+                    pendingCandidates.push_back(std::move(msg));
+                    return;
+                }
+            }
+            rctl_webrtc_handle_signal(msg.c_str());
+        });
+    }
 };
 static LoopbackController *loopback = nullptr;
 static std::mutex channelEventsMutex;
@@ -381,9 +566,9 @@ static void loopbackSignal(void *, const char *raw) {
         peer.nonce = message["payload"]["nonce"].get<std::string>();
         peer.changed.notify_all();
     } else if (kind == "offer") {
-        peer.pc->setRemoteDescription(rtc::Description(message["payload"]["sdp"].get<std::string>(), "offer"));
+        peer.applyOffer(message["payload"]["sdp"].get<std::string>());
     } else if (kind == "candidate") {
-        peer.pc->addRemoteCandidate(rtc::Candidate(message["payload"]["candidate"].get<std::string>(), message["payload"]["mid"].get<std::string>()));
+        peer.applyRemoteCandidate(message["payload"]["candidate"].get<std::string>(), message["payload"]["mid"].get<std::string>());
     }
 }
 template <typename Predicate> static bool waitLoopback(Predicate predicate, int seconds = 10) {
@@ -423,12 +608,7 @@ static void testControllerChannels() {
     loopback = &peer;
     peer.id = "channels-loopback";
     peer.pc = std::make_shared<rtc::PeerConnection>(rtc::Configuration());
-    peer.pc->onLocalDescription([&](rtc::Description description) {
-        rctl_webrtc_handle_signal(json{{"id", peer.id}, {"kind", "answer"}, {"payload", {{"sdp", std::string(description)}}}}.dump().c_str());
-    });
-    peer.pc->onLocalCandidate([&](rtc::Candidate candidate) {
-        rctl_webrtc_handle_signal(json{{"id", peer.id}, {"kind", "candidate"}, {"payload", {{"candidate", std::string(candidate)}, {"mid", candidate.mid()}}}}.dump().c_str());
-    });
+    peer.attachAnswerSignaling();
     peer.pc->onDataChannel([&](std::shared_ptr<rtc::DataChannel> channel) {
         const auto label = channel->label();
         std::weak_ptr<rtc::DataChannel> weak = channel;
@@ -598,7 +778,7 @@ static void testClosedAfterTeardown() {
     rctl_webrtc_route_session(teardownId, recordSignal, &owner);
     rctl_webrtc_handle_signal(json{{"id", teardownId}, {"kind", "open"}, {"payload", {{"access_mode", "guest-v1"}, {"allow_direct", true},
         {"role", "screen"}, {"authorization_revision", 1}, {"permissions", {"screen.view", "input.keyboard"}}, {"ice", json::array()}}}}.dump().c_str());
-    rctl_webrtc_handle_signal(json{{"id", teardownId}, {"kind", "authorization_renew"}, {"payload", {{"nonce", challengeNonce},
+    rctl_webrtc_handle_signal(json{{"id", teardownId}, {"kind", "authorization_renew"}, {"payload", {{"nonce", getChallengeNonce()},
         {"authorization_revision", 1}, {"remaining_ms", 20000}}}}.dump().c_str());
     auto session = g_sessions.at(teardownId);
     {
@@ -639,7 +819,7 @@ static void testCloseRacingTeardown() {
     rctl_webrtc_route_session(id, recordSignal, &owner);
     rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "open"}, {"payload", {{"role", "screen"}, {"scopes", {"screen.view"}},
         {"authorization_revision", 4}, {"ice", json::array()}}}}.dump().c_str());
-    rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "authorization_renew"}, {"payload", {{"nonce", challengeNonce}, {"authorization_revision", 4}}}}.dump().c_str());
+    rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "authorization_renew"}, {"payload", {{"nonce", getChallengeNonce()}, {"authorization_revision", 4}}}}.dump().c_str());
     auto session = g_sessions.at(id);
     { std::lock_guard<std::mutex> lk(g_mtx); session->lease->expiresAt = authorization_now() - 1; }
     authorization_tick(authorization_now());
@@ -666,7 +846,7 @@ static void testRouteKeptUntilClosed() {
     rctl_webrtc_route_session(id, recordSignal, &owner);
     rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "open"}, {"payload", {{"role", "screen"}, {"scopes", {"screen.view"}},
         {"authorization_revision", 4}, {"ice", json::array()}}}}.dump().c_str());
-    rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "authorization_renew"}, {"payload", {{"nonce", challengeNonce}, {"authorization_revision", 4}}}}.dump().c_str());
+    rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "authorization_renew"}, {"payload", {{"nonce", getChallengeNonce()}, {"authorization_revision", 4}}}}.dump().c_str());
     rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "close"}}.dump().c_str());
     assert(signalsFor(id).back() == "close");
     rctl_webrtc_unroute_session(id);                 // what RelayClient does after the close
@@ -680,7 +860,7 @@ static void testRouteKeptUntilClosed() {
     rctl_webrtc_route_session(expiring, recordSignal, &owner);
     rctl_webrtc_handle_signal(json{{"id", expiring}, {"kind", "open"}, {"payload", {{"role", "screen"}, {"scopes", {"screen.view"}},
         {"authorization_revision", 4}, {"ice", json::array()}}}}.dump().c_str());
-    rctl_webrtc_handle_signal(json{{"id", expiring}, {"kind", "authorization_renew"}, {"payload", {{"nonce", challengeNonce}, {"authorization_revision", 4}}}}.dump().c_str());
+    rctl_webrtc_handle_signal(json{{"id", expiring}, {"kind", "authorization_renew"}, {"payload", {{"nonce", getChallengeNonce()}, {"authorization_revision", 4}}}}.dump().c_str());
     { std::lock_guard<std::mutex> lk(g_mtx); g_sessions.at(expiring)->lease->expiresAt = authorization_now() - 1; }
     authorization_tick(authorization_now());
     assert(signalsFor(expiring).back() == "close" && g_session_send.count(expiring));
@@ -695,7 +875,7 @@ static void testRouteKeptUntilClosed() {
     rctl_webrtc_route_session(orphan, recordSignal, &owner);
     rctl_webrtc_handle_signal(json{{"id", orphan}, {"kind", "open"}, {"payload", {{"role", "screen"}, {"scopes", {"screen.view"}},
         {"authorization_revision", 4}, {"ice", json::array()}}}}.dump().c_str());
-    rctl_webrtc_handle_signal(json{{"id", orphan}, {"kind", "authorization_renew"}, {"payload", {{"nonce", challengeNonce}, {"authorization_revision", 4}}}}.dump().c_str());
+    rctl_webrtc_handle_signal(json{{"id", orphan}, {"kind", "authorization_renew"}, {"payload", {{"nonce", getChallengeNonce()}, {"authorization_revision", 4}}}}.dump().c_str());
     rctl_webrtc_handle_signal(json{{"id", orphan}, {"kind", "close"}}.dump().c_str());
     rctl_webrtc_unroute_session(orphan);
     assert(g_session_send.count(orphan));
@@ -718,12 +898,7 @@ static void testCameraOperationsLoopback() {
     loopback = &peer;
     peer.id = "camera-operations";
     peer.pc = std::make_shared<rtc::PeerConnection>(rtc::Configuration());
-    peer.pc->onLocalDescription([&](rtc::Description description) {
-        rctl_webrtc_handle_signal(json{{"id", peer.id}, {"kind", "answer"}, {"payload", {{"sdp", std::string(description)}}}}.dump().c_str());
-    });
-    peer.pc->onLocalCandidate([&](rtc::Candidate candidate) {
-        rctl_webrtc_handle_signal(json{{"id", peer.id}, {"kind", "candidate"}, {"payload", {{"candidate", std::string(candidate)}, {"mid", candidate.mid()}}}}.dump().c_str());
-    });
+    peer.attachAnswerSignaling();
     peer.pc->onDataChannel([&](std::shared_ptr<rtc::DataChannel> channel) {
         const auto label = channel->label();
         channel->onOpen([&, label] { std::lock_guard<std::mutex> lock(peer.mutex); peer.open.insert(label); peer.changed.notify_all(); });
@@ -803,7 +978,7 @@ static std::shared_ptr<Session> openRecorded(const std::string &id, void *owner,
                                 {"permissions", {"screen.view"}}, {"ice", json::array()}}
                          : json{{"role", "screen"}, {"scopes", {"screen.view"}}, {"authorization_revision", 4}, {"ice", json::array()}};
     rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "open"}, {"payload", payload}}.dump().c_str());
-    json renew = {{"nonce", challengeNonce}, {"authorization_revision", guest ? 1 : 4}};
+    json renew = {{"nonce", getChallengeNonce()}, {"authorization_revision", guest ? 1 : 4}};
     if (guest) renew["remaining_ms"] = 20000;
     rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "authorization_renew"}, {"payload", renew}}.dump().c_str());
     return g_sessions.at(id);
@@ -853,6 +1028,220 @@ static void testGuestLossClaimsAllSessions() {
     puts("guest input loss: a close racing the shared teardown is answered close, closed only after it");
 }
 
+static std::mutex guestInputLogMutex;
+struct GuestInputEventRecord {
+    std::string owner;
+    int kind, a, b, c;
+    double x, y;
+};
+static std::vector<GuestInputEventRecord> guestInputEvents;
+static unsigned guestEndAsyncCalls = 0;
+static unsigned guestEndFenceCalls = 0;
+static void recordGuestInputEvent(const char *owner, double, int kind, int a, int b, int c, double x, double y) {
+    std::lock_guard<std::mutex> lock(guestInputLogMutex);
+    guestInputEvents.push_back(GuestInputEventRecord{owner ? owner : "", kind, a, b, c, x, y});
+}
+static bool recordGuestInputEnd(const char *, bool wait) {
+    std::lock_guard<std::mutex> lock(guestInputLogMutex);
+    if (wait) ++guestEndFenceCalls; else ++guestEndAsyncCalls;
+    return true;
+}
+
+// A LAN owner touch/key calling rctl_webrtc_owner_input_override() on a live
+// guest session must only preempt and release that guest's held input (sending
+// `input_busy` on `state`) without adding the id to g_guestRetiring, retiring
+// SpringBoard state, or causing authorization_tick() to emit `closed`.
+static void testOwnerOverridePreemptsWithoutClosingGuest() {
+    int owner;
+    {
+        std::lock_guard<std::mutex> lock(guestInputLogMutex);
+        guestInputEvents.clear();
+        guestEndAsyncCalls = 0;
+        guestEndFenceCalls = 0;
+    }
+    rctl_webrtc_set_guest_input_cb(recordGuestInputEvent, recordGuestInputEnd);
+    rctl_webrtc_set_guest_operations(nullptr, operationsDrained, nullptr);
+
+    LoopbackController peer;
+    loopback = &peer;
+    peer.id = "guest-owner-override";
+    peer.pc = std::make_shared<rtc::PeerConnection>(rtc::Configuration());
+    peer.attachAnswerSignaling();
+    peer.pc->onDataChannel([&](std::shared_ptr<rtc::DataChannel> channel) {
+        const auto label = channel->label();
+        channel->onOpen([&, label] { std::lock_guard<std::mutex> lock(peer.mutex); peer.open.insert(label); peer.changed.notify_all(); });
+        channel->onMessage([&, label](rtc::message_variant message) {
+            if (label != "state") return;
+            if (auto *text = std::get_if<std::string>(&message)) {
+                std::lock_guard<std::mutex> lock(peer.mutex);
+                peer.operationReplies.push_back(*text);
+                peer.changed.notify_all();
+            }
+        });
+        std::lock_guard<std::mutex> lock(peer.mutex);
+        peer.channels[label] = channel;
+        if (channel->isOpen()) peer.open.insert(label);
+        peer.changed.notify_all();
+    });
+
+    rctl_webrtc_route_session(peer.id.c_str(), [](void *ctx, const char *raw) {
+        auto message = json::parse(raw);
+        {
+            std::lock_guard<std::mutex> lock(signalLogMutex);
+            signalLog.emplace_back(message.value("id", std::string()), message.value("kind", std::string()));
+        }
+        loopbackSignal(ctx, raw);
+    }, &owner);
+    rctl_webrtc_handle_signal(json{{"id", peer.id}, {"kind", "open"}, {"payload", {
+        {"access_mode", "guest-v1"}, {"allow_direct", true}, {"role", "screen"},
+        {"authorization_revision", 1},
+        {"permissions", {"screen.view", "input.touch", "input.keyboard", "input.text", "files.list"}},
+        {"ice", json::array()}
+    }}}.dump().c_str());
+    assert(waitLoopback([&] { return !peer.nonce.empty(); }));
+    rctl_webrtc_handle_signal(json{{"id", peer.id}, {"kind", "authorization_renew"}, {"payload", {
+        {"nonce", peer.nonce}, {"authorization_revision", 1}, {"remaining_ms", 20000}
+    }}}.dump().c_str());
+    assert(waitLoopback([&] { return peer.open.count("control") && peer.open.count("state") && peer.open.count("guest-operations"); }, 20));
+    auto session = g_sessions.at(peer.id);
+    assert(rctl_webrtc_guest_operations_current(peer.id.c_str()));
+
+    // Guest holds one touch contact (finger 1) and one key (page 7, usage 4).
+    {
+        std::shared_ptr<rtc::DataChannel> control;
+        { std::lock_guard<std::mutex> lock(peer.mutex); control = peer.channels["control"]; }
+        control->send(std::string(R"({"t":"t","p":0,"i":1,"x":0.25,"y":0.75})"));
+        control->send(std::string(R"({"t":"k","pg":7,"u":4,"d":1})"));
+    }
+    for (int i = 0; i < 500; ++i) {
+        { std::lock_guard<std::mutex> lock(guestInputLogMutex); if (guestInputEvents.size() >= 2) break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    {
+        std::lock_guard<std::mutex> lock(guestInputLogMutex);
+        assert(guestInputEvents.size() == 2);
+        guestEndAsyncCalls = 0;
+        guestEndFenceCalls = 0;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        assert(g_guestInputOwner == peer.id);
+        assert(session->guestInput->contacts.size() == 1 && session->guestInput->keys.size() == 1);
+    }
+
+    // LAN owner touch preempts held guest input without retiring or closing the guest.
+    rctl_webrtc_owner_input_event(0, 0, 0, 0);
+
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        assert(g_guestInputOwner.empty());
+        assert(g_guestRetiring.count(peer.id) == 0);
+        assert(g_closedOwed.count(peer.id) == 0);
+        assert(g_sessions.count(peer.id) == 1);
+        assert(g_authorizations.count(peer.id) == 1);
+        assert(!session->guestInput->disabled);
+        assert(session->guestInput->contacts.empty() && session->guestInput->keys.empty());
+    }
+    {
+        std::lock_guard<std::mutex> lock(guestInputLogMutex);
+        assert(guestEndAsyncCalls == 0 && guestEndFenceCalls == 0);
+        assert(guestInputEvents.size() == 4);
+        bool sawTouchUp = false, sawKeyUp = false;
+        for (size_t i = 2; i < guestInputEvents.size(); ++i) {
+            const auto &ev = guestInputEvents[i];
+            assert(ev.owner == peer.id);
+            if (ev.kind == 0 && ev.a == 2 && ev.b == 1 && ev.x == 0.25 && ev.y == 0.75) sawTouchUp = true;
+            if (ev.kind == 1 && ev.a == 7 && ev.b == 4 && ev.c == 0) sawKeyUp = true;
+        }
+        assert(sawTouchUp && sawKeyUp);
+    }
+
+    // Watchdog tick must NOT send `closed` or `close` for the still-live guest session.
+    authorization_tick(authorization_now());
+    authorization_tick(authorization_now());
+    assert(signalsFor(peer.id).empty());
+    assert(session->pc->state() != rtc::PeerConnection::State::Closed);
+    assert(rctl_webrtc_guest_operations_current(peer.id.c_str()));
+
+    // Guest receives `input_busy: true` (never `input_blocked`) on `state`.
+    assert(waitLoopback([&] {
+        for (const auto &msg : peer.operationReplies) {
+            auto parsed = json::parse(msg);
+            if (parsed.value("input_busy", false)) return true;
+        }
+        return false;
+    }));
+    {
+        std::lock_guard<std::mutex> lock(peer.mutex);
+        for (const auto &msg : peer.operationReplies) {
+            auto parsed = json::parse(msg);
+            assert(!parsed.contains("input_blocked"));
+        }
+    }
+
+    // While owner holds contact 0 / busy window is active, guest input is refused.
+    assert(!rctl_webrtc_guest_text_key(peer.id.c_str(), 4, 1));
+    {
+        std::shared_ptr<rtc::DataChannel> control;
+        { std::lock_guard<std::mutex> lock(peer.mutex); control = peer.channels["control"]; }
+        control->send(std::string(R"({"t":"t","p":0,"i":2,"x":0.5,"y":0.5})"));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    {
+        std::lock_guard<std::mutex> lock(guestInputLogMutex);
+        assert(guestInputEvents.size() == 4);
+    }
+    assert(signalsFor(peer.id).empty() && rctl_webrtc_guest_operations_current(peer.id.c_str()));
+
+    // After owner releases contact and busy window expires, guest input resumes and clears input_busy.
+    rctl_webrtc_owner_input_event(0, 2, 0, 0);
+    { std::lock_guard<std::mutex> lk(g_mtx); g_ownerInputBusyUntil = authorization_now() - 0.1; }
+    {
+        std::shared_ptr<rtc::DataChannel> control;
+        { std::lock_guard<std::mutex> lock(peer.mutex); control = peer.channels["control"]; }
+        control->send(std::string(R"({"t":"t","p":0,"i":2,"x":0.5,"y":0.5})"));
+        control->send(std::string(R"({"t":"t","p":2,"i":2,"x":0.5,"y":0.5})"));
+    }
+    for (int i = 0; i < 500; ++i) {
+        { std::lock_guard<std::mutex> lock(guestInputLogMutex); if (guestInputEvents.size() >= 6) break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    {
+        std::lock_guard<std::mutex> lock(guestInputLogMutex);
+        assert(guestInputEvents.size() == 6);
+    }
+    assert(waitLoopback([&] {
+        for (const auto &msg : peer.operationReplies) {
+            auto parsed = json::parse(msg);
+            if (parsed.contains("input_busy") && parsed["input_busy"] == false) return true;
+        }
+        return false;
+    }));
+    assert(rctl_webrtc_guest_text_key(peer.id.c_str(), 4, 1));
+    assert(rctl_webrtc_guest_text_key(peer.id.c_str(), 4, 0));
+
+    // Only a real teardown retires the guest session and sends `closed`.
+    rctl_webrtc_handle_signal(json{{"id", peer.id}, {"kind", "close"}}.dump().c_str());
+    assert(!g_sessions.count(peer.id) && !g_authorizations.count(peer.id));
+    for (int i = 0; i < 200 && session->pc->state() != rtc::PeerConnection::State::Closed; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(session->pc->state() == rtc::PeerConnection::State::Closed);
+    assert(session->guestInput->disabled);
+    assert(signalsFor(peer.id) == std::vector<std::string>({"closed"}));
+    {
+        std::lock_guard<std::mutex> lock(guestInputLogMutex);
+        assert(guestEndAsyncCalls >= 1 && guestEndFenceCalls >= 1);
+    }
+    rctl_webrtc_unroute_session(peer.id.c_str());
+    peer.pc->resetCallbacks();
+    peer.pc->close();
+    loopback = nullptr;
+    rctl_webrtc_set_guest_input_cb(nullptr, nullptr);
+    rctl_webrtc_set_guest_operations(nullptr, nullptr, nullptr);
+    puts("Owner input override preempts held guest input with input_busy without closing the guest session");
+}
+
 int main() {
     testControllerOperations();
     testControllerChannels();
@@ -864,9 +1253,11 @@ int main() {
     testExpiryClaimsBothSessions();
     testGuestLossClaimsAllSessions();
     testGuestOperationsRetirement();
+    testOwnerOverridePreemptsWithoutClosingGuest();
     testVideoPacketBudget();
     testLeaseClock();
     testGuestPolicyAndRetirement();
+    testControllerPrincipals();
     int relayA, relayB, local;
     auto a = add("a:screen", &relayA);
     auto camera = add("a:camera", &relayA);
@@ -875,8 +1266,8 @@ int main() {
     rctl_webrtc_route_session("leased", captureChallenge, &relayA);
     rctl_webrtc_handle_signal(R"({"id":"leased","kind":"open","payload":{"role":"screen","scopes":["screen.view"],"authorization_revision":3,"ice":[]}})");
     assert(!g_sessions.count("leased") && g_authorizations.count("leased"));
-    assert(challengeNonce.size() == 64);
-    auto reply = json{{"id","leased"},{"kind","authorization_renew"},{"payload",{{"nonce",challengeNonce},{"authorization_revision",3}}}}.dump();
+    assert(getChallengeNonce().size() == 64);
+    auto reply = json{{"id","leased"},{"kind","authorization_renew"},{"payload",{{"nonce",getChallengeNonce()},{"authorization_revision",3}}}}.dump();
     rctl_webrtc_handle_signal(reply.c_str());
     assert(g_sessions.count("leased"));
     auto leasedPC = g_sessions.at("leased")->pc;

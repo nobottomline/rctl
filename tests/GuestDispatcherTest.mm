@@ -140,6 +140,36 @@ int main() {
         auto shallow=response(deep->owner.c_str(),"{\"id\":84,\"op\":\"files.list\",\"args\":{\"z\":"+std::string(14,'[')+std::string(14,']')+"}}");
         assert(shallow["id"]==84&&shallow["result"].contains("items"));
         assert(deep->pending==0&&end(deep->owner.c_str()));
+
+        // Owner input preemption reports input_in_use for input.text without
+        // ending the live guest session; non-input operations keep working and
+        // input.text recovers once the owner finishes.
+        static bool ownerInputBusy = true;
+        ownerInputBusy = true;
+        deviceAction = +[](const char *, double, const char *op, const char *, int *st, int *, const char **) -> char * {
+            if (!strcmp(op, "input.text")) {
+                if (ownerInputBusy) { *st = 409; return strdup("{\"error\":\"input_in_use\"}"); }
+                return strdup("{\"ok\":true}");
+            }
+            return strdup("{\"ok\":true}");
+        };
+        auto preempted = std::make_shared<Context>();
+        preempted->owner = "preempted-guest";
+        preempted->deadline = now() + 20;
+        preempted->rights = {"input.text", "files.list"};
+        preempted->exchange = std::make_unique<rctl::GuestFiles>(::open(directory, O_RDONLY | O_DIRECTORY));
+        contexts[preempted->owner] = preempted;
+        accessCurrent = true;
+        auto busyReply = response(preempted->owner.c_str(), R"({"id":90,"op":"input.text","args":{"text":"hi"}})");
+        assert(busyReply["id"] == 90 && busyReply["error"] == "input_in_use");
+        assert(!preempted->ended && preempted->pending == 0);
+        auto listWhileBusy = response(preempted->owner.c_str(), R"({"id":91,"op":"files.list","args":{}})");
+        assert(listWhileBusy["id"] == 91 && listWhileBusy["result"].contains("items"));
+        ownerInputBusy = false;
+        auto resumedReply = response(preempted->owner.c_str(), R"({"id":92,"op":"input.text","args":{"text":"hi"}})");
+        assert(resumedReply["id"] == 92 && resumedReply["result"]["ok"] == true);
+        assert(!preempted->ended && end(preempted->owner.c_str()));
+        deviceAction = nullptr;
         std::filesystem::remove_all(root);
     }
 }

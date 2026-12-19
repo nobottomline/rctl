@@ -26,6 +26,7 @@ NSArray<NSString *> *rctl_device_feature_names(void) {
             @"controller.operations_v1",
             @"controller.transfer_v2",
             @"controller.terminal_v1",
+            @"controller.identity_v1",
             @"state.orientation",
         ];
     });

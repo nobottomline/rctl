@@ -77,6 +77,23 @@ int main() {
     idle.listen(SharedCapture::Playback, b, true);
     assert(!idle.releaseIdle(SharedCapture::Playback, true) && idle.listenerCount(SharedCapture::Playback) == 1);
 
+    // A controller principal shared by two sessions (screen and camera of one
+    // relay-attested controller): each session listens on its own; the
+    // principal's reservations outlive the first session that ends and are
+    // released with the last one.
+    CaptureRegistry shared;
+    const std::string screen = "controller:screen", camera = "controller:camera", owner = "controller-id:ctl_x/3";
+    shared.listen(SharedCapture::Playback, screen, false);
+    assert(shared.startRecording(ExclusiveCapture::CameraRecord, owner, false, false) == rctl::RecordStart::Start);
+    assert(shared.reserve(ExclusiveCapture::CameraControl, owner) && shared.reserve(ExclusiveCapture::MicRecord, owner));
+    assert(!shared.reserve(ExclusiveCapture::CameraControl, b));                     // another controller only watches
+    auto cameraEnded = shared.retire(camera, std::string(), true, false);           // the screen session lives on
+    assert(!cameraEnded.stopPlayback && !cameraEnded.cameraRecord && !cameraEnded.cameraControl && !cameraEnded.micRecord);
+    assert(shared.holds(ExclusiveCapture::CameraRecord, owner) && shared.listening(SharedCapture::Playback, screen));
+    auto screenEnded = shared.retire(screen, owner, true, false);                   // the last session of the principal
+    assert(screenEnded.stopPlayback && screenEnded.cameraRecord && screenEnded.cameraControl && screenEnded.micRecord);
+    assert(!shared.reserved(ExclusiveCapture::CameraRecord) && !shared.reserved(ExclusiveCapture::CameraControl));
+
     // Starting a recording: a second start by the holder while it records
     // keeps that recording; others are refused while it runs or its artifact
     // is unexported; the holder may record again after stopping.
@@ -94,6 +111,6 @@ int main() {
     assert(recorder.startRecording(ExclusiveCapture::CameraRecord, b, true, true) == RecordStart::AlreadyRecording);
     assert(recorder.startRecording(ExclusiveCapture::CameraRecord, a, false, true) == RecordStart::Refused);
 
-    std::cout << "capture registry reference counting, exclusivity, retirement, idle release and idempotent recording start passed\n";
+    std::cout << "capture registry reference counting, exclusivity, retirement, shared controller principals, idle release and idempotent recording start passed\n";
     return 0;
 }

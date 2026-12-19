@@ -3,7 +3,8 @@
 // (protocol/controller-operations-v1.md). The owner is the relay-created
 // session id and the scopes are the protected open envelope's device scopes;
 // neither comes from the controller's RPC payload. A controller's screen and
-// camera PeerConnections are separate sessions with separate leases.
+// camera PeerConnections are separate sessions with separate leases; with a
+// relay-attested identity they share one principal for exclusive resources.
 #include <stddef.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -14,6 +15,19 @@ extern "C" {
 // True while the session exists, is a lease-bound scoped controller session
 // with an operations channel, and its authorization lease is current.
 bool rctl_webrtc_controller_operations_current(const char *owner);
+
+// Controller identity v1 (protocol/signaling-v1.md). Copies the session's
+// relay-attested controller principal into `out` (NUL-terminated). The screen
+// and camera sessions one controller opened under one grant revision share
+// it, and it owns their camera control and recordings. False when the open
+// carried no identity (the session then owns them alone), the session is
+// unknown, or `size` is too small. Known from the session's start until its
+// end is confirmed.
+bool rctl_webrtc_controller_principal(const char *owner, char *out, size_t size);
+// False while another published, lease-current session shares the owner's
+// principal; the ending session then leaves the principal's resources to it.
+// True for a session without a principal.
+bool rctl_webrtc_controller_principal_last(const char *owner);
 
 // Request/reply buffers are borrowed for the call. `reply` must be invoked
 // exactly once per request, also on failure; ctx stays owned by the bridge.

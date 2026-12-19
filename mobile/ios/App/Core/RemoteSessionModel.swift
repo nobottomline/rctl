@@ -217,10 +217,25 @@ final class RemoteSessionModel: ObservableObject {
             devicesObserver = appModel.$devices.dropFirst().sink { [weak self] devices in
                 self?.refreshRelayDevice(from: devices, id: deviceID)
             }
+            // The app model drops a previous relay's capabilities before it
+            // publishes another profile, so these always belong to this relay
+            // or are unknown.
+            relayCapabilitiesObserver = appModel.$relayCapabilities.sink { [weak self] capabilities in
+                MainActor.assumeIsolated {
+                    guard let self, self.relayCapabilityFeatures != capabilities?.features else { return }
+                    self.relayCapabilityFeatures = capabilities?.features
+                    self.republishFeatureContext()
+                }
+            }
         }
     }
 
     private var devicesObserver: AnyCancellable?
+    /// What the relay itself advertises at `/v1/capabilities` (relay
+    /// sessions only); some relay capabilities need the relay and the device
+    /// to agree on a feature.
+    private var relayCapabilityFeatures: Set<String>?
+    private var relayCapabilitiesObserver: AnyCancellable?
 
     /// Updates the relay device's features and protocol when the device list
     /// knows it. A device missing from the list keeps its last known values.
@@ -252,6 +267,7 @@ final class RemoteSessionModel: ObservableObject {
         next.channels = channels
         next.deviceFeatures = features
         next.showsCamera = media == .camera
+        next.relayFeatures = next.isLocal ? nil : relayCapabilityFeatures
         if !next.isLocal {
             // Scopes are the negotiated grant: a changed grant ends the session
             // (see authorizationObserver), so the context never widens live.

@@ -166,6 +166,18 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
         return false
     }
 
+    /// Attaches to the current peer's `controller-terminal` channel, ending
+    /// any earlier attachment. Nil unless the channel is open: it exists only
+    /// for scoped relay controllers holding `terminal`, on the screen peer.
+    /// The attachment ends (`.closed`) when the channel closes or the peer
+    /// stops or is replaced; `events` runs on a WebRTC thread.
+    public func attachControllerTerminal(
+        limits: ControllerTerminalAttachment.Limits = ControllerTerminalAttachment.Limits(),
+        events: @escaping ControllerTerminalAttachment.EventHandler
+    ) -> ControllerTerminalAttachment? {
+        auxiliary.terminal.attach(limits: limits, events: events)
+    }
+
     /// Sends one raw Opus packet (mono, 48 kHz, 20 ms) on `mic-in`. Returns
     /// false, without queueing, when the channel is closed or already holds
     /// more than a few frames: Talk drops stale audio instead of adding delay.
@@ -942,10 +954,10 @@ extension RctlRealtimeSession: LKRTCDataChannelDelegate {
         }
     }
 
-    /// Upload pacing follows the transfer channel's send buffer directly on
-    /// the WebRTC thread; other channels ignore it.
+    /// Upload and terminal pacing follow the send buffer directly on the
+    /// WebRTC thread; other channels ignore it.
     public func dataChannel(_ dataChannel: LKRTCDataChannel, didChangeBufferedAmount amount: UInt64) {
-        auxiliary.bufferedAmountDidChange(dataChannel)
+        auxiliary.bufferedAmountDidChange(on: dataChannel)
     }
 
     public func dataChannel(_ dataChannel: LKRTCDataChannel, didReceiveMessageWith buffer: LKRTCDataBuffer) {
