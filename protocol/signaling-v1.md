@@ -81,11 +81,50 @@ and already dispatched device actions cannot be recalled. A delayed response
 does not restart a full TTL from arrival. Relay loss/replacement retires all its
 pending and active leases, without touching LAN or another relay's ownership.
 
-Permission changes cancel existing controller signaling with WebSocket 1008 and
-close the device sessions. If delivery fails, the lease bounds continued P2P
-access without trusting the phone to disconnect. The iOS client refreshes `/me`,
-keeps its pairing, stops automatic retry on 1008, and requires a new session in
-View. General network failures may retry with fresh authorization, also in View.
+Revocation and permission changes cancel existing controller signaling with
+WebSocket 1008 and close the device sessions. The relay sends the device `close`
+before it starts the controller's close handshake, then waits up to two
+seconds for each session's device `closed`, and at most four seconds in total,
+as for guests below; the administrative response reports the result as
+`disconnect_confirmed` (see
+[controller administration](controller-admin-v1.md)). A device that answers
+`close` (cleanup still pending, for example a package removal that finishes) or
+does not answer in time leaves the result unconfirmed; unlike a guest session,
+that does not disconnect the device transport. If delivery fails, the lease
+bounds continued P2P access without trusting the phone to disconnect. The iOS
+client refreshes `/me`, keeps its pairing, stops automatic retry on 1008, and
+requires a new session in View. General network failures may retry with fresh
+authorization, also in View.
+
+## Controller Identity v1
+
+A device advertising `controller.identity_v1` accepts the authenticated
+controller's relay id in a native controller's protected open envelope; a relay
+advertising the same feature in `/v1/capabilities` sends it, only to devices
+that advertise it:
+
+```json
+{"type":"webrtc_signal","id":"sig_example","kind":"open","payload":{"role":"camera","ice":[],"scopes":["camera","screen.view"],"authorization_revision":2,"controller_id":"ctl_example"}}
+```
+
+`controller_id` is the controller's opaque relay id (1–64 characters of
+`[A-Za-z0-9_-]`): stable, not secret, and never a token, key, name or anything
+the controller supplies. It exists only on a revision-bearing native open; a
+device rejects an open that carries it anywhere else (browser-admin, guest,
+legacy scoped) or malformed, instead of falling back to another mode.
+
+The device derives a controller principal from the id and the grant revision.
+The screen and camera sessions one controller opens under one grant share it;
+a changed grant is a different principal, so it never inherits what the
+previous grant acquired. The principal owns camera control and the camera and
+microphone recordings
+([controller operations](controller-operations-v1.md#camera)); listening, Talk,
+stills, transfers and the terminal stay per session. The principal releases its
+resources when its last session ends — closed, expired, revoked or failed —
+before that session's `closed`. Without the id (an older relay, or a device
+without the feature, which ignores it) every session is its own principal, as
+before. A controller app enables behavior that needs a shared principal only
+when both the relay and the device advertise the feature.
 
 ## Browser Guest Authorization v1
 

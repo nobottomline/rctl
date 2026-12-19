@@ -20,6 +20,7 @@ import type {
   SessionsResponse,
   UpdateStatus,
 } from '../types'
+import type { DisconnectResult } from './disconnect'
 
 interface EnrollmentsResponse {
   enrollments: EnrollmentSummary[]
@@ -427,11 +428,11 @@ export const api = {
       body: JSON.stringify({ name }),
     }),
   revokeController: (id: string) =>
-    request<Ok>(`/api/admin/controllers/${encodeURIComponent(id)}/revoke`, {
+    request<Ok & DisconnectResult>(`/api/admin/controllers/${encodeURIComponent(id)}/revoke`, {
       method: 'POST',
     }),
   updateControllerPermissions: (id: string, scopes: ControllerScope[], expectedRevision: number) =>
-    request<Ok & { scopes: ControllerScope[]; authorization_revision: number; changed: boolean }>(`/api/admin/controllers/${encodeURIComponent(id)}/permissions`, {
+    request<Ok & DisconnectResult & { scopes: ControllerScope[]; authorization_revision: number; changed: boolean }>(`/api/admin/controllers/${encodeURIComponent(id)}/permissions`, {
       method: 'POST',
       body: JSON.stringify({ scopes, expected_revision: expectedRevision }),
     }),

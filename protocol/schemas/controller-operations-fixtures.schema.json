@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/nobottomline/rctl/protocol/schemas/controller-operations-fixtures.schema.json",
   "title": "rctl controller-operations v1 golden cases",
-  "description": "Each step sends `request` (or exact `raw` text) in the case's session. `request_bytes` pads args.pad until the compact JSON request is exactly that many UTF-8 bytes. `$token` in a request is replaced by the token captured from the latest `capture_token` step. `device_calls` is the number of device effects the case has caused after the step. `executor: device` cases need the real device adapter. `peer: camera` runs the case on a camera PeerConnection session, which has controller-operations and no other controller or audio channel.",
+  "description": "Each step sends `request` (or exact `raw` text) in the case's session. `request_bytes` pads args.pad until the compact JSON request is exactly that many UTF-8 bytes. `$token` in a request is replaced by the token captured from the latest `capture_token` step. `device_calls` is the number of device effects the case has caused after the step. `executor: device` cases need the real device adapter. `peer: camera` runs the case on a camera PeerConnection session, which has controller-operations and no other controller or audio channel. `identified: true` gives the session a relay-attested controller principal (controller identity v1).",
   "type": "object",
   "required": ["version", "cases"],
   "additionalProperties": false,
@@ -26,6 +26,7 @@
           },
           "executor": { "enum": ["dispatcher", "device"] },
           "peer": { "enum": ["screen", "camera"] },
+          "identified": { "type": "boolean" },
           "setup": { "type": "string", "minLength": 1 },
           "steps": {
             "type": "array",

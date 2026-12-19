@@ -245,7 +245,9 @@ controller (`actor_kind: controller`, its name at write time).
 
 Administrators can list, rename, change permissions, revoke, and delete controllers independently.
 Revoke invalidates all of that controller's tokens and cancels its active native
-signaling WebSockets immediately. Future long-lived native tunnel routes must
+signaling WebSockets immediately. Revoke and a real permission change then wait,
+bounded, for every closed device session's `closed` acknowledgement and report
+`disconnect_confirmed` (see Transport loss and grants). Future long-lived native tunnel routes must
 join the same controller-owned cancellation registry before release. Revoke
 does not modify device enrollment, `DeviceSecret`, browser sessions, or another
 controller.
@@ -324,9 +326,34 @@ temporary uploads deleted), its terminal shell is hung up and reaped, and the
 session's capture listeners, recordings, camera control and speaker mute are
 released; until then it answers `close` and retries. A package removal already
 running is waited for, not killed. A terminal PeerConnection state retires the controller's lease at once
-instead of waiting for expiry. The relay does not yet wait for that `closed` for
-controllers the way it does for guests, so a permissions change reports no
-disconnect confirmation for a controller; the lease still bounds access.
+instead of waiting for expiry.
+
+Revocation and a real permission change commit first, release the grant lock,
+then tell each affected device `close` before the controller's 1008 close
+handshake (a phone that never answers it cannot delay the device). The relay
+waits up to two seconds for each session's `closed`, four in total, and answers
+`disconnect_confirmed: true` only when every device confirmed; no session to
+close counts as confirmed. A device answering `close` (cleanup pending) or not
+answering leaves it `false`: access is already denied at the relay and the
+lease ends the session within about 20 seconds. Unlike guests, a slow
+controller cleanup does not drop the device transport, which would cut every
+other session on it; only a failed `close` write does. Delete applies only to
+revoked controllers, whose sessions revocation already closed, so it reports
+nothing about them. Relays before this behavior omit the field; clients treat a
+missing field as unknown, not as confirmed.
+
+### Controller identity on the device
+
+A relay and device that both advertise `controller.identity_v1` put the
+controller's relay id in the protected open envelope of each of its sessions
+([signaling](../protocol/signaling-v1.md#controller-identity-v1)). The id is
+the stable, non-secret row id: never a token, key or name, and never supplied by
+the phone. The device keys camera control and recordings to that controller and
+grant revision, so a recording started on the camera PeerConnection can be
+exported over the same controller's screen PeerConnection, and both are released
+when the controller's last session ends. Scopes still authorize every operation;
+the identity grants nothing by itself. Without it, as with older relays or
+devices, each session owns its resources alone.
 
 The admin controller detail has a Permissions editor backed by
 `POST /api/admin/controllers/{id}/permissions` with

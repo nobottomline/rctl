@@ -431,11 +431,13 @@ final class RemoteSessionViewController: RCViewController, AppRoutable, RemoteIn
                 scopes: local ? nil : ["screen.view", "device.control", "audio.listen", "microphone.talk", "camera", "terminal"],
                 deviceFeatures: ["screen.webrtc", "camera.live", "audio.playback", "audio.room_mic", "audio.virtual_mic",
                                  "files.streaming", "media.library", "terminal.pty", "destructive.confirmation",
-                                 "controller.operations_v1", "controller.terminal_v1"],
+                                 "controller.operations_v1", "controller.terminal_v1",
+                                 RemoteFeatureContext.controllerIdentityFeature],
                 channels: ["control": open, "audio": open, "room-mic": open, "mic-in": open, "pointer": open, "pointer-motion": open,
                            "state": open, "controller-operations": open, "controller-terminal": open],
                 connected: demo.snapshot.state == .connected,
-                showsCamera: demo.snapshot.media == .camera
+                showsCamera: demo.snapshot.media == .camera,
+                relayFeatures: local ? nil : [RemoteFeatureContext.controllerIdentityFeature]
             )
         }
 #endif

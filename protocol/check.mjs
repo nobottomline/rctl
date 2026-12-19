@@ -82,11 +82,12 @@ const nesting = (value) => value !== null && typeof value === 'object'
   ? 1 + Math.max(0, ...Object.values(value).map(nesting)) : 0
 const corpus = JSON.parse(await readFile(resolve(root, 'fixtures/controller-operations-v1.json'), 'utf8'))
 // On the camera PeerConnection only controller-operations exists: transfer and
-// terminal operations, listening starts, recordings and Talk routing need a
-// channel it does not have.
-const screenOnly = (name, operation) => operation.feature !== 'controller.operations_v1' ||
+// terminal operations, listening starts and Talk routing need a channel it does
+// not have. Recordings too, unless the session has a relay-attested controller
+// principal (controller identity v1), whose screen PeerConnection exports them.
+const screenOnly = (name, operation, identified) => operation.feature !== 'controller.operations_v1' ||
   ['audio.playback.start', 'audio.microphone.start', 'talk.route.set'].includes(name) ||
-  name.startsWith('audio.record.') || name.startsWith('camera.record.')
+  (!identified && (name.startsWith('audio.record.') || name.startsWith('camera.record.')))
 for (const testCase of corpus.cases) {
   const where = `controller-operations-v1.json ${testCase.name}`
   for (const scope of testCase.scopes) {
@@ -118,7 +119,7 @@ for (const testCase of corpus.cases) {
     }
     if (expect.error === 'unknown_operation') fail(`${at}: ${request.op} is a defined operation`)
     if (!testCase.features.includes(operation.feature) && expect.result) fail(`${at}: result requires ${operation.feature}`)
-    if (testCase.peer === 'camera' && screenOnly(request.op, operation) && expect.result) fail(`${at}: ${request.op} has no channel on the camera peer`)
+    if (testCase.peer === 'camera' && screenOnly(request.op, operation, testCase.identified === true) && expect.result) fail(`${at}: ${request.op} has no channel on the camera peer`)
     const scope = operation.scope === '@kind' ? operation.kind_scopes[request.args?.kind] : operation.scope
     if (operation.scope !== '@target' && operation.scope !== '@transfer') {
       if (expect.result && !testCase.scopes.includes(scope)) fail(`${at}: result without scope ${scope}`)

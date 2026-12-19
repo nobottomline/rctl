@@ -98,6 +98,9 @@ struct AuthorizedOpen {
     std::shared_ptr<rctl::ControllerAuthorizationLease> lease;
     json payload;
     bool guest = false;
+    // Controller identity v1: the relay-attested principal of a native
+    // controller open, or empty (the session owns its resources alone).
+    std::string principal;
 };
 static std::map<std::string, AuthorizedOpen> g_authorizations;
 static void authorization_tick(double now);
@@ -137,6 +140,10 @@ struct Session {
     std::shared_ptr<rtc::DataChannel> controllerTransfer;
     std::shared_ptr<rtc::DataChannel> controllerTerminal;
     std::string controllerScopes;
+    // The relay-attested controller principal shared with the same
+    // controller's other session (screen or camera), or empty. Set before the
+    // session is published and never changed.
+    std::string controllerPrincipal;
     // -1 follows the device-wide Talk route; a controller may choose its own.
     std::atomic<int> controllerTalkRoute{-1};
     // Audio sends are fenced separately from sendGate: the room microphone is
@@ -167,6 +174,16 @@ static std::set<std::string> g_closedOwed;
 // The relay unrouted these ids while their `closed` was still owed. Their
 // route stays until it is sent (or the relay transport goes away).
 static std::set<std::string> g_unrouteAfterClosed;
+// Controller principals of published controller sessions, kept until the
+// session's end is confirmed: the device adapter resolves an ending session's
+// principal to release what it owns, or leave it to the principal's other live
+// session.
+static std::map<std::string, std::string> g_controllerPrincipals;
+// After a confirmed controller end. A successor published under the same id
+// keeps its own entry.
+static void forget_controller_principal_locked(const std::string &id) {
+    if (!g_sessions.count(id)) g_controllerPrincipals.erase(id);
+}
 // Bytes a controller-transfer/-terminal send may find queued above the
 // transport's own buffer; beyond it the message is dropped, never queued.
 static constexpr size_t kControllerChannelQueueBytes = 1u << 20;
@@ -180,6 +197,29 @@ extern "C" bool rctl_webrtc_controller_operations_current(const char *owner) {
     auto it = g_sessions.find(owner ? owner : "");
     return it != g_sessions.end() && !it->second->guest && it->second->controllerOperations &&
            it->second->lease && it->second->lease->authorized(authorization_now());
+}
+extern "C" bool rctl_webrtc_controller_principal(const char *owner, char *out, size_t size) {
+    if (!owner || !out || !size) return false;
+    std::lock_guard<std::mutex> lock(g_mtx);
+    auto it = g_controllerPrincipals.find(owner);
+    if (it == g_controllerPrincipals.end() || it->second.size() >= size) return false;
+    memcpy(out, it->second.c_str(), it->second.size() + 1);
+    return true;
+}
+// Every ending session is out of g_sessions or lease-retired before its end
+// runs, so of two sessions of one principal that end together, the later end
+// sees no live sibling and releases.
+extern "C" bool rctl_webrtc_controller_principal_last(const char *owner) {
+    std::lock_guard<std::mutex> lock(g_mtx);
+    auto it = g_controllerPrincipals.find(owner ? owner : "");
+    if (it == g_controllerPrincipals.end()) return true;
+    const double now = authorization_now();
+    for (const auto &entry : g_sessions) {
+        const Session &other = *entry.second;
+        if (entry.first != it->first && other.controllerPrincipal == it->second && other.lease && other.lease->authorized(now))
+            return false;
+    }
+    return true;
 }
 static double g_ownerInputBusyUntil = 0;
 static std::set<int> g_ownerContacts;
@@ -477,7 +517,10 @@ static void destroy_session(std::shared_ptr<Session> dead, bool claimed = false)
             auto dit = g_operationsDestroying.find(id);
             if (dit != g_operationsDestroying.end() && --dit->second == 0) g_operationsDestroying.erase(dit);
             if (guestDrained) g_guestOperationsRetiring.erase(id);
-            if (controllerDrained) g_controllerOperationsRetiring.erase(id);
+            if (controllerDrained) {
+                g_controllerOperationsRetiring.erase(id);
+                forget_controller_principal_locked(id);
+            }
             if (!guestDrained || !controllerDrained || g_guestRetiring.count(id) || g_closedOwed.count(id)) {
                 g_authWatchCv.notify_one();
             }
@@ -1117,6 +1160,11 @@ static void start_session(const std::string &id, const json &ice, bool camera,
         auto operations = pc->createDataChannel(std::string(rctl::controller::operationsChannel));
         sess->controllerOperations = operations;
         sess->controllerScopes = json(permissions.controllerScopes).dump();
+        {
+            std::lock_guard<std::mutex> lk(g_mtx);
+            auto open = g_authorizations.find(id);
+            if (open != g_authorizations.end() && open->second.lease == lease) sess->controllerPrincipal = open->second.principal;
+        }
         std::weak_ptr<Session> weakSession = sess;
         const auto scopes = sess->controllerScopes;
         operations->onMessage([weakSession, scopes, id, lease](rtc::message_variant message) {
@@ -1204,6 +1252,7 @@ static void start_session(const std::string &id, const json &ice, bool camera,
                 auto it = g_sessions.find(id);
                 if (it != g_sessions.end()) { prior = it->second; ++g_operationsDestroying[id]; }
                 g_sessions[id] = sess;
+                if (!sess->controllerPrincipal.empty()) g_controllerPrincipals[id] = sess->controllerPrincipal;
             }
         }
         if (rejected) {
@@ -1463,6 +1512,7 @@ static void start_session(const std::string &id, const json &ice, bool camera,
             auto it = g_sessions.find(id);
             if (it != g_sessions.end()) { prior = it->second; ++g_operationsDestroying[id]; }
             g_sessions[id] = sess;
+            if (!sess->controllerPrincipal.empty()) g_controllerPrincipals[id] = sess->controllerPrincipal;
         }
     }
     if (rejected) {
@@ -1742,7 +1792,7 @@ static void authorization_tick(double now) {
         if(controllerPending) {
             auto controllerEnd = g_controller_operations_end.load(std::memory_order_acquire);
             if(!controllerEnd || !controllerEnd(id.c_str()))continue;
-            std::lock_guard<std::mutex> lock(g_mtx);g_controllerOperationsRetiring.erase(id);
+            std::lock_guard<std::mutex> lock(g_mtx);g_controllerOperationsRetiring.erase(id);forget_controller_principal_locked(id);
         }
         if(inputPending && !guest_input_fence(id))continue;
         send_closed(id);
@@ -1846,10 +1896,20 @@ extern "C" void rctl_webrtc_handle_signal(const char *jsonStr) {
             wlog("session open rejected by scoped media permission " + id);
             return;
         }
+        // Controller identity v1 exists only on a revision-bearing native
+        // controller open; anywhere else the envelope is malformed.
+        const bool identified = payload.is_object() && payload.contains("controller_id");
+        if (identified && (!permissions.scoped || permissions.guest || !payload.contains("authorization_revision"))) return;
         if (permissions.scoped && payload.contains("authorization_revision")) {
             if (!payload["authorization_revision"].is_number_integer()) return;
             int64_t revision = payload["authorization_revision"].get<int64_t>();
             if (revision < 1 || revision > 9007199254740991LL) return;
+            std::string principal;
+            if (identified) {
+                if (!payload["controller_id"].is_string()) return;
+                principal = rctl::controllerPrincipal(payload["controller_id"].get<std::string>(), revision);
+                if (principal.empty()) return;
+            }
             {
                 std::lock_guard<std::mutex> lk(g_mtx);
                 if (!g_session_send.count(id) || g_authorizations.count(id) || g_sessions.count(id) || g_guestRetiring.count(id) ||
@@ -1857,7 +1917,7 @@ extern "C" void rctl_webrtc_handle_signal(const char *jsonStr) {
                     g_operationsDestroying.count(id) || g_closedOwed.count(id) ||
                     g_authorizations.size() + g_guestRetiring.size() + g_guestOperationsRetiring.size() + g_controllerOperationsRetiring.size() +
                     g_closedOwed.size() >= 512) return;
-                g_authorizations.emplace(id, AuthorizedOpen{std::make_shared<rctl::ControllerAuthorizationLease>(revision, authorization_now()), payload, permissions.guest});
+                g_authorizations.emplace(id, AuthorizedOpen{std::make_shared<rctl::ControllerAuthorizationLease>(revision, authorization_now()), payload, permissions.guest, std::move(principal)});
                 g_authWatchCv.notify_one();
             }
             authorization_tick(authorization_now());
@@ -1905,7 +1965,10 @@ extern "C" void rctl_webrtc_handle_signal(const char *jsonStr) {
         }
         auto controllerEnd = g_controller_operations_end.load(std::memory_order_acquire);
         if (!controllerReleased && controllerEnd && controllerEnd(id.c_str())) {
-            std::lock_guard<std::mutex> lk(g_mtx); g_controllerOperationsRetiring.erase(id); controllerReleased = true;
+            std::lock_guard<std::mutex> lk(g_mtx);
+            g_controllerOperationsRetiring.erase(id);
+            forget_controller_principal_locked(id);
+            controllerReleased = true;
         }
         const bool released = operationsReleased && controllerReleased && (!needsFence || guest_input_fence(id));
         if (released) {

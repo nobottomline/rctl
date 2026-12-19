@@ -28,12 +28,21 @@ operations on both. The camera PeerConnection has no transfer, terminal,
 `audio`, `room-mic` or `mic-in` channel. There the operations of the transfer
 and terminal features answer `operation_unavailable`, and so do
 `audio.playback.start` and `audio.microphone.start` (no channel would carry
-the packets), every `audio.record.*` and `camera.record.*` operation (a
-recording could never be exported and would be discarded with that session)
-and `talk.route.set`. Stopping and status reads of listening, camera status
-and `camera.live.position` work on both. A client recognizes a device that
-serves operations on the camera PeerConnection by the channel opening there;
-no separate feature is advertised.
+the packets) and `talk.route.set`. Stopping and status reads of listening,
+camera status and `camera.live.position` work on both. A client recognizes a
+device that serves operations on the camera PeerConnection by the channel
+opening there; no separate feature is advertised.
+
+Recordings (`audio.record.*`, `camera.record.*`) work on the camera
+PeerConnection only when the relay attested the controller's identity
+([controller identity v1](signaling-v1.md#controller-identity-v1)): the
+recording then belongs to the controller principal that the controller's
+screen and camera sessions share, and `capture.download` on the screen
+PeerConnection exports it. Without an identity they answer
+`operation_unavailable` there, because the recording could never be exported
+and would be discarded with that session. A client offers recording on the
+camera PeerConnection only when the relay and the device both advertise
+`controller.identity_v1`.
 
 A device advertises a feature only when it serves that channel. A client offers
 a relay capability only when the feature is advertised in the relay device
@@ -219,13 +228,16 @@ channels; a listener whose lease is expired or retired receives no packet, and
 a session without those channels cannot start listening. When no screen or
 camera viewer is left, the LAN owner's listen ends with it; a controller that
 still listens keeps the capture running.
-Recording is exclusive: one session owns the single recording artifact until it
-discards it or ends. Starting fails with `resource_in_use` while a guest,
-another controller or the LAN owner has a recording armed or an unexported
-artifact. Starting again while this session records keeps that recording and
-returns its status; after `stop`, a start replaces the artifact with a new
-recording. `stop` keeps the artifact for export; `discard` deletes it. A guest's
-exclusive reservation causes `resource_in_use` for every listen operation.
+Recording is exclusive: one owner holds the single recording artifact until it
+discards it or its last session ends. The owner is the controller principal
+when the relay attested the controller's identity (its screen and camera
+sessions share the recording), otherwise the session. Starting fails with
+`resource_in_use` while a guest, another controller or the LAN owner has a
+recording armed or an unexported artifact. Starting again while this owner
+records keeps that recording and returns its status; after `stop`, a start
+replaces the artifact with a new recording. `stop` keeps the artifact for
+export; `discard` deletes it. A guest's exclusive reservation causes
+`resource_in_use` for every listen operation.
 
 ### `microphone.talk`
 
@@ -250,18 +262,23 @@ queued for the previous destination.
 | `capture.download` | `kind` `camera` | transfer (MPEG-TS) — transfer v2 |
 
 The camera PeerConnection's track remains the live lease; these operations do
-not start the camera. Switching and recording are exclusive per session: the
-first session to switch or record takes camera control, and another controller
-can watch but receives `resource_in_use` for both until that session ends.
+not start the camera. Switching and recording are exclusive per owner: the
+first owner to switch or record takes camera control, and another controller
+can watch but receives `resource_in_use` for both until that owner's last
+session ends. The owner is the controller principal when the relay attested the
+controller's identity, so the controller's screen and camera sessions share
+camera control and the recording; otherwise it is the session, and control
+taken on the camera PeerConnection makes the same controller's screen
+PeerConnection receive `resource_in_use` until the camera session ends.
 `camera_not_live` means no camera is running; a switch never restarts a camera
-whose last viewer has left. `camera.record.start` while this session records
-keeps the recording. Recordings belong to the session that made them, so they
-are made on the screen PeerConnection, whose controller-transfer channel can
-export them; on the camera PeerConnection `camera.record.*` answers
-`operation_unavailable`. Camera control is owned by a session, not by a
-controller: control taken by a switch on the camera PeerConnection makes the
-same controller's screen PeerConnection receive `resource_in_use` until the
-camera session ends. A guest's camera reservation refuses control.
+whose last viewer has left. `camera.record.start` while this owner records
+keeps the recording. A recording is exported over controller-transfer, which
+only the screen PeerConnection has: with an identity it may be made on either
+PeerConnection and is downloaded on the screen one; without, `camera.record.*`
+on the camera PeerConnection answers `operation_unavailable`. A camera that
+stops (its last viewer left) finalizes the recording; the artifact stays with
+its owner until it is discarded or the owner's last session ends. A guest's
+camera reservation refuses control.
 
 ### `files.read`, `files.write`, `system.destructive`, `terminal`
 
@@ -339,9 +356,13 @@ failure is a result with `ok: false` and dpkg's output.
 Revocation, a revision change, lease expiry and a terminal PeerConnection state
 retire the session's lease first. The device then stops accepting requests and
 frames, tells work that waits on the device (a camera still) to stop, drains
-admitted work, closes descriptors, deletes temporary uploads and
-unexported recordings, releases owned capture and camera control, restores a
-speaker it muted, closes the PTY and releases this session's held input only.
+admitted work, closes descriptors, deletes temporary uploads, stops this
+session's listening, restores a speaker it muted, closes the PTY and releases
+this session's held input only. Unexported recordings and camera control are
+deleted and released with their owner: at once for a session that owns them
+alone, and for a controller principal when its last live session ends, so a
+camera session that closes leaves them to the same controller's live screen
+session.
 The device answers the relay's `close` with `closed` only after that cleanup is
 confirmed and the PeerConnection is closed; an unconfirmed step keeps
 retirement pending and is retried, and `close` is answered with `close` until

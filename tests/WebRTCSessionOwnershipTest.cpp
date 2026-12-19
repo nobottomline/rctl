@@ -256,6 +256,123 @@ static std::shared_ptr<Session> openController(const char *id, void *owner, cons
     return g_sessions.at(id);
 }
 
+// Controller identity v1. The screen and camera sessions one controller opens
+// under one grant share a principal; it stays resolvable while an end is
+// pending and is forgotten once the end is confirmed. A malformed or misplaced
+// identity rejects the open instead of falling back to a session-owned grant.
+// Per-session record of the device's answers: ICE candidates of the other
+// sessions arrive on libdatachannel threads, so a single "last kind" races.
+static std::mutex principalSignalsMutex;
+static std::string principalNonce;
+static std::map<std::string, std::string> retirementSignal;   // id -> last close/closed
+static void principalSignal(void *, const char *raw) {
+    auto message = json::parse(raw);
+    const auto kind = message.value("kind", std::string());
+    std::lock_guard<std::mutex> lock(principalSignalsMutex);
+    if (kind == "authorization_challenge") principalNonce = message["payload"]["nonce"].get<std::string>();
+    if (kind == "close" || kind == "closed") retirementSignal[message["id"].get<std::string>()] = kind;
+}
+static std::string retirementOf(const char *id) {
+    std::lock_guard<std::mutex> lock(principalSignalsMutex);
+    return retirementSignal[id];
+}
+static std::shared_ptr<Session> openIdentified(const char *id, void *owner, const json &controller, bool camera, int64_t revision = 4) {
+    rctl_webrtc_route_session(id, principalSignal, owner);
+    auto open = json{{"id", id}, {"kind", "open"}, {"payload", {{"role", camera ? "camera" : "screen"},
+        {"scopes", {"camera", "screen.view"}}, {"authorization_revision", revision}, {"controller_id", controller}, {"ice", json::array()}}}};
+    rctl_webrtc_handle_signal(open.dump().c_str());
+    std::string nonce;
+    {
+        std::lock_guard<std::mutex> lock(g_mtx);
+        if (!g_authorizations.count(id)) return nullptr;
+    }
+    { std::lock_guard<std::mutex> lock(principalSignalsMutex); nonce = principalNonce; }
+    rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "authorization_renew"}, {"payload", {{"nonce", nonce}, {"authorization_revision", revision}}}}.dump().c_str());
+    std::lock_guard<std::mutex> lock(g_mtx);
+    return g_sessions.count(id) ? g_sessions.at(id) : nullptr;
+}
+static std::string principalOf(const char *id) {
+    char buffer[128];
+    return rctl_webrtc_controller_principal(id, buffer, sizeof buffer) ? std::string(buffer) : std::string();
+}
+// What the device adapter sees when the bridge ends a session.
+struct EndSeen { std::string owner, principal; bool last; };
+static std::vector<EndSeen> endsSeen;
+static bool principalEndsDrain = true;
+static bool recordingEnd(const char *owner) {
+    endsSeen.push_back({owner, principalOf(owner), rctl_webrtc_controller_principal_last(owner)});
+    return principalEndsDrain;
+}
+static void closeSignal(const char *id) { rctl_webrtc_handle_signal(json{{"id", id}, {"kind", "close"}}.dump().c_str()); }
+
+static void testControllerPrincipals() {
+    int owner;
+    rctl_webrtc_set_controller_operations(controllerRequest, recordingEnd);
+    auto screen = openIdentified("principal-screen", &owner, "ctl_phone", false);
+    auto camera = openIdentified("principal-camera", &owner, "ctl_phone", true);
+    assert(screen && camera && screen->controllerOperations && camera->controllerOperations);
+    const std::string phone = "controller-id:ctl_phone/4";
+    assert(principalOf("principal-screen") == phone && principalOf("principal-camera") == phone);
+    char tiny[8];
+    assert(!rctl_webrtc_controller_principal("principal-screen", tiny, sizeof tiny));   // refused, never truncated
+    assert(!rctl_webrtc_controller_principal_last("principal-screen") && !rctl_webrtc_controller_principal_last("principal-camera"));
+    // Another controller, and the same controller under a changed grant, are
+    // other principals; a session without an identity owns alone.
+    auto other = openIdentified("principal-other", &owner, "ctl_tablet", false);
+    auto regranted = openIdentified("principal-regranted", &owner, "ctl_phone", false, 5);
+    auto plain = openController("principal-plain", &owner, R"(["screen.view"])");
+    assert(other && regranted && plain);
+    assert(principalOf("principal-other") == "controller-id:ctl_tablet/4" && principalOf("principal-regranted") == "controller-id:ctl_phone/5");
+    assert(principalOf("principal-plain").empty() && rctl_webrtc_controller_principal_last("principal-plain"));
+    assert(rctl_webrtc_controller_principal_last("principal-other") && rctl_webrtc_controller_principal_last("principal-regranted"));
+
+    // The camera session ends first: the adapter resolves its principal and
+    // leaves the resources to the live screen session. A pending end keeps the
+    // principal resolvable until the watchdog confirms it.
+    principalEndsDrain = false;
+    closeSignal("principal-camera");
+    // Teardown ends it, and the close handler retries the pending end once.
+    assert(retirementOf("principal-camera") == "close" && !endsSeen.empty());
+    for (const auto &seen : endsSeen) assert(seen.owner == "principal-camera" && seen.principal == phone && !seen.last);
+    assert(principalOf("principal-camera") == phone);
+    principalEndsDrain = true;
+    authorization_tick(authorization_now());
+    assert(retirementOf("principal-camera") == "closed" && principalOf("principal-camera").empty());
+    assert(endsSeen.back().owner == "principal-camera" && endsSeen.back().principal == phone);
+    rctl_webrtc_unroute_session("principal-camera");
+    // The last session of the principal releases, also with the same
+    // controller's new grant still live.
+    assert(rctl_webrtc_controller_principal_last("principal-screen"));
+    closeSignal("principal-screen");
+    assert(retirementOf("principal-screen") == "closed" && endsSeen.back().owner == "principal-screen" && endsSeen.back().principal == phone && endsSeen.back().last);
+    assert(principalOf("principal-screen").empty());
+    rctl_webrtc_unroute_session("principal-screen");
+    // A lease that expires ends like a close: its principal is released when it is the last.
+    authorization_tick(regranted->lease->expiresAt);
+    assert(!g_sessions.count("principal-regranted") && endsSeen.back().owner == "principal-regranted" && endsSeen.back().last);
+    assert(principalOf("principal-regranted").empty());
+
+    // Misplaced or malformed identities reject the open.
+    assert(!openIdentified("principal-malformed", &owner, "ctl phone", false));
+    assert(!openIdentified("principal-number", &owner, 42, false));
+    assert(!openIdentified("principal-long", &owner, std::string(65, 'a'), false));
+    rctl_webrtc_route_session("principal-legacy", discard, &owner);
+    rctl_webrtc_handle_signal(R"({"id":"principal-legacy","kind":"open","payload":{"role":"screen","scopes":["screen.view"],"controller_id":"ctl_phone","ice":[]}})");
+    assert(!g_sessions.count("principal-legacy") && !g_authorizations.count("principal-legacy"));
+    rctl_webrtc_route_session("principal-admin", discard, &owner);
+    rctl_webrtc_handle_signal(R"({"id":"principal-admin","kind":"open","payload":{"role":"screen","controller_id":"ctl_phone","ice":[]}})");
+    assert(!g_sessions.count("principal-admin"));
+    rctl_webrtc_route_session("principal-guest", discard, &owner);
+    rctl_webrtc_handle_signal(R"({"id":"principal-guest","kind":"open","payload":{"role":"screen","access_mode":"guest-v1","permissions":["screen.view"],"authorization_revision":1,"allow_direct":true,"controller_id":"ctl_phone","ice":[]}})");
+    assert(!g_authorizations.count("principal-guest") && !g_sessions.count("principal-guest"));
+
+    rctl_webrtc_close_owner(&owner);
+    assert(principalOf("principal-other").empty() && principalOf("principal-plain").empty());
+    rctl_webrtc_set_controller_operations(controllerRequest, controllerEnd);
+    endsSeen.clear();
+    puts("controller identity: screen and camera share a principal released with the last session; misplaced identities rejected");
+}
+
 static void testControllerOperations() {
     int owner;
     rctl_webrtc_set_controller_operations(controllerRequest, controllerEnd);
@@ -1140,6 +1257,7 @@ int main() {
     testVideoPacketBudget();
     testLeaseClock();
     testGuestPolicyAndRetirement();
+    testControllerPrincipals();
     int relayA, relayB, local;
     auto a = add("a:screen", &relayA);
     auto camera = add("a:camera", &relayA);

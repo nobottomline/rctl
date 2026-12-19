@@ -1,7 +1,11 @@
 #pragma once
 // Ownership of process-global capture resources among owner-class principals:
-// the local LAN owner (one shared principal, it has no identity) and each
-// scoped native controller session. Guest reservations stay exclusive in the
+// the local LAN owner (one shared principal, it has no identity) and native
+// controllers. A controller listens per session (its packets ride that
+// session's channels); its exclusive resources belong to its controller
+// principal, which the screen and camera sessions of one relay-attested
+// controller share, or to the session alone when the relay attests no
+// identity. Guest reservations stay exclusive in the
 // guest adapter and are checked by the daemon before it consults this
 // registry. The registry only decides; the caller starts and stops the native
 // capture it reports and must hold the daemon's capture reservation mutex for
@@ -93,18 +97,27 @@ public:
         bool cameraRecord = false;   // delete the unexported camera recording
         bool cameraControl = false;
     };
-    // Removes every listen and reservation of a principal and reports which
-    // captures the caller must stop and which artifacts it must delete.
-    Retirement retire(const std::string &principal, bool playbackRunning, bool roomMicRunning) {
+    // Ends one session: removes the listens of `listener` and, unless `owner`
+    // is empty, every reservation of the principal `owner`, and reports which
+    // captures the caller must stop and which artifacts it must delete. A
+    // controller session whose principal still has another live session
+    // passes an empty owner, so that session keeps the camera control and
+    // recordings.
+    Retirement retire(const std::string &listener, const std::string &owner, bool playbackRunning, bool roomMicRunning) {
         Retirement result;
-        const bool playback = listening(SharedCapture::Playback, principal);
-        const bool roomMic = listening(SharedCapture::RoomMic, principal);
-        if (playback) result.stopPlayback = unlisten(SharedCapture::Playback, principal, playbackRunning);
-        if (roomMic) result.stopRoomMic = unlisten(SharedCapture::RoomMic, principal, roomMicRunning);
-        result.micRecord = release(ExclusiveCapture::MicRecord, principal);
-        result.cameraRecord = release(ExclusiveCapture::CameraRecord, principal);
-        result.cameraControl = release(ExclusiveCapture::CameraControl, principal);
+        const bool playback = listening(SharedCapture::Playback, listener);
+        const bool roomMic = listening(SharedCapture::RoomMic, listener);
+        if (playback) result.stopPlayback = unlisten(SharedCapture::Playback, listener, playbackRunning);
+        if (roomMic) result.stopRoomMic = unlisten(SharedCapture::RoomMic, listener, roomMicRunning);
+        if (owner.empty()) return result;
+        result.micRecord = release(ExclusiveCapture::MicRecord, owner);
+        result.cameraRecord = release(ExclusiveCapture::CameraRecord, owner);
+        result.cameraControl = release(ExclusiveCapture::CameraControl, owner);
         return result;
+    }
+    // A principal that listens and owns as itself.
+    Retirement retire(const std::string &principal, bool playbackRunning, bool roomMicRunning) {
+        return retire(principal, principal, playbackRunning, roomMicRunning);
     }
 
 private:

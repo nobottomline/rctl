@@ -142,6 +142,19 @@ int main() {
                 guestTerminal.controllerScopes.empty(),
             "guest rights never become native controller scopes");
 
+    // Controller identity v1: an opaque relay id and a grant revision name the
+    // principal; anything else fails closed (empty).
+    require(rctl::controllerPrincipal("ctl_AbC-12_xyz", 3) == "controller-id:ctl_AbC-12_xyz/3",
+            "a relay controller id and revision name the principal");
+    require(rctl::controllerPrincipal("ctl_a", 3) != rctl::controllerPrincipal("ctl_a", 4),
+            "a changed grant revision is a different principal");
+    for (const char *bad : {"", "ctl a", "ctl/a", "ctl:a", "ctl.a", "ctl\na", "caf\xc3\xa9"})
+        require(rctl::controllerPrincipal(bad, 1).empty(), "a malformed controller id has no principal");
+    require(rctl::controllerPrincipal(std::string(64, 'a'), 1).size() > 64 && rctl::controllerPrincipal(std::string(65, 'a'), 1).empty(),
+            "controller ids are bounded to 64 characters");
+    require(rctl::controllerPrincipal("ctl_a", 0).empty() && rctl::controllerPrincipal("ctl_a", 9007199254740992LL).empty(),
+            "the revision must be a positive JS-safe integer");
+
     std::cout << "WebRTC permission tests passed\n";
     return 0;
 }

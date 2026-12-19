@@ -299,6 +299,30 @@ final class RemoteRelayServicesTests: XCTestCase {
         vm.cleanup()
     }
 
+    /// With controller identity the camera peer records: start and stop
+    /// travel on that peer's operations channel. Export still waits for the
+    /// transfer client, and an older relay offers no recording there.
+    func testCameraRecordsOnTheCameraPeerWithControllerIdentity() async throws {
+        let (client, peer) = RemoteFakeOperationsPeer.makeClient { request in
+            let recording = request.op == "camera.record.start"
+            return #"{"enabled":true,"state":"live","position":"back","recording":\#(recording),"record_ms":0,"record_bytes":0,"controlled":true,"available":true,"recording_owned":\#(recording)}"#
+        }
+        let services = RemoteRelayTestContext.services(client, context: RemoteRelayTestContext.relay(showsCamera: true, controllerIdentity: true))
+        let vm = RemoteCameraViewModel(services: services, cameraService: RelayRemoteCameraService(operations: client),
+                                       leaseController: nil, currentMedia: .camera, photoSaver: DemoRemotePhotoLibrarySaver(),
+                                       onSelectMedia: { _ in })
+        XCTAssertEqual(vm.recordingAvailability, .available)
+        XCTAssertEqual(vm.recordingExportAvailability, .unavailable(.relayLater))
+        vm.onAppear()
+        try await waitUntil { vm.status != nil }
+        vm.toggleRecording()
+        try await waitUntil { vm.status?.recording == true }
+        XCTAssertTrue(peer.operations.contains("camera.record.start"))
+        services.updateFeatureContext(RemoteRelayTestContext.relay(showsCamera: true))
+        XCTAssertEqual(vm.recordingAvailability, .unavailable(.relayLater))
+        vm.cleanup()
+    }
+
     // MARK: System
 
     func testSystemReadsInventoryAndRefusesDestructiveActions() async throws {
