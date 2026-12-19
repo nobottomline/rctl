@@ -149,6 +149,7 @@ final class RemoteRelayTransferServicesTests: XCTestCase {
         _ = try await service.uploadFile(from: try localFile(Data("conf".utf8)), to: "/etc/rctl-example.conf", progress: nil)
         XCTAssertEqual(auth.reasons.count, 1)
         XCTAssertTrue(auth.reasons[0].contains("rctl-example.conf"))
+        XCTAssertEqual(auth.requiredPasscode, [true], "Root-equivalent writes need a phone passcode")
         XCTAssertEqual(device.operationNames, ["confirmation.issue", "files.upload.begin", "files.upload.commit"])
         XCTAssertEqual(device.requests[1].args["token"] as? String, "tok-1")
         XCTAssertEqual(device.requests[1].args["overwrite"] as? Bool, false)

@@ -35,8 +35,9 @@ enum RelayRemoteTransfers {
 
 /// Biometrics or passcode before a relay controller with `terminal` asks
 /// the device for a token that can authorize a root-equivalent write
-/// (protocol/controller-operations-v1.md, "Confirmation"). Without
-/// `terminal` the device never performs such a write, so no prompt is shown.
+/// (protocol/controller-operations-v1.md, "Confirmation"). A phone without a
+/// passcode is refused, like the relay terminal. Without `terminal` the
+/// device never performs such a write, so no prompt is shown.
 @MainActor
 struct RemoteRelayWriteGate {
     let services: RemoteDeviceServices
@@ -50,7 +51,8 @@ struct RemoteRelayWriteGate {
     /// `RemoteFilesError.authentication` when the phone cannot confirm.
     func confirmOwner(changing path: String) async throws {
         let name = DeviceFilePath.lastComponent(of: DeviceFilePath.normalize(path) ?? path)
-        switch await authentication.authenticate(reason: "change “\(name)” on \(services.deviceName)") {
+        switch await authentication.authenticate(reason: "change “\(name)” on \(services.deviceName)",
+                                                 requiringPasscode: true) {
         case .authorized: return
         case .cancelled: throw CancellationError()
         case let .failed(message): throw RemoteFilesError.authentication(message)

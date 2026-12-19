@@ -19,6 +19,7 @@ final class RelayRemoteCameraService: RemoteCameraServicing {
     }
 
     var startsLiveCapture: Bool { false }
+    var exportsRecordingByOwnership: Bool { transfers != nil }
 
     func status(renewLease: Bool) async throws -> DeviceCameraStatus {
         try await operations.cameraStatus().camera

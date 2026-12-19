@@ -301,8 +301,10 @@ final class RemoteRelayServicesTests: XCTestCase {
     }
 
     /// With controller identity the camera peer records: start and stop
-    /// travel on that peer's operations channel. Export still waits for the
-    /// transfer client, and an older relay offers no recording there.
+    /// travel on that peer's operations channel. Export is capture.download
+    /// on the screen peer's transfer channel, which this device does not
+    /// advertise (RemoteCameraExportTests covers one that does), and an older
+    /// relay offers no recording there.
     func testCameraRecordsOnTheCameraPeerWithControllerIdentity() async throws {
         let (client, peer) = RemoteFakeOperationsPeer.makeClient { request in
             let recording = request.op == "camera.record.start"
@@ -313,7 +315,7 @@ final class RemoteRelayServicesTests: XCTestCase {
                                        leaseController: nil, currentMedia: .camera, photoSaver: DemoRemotePhotoLibrarySaver(),
                                        onSelectMedia: { _ in })
         XCTAssertEqual(vm.recordingAvailability, .available)
-        XCTAssertEqual(vm.recordingExportAvailability, .unavailable(.relayLater))
+        XCTAssertEqual(vm.recordingExportAvailability, .unavailable(.localNetworkOnly))
         vm.onAppear()
         try await waitUntil { vm.status != nil }
         vm.toggleRecording()

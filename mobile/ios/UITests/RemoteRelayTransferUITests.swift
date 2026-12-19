@@ -61,8 +61,11 @@ final class RemoteRelayTransferUITests: XCTestCase {
         waitForExpectations(timeout: 8)
     }
 
+    /// The demo grant holds `terminal`, so a write outside /var/mobile goes
+    /// through after the owner check (`--rctl-device-auth=allow`) and a
+    /// token. A grant without it is refused before sending (unit tests).
     @MainActor
-    func testRelayFilesExplainWritesOutsideTheUserArea() {
+    func testRelayFilesWithTerminalWriteOutsideTheUserAreaAfterTheOwnerCheck() {
         let app = launch(tool: "files")
         XCTAssertTrue(app.collectionViews["files-list"].waitForExistence(timeout: 10))
         let etc = row("etc", in: app)
@@ -77,9 +80,9 @@ final class RemoteRelayTransferUITests: XCTestCase {
         let confirm = app.buttons["Delete"].firstMatch
         XCTAssertTrue(confirm.waitForExistence(timeout: 5))
         confirm.tap()
-        XCTAssertTrue(toast(app, label: "Delete failed").waitForExistence(timeout: 8))
-        XCTAssertTrue(toast(app, value: "only inside /var/mobile").exists, "A controller without terminal is told why")
-        XCTAssertTrue(hosts.exists)
+        XCTAssertTrue(toast(app, label: "Deleted hosts").waitForExistence(timeout: 8))
+        expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: hosts)
+        waitForExpectations(timeout: 8)
     }
 
     @MainActor
