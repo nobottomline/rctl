@@ -14,6 +14,8 @@ import UIKit
 ///   on the in-memory demo relay; `--rctl-admin-section=<section>` opens an area.
 /// - `--rctl-device-auth=allow|deny|cancel` answers device-owner prompts without
 ///   Face ID or a passcode (read by `AppEnvironment`).
+/// - `--rctl-disable-animations` enables Reduce Motion and disables modal
+///   animations so UI tests do not race with transitions or ambient motion.
 @MainActor
 enum DebugLaunch {
     static func argument(_ name: String) -> String? {
@@ -38,6 +40,11 @@ enum DebugLaunch {
 
     static func apply(to environment: AppEnvironment) {
 #if DEBUG
+        if flag("rctl-disable-animations") {
+            RCMotion.reduceMotionOverride = true
+            RCModalSupport.animationsEnabled = false
+            NotificationCenter.default.post(name: UIAccessibility.reduceMotionStatusDidChangeNotification, object: nil)
+        }
         if let value = argument("rctl-appearance"), let appearance = RCAppearance(rawValue: value) {
             environment.appearance.set(appearance)
         }

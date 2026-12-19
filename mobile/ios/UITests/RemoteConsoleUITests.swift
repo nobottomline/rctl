@@ -1,24 +1,14 @@
 import XCTest
 
-final class RemoteConsoleUITests: XCTestCase {
-    override func setUp() {
-        super.setUp()
-        continueAfterFailure = false
-    }
-
-    @MainActor
+final class RemoteConsoleUITests: RctlUITestCase {
     private func launchConsole() -> XCUIApplication {
-        let app = XCUIApplication()
-        app.launchArguments = [
+        launchApp([
             "--rctl-route=remote",
             "--rctl-remote-demo=live",
             "--rctl-remote-tool=console",
-        ]
-        app.launch()
-        return app
+        ])
     }
 
-    @MainActor
     func testConsoleLoadsDeviceInfoRunsDiagnosticsBrowsesAppsValidatesURLAndConfirmsRespring() {
         let app = launchConsole()
 
@@ -28,42 +18,43 @@ final class RemoteConsoleUITests: XCTestCase {
         XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "value CONTAINS %@", "14.8")).firstMatch.waitForExistence(timeout: 5))
 
         // Run diagnostics on demand
-        runDiag.tap()
+        scrollAndTap(runDiag, in: app, timeout: 5)
         XCTAssertTrue(app.staticTexts["Performance"].waitForExistence(timeout: 5), "Diagnostics categories should appear after tapping Run")
 
         // Open Applications list and search
         let appsRow = app.buttons["console-browse-apps"]
         scrollToElement(appsRow, in: app)
-        appsRow.tap()
+        tapWhenHittable(appsRow, timeout: 5)
         let search = app.searchFields["console-apps-search"]
-        XCTAssertTrue(search.waitForExistence(timeout: 5))
-        search.tap()
+        tapWhenHittable(search, timeout: 5)
         search.typeText("Safari")
         XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Safari")).firstMatch.waitForExistence(timeout: 5))
-        app.buttons["Back"].firstMatch.tap()
+        tapWhenHittable(app.buttons["Back"].firstMatch, timeout: 5)
+        XCTAssertTrue(waitForDisappearance(search, timeout: 5))
 
         // Open URL sheet rejects invalid URL
         let openURL = app.buttons["console-open-url"]
         scrollToElement(openURL, in: app)
-        openURL.tap()
+        tapWhenHittable(openURL, timeout: 5)
         let urlField = app.textFields["console-open-url-field"]
-        XCTAssertTrue(urlField.waitForExistence(timeout: 5))
-        urlField.tap()
+        tapWhenHittable(urlField, timeout: 5)
         urlField.typeText("javascript:alert(1)")
-        app.buttons["console-sheet-submit"].tap()
+        tapWhenHittable(app.buttons["console-sheet-submit"], timeout: 5)
         let errorText = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS[c] %@", "not allowed")).firstMatch
         XCTAssertTrue(errorText.waitForExistence(timeout: 5), "Blocked URL schemes must show a validation error")
-        app.buttons["Close"].firstMatch.tap()
+        let close = app.buttons["Close"].firstMatch
+        tapWhenHittable(close, timeout: 5)
+        XCTAssertTrue(waitForDisappearance(close, timeout: 5))
 
         // Respring asks for confirmation naming the device
         let respring = app.buttons["console-respring"]
         scrollToElement(respring, in: app)
-        respring.tap()
-        XCTAssertTrue(app.buttons["Cancel"].firstMatch.waitForExistence(timeout: 5), "Respring must show a confirmation dialog")
-        app.buttons["Cancel"].firstMatch.tap()
+        tapWhenHittable(respring, timeout: 5)
+        let cancel = app.buttons["Cancel"].firstMatch
+        tapWhenHittable(cancel, timeout: 5, "Respring must show a confirmation dialog")
+        XCTAssertTrue(waitForDisappearance(cancel, timeout: 5))
     }
 
-    @MainActor
     private func scrollToElement(_ element: XCUIElement, in app: XCUIApplication) {
         var attempts = 0
         while (!element.exists || !element.isHittable) && attempts < 8 {
