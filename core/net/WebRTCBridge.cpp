@@ -184,6 +184,9 @@ extern "C" bool rctl_webrtc_controller_operations_current(const char *owner) {
 static double g_ownerInputBusyUntil = 0;
 static std::set<int> g_ownerContacts;
 static std::set<std::pair<int,int>> g_ownerKeys;
+// Permanent retirement during real session teardown: fences SpringBoard via
+// RCTL_MSG_GUEST_END / RCTL_Q_GUEST_END and marks the session retiring so
+// `closed` is acknowledged only after held input is confirmed released.
 static void release_guest_input_locked(const std::shared_ptr<Session> &session) {
     if (!session || !session->guestInput) return;
     g_guestRetiring.insert(session->id);
@@ -191,6 +194,25 @@ static void release_guest_input_locked(const std::shared_ptr<Session> &session) 
     if (auto endCb = g_guest_end_cb.load(std::memory_order_acquire)) (void)endCb(session->id.c_str(), false);
     session->guestInput->release([](int,int,double,double){}, [](int,int,int){});
     if (g_guestInputOwner == session->id) g_guestInputOwner.clear();
+}
+// Temporary preemption when owner input takes priority over a live guest
+// session: releases only this guest's held touches/keys through the normal
+// guest-input IPC stream without retiring, tombstoning, or closing the session.
+static void preempt_guest_input_locked(const std::shared_ptr<Session> &session, double now) {
+    if (!session || !session->guestInput) return;
+    auto eventCb = g_guest_event_cb.load(std::memory_order_acquire);
+    const bool forward = eventCb && session->lease && session->lease->authorized(now);
+    const double deadline = forward ? session->lease->expiresAt : 0;
+    const std::string &id = session->id;
+    session->guestInput->releaseHeld(
+        [&](int phase, int finger, double x, double y) {
+            if (forward) eventCb(id.c_str(), deadline, 0, phase, finger, 0, x, y);
+        },
+        [&](int page, int usage, int down) {
+            if (forward) eventCb(id.c_str(), deadline, 1, page, usage, down, 0, 0);
+        });
+    session->guestInput->feedbackAt = now;
+    if (g_guestInputOwner == id) g_guestInputOwner.clear();
 }
 // A successful exact-generation IPC fence also proves earlier queued guest
 // releases. Snapshot before issuing it: concurrent later retirements remain pending.
@@ -203,18 +225,26 @@ static bool guest_input_fence(const std::string &id) {
     return true;
 }
 extern "C" void rctl_webrtc_owner_input_override(void) {
-    std::vector<std::shared_ptr<rtc::DataChannel>> feedback;
+    std::shared_ptr<Session> preempted;
     {
         std::lock_guard<std::mutex> lk(g_mtx);
-        g_ownerInputBusyUntil = authorization_now() + 2;
+        const double now = authorization_now();
+        g_ownerInputBusyUntil = now + 2;
         auto it = g_sessions.find(g_guestInputOwner);
-        if (it != g_sessions.end()) {
-            if (it->second->stateDc) feedback.push_back(it->second->stateDc);
-            release_guest_input_locked(it->second);
+        if (it != g_sessions.end() && it->second && it->second->guestInput) {
+            preempt_guest_input_locked(it->second, now);
+            if (it->second->stateDc) preempted = it->second;
         }
     }
-    for (auto &channel : feedback) {
-        try { if (channel->isOpen() && channel->bufferedAmount() < 4096) channel->send(std::string("{\"input_blocked\":true}")); } catch (...) {}
+    if (preempted) {
+        std::lock_guard<std::mutex> gate(preempted->sendGate);
+        if (authorized(preempted->lease) && preempted->stateDc) {
+            try {
+                if (preempted->stateDc->isOpen() && preempted->stateDc->bufferedAmount() < 4096) {
+                    preempted->stateDc->send(std::string("{\"input_busy\":true}"));
+                }
+            } catch (...) {}
+        }
     }
 }
 extern "C" void rctl_webrtc_owner_input_event(int kind, int a, int b, int c) {
@@ -1693,16 +1723,17 @@ static void authorization_tick(double now) {
         retiring.insert(g_closedOwed.begin(),g_closedOwed.end());
     }
     for(const auto &id:retiring) {
-        bool operationsPending=false,controllerPending=false,inputPending=false,destroying=false,owed=false;
+        bool operationsPending=false,controllerPending=false,inputPending=false,destroying=false,owed=false,alive=false;
         {
             std::lock_guard<std::mutex> lock(g_mtx);
             destroying=g_operationsDestroying.count(id)!=0;
+            alive=g_sessions.count(id)!=0;
             operationsPending=g_guestOperationsRetiring.count(id)!=0;
             controllerPending=g_controllerOperationsRetiring.count(id)!=0;
             inputPending=g_guestRetiring.count(id)!=0;
             owed=g_closedOwed.count(id)!=0;
         }
-        if(destroying || (!operationsPending && !controllerPending && !inputPending && !owed))continue;
+        if(destroying || alive || (!operationsPending && !controllerPending && !inputPending && !owed))continue;
         if(operationsPending) {
             auto opsEnd = g_guest_operations_end.load(std::memory_order_acquire);
             if(!opsEnd || !opsEnd(id.c_str()))continue;

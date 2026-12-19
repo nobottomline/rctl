@@ -9,6 +9,7 @@
 #include "ipc/Ipc.h"
 #include "net/HttpHeaders.h"
 #include "net/HttpStreamServer.h"
+#include "net/AtomicFileWrite.h"
 #include "net/Term.h"
 #include "net/MpegTsRecorder.h"
 #include "net/CameraIngest.h"
@@ -40,6 +41,7 @@ extern "C" void rctl_webrtc_handle_local_signal(const char *, const char *) {}
 extern "C" void rctl_webrtc_close_owner(void *) {}
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -297,10 +299,26 @@ struct CamSync {
 static CamSync g_cam_sync;
 
 static char *reg_rest_handler(void *, const char *, const char *, const char *path,
-                              const char *, const char *, int, int *status,
+                              const char *query, const char *body, int body_len, int *status,
                               int *, const char **) {
     *status = 200;
     if (!strcmp(path, "/v1/ping")) return strdup("{\"ok\":true}");
+    if (!strcmp(path, "/v1/push")) {
+        const char *p = query ? strstr(query, "path=") : nullptr;
+        if (!p || (p != query && p[-1] != '&')) {
+            *status = 400;
+            return strdup("{\"error\":\"path required\"}");
+        }
+        const char *val = p + 5;
+        const char *end = strchr(val, '&');
+        std::string target = end ? std::string(val, (size_t)(end - val)) : std::string(val);
+        const auto rc = rctl::fs::atomicWriteFile(target.c_str(), body, body_len > 0 ? (size_t)body_len : 0);
+        if (rc == rctl::fs::AtomicWriteStatus::CannotOpen) { *status = 500; return strdup("{\"error\":\"cannot write\"}"); }
+        if (rc != rctl::fs::AtomicWriteStatus::Ok) { *status = 500; return strdup("{\"error\":\"write failed\"}"); }
+        char out[96];
+        snprintf(out, sizeof(out), "{\"ok\":true,\"bytes\":%d}", body_len);
+        return strdup(out);
+    }
     if (!strcmp(path, "/v1/slow_camera")) {
         std::unique_lock<std::mutex> lk(g_cam_sync.mtx);
         g_cam_sync.waiting++;
@@ -514,6 +532,175 @@ static void test_http_server_regression() {
         sep = resp.find("\r\n\r\n");
         CHECK(sep != std::string::npos && resp.find("Content-Length: 0\r\n") != std::string::npos);
         CHECK(resp.size() == sep + 4);
+    }
+
+    // 3c2. Legacy /v1/pull streams through bounded writev/read while preserving
+    // its 64 MiB limit, status codes, JSON error bodies, and response headers.
+    {
+        auto pull_expect = [&](const std::string &target, const char *expect_status, const char *expect_body) {
+            int fd = connect_loopback_port(port);
+            CHECK(fd >= 0);
+            std::string req = "GET " + target + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+            CHECK(send_all_sock(fd, req.data(), req.size()));
+            std::string resp = recv_all_http(fd);
+            close(fd);
+            size_t sep = resp.find("\r\n\r\n");
+            CHECK(sep != std::string::npos);
+            CHECK(resp.find(expect_status) != std::string::npos);
+            CHECK(resp.substr(0, sep).find("Content-Type: application/json\r\n") != std::string::npos);
+            CHECK(resp.substr(sep + 4) == expect_body);
+        };
+
+        pull_expect("/v1/pull", "400 Bad Request", "{\"error\":\"path required\"}");
+        pull_expect("/v1/pull?other=1", "400 Bad Request", "{\"error\":\"path required\"}");
+        pull_expect("/v1/pull?path=%00bad", "400 Bad Request", "{\"error\":\"invalid path\"}");
+        pull_expect("/v1/pull?path=%2", "400 Bad Request", "{\"error\":\"invalid path\"}");
+        pull_expect("/v1/pull?path=/tmp/rctl-definitely-missing-file-xyz", "404 Not Found", "{\"error\":\"not found\"}");
+        pull_expect("/v1/pull?path=" + g_tmp_dir, "400 Bad Request", "{\"error\":\"is a directory\"}");
+
+        // Unreadable regular file -> 500 cannot open (when running non-root)
+        if (geteuid() != 0) {
+            std::string noaccess = make_tmp_path("pull-noaccess.bin");
+            int nfd = open(noaccess.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0000);
+            CHECK(nfd >= 0);
+            close(nfd);
+            pull_expect("/v1/pull?path=" + noaccess, "500 Internal Server Error", "{\"error\":\"cannot open\"}");
+            chmod(noaccess.c_str(), 0600);
+            unlink(noaccess.c_str());
+        }
+
+        // Non-regular FIFO must fail fast without blocking on open()
+        std::string fifo_path = make_tmp_path("pull.fifo");
+        CHECK(mkfifo(fifo_path.c_str(), 0600) == 0);
+        pull_expect("/v1/pull?path=" + fifo_path, "400 Bad Request", "{\"error\":\"not a regular file\"}");
+        pull_expect("/v1/pull_stream?path=" + fifo_path, "400 Bad Request", "{\"error\":\"not a regular file\"}");
+        unlink(fifo_path.c_str());
+
+        // > 64 MiB rejected with exact status and error body before reading
+        std::string big_path = make_tmp_path("pull-over64m.bin");
+        int bfd = open(big_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        CHECK(bfd >= 0);
+        CHECK(ftruncate(bfd, (off_t)(64 << 20) + 1) == 0);
+        close(bfd);
+        pull_expect("/v1/pull?path=" + big_path, "400 Bad Request", "{\"error\":\"too large (>64MB)\"}");
+        unlink(big_path.c_str());
+
+        // Multi-chunk binary file (3 MiB + 137 B): exact bytes, octet-stream, no Content-Disposition
+        std::string fpath_str = make_tmp_path("pull-dl.bin");
+        int tmpfd = open(fpath_str.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        CHECK(tmpfd >= 0);
+        const size_t sz = (3u << 20) + 137;
+        std::vector<uint8_t> expected(sz);
+        for (size_t i = 0; i < sz; i++) expected[i] = (uint8_t)((i * 97 + 13) & 0xFF);
+        CHECK(write(tmpfd, expected.data(), expected.size()) == (ssize_t)expected.size());
+        close(tmpfd);
+
+        int fd = connect_loopback_port(port);
+        CHECK(fd >= 0);
+        std::string req = "GET /v1/pull?path=" + fpath_str + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+        CHECK(send_all_sock(fd, req.data(), req.size()));
+        std::string resp = recv_all_http(fd);
+        close(fd);
+        unlink(fpath_str.c_str());
+
+        size_t sep = resp.find("\r\n\r\n");
+        CHECK(sep != std::string::npos);
+        std::string hdrs = resp.substr(0, sep);
+        CHECK(hdrs.find("HTTP/1.1 200 OK\r\n") == 0);
+        CHECK(hdrs.find("Content-Type: application/octet-stream\r\n") != std::string::npos);
+        CHECK(hdrs.find("Content-Length: " + std::to_string(sz) + "\r\n") != std::string::npos);
+        CHECK(hdrs.find("Content-Disposition:") == std::string::npos);
+        std::string body = resp.substr(sep + 4);
+        CHECK(body.size() == expected.size());
+        CHECK(memcmp(body.data(), expected.data(), expected.size()) == 0);
+
+        // 0-byte empty file on /v1/pull
+        std::string epath = make_tmp_path("pull-empty.bin");
+        int efd = open(epath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        CHECK(efd >= 0);
+        close(efd);
+        fd = connect_loopback_port(port);
+        CHECK(fd >= 0);
+        req = "GET /v1/pull?path=" + epath + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+        CHECK(send_all_sock(fd, req.data(), req.size()));
+        resp = recv_all_http(fd);
+        close(fd);
+        unlink(epath.c_str());
+        sep = resp.find("\r\n\r\n");
+        CHECK(sep != std::string::npos);
+        CHECK(resp.find("HTTP/1.1 200 OK\r\n") == 0);
+        CHECK(resp.substr(0, sep).find("Content-Type: application/octet-stream\r\n") != std::string::npos);
+        CHECK(resp.substr(0, sep).find("Content-Length: 0\r\n") != std::string::npos);
+        CHECK(resp.size() == sep + 4);
+
+        // Exact 64 MiB boundary streams cleanly in bounded chunks
+        std::string max_path = make_tmp_path("pull-exact64m.bin");
+        int mfd = open(max_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        CHECK(mfd >= 0);
+        const off_t exact64m = (off_t)(64 << 20);
+        CHECK(ftruncate(mfd, exact64m) == 0);
+        // Stamp last byte so we prove EOF byte arrived intact
+        uint8_t tail_byte = 0xA7;
+        CHECK(pwrite(mfd, &tail_byte, 1, exact64m - 1) == 1);
+        close(mfd);
+
+        fd = connect_loopback_port(port);
+        CHECK(fd >= 0);
+        req = "GET /v1/pull?path=" + max_path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+        CHECK(send_all_sock(fd, req.data(), req.size()));
+        std::string hdr_buf;
+        uint64_t body_bytes = 0;
+        uint8_t last_seen = 0;
+        bool parsed_hdr = false;
+        char chunk[32768];
+        for (;;) {
+            ssize_t r = recv(fd, chunk, sizeof(chunk), 0);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            if (!parsed_hdr) {
+                hdr_buf.append(chunk, (size_t)r);
+                size_t hsep = hdr_buf.find("\r\n\r\n");
+                if (hsep != std::string::npos) {
+                    parsed_hdr = true;
+                    CHECK(hdr_buf.find("HTTP/1.1 200 OK\r\n") == 0);
+                    CHECK(hdr_buf.substr(0, hsep).find("Content-Length: 67108864\r\n") != std::string::npos);
+                    size_t rem_len = hdr_buf.size() - (hsep + 4);
+                    if (rem_len > 0) {
+                        body_bytes += rem_len;
+                        last_seen = (uint8_t)hdr_buf.back();
+                    }
+                    hdr_buf.clear();
+                }
+            } else {
+                body_bytes += (uint64_t)r;
+                last_seen = (uint8_t)chunk[r - 1];
+            }
+        }
+        close(fd);
+        unlink(max_path.c_str());
+        CHECK(parsed_hdr && body_bytes == (uint64_t)exact64m && last_seen == tail_byte);
+
+        // End-to-end HTTP POST /v1/push with binary NUL bytes
+        std::string push_path = make_tmp_path("http-push.bin");
+        const char push_payload[] = { '\x01', '\x00', '\xFF', '\x42', '\x00', '\x7F' };
+        std::string push_hdr = "POST /v1/push?path=" + push_path +
+            " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 6\r\nConnection: close\r\n\r\n";
+        fd = connect_loopback_port(port);
+        CHECK(fd >= 0);
+        CHECK(send_all_sock(fd, push_hdr.data(), push_hdr.size()));
+        CHECK(send_all_sock(fd, push_payload, sizeof(push_payload)));
+        resp = recv_all_http(fd);
+        close(fd);
+        CHECK(resp.find("HTTP/1.1 200 OK\r\n") == 0);
+        CHECK(resp.find("{\"ok\":true,\"bytes\":6}") != std::string::npos);
+        int pfd = open(push_path.c_str(), O_RDONLY | O_CLOEXEC);
+        CHECK(pfd >= 0);
+        char readback[16] = {};
+        CHECK(read(pfd, readback, sizeof(readback)) == (ssize_t)sizeof(push_payload));
+        close(pfd);
+        CHECK(memcmp(readback, push_payload, sizeof(push_payload)) == 0);
+        unlink(push_path.c_str());
+        send_raw_expect("POST /v1/push HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n", "400 Bad Request");
     }
 
     // 3d. Stalled /stream client never stalls fast /stream client or REST
@@ -1063,6 +1250,199 @@ static void test_destructive_concurrency() {
     puts("[PASS] destructive actions concurrency regression");
 }
 
+// ============================================================================
+// 8. Atomic /v1/push file write regression (private temp, fsync, rename, cleanup)
+// ============================================================================
+struct AtomicPushHookState {
+    std::vector<std::string> order;
+    size_t write_limit = SIZE_MAX;
+    size_t written_total = 0;
+    bool fail_write_enospc = false;
+    bool fail_fsync = false;
+    bool fail_rename = false;
+    mode_t mode_during_write = 0;
+    mode_t mode_at_rename = 0;
+};
+static AtomicPushHookState *g_push_hooks = nullptr;
+
+static ssize_t hook_push_write(int fd, const void *buf, size_t len) {
+    auto *h = g_push_hooks;
+    struct stat st = {};
+    if (fstat(fd, &st) == 0 && h->mode_during_write == 0) {
+        h->mode_during_write = st.st_mode & 07777;
+    }
+    h->order.push_back("write");
+    if (h->fail_write_enospc) {
+        if (h->written_total >= h->write_limit) {
+            errno = ENOSPC;
+            return -1;
+        }
+        size_t allow = std::min(len, h->write_limit - h->written_total);
+        ssize_t n = ::write(fd, buf, allow);
+        if (n > 0) h->written_total += (size_t)n;
+        return n;
+    }
+    ssize_t n = ::write(fd, buf, len);
+    if (n > 0) h->written_total += (size_t)n;
+    return n;
+}
+
+static int hook_push_fsync(int fd) {
+    auto *h = g_push_hooks;
+    h->order.push_back("fsync");
+    if (h->fail_fsync) {
+        errno = EIO;
+        return -1;
+    }
+    return ::fsync(fd);
+}
+
+static int hook_push_renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath) {
+    auto *h = g_push_hooks;
+    h->order.push_back("renameat");
+    struct stat st = {};
+    if (fstatat(olddirfd, oldpath, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        h->mode_at_rename = st.st_mode & 07777;
+    }
+    if (h->fail_rename) {
+        errno = EIO;
+        return -1;
+    }
+    return ::renameat(olddirfd, oldpath, newdirfd, newpath);
+}
+
+static std::vector<std::string> list_dir_names(const std::string &dir_path) {
+    std::vector<std::string> names;
+    DIR *d = opendir(dir_path.c_str());
+    CHECK(d != nullptr);
+    while (struct dirent *e = readdir(d)) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        names.emplace_back(e->d_name);
+    }
+    closedir(d);
+    return names;
+}
+
+static std::string read_whole_file(const std::string &path) {
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0);
+    std::string out;
+    char buf[4096];
+    for (;;) {
+        ssize_t r = read(fd, buf, sizeof(buf));
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        out.append(buf, (size_t)r);
+    }
+    close(fd);
+    return out;
+}
+
+static void test_atomic_push_regression() {
+    std::string dir = make_tmp_path("atomic-push");
+    CHECK(mkdir(dir.c_str(), 0700) == 0);
+
+    // 8a. Permission helper strips setuid, setgid, and sticky bits while keeping rwx.
+    CHECK(rctl::fs::atomicWriteMode(false, 0) == 0644);
+    CHECK(rctl::fs::atomicWriteMode(true, 0100600) == 0600);
+    CHECK(rctl::fs::atomicWriteMode(true, 0100750) == 0750);
+    CHECK(rctl::fs::atomicWriteMode(true, 0104755) == 0755);
+    CHECK(rctl::fs::atomicWriteMode(true, 0102755) == 0755);
+    CHECK(rctl::fs::atomicWriteMode(true, 0106755) == 0755);
+    CHECK(rctl::fs::atomicWriteMode(true, 0101755) == 0755);
+    CHECK(rctl::fs::atomicWriteMode(true, 0107777) == 0777);
+
+    // 8b. New binary file (with NULs): created private 0600 during write,
+    // fsynced before renameat, final mode 0644, zero leftover temp files.
+    std::string file = dir + "/target.bin";
+    const char payload1[] = { 'A', '\0', 'B', '\xFF', 'C' };
+    AtomicPushHookState hooks;
+    g_push_hooks = &hooks;
+    rctl::fs::AtomicWriteOps ops = { hook_push_write, hook_push_fsync, hook_push_renameat };
+    CHECK(rctl::fs::atomicWriteFile(file.c_str(), payload1, sizeof(payload1), &ops) == rctl::fs::AtomicWriteStatus::Ok);
+    CHECK(hooks.mode_during_write == 0600);
+    CHECK(hooks.mode_at_rename == 0644);
+    CHECK(hooks.order.size() == 3 && hooks.order[0] == "write" &&
+          hooks.order[1] == "fsync" && hooks.order[2] == "renameat");
+    CHECK(read_whole_file(file) == std::string(payload1, sizeof(payload1)));
+    struct stat st = {};
+    CHECK(lstat(file.c_str(), &st) == 0 && (st.st_mode & 07777) == 0644);
+    CHECK(list_dir_names(dir) == std::vector<std::string>({"target.bin"}));
+
+    // 8c. Overwrite existing file preserves mode/owner and strips sticky/special bits.
+    CHECK(chmod(file.c_str(), 01750) == 0);
+    CHECK(lstat(file.c_str(), &st) == 0);
+    const uid_t orig_uid = st.st_uid;
+    const gid_t orig_gid = st.st_gid;
+    const std::string payload2 = "updated-content-payload";
+    hooks = AtomicPushHookState();
+    CHECK(rctl::fs::atomicWriteFile(file.c_str(), payload2.data(), payload2.size(), &ops) == rctl::fs::AtomicWriteStatus::Ok);
+    CHECK(hooks.mode_during_write == 0600);
+    CHECK(hooks.mode_at_rename == 0750);
+    CHECK(lstat(file.c_str(), &st) == 0);
+    CHECK((st.st_mode & 07777) == 0750);
+    CHECK(st.st_uid == orig_uid && st.st_gid == orig_gid);
+    CHECK(read_whole_file(file) == payload2);
+    CHECK(list_dir_names(dir) == std::vector<std::string>({"target.bin"}));
+
+    // 8d. Mid-write ENOSPC leaves existing target intact and removes temp file.
+    hooks = AtomicPushHookState();
+    hooks.fail_write_enospc = true;
+    hooks.write_limit = 4;
+    const std::string partial_attempt = "replacement-that-hits-enospc";
+    errno = 0;
+    CHECK(rctl::fs::atomicWriteFile(file.c_str(), partial_attempt.data(), partial_attempt.size(), &ops) ==
+          rctl::fs::AtomicWriteStatus::WriteFailed);
+    CHECK(errno == ENOSPC);
+    CHECK(read_whole_file(file) == payload2);
+    CHECK(lstat(file.c_str(), &st) == 0 && (st.st_mode & 07777) == 0750);
+    CHECK(list_dir_names(dir) == std::vector<std::string>({"target.bin"}));
+
+    // 8e. fsync failure leaves existing target intact and removes temp file.
+    hooks = AtomicPushHookState();
+    hooks.fail_fsync = true;
+    CHECK(rctl::fs::atomicWriteFile(file.c_str(), partial_attempt.data(), partial_attempt.size(), &ops) ==
+          rctl::fs::AtomicWriteStatus::WriteFailed);
+    CHECK(read_whole_file(file) == payload2);
+    CHECK(list_dir_names(dir) == std::vector<std::string>({"target.bin"}));
+
+    // 8f. renameat failure leaves existing target intact and removes temp file.
+    hooks = AtomicPushHookState();
+    hooks.fail_rename = true;
+    CHECK(rctl::fs::atomicWriteFile(file.c_str(), partial_attempt.data(), partial_attempt.size(), &ops) ==
+          rctl::fs::AtomicWriteStatus::WriteFailed);
+    CHECK(read_whole_file(file) == payload2);
+    CHECK(list_dir_names(dir) == std::vector<std::string>({"target.bin"}));
+    g_push_hooks = nullptr;
+
+    // 8g. 0-byte empty upload succeeds and preserves existing 0600 mode.
+    CHECK(chmod(file.c_str(), 0600) == 0);
+    CHECK(rctl::fs::atomicWriteFile(file.c_str(), nullptr, 0) == rctl::fs::AtomicWriteStatus::Ok);
+    CHECK(read_whole_file(file).empty());
+    CHECK(lstat(file.c_str(), &st) == 0 && (st.st_mode & 07777) == 0600);
+    CHECK(list_dir_names(dir) == std::vector<std::string>({"target.bin"}));
+
+    // 8h. Directory, symlink, missing parent, and invalid paths fail closed without temps.
+    std::string subdir = dir + "/sub";
+    CHECK(mkdir(subdir.c_str(), 0700) == 0);
+    CHECK(rctl::fs::atomicWriteFile(subdir.c_str(), "x", 1) == rctl::fs::AtomicWriteStatus::CannotOpen);
+    std::string link_path = dir + "/sym";
+    CHECK(symlink(file.c_str(), link_path.c_str()) == 0);
+    CHECK(rctl::fs::atomicWriteFile(link_path.c_str(), "x", 1) == rctl::fs::AtomicWriteStatus::CannotOpen);
+    CHECK(lstat(link_path.c_str(), &st) == 0 && S_ISLNK(st.st_mode));
+    CHECK(read_whole_file(file).empty());
+    CHECK(rctl::fs::atomicWriteFile((dir + "/no-such-parent/f").c_str(), "x", 1) ==
+          rctl::fs::AtomicWriteStatus::CannotOpen);
+    CHECK(rctl::fs::atomicWriteFile((dir + "/").c_str(), "x", 1) == rctl::fs::AtomicWriteStatus::CannotOpen);
+    CHECK(rctl::fs::atomicWriteFile("", "x", 1) == rctl::fs::AtomicWriteStatus::CannotOpen);
+
+    unlink(link_path.c_str());
+    rmdir(subdir.c_str());
+    unlink(file.c_str());
+    rmdir(dir.c_str());
+    puts("[PASS] atomic /v1/push write regression (temp 0600, fsync->rename, mode/setid, ENOSPC/EIO cleanup)");
+}
+
 int main() {
     @autoreleasepool {
         signal(SIGPIPE, SIG_IGN);
@@ -1079,6 +1459,7 @@ int main() {
         test_camera_ingest_regression();
         test_media_search_regression();
         test_destructive_concurrency();
+        test_atomic_push_regression();
 
         [[NSFileManager defaultManager] removeItemAtPath:[NSString stringWithUTF8String:g_tmp_dir.c_str()] error:nil];
         puts("ALL DAEMON REGRESSION TESTS PASSED!");

@@ -69,12 +69,18 @@ struct GuestInputState {
         return true;
     }
 
-    template<class Touch, class Key> void release(Touch touch, Key key) {
-        disabled = true;
+    // Release held touches/keys without disabling the session (used when owner
+    // input temporarily preempts a live guest).
+    template<class Touch, class Key> void releaseHeld(Touch touch, Key key) {
         for (const auto &value : contacts) touch(2, value.first, value.second.x, value.second.y);
         for (const auto &value : keys) key(value.first, value.second, 0);
         contacts.clear();
         keys.clear();
+    }
+
+    template<class Touch, class Key> void release(Touch touch, Key key) {
+        disabled = true;
+        releaseHeld(touch, key);
     }
 };
 
