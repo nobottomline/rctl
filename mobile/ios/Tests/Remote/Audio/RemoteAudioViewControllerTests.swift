@@ -95,7 +95,7 @@ final class RemoteAudioViewControllerTests: XCTestCase {
     func testRelayPresentationExplainsLocalOnlyLanes() {
         let controller = makeController(AudioTestContext.relay, api: nil)
         let presentation = RemoteAudioPresentation(controller)
-        XCTAssertEqual(presentation.listen.detail, "Local network only")
+        XCTAssertEqual(presentation.listen.detail, "Update device")
         XCTAssertFalse(presentation.listen.isEnabled)
         XCTAssertFalse(presentation.room.isEnabled)
         XCTAssertFalse(presentation.speaker.isEnabled)

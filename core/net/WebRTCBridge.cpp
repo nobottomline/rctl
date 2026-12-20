@@ -68,8 +68,8 @@ static std::atomic<void (*)(bool)> g_viewer_cb{nullptr};
 static std::atomic<void (*)(bool)> g_camera_viewer_cb{nullptr};
 static std::atomic<void (*)(void)> g_keyframe_cb{nullptr};
 static std::atomic<void (*)(void)> g_camera_keyframe_cb{nullptr};
-static std::atomic<void (*)(int, int, double, double)> g_touch_cb{nullptr};
-static std::atomic<void (*)(int, int, int)> g_key_cb{nullptr};
+static std::atomic<bool (*)(int, int, double, double)> g_touch_cb{nullptr};
+static std::atomic<bool (*)(int, int, int)> g_key_cb{nullptr};
 static std::atomic<void (*)(const char *, double, int, int, int, int, double, double)> g_guest_event_cb{nullptr};
 static std::atomic<bool (*)(const char *, bool)> g_guest_end_cb{nullptr};
 static std::atomic<rctl_pointer_request> g_pointer_cb{nullptr};
@@ -115,6 +115,7 @@ struct AuthorizedOpen {
     // Controller identity v1: the relay-attested principal of a native
     // controller open, or empty (the session owns its resources alone).
     std::string principal;
+    bool opened = false;
 };
 static std::map<std::string, AuthorizedOpen> g_authorizations;
 static void authorization_tick(double now);
@@ -150,8 +151,8 @@ struct Session {
     // later channel, unlike a pointer whose address may be reused.
     uint64_t filesId = 0;
     std::shared_ptr<rtc::DataChannel> guestOperations;
-    // Scoped native controller operations (controller-operations v1). Only a
-    // lease-bound controller screen session has one; its scopes come from the
+    // Scoped native controller operations (controller-operations v1). Lease-bound
+    // controller screen and camera sessions have one; its scopes come from the
     // protected open envelope.
     std::shared_ptr<rtc::DataChannel> controllerOperations;
     // controller-transfer v2 and, with the terminal scope, controller-terminal
@@ -180,9 +181,22 @@ struct Session {
     bool inputText = false;
     std::shared_ptr<rtc::DataChannel> micIn;
     std::shared_ptr<rtc::DataChannel> roomMic;
+    // Non-guest held contacts/keys on this session's `control` channel
+    // (guarded by g_mtx), released on control-channel close or teardown so
+    // disconnect/revocation never leaves touches or keys stuck in SpringBoard.
+    std::map<int, std::pair<double, double>> ownerContacts;
+    std::set<std::pair<int, int>> ownerKeys;
+    bool ownerInputReleaseQueued = false;
     std::shared_ptr<rtc::DataChannel> stateDc;
 };
 static std::map<std::string, std::shared_ptr<Session>> g_sessions;
+static std::vector<std::weak_ptr<Session>> g_ownerInputReleasePending;
+static std::condition_variable g_ownerInputReleaseCv;
+// Serializes non-guest touch/key ownership checks + callback emission across
+// `control->onMessage` and `release_owner_input`, so a delayed release from a
+// closing session can never reorder after a new `down` from another session.
+// Lock order: always acquire g_ownerInputEmitMtx BEFORE g_mtx.
+static std::mutex g_ownerInputEmitMtx;
 static std::string g_guestInputOwner;
 static std::set<std::string> g_guestRetiring;
 static std::set<std::string> g_guestOperationsRetiring;
@@ -273,6 +287,11 @@ extern "C" bool rctl_webrtc_controller_principal_camera_live(const char *owner) 
 static double g_ownerInputBusyUntil = 0;
 static std::set<int> g_ownerContacts;
 static std::set<std::pair<int,int>> g_ownerKeys;
+// Contacts and HID keys currently held by non-WebRTC (HTTP/REST) owner input,
+// guarded by g_mtx, so a closing WebRTC session never emits `up` for an input
+// still held by an HTTP/LAN client.
+static std::set<int> g_externalOwnerContacts;
+static std::set<std::pair<int,int>> g_externalOwnerKeys;
 // Permanent retirement during real session teardown: fences SpringBoard via
 // RCTL_MSG_GUEST_END / RCTL_Q_GUEST_END and marks the session retiring so
 // `closed` is acknowledged only after held input is confirmed released.
@@ -340,10 +359,105 @@ extern "C" void rctl_webrtc_owner_input_event(int kind, int a, int b, int c) {
     rctl_webrtc_owner_input_override();
     std::lock_guard<std::mutex> lk(g_mtx);
     if (kind == 0 && b >= 0 && b <= 10) {
-        if (a == 0) g_ownerContacts.insert(b); else if (a == 2) g_ownerContacts.erase(b);
-    } else if (kind == 1 && ((a == 7 && b >= 4 && b <= 231) ||
-                           (a == 12 && (b == 0x30 || b == 0x40 || b == 0xe9 || b == 0xea)))) {
-        if (c == 1) g_ownerKeys.insert({a,b}); else if (c == 0) g_ownerKeys.erase({a,b});
+        if (a == 0 || a == 1) {
+            g_ownerContacts.insert(b);
+        } else if (a == 2) {
+            bool held = g_externalOwnerContacts.count(b) != 0;
+            for (const auto &other : g_sessions) {
+                if (held) break;
+                if (other.second && other.second->ownerContacts.count(b)) held = true;
+            }
+            if (!held) g_ownerContacts.erase(b);
+        }
+    } else if (kind == 1 && a >= 0 && a <= 0xFFFF && b >= 0 && b <= 0xFFFF &&
+               a != 0xF0 && a != 0xF1 && a != 0xF2) {
+        const std::pair<int, int> key{a, b};
+        if (c == 1) {
+            if (g_ownerKeys.size() < 256) g_ownerKeys.insert(key);
+        } else if (c == 0) {
+            bool held = g_externalOwnerKeys.count(key) != 0;
+            for (const auto &other : g_sessions) {
+                if (held) break;
+                if (other.second && other.second->ownerKeys.count(key)) held = true;
+            }
+            if (!held) g_ownerKeys.erase(key);
+        }
+    }
+}
+
+extern "C" void rctl_webrtc_owner_input_emit_touch(int phase, int finger, double x, double y,
+                                                   bool (*emit)(void *ctx, int phase, int finger, double x, double y),
+                                                   void *ctx) {
+    rctl_webrtc_owner_input_override();
+    std::lock_guard<std::mutex> emitLk(g_ownerInputEmitMtx);
+    if (phase == 2) {
+        bool heldBySession = false;
+        if (finger >= 0 && finger <= 10) {
+            std::lock_guard<std::mutex> lk(g_mtx);
+            g_externalOwnerContacts.erase(finger);
+            for (const auto &other : g_sessions) {
+                if (other.second && other.second->ownerContacts.count(finger)) {
+                    heldBySession = true;
+                    break;
+                }
+            }
+            if (!heldBySession) g_ownerContacts.erase(finger);
+        }
+        if (!heldBySession && emit) (void)emit(ctx, phase, finger, x, y);
+        return;
+    }
+    const bool sent = emit ? emit(ctx, phase, finger, x, y) : true;
+    if (sent && finger >= 0 && finger <= 10 && (phase == 0 || phase == 1)) {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        g_externalOwnerContacts.insert(finger);
+        g_ownerContacts.insert(finger);
+    }
+}
+
+extern "C" void rctl_webrtc_owner_input_emit_key(int page, int usage, int down,
+                                                 bool (*emit)(void *ctx, int page, int usage, int down),
+                                                 void *ctx) {
+    rctl_webrtc_owner_input_override();
+    std::lock_guard<std::mutex> emitLk(g_ownerInputEmitMtx);
+    const bool releasable = (page >= 0 && page <= 0xFFFF && usage >= 0 && usage <= 0xFFFF &&
+                             page != 0xF0 && page != 0xF1 && page != 0xF2);
+    if (releasable && down == 0) {
+        bool heldBySession = false;
+        {
+            std::lock_guard<std::mutex> lk(g_mtx);
+            const std::pair<int, int> key{page, usage};
+            g_externalOwnerKeys.erase(key);
+            for (const auto &other : g_sessions) {
+                if (other.second && other.second->ownerKeys.count(key)) {
+                    heldBySession = true;
+                    break;
+                }
+            }
+            if (!heldBySession) g_ownerKeys.erase(key);
+        }
+        if (!heldBySession && emit) (void)emit(ctx, page, usage, down);
+        return;
+    }
+    if (releasable && down == 2) {
+        bool heldByAnyone = false;
+        {
+            std::lock_guard<std::mutex> lk(g_mtx);
+            const std::pair<int, int> key{page, usage};
+            heldByAnyone = g_externalOwnerKeys.count(key) != 0;
+            for (const auto &other : g_sessions) {
+                if (heldByAnyone) break;
+                if (other.second && other.second->ownerKeys.count(key)) heldByAnyone = true;
+            }
+        }
+        if (!heldByAnyone && emit) (void)emit(ctx, page, usage, down);
+        return;
+    }
+    const bool sent = emit ? emit(ctx, page, usage, down) : true;
+    if (sent && releasable && down == 1) {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        const std::pair<int, int> key{page, usage};
+        if (g_externalOwnerKeys.size() < 256) g_externalOwnerKeys.insert(key);
+        if (g_ownerKeys.size() < 256) g_ownerKeys.insert(key);
     }
 }
 
@@ -556,6 +670,90 @@ static std::shared_ptr<Session> take_session_locked(std::map<std::string, std::s
     g_sessions.erase(it);
     return session;
 }
+// Releases held non-guest touches and HID keys owned by `session`. Idempotent
+// across deferred control-channel close and full session teardown. MUST be
+// called WITHOUT g_mtx held.
+static void release_owner_input(const std::shared_ptr<Session> &session) {
+    if (!session || session->guest) return;
+    std::lock_guard<std::mutex> emitLk(g_ownerInputEmitMtx);
+    struct ReleasedContact { int finger; double x, y; };
+    std::vector<ReleasedContact> releaseContacts;
+    std::vector<std::pair<int, int>> releaseKeys;
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        if (session->ownerContacts.empty() && session->ownerKeys.empty()) return;
+        for (const auto &entry : session->ownerContacts) {
+            bool heldElsewhere = g_externalOwnerContacts.count(entry.first) != 0;
+            for (const auto &other : g_sessions) {
+                if (heldElsewhere) break;
+                if (other.second && other.second.get() != session.get() &&
+                    other.second->ownerContacts.count(entry.first)) {
+                    heldElsewhere = true;
+                    break;
+                }
+            }
+            if (!heldElsewhere) {
+                g_ownerContacts.erase(entry.first);
+                releaseContacts.push_back({entry.first, entry.second.first, entry.second.second});
+            }
+        }
+        session->ownerContacts.clear();
+        for (const auto &key : session->ownerKeys) {
+            bool heldElsewhere = g_externalOwnerKeys.count(key) != 0;
+            for (const auto &other : g_sessions) {
+                if (heldElsewhere) break;
+                if (other.second && other.second.get() != session.get() &&
+                    other.second->ownerKeys.count(key)) {
+                    heldElsewhere = true;
+                    break;
+                }
+            }
+            if (!heldElsewhere) {
+                g_ownerKeys.erase(key);
+                releaseKeys.push_back(key);
+            }
+        }
+        session->ownerKeys.clear();
+    }
+    if (!releaseContacts.empty()) {
+        if (auto touchCb = g_touch_cb.load(std::memory_order_acquire)) {
+            for (const auto &c : releaseContacts) touchCb(2, c.finger, c.x, c.y);
+        }
+    }
+    if (!releaseKeys.empty()) {
+        if (auto keyCb = g_key_cb.load(std::memory_order_acquire)) {
+            for (const auto &k : releaseKeys) keyCb(k.first, k.second, 0);
+        }
+    }
+}
+
+// Dedicated worker for deferred owner-input release when only `control` closes.
+// Runs independently of `rctl_webrtc_set_sender` so LAN-only sessions without a
+// configured relay also release held touches/keys immediately without waiting
+// for full session teardown.
+static void ensure_owner_input_release_worker() {
+    static std::once_flag started;
+    std::call_once(started, [] {
+        std::thread([] {
+            for (;;) {
+                std::vector<std::shared_ptr<Session>> batch;
+                {
+                    std::unique_lock<std::mutex> lk(g_mtx);
+                    g_ownerInputReleaseCv.wait(lk, [] { return !g_ownerInputReleasePending.empty(); });
+                    for (const auto &weak : g_ownerInputReleasePending) {
+                        if (auto s = weak.lock()) {
+                            s->ownerInputReleaseQueued = false;
+                            batch.push_back(std::move(s));
+                        }
+                    }
+                    g_ownerInputReleasePending.clear();
+                }
+                for (const auto &s : batch) release_owner_input(s);
+            }
+        }).detach();
+    });
+}
+
 static void destroy_session(std::shared_ptr<Session> dead, bool claimed = false) {
     if (!dead) return;
     auto opsEnd = g_guest_operations_end.load(std::memory_order_acquire);
@@ -608,6 +806,7 @@ static void destroy_session(std::shared_ptr<Session> dead, bool claimed = false)
     // The destroying mark stays until the end of teardown: `closed` must not
     // be acknowledged while media is still retiring or the PeerConnection open.
     if (dead->control) dead->control->resetCallbacks();
+    release_owner_input(dead);
     if (dead->pointer) dead->pointer->resetCallbacks();
     if (dead->pointerMotion) dead->pointerMotion->resetCallbacks();
     if (dead->filesDc) dead->filesDc->resetCallbacks();
@@ -677,8 +876,19 @@ static void owe_closed(const std::string &id) {
 extern "C" void rctl_webrtc_guest_input_unavailable(void) {
     std::vector<std::pair<std::string, std::shared_ptr<Session>>> closing;
     {
+        std::lock_guard<std::mutex> emitLk(g_ownerInputEmitMtx);
         std::lock_guard<std::mutex> lk(g_mtx);
-        g_ownerContacts.clear(); g_ownerKeys.clear(); g_ownerInputBusyUntil = 0;
+        g_ownerContacts.clear();
+        g_ownerKeys.clear();
+        g_externalOwnerContacts.clear();
+        g_externalOwnerKeys.clear();
+        g_ownerInputBusyUntil = 0;
+        for (auto &entry : g_sessions) {
+            if (entry.second && !entry.second->guest) {
+                entry.second->ownerContacts.clear();
+                entry.second->ownerKeys.clear();
+            }
+        }
         for (auto it = g_authorizations.begin(); it != g_authorizations.end();) {
             if (!it->second.guest) { ++it; continue; }
             it->second.lease->retired = true;
@@ -1469,8 +1679,9 @@ static void start_session(const std::string &id, const json &ice, bool camera,
         auto pointer = pc->createDataChannel("pointer");
         sess->pointer = pointer;
         auto pending = std::make_shared<std::atomic<unsigned>>(0);
+        std::weak_ptr<Session> weakSession = sess;
         std::weak_ptr<rtc::DataChannel> weakPointer = pointer;
-        pointer->onMessage([weakPointer, pending, lease](rtc::message_variant msg) {
+        pointer->onMessage([weakSession, weakPointer, pending, lease](rtc::message_variant msg) {
             if (!authorized(lease)) return;
             auto channel = weakPointer.lock();
             if (!channel || !std::holds_alternative<std::string>(msg)) return;
@@ -1481,25 +1692,30 @@ static void start_session(const std::string &id, const json &ice, bool camera,
             // at most two states in flight; a release may overlap them.
             if (pending->fetch_add(1) >= 3) { pending->fetch_sub(1); return; }
             struct ReplyContext {
+                std::weak_ptr<Session> session;
                 std::weak_ptr<rtc::DataChannel> channel;
                 std::shared_ptr<std::atomic<unsigned>> pending;
             };
-            auto *context = new ReplyContext{weakPointer, pending};
+            auto *context = new ReplyContext{weakSession, weakPointer, pending};
             pointerCb(body.data(), body.size(), [](void *raw, const char *reply) {
                 std::unique_ptr<ReplyContext> context((ReplyContext *)raw);
                 context->pending->fetch_sub(1);
-                if (auto channel = context->channel.lock()) {
-                    try {
-                        if (channel->isOpen() && channel->bufferedAmount() < 4096) channel->send(std::string(reply));
-                    } catch (...) {}
-                }
+                auto session = context->session.lock();
+                auto channel = context->channel.lock();
+                if (!session || !channel) return;
+                std::lock_guard<std::mutex> gate(session->sendGate);
+                if (session->mediaRetired.load(std::memory_order_acquire) || !authorized(session->lease)) return;
+                try {
+                    if (channel->isOpen() && channel->bufferedAmount() < 4096) channel->send(std::string(reply));
+                } catch (...) {}
             }, context);
         });
     }
     if (permissions.deviceControl || permissions.inputTouch || permissions.inputKeyboard || permissions.inputButtons) {
         auto control = pc->createDataChannel("control");
         sess->control = control;
-        control->onMessage([lease, permissions, id, input=sess->guestInput](rtc::message_variant msg) {
+        std::weak_ptr<Session> weakControlSession = sess;
+        control->onMessage([lease, permissions, id, input=sess->guestInput, weakControlSession](rtc::message_variant msg) {
             if (!authorized(lease)) return;
             if (!std::holds_alternative<std::string>(msg) || std::get<std::string>(msg).size()>1024) return;
             try {
@@ -1546,14 +1762,148 @@ static void start_session(const std::string &id, const json &ice, bool camera,
                 }
                 rctl_webrtc_owner_input_override();
                 if (t == "t") {
-                    if (auto touchCb = g_touch_cb.load(std::memory_order_acquire))
-                        touchCb(e.value("p", 0), e.value("i", 0), e.value("x", 0.0), e.value("y", 0.0));
+                    if (!e.contains("p") || !e["p"].is_number_integer() ||
+                        !e.contains("i") || !e["i"].is_number_integer() ||
+                        !e.contains("x") || !e["x"].is_number() ||
+                        !e.contains("y") || !e["y"].is_number()) return;
+                    const int phase = e["p"].get<int>();
+                    const int finger = e["i"].get<int>();
+                    const double x = e["x"].get<double>();
+                    const double y = e["y"].get<double>();
+                    if (phase < 0 || phase > 2 || finger < 0 || finger > 10 ||
+                        !std::isfinite(x) || !std::isfinite(y)) return;
+                    std::lock_guard<std::mutex> emitLk(g_ownerInputEmitMtx);
+                    auto s = weakControlSession.lock();
+                    if (!s) return;
+                    if (phase == 2) {
+                        bool heldElsewhere = false;
+                        {
+                            std::lock_guard<std::mutex> lk(g_mtx);
+                            auto sit = g_sessions.find(s->id);
+                            if (sit == g_sessions.end() || sit->second.get() != s.get() ||
+                                s->mediaRetired.load(std::memory_order_acquire)) return;
+                            s->ownerContacts.erase(finger);
+                            heldElsewhere = g_externalOwnerContacts.count(finger) != 0;
+                            for (const auto &other : g_sessions) {
+                                if (heldElsewhere) break;
+                                if (other.second && other.second.get() != s.get() &&
+                                    other.second->ownerContacts.count(finger)) {
+                                    heldElsewhere = true;
+                                }
+                            }
+                            if (!heldElsewhere) g_ownerContacts.erase(finger);
+                        }
+                        if (!heldElsewhere) {
+                            if (auto touchCb = g_touch_cb.load(std::memory_order_acquire))
+                                (void)touchCb(phase, finger, x, y);
+                        }
+                        return;
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(g_mtx);
+                        auto sit = g_sessions.find(s->id);
+                        if (sit == g_sessions.end() || sit->second.get() != s.get() ||
+                            s->mediaRetired.load(std::memory_order_acquire)) return;
+                    }
+                    auto touchCb = g_touch_cb.load(std::memory_order_acquire);
+                    if (!touchCb || !touchCb(phase, finger, x, y)) return;
+                    {
+                        // Always record a delivered hold on `s` even if teardown
+                        // just removed `s` from `g_sessions`: destroy_session()
+                        // waits for control->resetCallbacks() before running
+                        // release_owner_input(dead) under g_ownerInputEmitMtx.
+                        std::lock_guard<std::mutex> lk(g_mtx);
+                        s->ownerContacts[finger] = {x, y};
+                        g_ownerContacts.insert(finger);
+                    }
                 } else if (t == "k") {
-                    if (auto keyCb = g_key_cb.load(std::memory_order_acquire))
-                        keyCb(e.value("pg", 0), e.value("u", 0), e.value("d", 0));
+                    if (!e.contains("pg") || !e["pg"].is_number_integer() ||
+                        !e.contains("u") || !e["u"].is_number_integer() ||
+                        !e.contains("d") || !e["d"].is_number_integer()) return;
+                    const int page = e["pg"].get<int>();
+                    const int usage = e["u"].get<int>();
+                    const int down = e["d"].get<int>();
+                    if (page < 0 || page > 0xFFFF || usage < 0 || usage > 0xFFFF || down < 0 || down > 2) return;
+                    const bool releasable = (page != 0xF0 && page != 0xF1 && page != 0xF2);
+                    const std::pair<int, int> key{page, usage};
+                    std::lock_guard<std::mutex> emitLk(g_ownerInputEmitMtx);
+                    auto s = weakControlSession.lock();
+                    if (!s) return;
+                    if (releasable && down == 0) {
+                        bool heldElsewhere = false;
+                        {
+                            std::lock_guard<std::mutex> lk(g_mtx);
+                            auto sit = g_sessions.find(s->id);
+                            if (sit == g_sessions.end() || sit->second.get() != s.get() ||
+                                s->mediaRetired.load(std::memory_order_acquire)) return;
+                            s->ownerKeys.erase(key);
+                            heldElsewhere = g_externalOwnerKeys.count(key) != 0;
+                            for (const auto &other : g_sessions) {
+                                if (heldElsewhere) break;
+                                if (other.second && other.second.get() != s.get() &&
+                                    other.second->ownerKeys.count(key)) {
+                                    heldElsewhere = true;
+                                }
+                            }
+                            if (!heldElsewhere) g_ownerKeys.erase(key);
+                        }
+                        if (!heldElsewhere) {
+                            if (auto keyCb = g_key_cb.load(std::memory_order_acquire))
+                                (void)keyCb(page, usage, down);
+                        }
+                        return;
+                    }
+                    if (releasable && down == 2) {
+                        bool heldByAnyone = false;
+                        {
+                            std::lock_guard<std::mutex> lk(g_mtx);
+                            auto sit = g_sessions.find(s->id);
+                            if (sit == g_sessions.end() || sit->second.get() != s.get() ||
+                                s->mediaRetired.load(std::memory_order_acquire)) return;
+                            heldByAnyone = g_externalOwnerKeys.count(key) != 0;
+                            for (const auto &other : g_sessions) {
+                                if (heldByAnyone) break;
+                                if (other.second && other.second->ownerKeys.count(key)) heldByAnyone = true;
+                            }
+                        }
+                        if (!heldByAnyone) {
+                            if (auto keyCb = g_key_cb.load(std::memory_order_acquire))
+                                (void)keyCb(page, usage, down);
+                        }
+                        return;
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(g_mtx);
+                        auto sit = g_sessions.find(s->id);
+                        if (sit == g_sessions.end() || sit->second.get() != s.get() ||
+                            s->mediaRetired.load(std::memory_order_acquire)) return;
+                        if (releasable && down == 1 && !s->ownerKeys.count(key) && s->ownerKeys.size() >= 64) return;
+                    }
+                    auto keyCb = g_key_cb.load(std::memory_order_acquire);
+                    if (!keyCb || !keyCb(page, usage, down)) return;
+                    if (releasable && down == 1) {
+                        // Always record a delivered hold on `s` so teardown's
+                        // release_owner_input(dead) releases it even if `s` was
+                        // removed from `g_sessions` mid-callback.
+                        std::lock_guard<std::mutex> lk(g_mtx);
+                        s->ownerKeys.insert(key);
+                        if (g_ownerKeys.size() < 256) g_ownerKeys.insert(key);
+                    }
                 }
             } catch (...) {}
         });
+        ensure_owner_input_release_worker();
+        auto releaseOnClose = [weakControlSession]() {
+            auto s = weakControlSession.lock();
+            if (!s || s->guest) return;
+            std::lock_guard<std::mutex> lk(g_mtx);
+            if ((s->ownerContacts.empty() && s->ownerKeys.empty()) || s->ownerInputReleaseQueued) return;
+            s->ownerInputReleaseQueued = true;
+            g_ownerInputReleasePending.push_back(weakControlSession);
+            g_ownerInputReleaseCv.notify_one();
+        };
+        control->onClosed(releaseOnClose);
+        control->onError([releaseOnClose](const std::string &) { releaseOnClose(); });
     }
 
     // File transfer channel: the browser sends JSON control (get/put) + raw binary
@@ -1762,8 +2112,8 @@ extern "C" void rctl_webrtc_set_guest_input_cb(
     g_guest_end_cb.store(end, std::memory_order_release);
 }
 
-extern "C" void rctl_webrtc_set_input_cb(void (*touch)(int, int, double, double),
-                                         void (*key)(int, int, int)) {
+extern "C" void rctl_webrtc_set_input_cb(bool (*touch)(int, int, double, double),
+                                         bool (*key)(int, int, int)) {
     g_touch_cb.store(touch, std::memory_order_release);
     g_key_cb.store(key, std::memory_order_release);
 }
@@ -2002,7 +2352,7 @@ extern "C" void rctl_webrtc_handle_signal(const char *jsonStr) {
                 if (auto eventCb = g_guest_event_cb.load(std::memory_order_acquire))
                     eventCb(id.c_str(), lease->expiresAt, 2, 0, 0, 0, 0, 0);
             }
-            if (!it->second.payload.value("opened",false)) {pending=it->second.payload;it->second.payload["opened"]=true;}
+            if (!it->second.opened) { pending = it->second.payload; it->second.opened = true; }
         }
         if (pending.is_object()) {
             rctl::WebRTCPermissions permissions;

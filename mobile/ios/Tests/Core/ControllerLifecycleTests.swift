@@ -1,6 +1,7 @@
 import Foundation
 import RctlClient
 import RctlRealtime
+import UIKit
 import XCTest
 @testable import Rctl
 
@@ -297,9 +298,12 @@ final class ControllerLifecycleTests: XCTestCase {
         for _ in 0..<2 {
             try await request("/api/controller/me").respond(Self.controllerInfo)
         }
+        // Both concurrent signaling calls share one coalesced `/api/controller/devices` refresh.
+        try await request("/api/controller/devices").respond(Self.devices)
         _ = try await first.value
         _ = try await second.value
         XCTAssertEqual(CoreRequestStub.requests.count("/api/controller/token/refresh"), 2)
+        XCTAssertEqual(CoreRequestStub.requests.count("/api/controller/devices"), 2)
     }
 
     func testProfileMigrationAndMultipleRelays() throws {
@@ -718,5 +722,249 @@ extension ControllerLifecycleTests {
         }
         XCTAssertEqual(remote.deviceFeatures, ["screen.webrtc", "controller.scoped_sessions", "camera.live"])
         XCTAssertEqual(remote.services.featureContext.deviceFeatures, remote.deviceFeatures)
+    }
+
+    func testSignalingAlwaysRefreshesDeviceFeaturesAndRelayCapabilitiesOnReconnect() async throws {
+        let fixture = try ProfileFixture()
+        defer { fixture.close() }
+        let restore = Task { await fixture.model.restore() }
+        try await request("/v1/capabilities").respond(
+            #"{"product":"rctl","component":"relay","relay":{"version":"0.4.5"},"protocol":{"major":1,"minor":1},"features":["controller.scoped_sessions"]}"#
+        )
+        try await request("/api/controller/token/refresh").respond(fixture.tokens)
+        try await request("/api/controller/devices").respond(Self.devices)
+        await restore.value
+        let capDeadline1 = CoreTestDeadline(seconds: 3)
+        while fixture.model.relayCapabilities == nil, capDeadline1.hasTimeRemaining {
+            try await Task.sleep(seconds: 0.01)
+        }
+        XCTAssertEqual(fixture.model.relayCapabilities?.features, ["controller.scoped_sessions"])
+
+        // Immediate reconnect after a device or relay upgrade (without waiting
+        // for any TTL) must re-read both `/api/controller/devices` and `/v1/capabilities`.
+        let signaling = Task { try await fixture.model.signalingRequest(deviceID: "test-device", media: .screen) }
+        try await request("/api/controller/me").respond(Self.controllerInfo)
+        try await request("/v1/capabilities").respond(
+            #"{"product":"rctl","component":"relay","relay":{"version":"0.4.6"},"protocol":{"major":1,"minor":2},"features":["controller.scoped_sessions","controller.identity_v1"]}"#
+        )
+        try await request("/api/controller/devices").respond(
+            #"{"devices":[{"id":"test-device","name":"Test iPad","status":"approved","online":true,"features":["screen.webrtc","controller.scoped_sessions","controller.operations_v1","controller.transfer_v2","controller.identity_v1"],"compatible":true}]}"#
+        )
+        _ = try await signaling.value
+        let capDeadline2 = CoreTestDeadline(seconds: 3)
+        while fixture.model.relayCapabilities?.features.contains("controller.identity_v1") != true, capDeadline2.hasTimeRemaining {
+            try await Task.sleep(seconds: 0.01)
+        }
+        XCTAssertEqual(
+            Set(fixture.model.devices.first?.features ?? []),
+            ["screen.webrtc", "controller.scoped_sessions", "controller.operations_v1", "controller.transfer_v2", "controller.identity_v1"]
+        )
+        XCTAssertEqual(fixture.model.relayCapabilities?.features, ["controller.scoped_sessions", "controller.identity_v1"])
+    }
+
+    func testSignalingFindsDeviceFromFreshRelayListWhenMissingFromCache() async throws {
+        let fixture = try ProfileFixture()
+        defer { fixture.close() }
+        let restore = Task { await fixture.model.restore() }
+        try await request("/api/controller/token/refresh").respond(fixture.tokens)
+        try await request("/api/controller/devices").respond(#"{"devices":[]}"#)
+        await restore.value
+        XCTAssertTrue(fixture.model.devices.isEmpty)
+
+        // Device was approved after the last list read, and a concurrent token
+        // rotation rejects the old access token between `/me` and `/devices`:
+        // signalingRequest must refresh once, retry `/devices`, and sign the
+        // signaling request with the fresh access token.
+        let signaling = Task { try await fixture.model.signalingRequest(deviceID: "test-device", media: .screen) }
+        try await request("/api/controller/me").respond(Self.controllerInfo)
+        try await request("/api/controller/devices").respond(#"{"error":"controller_unauthorized"}"#, status: 401)
+        let now = Int64(Date().timeIntervalSince1970)
+        let rotated = """
+        {"tokens":{"access_token":"cat_rotated.fixture","access_expires_at":\(now + 300),"refresh_token":"crt_rotated.fixture","refresh_expires_at":\(now + 3600)}}
+        """
+        try await request("/api/controller/token/refresh").respond(rotated)
+        let retryDevices = try await request("/api/controller/devices")
+        XCTAssertEqual(retryDevices.request.value(forHTTPHeaderField: "Authorization"), "Bearer cat_rotated.fixture")
+        retryDevices.respond(Self.devices)
+        let req = try await signaling.value
+        XCTAssertTrue(req.url?.path.contains("test-device") == true)
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Authorization"), "Bearer cat_rotated.fixture")
+        XCTAssertEqual(fixture.model.devices.map(\.id), ["test-device"])
+
+        // A repeated 401 on `/devices` after token refresh must fail closed
+        // instead of falling back to the cached device list.
+        let revokedSignaling = Task { try await fixture.model.signalingRequest(deviceID: "test-device", media: .screen) }
+        try await request("/api/controller/me").respond(Self.controllerInfo)
+        try await request("/api/controller/devices").respond(#"{"error":"controller_unauthorized"}"#, status: 401)
+        try await request("/api/controller/token/refresh").respond(fixture.tokens)
+        try await request("/api/controller/devices").respond(#"{"error":"controller_unauthorized"}"#, status: 401)
+        do {
+            _ = try await revokedSignaling.value
+            XCTFail("Expected repeated 401 to fail closed")
+        } catch ControllerClientError.http(status: 401, code: _) {}
+    }
+
+    func testManualRefreshJoinsInFlightSilentRefreshAndSurfacesFailure() async throws {
+        let fixture = try ProfileFixture()
+        defer { fixture.close() }
+        let restore = Task { await fixture.model.restore() }
+        try await request("/api/controller/token/refresh").respond(fixture.tokens)
+        try await request("/api/controller/devices").respond(Self.devices)
+        await restore.value
+
+        let devicesBefore = CoreRequestStub.requests.count("/api/controller/devices")
+        let silent = Task { await fixture.model.refreshDevices(silent: true) }
+        let pendingDevices = try await request("/api/controller/devices")
+        // User pulls to refresh while the silent background refresh is still running.
+        let manual = Task { await fixture.model.refreshDevices() }
+        await Task.yield()
+        pendingDevices.respond(#"{"error":"unavailable"}"#, status: 503)
+        await silent.value
+        await manual.value
+
+        XCTAssertEqual(CoreRequestStub.requests.count("/api/controller/devices"), devicesBefore + 1, "Manual refresh joins the in-flight request")
+        XCTAssertNotNil(fixture.model.presentedError, "Manual refresh must surface the failure even when it joined a silent refresh")
+    }
+
+    func testStaleTokenDevicesResponseNeverOverwritesNewerListOrSignsWithRevokedToken() async throws {
+        let fixture = try ProfileFixture()
+        defer { fixture.close() }
+        let restore = Task { await fixture.model.restore() }
+        try await request("/api/controller/token/refresh").respond(fixture.tokens)
+        try await request("/api/controller/devices").respond(Self.devices)
+        await restore.value
+
+        // Start signaling with old token (`cat_test.fixture`), pause its `/devices`
+        // request while a concurrent refresh rotates to `cat_rotated.fixture`.
+        let signaling = Task { try await fixture.model.signalingRequest(deviceID: "new-device", media: .screen) }
+        try await request("/api/controller/me").respond(Self.controllerInfo)
+        let staleDevicesReq = try await request("/api/controller/devices")
+        XCTAssertEqual(staleDevicesReq.request.value(forHTTPHeaderField: "Authorization"), "Bearer cat_test.fixture")
+
+        // Trigger a concurrent refresh that rotates the access token.
+        let concurrentRefresh = Task { await fixture.model.refreshDevices(silent: true) }
+        try await request("/api/controller/me").respond(#"{"error":"controller_unauthorized"}"#, status: 401)
+        let now = Int64(Date().timeIntervalSince1970)
+        let rotated = """
+        {"tokens":{"access_token":"cat_rotated.fixture","access_expires_at":\(now + 300),"refresh_token":"crt_rotated.fixture","refresh_expires_at":\(now + 3600)}}
+        """
+        let tokenRefreshReq = try await request("/api/controller/token/refresh")
+        // Delayed response for the old token arrives while refresh is in flight:
+        // must NOT overwrite `devices` or drive signaling to fail with deviceUnavailable.
+        staleDevicesReq.respond(#"{"devices":[]}"#)
+        tokenRefreshReq.respond(rotated)
+        try await request("/api/controller/me").respond(Self.controllerInfo)
+        let freshDevicesJSON = #"{"devices":[{"id":"new-device","name":"Fresh iPad","status":"approved","online":true,"features":["screen.webrtc","controller.scoped_sessions","controller.operations_v1"],"compatible":true}]}"#
+        let freshDevicesReq = try await request("/api/controller/devices")
+        XCTAssertEqual(freshDevicesReq.request.value(forHTTPHeaderField: "Authorization"), "Bearer cat_rotated.fixture")
+        freshDevicesReq.respond(freshDevicesJSON)
+        await concurrentRefresh.value
+
+        let req = try await signaling.value
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Authorization"), "Bearer cat_rotated.fixture")
+        XCTAssertEqual(fixture.model.devices.map(\.id), ["new-device"])
+
+        // Delayed `/me` with an older token must NOT evict an already-running
+        // `/devices` request for the rotated token; both coalesce onto one read.
+        let signaling2 = Task { try await fixture.model.signalingRequest(deviceID: "new-device", media: .screen) }
+        let delayedMe = try await request("/api/controller/me")
+        let refresh2 = Task { await fixture.model.refreshDevices(silent: true) }
+        try await request("/api/controller/me").respond(#"{"error":"controller_unauthorized"}"#, status: 401)
+        let rotated2 = """
+        {"tokens":{"access_token":"cat_rotated2.fixture","access_expires_at":\(now + 300),"refresh_token":"crt_rotated2.fixture","refresh_expires_at":\(now + 3600)}}
+        """
+        try await request("/api/controller/token/refresh").respond(rotated2)
+        try await request("/api/controller/me").respond(Self.controllerInfo)
+        let activeFreshDevices = try await request("/api/controller/devices")
+        XCTAssertEqual(activeFreshDevices.request.value(forHTTPHeaderField: "Authorization"), "Bearer cat_rotated2.fixture")
+        let devicesCountWhileInFlight = CoreRequestStub.requests.count("/api/controller/devices")
+        // Now the older-token `/me` finishes while `activeFreshDevices` is in flight.
+        delayedMe.respond(Self.controllerInfo)
+        try await Task.sleep(seconds: 0.05)
+        XCTAssertEqual(
+            CoreRequestStub.requests.count("/api/controller/devices"),
+            devicesCountWhileInFlight,
+            "Stale-token caller must not evict or duplicate the in-flight fresh-token /devices request"
+        )
+        activeFreshDevices.respond(freshDevicesJSON)
+        await refresh2.value
+        let req2 = try await signaling2.value
+        XCTAssertEqual(req2.value(forHTTPHeaderField: "Authorization"), "Bearer cat_rotated2.fixture")
+    }
+
+    func testRelayAdminDetailRefreshesControllerDevicesSoOpenRemoteAppears() async throws {
+        let fixture = try ProfileFixture()
+        defer { fixture.close() }
+        let restore = Task { await fixture.model.restore() }
+        try await request("/api/controller/token/refresh").respond(fixture.tokens)
+        try await request("/api/controller/devices").respond(#"{"devices":[]}"#)
+        await restore.value
+        XCTAssertTrue(fixture.model.devices.isEmpty)
+
+        let harness = RelayAdminModelHarness()
+        await harness.model.devices.refresh()
+        await harness.model.overview.refresh()
+        let suite = "rctl.tests.admin-open-remote.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let environment = AppEnvironment(
+            appModel: fixture.model,
+            localDevices: LocalDevicesModel(defaults: defaults),
+            appearance: RCAppearanceStore(defaults: defaults),
+            relayAdmin: harness.model,
+            deviceOwnerAuthentication: StubDeviceOwnerAuthentication(result: .authorized)
+        )
+        let screen = RelayAdminDeviceDetailViewController(environment: environment, deviceID: "dev-kitchen")
+        let window: UIWindow = if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+            UIWindow(windowScene: scene)
+        } else {
+            UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        }
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        window.rootViewController = screen
+        window.isHidden = false
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        screen.loadViewIfNeeded()
+        window.layoutIfNeeded()
+
+        func allViews(in root: UIView) -> [UIView] { [root] + root.subviews.flatMap(allViews(in:)) }
+
+        // First background sync fails with 503: must stay silent (never raise a
+        // global Relay error banner/alert) while Open Remote stays hidden.
+        try await request("/api/controller/me").respond(Self.controllerInfo)
+        try await request("/api/controller/devices").respond(#"{"error":"unavailable"}"#, status: 503)
+        let settleDeadline = CoreTestDeadline(seconds: 3)
+        while fixture.model.isBusy, settleDeadline.hasTimeRemaining {
+            try await Task.sleep(seconds: 0.01)
+        }
+        screen.renderer.renderNow()
+        XCTAssertNil(fixture.model.presentedError, "Background controller device sync failure must remain silent")
+        XCTAssertFalse(
+            allViews(in: screen.view).contains(where: { $0.accessibilityIdentifier == "admin-device-action-openRemote" && !$0.isHidden }),
+            "Open Remote stays hidden while controller list has not caught up"
+        )
+
+        // Next admin poll advances `admin.devices.loadedAt` with the same device
+        // signature -> detail retries `/api/controller/devices` automatically.
+        await harness.model.devices.refresh()
+        screen.renderer.renderNow()
+        try await request("/api/controller/me").respond(Self.controllerInfo)
+        try await request("/api/controller/devices").respond(
+            #"{"devices":[{"id":"dev-kitchen","name":"Kitchen iPad","status":"approved","online":true,"daemon_version":"0.4.1","features":["screen.webrtc","controller.scoped_sessions","controller.operations_v1"],"compatible":true}]}"#
+        )
+        let deadline = CoreTestDeadline(seconds: 3)
+        var openRemoteVisible = false
+        while deadline.hasTimeRemaining {
+            screen.renderer.renderNow()
+            if allViews(in: screen.view).contains(where: { $0.accessibilityIdentifier == "admin-device-action-openRemote" && !$0.isHidden }) {
+                openRemoteVisible = true
+                break
+            }
+            try await Task.sleep(seconds: 0.02)
+        }
+        XCTAssertTrue(openRemoteVisible, "Open Remote must appear after retrying on the next admin poll")
     }
 }

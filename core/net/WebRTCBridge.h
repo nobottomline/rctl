@@ -45,8 +45,9 @@ void rctl_webrtc_set_camera_keyframe_cb(void (*cb)(void));
 
 // The browser sends input (touch/keys) over the WebRTC control DataChannel; the
 // bridge decodes it and invokes these so the daemon injects it just like /input.
-void rctl_webrtc_set_input_cb(void (*touch)(int phase, int finger, double x, double y),
-                              void (*key)(int page, int usage, int down));
+// Callbacks return true only when the event was delivered to SpringBoard.
+void rctl_webrtc_set_input_cb(bool (*touch)(int phase, int finger, double x, double y),
+                              bool (*key)(int page, int usage, int down));
 
 // Guest input retains its identity/deadline across IPC into SpringBoard.
 void rctl_webrtc_set_guest_input_cb(
@@ -93,6 +94,15 @@ void rctl_webrtc_close_owner(void *ctx);
 // Owner HTTP/legacy input preempts guest held state before its own injection.
 void rctl_webrtc_owner_input_override(void);
 void rctl_webrtc_owner_input_event(int kind, int a, int b, int c);
+// Serializes HTTP/REST owner touch/key injection with WebRTC input and
+// disconnect release so a closing session cannot cancel an active HTTP hold
+// (and vice versa). `emit` returns true only if the event reached SpringBoard.
+void rctl_webrtc_owner_input_emit_touch(int phase, int finger, double x, double y,
+                                        bool (*emit)(void *ctx, int phase, int finger, double x, double y),
+                                        void *ctx);
+void rctl_webrtc_owner_input_emit_key(int page, int usage, int down,
+                                      bool (*emit)(void *ctx, int page, int usage, int down),
+                                      void *ctx);
 // SpringBoard loss retires guest screen/input contexts; owner paths reconnect.
 void rctl_webrtc_guest_input_unavailable(void);
 // Forwards only a local browser's `answer` and `candidate`.

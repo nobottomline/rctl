@@ -367,23 +367,37 @@ static void on_webrtc_pointer(const char *body, size_t len, rctl_pointer_reply r
     }
 }
 
-static void on_input(void *ctx, int phase, int finger, double nx, double ny) {
-    rctl_webrtc_owner_input_event(0, phase, finger, 0);
+static bool send_sb_touch(void *ctx, int phase, int finger, double nx, double ny) {
+    (void)ctx;
     rctl_ipc_input m = { (int32_t)phase, (int32_t)finger, nx, ny };
-    send_to_sb(RCTL_MSG_INPUT, &m, sizeof m);
+    return send_to_sb(RCTL_MSG_INPUT, &m, sizeof m);
+}
+
+static bool send_sb_key(void *ctx, int page, int usage, int down) {
+    (void)ctx;
+    rctl_ipc_key m = { (int32_t)page, (int32_t)usage, (int32_t)down };
+    return send_to_sb(RCTL_MSG_KEY, &m, sizeof m);
+}
+
+static void on_input(void *ctx, int phase, int finger, double nx, double ny) {
+    (void)ctx;
+    rctl_webrtc_owner_input_emit_touch(phase, finger, nx, ny, send_sb_touch, NULL);
 }
 
 static void on_key(void *ctx, int page, int usage, int down) {
-    rctl_webrtc_owner_input_event(1, page, usage, down);
-    rctl_ipc_key m = { (int32_t)page, (int32_t)usage, (int32_t)down };
-    send_to_sb(RCTL_MSG_KEY, &m, sizeof m);
+    (void)ctx;
+    rctl_webrtc_owner_input_emit_key(page, usage, down, send_sb_key, NULL);
 }
 // Adapters so the WebRTC control channel injects through the same path as /input.
-static void on_webrtc_touch(int phase, int finger, double x, double y) {
-    rctl_webrtc_owner_input_event(0, phase, finger, 0);    rctl_ipc_input m = { (int32_t)phase, (int32_t)finger, x, y }; send_to_sb(RCTL_MSG_INPUT, &m, sizeof m);
+// WebRTCBridge serializes ownership accounting under g_ownerInputEmitMtx and
+// records holds only when send_to_sb returns true.
+static bool on_webrtc_touch(int phase, int finger, double x, double y) {
+    rctl_ipc_input m = { (int32_t)phase, (int32_t)finger, x, y };
+    return send_to_sb(RCTL_MSG_INPUT, &m, sizeof m);
 }
-static void on_webrtc_key(int page, int usage, int down) {
-    rctl_webrtc_owner_input_event(1, page, usage, down);    rctl_ipc_key m = { (int32_t)page, (int32_t)usage, (int32_t)down }; send_to_sb(RCTL_MSG_KEY, &m, sizeof m);
+static bool on_webrtc_key(int page, int usage, int down) {
+    rctl_ipc_key m = { (int32_t)page, (int32_t)usage, (int32_t)down };
+    return send_to_sb(RCTL_MSG_KEY, &m, sizeof m);
 }
 
 // ---- File transfer over the WebRTC "files" DataChannel (P2P, bypasses the relay) ----
@@ -602,12 +616,10 @@ static dispatch_queue_t gAuto;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((secs) * NSEC_PER_SEC)), gAuto, (blk))
 
 static void ipc_input(int phase, double x, double y) {
-    rctl_webrtc_owner_input_event(0, phase, 0, 0);
-    rctl_ipc_input m = { (int32_t)phase, 0, x, y }; send_to_sb(RCTL_MSG_INPUT, &m, sizeof m);
+    rctl_webrtc_owner_input_emit_touch(phase, 0, x, y, send_sb_touch, NULL);
 }
 static void ipc_key(int page, int usage, int down) {
-    rctl_webrtc_owner_input_event(1, page, usage, down);
-    rctl_ipc_key m = { (int32_t)page, (int32_t)usage, (int32_t)down }; send_to_sb(RCTL_MSG_KEY, &m, sizeof m);
+    rctl_webrtc_owner_input_emit_key(page, usage, down, send_sb_key, NULL);
 }
 
 static bool audio_capture_set(bool on, char *err, size_t errsz, const char *guestOwner=nullptr, double guestDeadline=0);
@@ -1243,7 +1255,7 @@ static char *run_script(const char *body, int *status) {
         NSString *type = a[@"type"];
         if      ([type isEqual:@"wait"])  { t += [a[@"ms"] doubleValue] / 1000.0; }
         else if ([type isEqual:@"input"]) { rctl_ipc_input event = { [a[@"phase"] intValue], [a[@"id"] intValue], [a[@"x"] doubleValue], [a[@"y"] doubleValue] };
-                                            AFTER(t, ^{ rctl_webrtc_owner_input_event(0, event.phase, event.finger, 0); send_to_sb(RCTL_MSG_INPUT, &event, sizeof event); }); }
+                                            AFTER(t, ^{ rctl_webrtc_owner_input_emit_touch(event.phase, event.finger, event.x, event.y, send_sb_touch, NULL); }); }
         else if ([type isEqual:@"input_key"]) { int p = a[@"p"] ? [a[@"p"] intValue] : 7, u = [a[@"u"] intValue], dn = a[@"d"] ? [a[@"d"] intValue] : 2;
                                                 AFTER(t, ^{ ipc_key(p, u, dn); }); }
         else if ([type isEqual:@"tap"])   { schedule_tap([a[@"x"] doubleValue], [a[@"y"] doubleValue], t); t += 0.12; }

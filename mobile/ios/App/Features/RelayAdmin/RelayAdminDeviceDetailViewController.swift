@@ -34,7 +34,13 @@ final class RelayAdminDeviceDetailViewController: AdminColumnsSectionViewControl
     private var updatePolling: RelayAdminPollingToken?
     /// The device may still report idle right after accepting a job.
     private var updateRequestedAt: Date?
+    private struct ControllerDeviceSyncKey: Equatable {
+        let loadedAt: Date?
+        let signature: String
+    }
     private var closesAfterDelete = false
+    private var lastControllerSyncKey: ControllerDeviceSyncKey?
+    private var isSyncingControllerDevices = false
 
     private static let updateStartGrace: TimeInterval = 30
 
@@ -114,6 +120,7 @@ final class RelayAdminDeviceDetailViewController: AdminColumnsSectionViewControl
     }
 
     override func refreshContent() async {
+        lastControllerSyncKey = nil
         var stores: [any RelayAdminStoring] = [admin.devices, admin.overview]
         if let device, RelayAdminDeviceRules.isReachable(device) {
             stores += [detail.info, detail.updateStatus]
@@ -140,6 +147,7 @@ final class RelayAdminDeviceDetailViewController: AdminColumnsSectionViewControl
             return
         }
         setScreenTitle(device.name)
+        syncControllerDevicesIfNeeded(for: device)
         let next = RelayAdminDeviceDetailState(device: device, status: admin.overview.value, info: detail.info.state,
                                                updateStatus: detail.updateStatus.value, canOpenRemote: canOpenRemote, now: Date())
         let pending = admin.devices.pendingMutations
@@ -309,6 +317,41 @@ final class RelayAdminDeviceDetailViewController: AdminColumnsSectionViewControl
         guard RelayAdminDeviceRules.canChangeLocalAccess(device), !detail.localAccess.hasLoaded,
               !detail.localAccess.state.isLoading, detail.localAccess.state.failure == nil else { return }
         Task { [detail] in await detail.localAccess.refreshIfStale(maxAge: 60) }
+    }
+
+    /// Refreshes this controller's signed `/api/controller/devices` list when
+    /// Relay Admin shows an approved, online device that the controller list
+    /// does not yet reflect (for example right after approval or an OTA update),
+    /// so Open Remote appears and carries current `features`.
+    ///
+    /// Suppresses concurrent refreshes and avoids spinning within one admin
+    /// snapshot, while retrying automatically on the next `admin.devices` poll
+    /// if the previous refresh failed or returned stale data.
+    private func syncControllerDevicesIfNeeded(for device: RelayAdminDevice) {
+        guard RelayAdminDeviceRules.isReachable(device), device.compatible,
+              environment.appModel.profile != nil else { return }
+        let own = environment.appModel.devices.first { $0.id == device.id }
+        let matches = own.map {
+            $0.online == device.online &&
+                $0.compatible == device.compatible &&
+                $0.daemonVersion == device.daemonVersion &&
+                Set($0.features) == Set(device.features)
+        } ?? false
+        if matches {
+            lastControllerSyncKey = nil
+            return
+        }
+        guard !isSyncingControllerDevices, !environment.appModel.isBusy else { return }
+        let signature = "\(device.status.rawValue)|\(device.online)|\(device.compatible)|\(device.daemonVersion ?? "")|\(device.features.sorted().joined(separator: ","))"
+        let key = ControllerDeviceSyncKey(loadedAt: admin.devices.loadedAt, signature: signature)
+        guard lastControllerSyncKey != key else { return }
+        lastControllerSyncKey = key
+        isSyncingControllerDevices = true
+        let appModel = environment.appModel
+        Task { [weak self] in
+            await appModel.refreshDevices(silent: true)
+            self?.isSyncingControllerDevices = false
+        }
     }
 
     /// Live info polls while the device can answer; update status polls

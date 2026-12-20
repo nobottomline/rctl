@@ -80,7 +80,9 @@ public enum SignalingMessage: ValidatedWireMessage, Encodable {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         switch try values.decode(String.self, forKey: .kind) {
         case "ready":
-            self = .ready(try values.decode([WireICEServer].self, forKey: .payload))
+            // Older relays without STUN/TURN omitted `payload` on `ready`; treat
+            // absent/null as an empty ICE list while still rejecting non-arrays.
+            self = .ready(try values.decodeIfPresent([WireICEServer].self, forKey: .payload) ?? [])
         case "offer":
             self = .offer(sdp: try values.decode(SessionDescription.self, forKey: .payload).sdp)
         case "answer":

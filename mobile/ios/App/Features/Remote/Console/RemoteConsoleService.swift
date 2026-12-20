@@ -3,10 +3,12 @@ import RctlRealtime
 
 enum RemoteConsoleError: LocalizedError, Equatable {
     case unavailable(RemoteFeatureBlock)
+    case controlInterrupted
 
     var errorDescription: String? {
         switch self {
         case let .unavailable(block): block.message
+        case .controlInterrupted: "Script stopped because the control connection became unavailable."
         }
     }
 }
@@ -19,6 +21,7 @@ protocol RemoteConsoleServicing: AnyObject {
     func diagnostics() async throws -> DeviceDiagnostics
     func apps() async throws -> [DeviceApp]
     func launchApp(bundleID: String) async throws
+    func validateOpenURL(_ raw: String) throws -> String
     func openURL(_ urlString: String) async throws
     func typeText(_ text: String) async throws
     func showAlert(title: String, message: String) async throws
@@ -30,6 +33,12 @@ protocol RemoteConsoleServicing: AnyObject {
     func spook(_ text: String) async throws
     func runScript(_ jsonString: String) async throws
     func respring() async throws
+}
+
+extension RemoteConsoleServicing {
+    func validateOpenURL(_ raw: String) throws -> String {
+        try DeviceConsoleValidation.validateOpenURL(raw)
+    }
 }
 
 @MainActor

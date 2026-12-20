@@ -84,6 +84,24 @@ final class RemoteRelayTransferServicesTests: XCTestCase {
         XCTAssertEqual(Array(device.operationNames.suffix(2)), ["files.open", "transfer.finish"])
     }
 
+    func testFilesListSkipsControlCharacterNamesAndRejectsTraversal() async throws {
+        let (service, _) = filesService { request in
+            guard request.op == "files.list" else { return nil }
+            return #"{"items":[{"name":"Icon\r","directory":false,"size":0,"mtime":1},{"name":"good.txt","directory":false,"size":5,"mtime":1}],"next":null}"#
+        }
+        let listing = try await service.listDirectory(at: "/var/mobile")
+        XCTAssertEqual(listing.entries.map(\.name), ["good.txt"])
+
+        let (badService, _) = filesService { request in
+            guard request.op == "files.list" else { return nil }
+            return #"{"items":[{"name":"..","directory":true,"size":0,"mtime":1}],"next":null}"#
+        }
+        do {
+            _ = try await badService.listDirectory(at: "/var/mobile")
+            XCTFail("Path traversal entry must still fail the page")
+        } catch {}
+    }
+
     func testUploadInsideTheUserAreaNeedsNoToken() async throws {
         let auth = StubDeviceOwnerAuthentication()
         let (service, device) = filesService(authentication: auth)
@@ -286,6 +304,22 @@ final class RemoteRelayTransferServicesTests: XCTestCase {
         XCTAssertNil(second.next)
         XCTAssertEqual(second.total, 2)
         XCTAssertEqual(device.operationNames, ["media.browse", "media.browse"])
+    }
+
+    func testPhotosSearchUsesServerFilteringAndRefreshWhenSupported() async throws {
+        let (operations, transfers, device) = RemoteFakeTransferDevice.make { request in
+            guard request.op == "media.browse" else { return nil }
+            return #"{"items":[\#(Self.asset("A4", "clip_0004.MOV"))],"total":1,"next":null,"filtered":true}"#
+        }
+        let services = RemoteRelayTestContext.transferServices(operations, transfers)
+        let photos = RelayRemotePhotosService(services: services, operations: operations, transfers: transfers)
+        let page = try await photos.listMedia(filter: .video, query: "  clip  ", cursor: 0, limit: 60, refresh: true)
+        XCTAssertEqual(page.items.map(\.id), ["A4"])
+        XCTAssertEqual(page.total, 1)
+        XCTAssertNil(page.next)
+        XCTAssertEqual(device.operationNames, ["media.browse"])
+        XCTAssertEqual(device.requests[0].args["q"] as? String, "clip")
+        XCTAssertEqual(device.requests[0].args["refresh"] as? Bool, true)
     }
 
     // MARK: Camera, screenshot and recordings

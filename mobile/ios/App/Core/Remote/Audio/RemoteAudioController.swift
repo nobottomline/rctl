@@ -22,9 +22,9 @@ import UIKit
 ///   request that survives backgrounding and session teardown.
 /// - The audio session is active only while a lane is live and is
 ///   deactivated with `.notifyOthersOnDeactivation` afterwards.
-/// - Relay sessions reach the device settings and capture through controller
-///   operations when the device and the grant allow it; `RemoteFeatureContext`
-///   decides per capability. Saving a recording still needs the LAN.
+/// - Relay sessions reach the device settings, capture and recording export
+///   through controller operations and transfers when the device and the grant
+///   allow it; `RemoteFeatureContext` decides per capability.
 @MainActor
 final class RemoteAudioController: ObservableObject {
     enum Lane: Equatable, Sendable {
@@ -331,7 +331,7 @@ final class RemoteAudioController: ObservableObject {
 
     // MARK: Device settings
 
-    /// Reads the Talk route, speaker state and recording status (LAN).
+    /// Reads the Talk route, speaker state and recording status.
     func refresh() {
         guard !isShutDown, let api else { return }
         if availability(of: .talkRoute).isAvailable, !talkRouteBusy {

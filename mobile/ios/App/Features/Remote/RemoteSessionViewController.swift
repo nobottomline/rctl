@@ -89,6 +89,7 @@ final class RemoteSessionViewController: RCViewController, AppRoutable, RemoteIn
     private let trackpadOverlay = RemoteTrackpadOverlayView()
     private let inputLayer = RemoteStageInputLayer()
     private var linkObservation: AnyCancellable?
+    private var featureContextObservation: AnyCancellable?
     private var freezeTracker = RemoteFreezeTracker()
     private var linkNotice = RemoteLinkNoticePolicy()
     private(set) var linkHealth: RemoteLinkHealth?
@@ -270,6 +271,11 @@ final class RemoteSessionViewController: RCViewController, AppRoutable, RemoteIn
                 model?.sendTouch(phase: event.phase.rawValue, finger: event.finger, x: event.x, y: event.y)
             }
             renderer.observe(model)
+            featureContextObservation = model.services.$featureContext
+                .dropFirst()
+                .sink { [weak self] _ in
+                    MainActor.assumeIsolated { self?.renderer.setNeedsRender() }
+                }
             linkObservation = model.diagnosticsDidChange.sink { [weak self] in
                 MainActor.assumeIsolated { self?.updateLinkHealth() }
             }
@@ -385,6 +391,7 @@ final class RemoteSessionViewController: RCViewController, AppRoutable, RemoteIn
         diagnosticsObservation = nil
         NotificationCenter.default.removeObserver(self)
         keyboardPanel?.resignFocus()
+        featureContextObservation = nil
         linkObservation = nil
         linkRefresh?.cancel()
         linkRefresh = nil

@@ -38,6 +38,14 @@ bool rctl_webrtc_guest_text_key(const char *, int, int) { return false; }
 void rctl_webrtc_handle_local_signal(const char *, const char *) {}
 void rctl_webrtc_handle_signal(const char *) {}
 void rctl_webrtc_owner_input_event(int, int, int, int) {}
+void rctl_webrtc_owner_input_emit_touch(int phase, int finger, double x, double y,
+                                        bool (*emit)(void *, int, int, double, double), void *ctx) {
+    if (emit) (void)emit(ctx, phase, finger, x, y);
+}
+void rctl_webrtc_owner_input_emit_key(int page, int usage, int down,
+                                      bool (*emit)(void *, int, int, int), void *ctx) {
+    if (emit) (void)emit(ctx, page, usage, down);
+}
 void rctl_webrtc_owner_input_override(void) {}
 void rctl_webrtc_push_au(const uint8_t *, size_t, bool, uint64_t) {}
 void rctl_webrtc_push_audio(const int16_t *, int, int, int, uint64_t) {}
@@ -52,7 +60,7 @@ void rctl_webrtc_set_controller_operations(rctl_controller_request, bool (*)(con
 void rctl_webrtc_set_files_cb(void (*)(const uint8_t *, size_t, int, void *)) {}
 void rctl_webrtc_set_guest_input_cb(void (*)(const char *, double, int, int, int, int, double, double), bool (*)(const char *, bool)) {}
 void rctl_webrtc_set_guest_operations(rctl_guest_request, bool (*)(const char *), void (*)(const char *, double)) {}
-void rctl_webrtc_set_input_cb(void (*)(int, int, double, double), void (*)(int, int, int)) {}
+void rctl_webrtc_set_input_cb(bool (*)(int, int, double, double), bool (*)(int, int, int)) {}
 void rctl_webrtc_set_keyframe_cb(void (*)(void)) {}
 void rctl_webrtc_set_orientation(uint8_t) {}
 void rctl_webrtc_set_pointer_cb(rctl_pointer_request) {}

@@ -1,4 +1,5 @@
 import Combine
+import RctlProtocol
 import UIKit
 
 /// Tools → Audio: Listen (device audio, room microphone), Talk with its
@@ -469,7 +470,7 @@ struct RemoteAudioPresentation: Equatable {
 
     static let idleRecordingDetail = "Records the device microphone to a file on the device. It keeps recording if you leave."
     static let readyRecordingSuffix = ". Delete it to record again."
-    static let unsavableRecordingSuffix = ". " + RemoteFeatureBlock.localNetworkOnly.message
+    static let unsavableRecordingSuffix = ". " + RemoteFeatureBlock.deviceUpdateRequired(ControllerOperationsContract.transferFeature).message
 
     /// Worst-case texts of each recording state, for a fixed card height.
     static let recordingTexts: [(title: String, detail: String)] = [

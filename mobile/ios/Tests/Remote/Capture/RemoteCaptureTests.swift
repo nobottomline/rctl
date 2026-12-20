@@ -127,7 +127,7 @@ final class RemoteCaptureTests: XCTestCase {
             _ = try await blockedCapturer.capture()
             XCTFail("Expected unavailable error")
         } catch let error as RemoteScreenshotCaptureError {
-            XCTAssertEqual(error, .unavailable(.localNetworkOnly))
+            XCTAssertEqual(error, .unavailable(.notConnected))
         }
     }
 
@@ -191,7 +191,7 @@ final class RemoteCaptureTests: XCTestCase {
             phonePasteboard: FakePhonePasteboard()
         )
         defer { vm.cleanup() }
-        XCTAssertEqual(vm.availability, .unavailable(.localNetworkOnly))
+        XCTAssertEqual(vm.availability, .unavailable(.deviceUpdateRequired("controller.operations_v1")))
         XCTAssertFalse(vm.canSendDraft)
     }
 
@@ -244,7 +244,7 @@ final class RemoteCaptureTests: XCTestCase {
             initialDiagnostics: RctlRealtimeDiagnostics()
         )
         defer { vm.cleanup() }
-        XCTAssertEqual(vm.availability, .unavailable(.localNetworkOnly))
+        XCTAssertEqual(vm.availability, .unavailable(.deviceUpdateRequired("controller.operations_v1")))
     }
 
     // MARK: - Test helpers

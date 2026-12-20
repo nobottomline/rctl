@@ -334,7 +334,23 @@ static char *ctl_descriptor(int fd, const char *name) {
 // descriptor walk as guests, without the guest metadata reduction.
 static char *ctl_media(const std::string &op, const CtlJSON &args) {
     if (op == "media.browse") {
-        const auto query = "type=" + args["type"].get<std::string>() + "&limit=100&cursor=" + std::to_string(args["cursor"].get<int64_t>());
+        auto query = "type=" + args["type"].get<std::string>() + "&limit=100&cursor=" + std::to_string(args["cursor"].get<int64_t>());
+        const std::string needle = args.value("q", std::string());
+        if (!needle.empty()) {
+            static const char hex[] = "0123456789ABCDEF";
+            query += "&q=";
+            for (unsigned char c : needle) {
+                if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                    c == '-' || c == '_' || c == '.' || c == '~') {
+                    query.push_back((char)c);
+                } else {
+                    query.push_back('%');
+                    query.push_back(hex[c >> 4]);
+                    query.push_back(hex[c & 0xF]);
+                }
+            }
+        }
+        if (args.value("refresh", false)) query += "&refresh=1";
         int status = 200, length = 0;
         const char *type = nullptr;
         CtlJSON page = ctl_take_json(rctl_media_handle("/v1/media", query.c_str(), nullptr, 0, &status, &length, &type), "operation_failed");
@@ -351,7 +367,9 @@ static char *ctl_media(const std::string &op, const CtlJSON &args) {
         }
         CtlJSON next = page.value("next", CtlJSON(nullptr));
         if (kept.size() < items.size()) next = args["cursor"].get<int64_t>() + (int64_t)kept.size();
-        return ctl_reply({{"items", kept}, {"total", page.value("total", 0)}, {"next", next}});
+        CtlJSON reply = {{"items", kept}, {"total", page.value("total", 0)}, {"next", next}};
+        if (!needle.empty()) reply["filtered"] = true;
+        return ctl_reply(reply);
     }
     const auto id = args["id"].get<std::string>();
     if (op == "media.preview" || op == "media.original") {

@@ -54,9 +54,9 @@ final class RemoteRelayTerminalGatingTests: XCTestCase {
         operationsClosed[ControllerOperationsContract.operationsChannel] = .closed
 
         let cases: [(String, RemoteFeatureContext, RemoteFeatureAvailability)] = [
-            ("older device", Self.relay(features: noTerminalFeature), .unavailable(.localNetworkOnly)),
-            ("no operations feature", Self.relay(features: noOperationsFeature), .unavailable(.localNetworkOnly)),
-            ("unknown features", Self.relay(features: nil), .unavailable(.localNetworkOnly)),
+            ("older device", Self.relay(features: noTerminalFeature), .unavailable(.deviceUpdateRequired(ControllerOperationsContract.terminalFeature))),
+            ("no operations feature", Self.relay(features: noOperationsFeature), .unavailable(.deviceUpdateRequired(ControllerOperationsContract.operationsFeature))),
+            ("unknown features", Self.relay(features: nil), .unavailable(.deviceUpdateRequired(ControllerOperationsContract.operationsFeature))),
             ("no PTY", Self.relay(features: noPTY), .unavailable(.deviceUnsupported("terminal.pty"))),
             ("no terminal scope", Self.relay(scopes: ["screen.view", "device.control"]), .unavailable(.missingScope("terminal"))),
             ("terminal channel closed", Self.relay(channels: terminalClosed), .unavailable(.notConnected)),

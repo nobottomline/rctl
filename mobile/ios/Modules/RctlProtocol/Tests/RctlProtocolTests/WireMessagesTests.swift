@@ -59,6 +59,25 @@ struct WireMessagesTests {
         }
     }
 
+    @Test("Signaling ready accepts omitted or null ICE list for older relays, rejecting non-arrays")
+    func signalingReadyOmittedPayload() throws {
+        let omitted = try WireJSON.decode(SignalingMessage.self, from: Data(#"{"kind":"ready"}"#.utf8))
+        #expect(omitted == .ready([]))
+
+        let nullPayload = try WireJSON.decode(SignalingMessage.self, from: Data(#"{"kind":"ready","payload":null}"#.utf8))
+        #expect(nullPayload == .ready([]))
+
+        let emptyArray = try WireJSON.decode(SignalingMessage.self, from: Data(#"{"kind":"ready","payload":[]}"#.utf8))
+        #expect(emptyArray == .ready([]))
+
+        #expect(throws: (any Error).self) {
+            try WireJSON.decode(SignalingMessage.self, from: Data(#"{"kind":"ready","payload":"bad"}"#.utf8))
+        }
+        #expect(throws: (any Error).self) {
+            try WireJSON.decode(SignalingMessage.self, from: Data(#"{"kind":"ready","payload":{}}"#.utf8))
+        }
+    }
+
     @Test("File fixtures cover both transfer directions")
     func fileFixtures() throws {
         #expect(try decode(FileControlMessage.self, "files/get.json") ==

@@ -411,13 +411,8 @@ final class RemoteConsoleViewController: RCViewController, UIScrollViewDelegate 
             ],
             submitTitle: "Open",
             submitIcon: .externalLink,
-            validate: { values in
-                do {
-                    _ = try DeviceConsoleValidation.validateOpenURL(values[0])
-                    return nil
-                } catch {
-                    return error.localizedDescription
-                }
+            validate: { [weak self] values in
+                self?.model.validateOpenURL(values[0])
             },
             onSubmit: { [weak self] values, _ in
                 guard let self else { return }

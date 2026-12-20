@@ -22,14 +22,19 @@ struct RelayAdminDeviceActions {
             host.showToast(AdminToast(title: "\(name) is offline", message: RelayAdminDeviceCopy.approvalNeedsConnection, tone: .info))
             return false
         }
-        return await host.perform(confirmation: RelayAdminDeviceCopy.approveConfirmation(name: name),
-                                  ownerReason: RelayAdminDeviceCopy.approveReason(name: name),
-                                  success: { _ in RelayAdminDeviceCopy.approvedToast(name: name) }) { [devices] () async throws -> Void in
+        let approved = await host.perform(confirmation: RelayAdminDeviceCopy.approveConfirmation(name: name),
+                                          ownerReason: RelayAdminDeviceCopy.approveReason(name: name),
+                                          success: { _ in RelayAdminDeviceCopy.approvedToast(name: name) }) { [devices] () async throws -> Void in
             guard RelayAdminDeviceRules.canApprove(devices.device(id: device.id) ?? device) else {
                 throw RelayAdminFailure(message: RelayAdminDeviceCopy.approvalNeedsConnection)
             }
             try await devices.approve(id: device.id)
         } != nil
+        if approved {
+            let appModel = host.environment.appModel
+            Task { await appModel.refreshDevices(silent: true) }
+        }
+        return approved
     }
 
     /// Revocation only confirms: an emergency revoke is never slowed down.

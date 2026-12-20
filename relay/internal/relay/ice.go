@@ -23,8 +23,9 @@ type iceServer struct {
 // shared-secret scheme (use-auth-secret / the "TURN REST API"): the credential
 // is never stored — username = "<expiry-unix>:<id>" and credential =
 // base64(HMAC-SHA1(secret, username)), which coturn recomputes and time-checks.
-// Returns nil when no TURN/STUN is configured (ICE then falls back to host
-// candidates only — same-LAN reach, as before TURN was added).
+// Returns an empty JSON array when no TURN/STUN is configured (ICE then falls
+// back to host candidates only — same-LAN reach, as before TURN was added) so
+// signaling "ready" always carries the required array payload.
 func (s *server) iceServersJSON(id string) json.RawMessage {
 	var servers []iceServer
 	if len(s.cfg.StunURLs) > 0 {
@@ -45,11 +46,11 @@ func (s *server) iceServersJSON(id string) json.RawMessage {
 		})
 	}
 	if len(servers) == 0 {
-		return nil
+		return json.RawMessage("[]")
 	}
 	b, err := json.Marshal(servers)
 	if err != nil {
-		return nil
+		return json.RawMessage("[]")
 	}
 	return b
 }

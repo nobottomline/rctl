@@ -275,9 +275,13 @@ const char *list(const std::string &path, int64_t cursor, json &result) {
     if (!stream) { close(scan); return "file_unavailable"; }
     std::vector<Entry> entries;
     bool truncated = false;
+    auto hasControl = [](const std::string &s) {
+        for (unsigned char c : s) if (c < 0x20 || c == 0x7F) return true;
+        return false;
+    };
     while (auto *item = readdir(stream.get())) {
         const std::string name = item->d_name;
-        if (name == "." || name == ".." || !validUTF8(name)) continue;   // like the LAN listing
+        if (name == "." || name == ".." || !validUTF8(name) || hasControl(name)) continue;   // omit invalid/control names
         // Credential artifacts are not listed at all; other protected entries
         // are, and refuse access when opened.
         if (rctl_relay_credential_path(join(actual, name).c_str())) continue;

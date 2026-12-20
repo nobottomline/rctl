@@ -589,18 +589,22 @@ FROM devices
 		}
 		d.Features = []string{}
 		if capabilitiesJSON.Valid {
-			_ = json.Unmarshal([]byte(capabilitiesJSON.String), &d.Features)
+			var stored []string
+			if err := json.Unmarshal([]byte(capabilitiesJSON.String), &stored); err == nil {
+				d.Features = normalizeDeviceFeatures(stored)
+			}
 		}
 		d.CompatibilityError = compatibilityError.String
 		d.Compatible = d.CompatibilityError == "" &&
 			(!protocolMajorValue.Valid || protocolCompatible(int(protocolMajorValue.Int64)))
-		d.LegacyProtocol = protocolMajorValue.Valid && d.DaemonVersion == "" && len(d.Features) == 0
 		if connection := s.getDevice(d.ID); connection != nil {
 			d.Online = true
 			d.PackageVersion = connection.packageVersion
+			d.Features = normalizeDeviceFeatures(connection.features)
 			manifest, target := s.cfg.deviceUpdateCatalog(connection.features)
 			d.UpdateAvailable = d.Status == "approved" && d.Compatible && hasFeature(connection.features, "update.transactional") && manifest != "" && (target == "" || newerDeviceRelease(connection.updateVersion(), target))
 		}
+		d.LegacyProtocol = protocolMajorValue.Valid && d.DaemonVersion == "" && len(d.Features) == 0
 		out = append(out, d)
 	}
 	if err := rows.Err(); err != nil {

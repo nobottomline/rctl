@@ -60,6 +60,11 @@ enum RemoteFeatureBlock: Equatable, Sendable {
     /// The relay does not carry this yet; it works over a direct local
     /// connection.
     case relayLater
+    /// The relay server needs an update to advertise the required feature.
+    case relayUpdateRequired(String)
+    /// The device runs an older rctl build without the required relay channel
+    /// or controller identity feature.
+    case deviceUpdateRequired(String)
     /// Relay operations travel on the screen connection; the session shows
     /// the camera instead.
     case screenViewOnly
@@ -73,6 +78,8 @@ enum RemoteFeatureBlock: Equatable, Sendable {
         case .notConnected: "Available once the session is connected."
         case .localNetworkOnly: "Available on a local network connection. The relay does not carry this for app controllers."
         case .relayLater: "Not available over the relay yet. It works on a local network connection."
+        case .relayUpdateRequired: "Update the relay server to use this over the relay. It works on a local network connection."
+        case .deviceUpdateRequired: "Update rctl on the device to use this over the relay. It works on a local network connection."
         case .screenViewOnly: "Over the relay this works while the session shows the screen."
         case let .missingScope(scope): "This controller is not allowed to use \(RemoteFeatureBlock.scopeName(scope))."
         case .deviceUnsupported: "The device software does not support this."
@@ -84,6 +91,8 @@ enum RemoteFeatureBlock: Equatable, Sendable {
         case .notConnected: "Not connected"
         case .localNetworkOnly: "Local network only"
         case .relayLater: "Not on the relay yet"
+        case .relayUpdateRequired: "Update relay"
+        case .deviceUpdateRequired: "Update device"
         case .screenViewOnly: "Screen view only"
         case .missingScope: "Not permitted"
         case .deviceUnsupported: "Not supported"
@@ -173,6 +182,14 @@ struct RemoteFeatureContext: Equatable, Sendable {
                     return .unavailable(.missingScope(extraScope))
                 }
                 if rule.relayNeedsControllerIdentity, let block = controllerIdentityBlock { return .unavailable(block) }
+                if let channel = rule.relayChannel {
+                    if !open(channel) {
+                        return .unavailable(showsCamera ? .screenViewOnly : .notConnected)
+                    }
+                    if !connected {
+                        return .unavailable(.notConnected)
+                    }
+                }
             }
         }
         if let feature = rule.deviceFeature {
@@ -200,9 +217,11 @@ struct RemoteFeatureContext: Equatable, Sendable {
     /// older relay does not name the controller yet, an older device cannot
     /// use the name. Nil when both support it.
     private var controllerIdentityBlock: RemoteFeatureBlock? {
-        guard relayFeatures?.contains(Self.controllerIdentityFeature) == true else { return .relayLater }
+        guard relayFeatures?.contains(Self.controllerIdentityFeature) == true else {
+            return .relayUpdateRequired(Self.controllerIdentityFeature)
+        }
         guard deviceFeatures?.contains(Self.controllerIdentityFeature) == true else {
-            return .deviceUnsupported(Self.controllerIdentityFeature)
+            return .deviceUpdateRequired(Self.controllerIdentityFeature)
         }
         return nil
     }
@@ -240,10 +259,10 @@ struct RemoteFeatureContext: Equatable, Sendable {
         // Every operation travels on `controller-operations`, whatever
         // feature carries its effect (a transfer's bytes, the terminal's).
         guard deviceFeatures?.contains(ControllerOperationsContract.operationsFeature) ?? false else {
-            return .localNetworkOnly
+            return .deviceUpdateRequired(ControllerOperationsContract.operationsFeature)
         }
         for operation in operations where !(deviceFeatures?.contains(operation.feature) ?? false) {
-            return .localNetworkOnly
+            return .deviceUpdateRequired(operation.feature)
         }
         for operation in operations {
             guard let scope = ControllerOperationsContract.scope(of: operation, kind: kind) else { return .localNetworkOnly }
@@ -413,8 +432,10 @@ struct RemoteFeatureContext: Equatable, Sendable {
         case .brightness: Rule(relayOperations: ["device.brightness"])
         case .system: Rule(relayOperations: ["system.inventory", "system.pkg_meta", "system.pkg_files", "system.owner"])
         case .quality: Rule(relayOperations: ["screen.quality.get", "screen.quality.set"])
-        // `/v1/script` is never exposed to relay controllers.
-        case .automation: Rule()
+        // On LAN, scripts run via `/v1/script`. Over the relay, scripts run
+        // client-side over `control` (plus `apps.launch` on `controller-operations`
+        // when launching apps) so revocation or disconnect stops them immediately.
+        case .automation: Rule(relay: true, scope: "device.control", relayChannel: "control")
         case .screenshotFull: Rule(relayOperations: ["screen.snapshot"])
         // Confirmed operations: a single-use device token per action.
         case .respring: Rule(deviceFeature: "destructive.confirmation", relayOperations: ["system.respring"])
@@ -515,15 +536,21 @@ extension RemoteFeatureContext {
     /// sibling that never works here.
     func availability(of tool: RemoteTool) -> RemoteFeatureAvailability {
         var firstState: RemoteFeatureAvailability?
+        var updateState: RemoteFeatureAvailability?
         var actionableState: RemoteFeatureAvailability?
         for capability in tool.capabilities {
             let state = availability(of: capability)
             if state == .available { return .available }
             if firstState == nil { firstState = state }
-            if actionableState == nil, state.block != .localNetworkOnly {
-                actionableState = state
+            switch state.block {
+            case .localNetworkOnly, .relayLater, nil:
+                break
+            case .deviceUpdateRequired, .relayUpdateRequired:
+                if updateState == nil { updateState = state }
+            default:
+                if actionableState == nil { actionableState = state }
             }
         }
-        return actionableState ?? firstState ?? .unavailable(.notConnected)
+        return actionableState ?? updateState ?? firstState ?? .unavailable(.notConnected)
     }
 }

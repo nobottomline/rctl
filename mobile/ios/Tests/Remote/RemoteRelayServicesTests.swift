@@ -1,5 +1,7 @@
 import RctlClient
+import RctlProtocol
 import RctlRealtime
+import UIKit
 import XCTest
 @testable import Rctl
 
@@ -60,10 +62,208 @@ final class RemoteRelayServicesTests: XCTestCase {
         do { try await console.launchApp(bundleID: "com.example.a"); XCTFail() } catch {
             XCTAssertEqual(error as? RemoteConsoleError, .unavailable(.missingScope("device.control")))
         }
-        do { try await console.runScript(#"{"actions":[{"type":"wait"}]}"#); XCTFail() } catch {
-            XCTAssertEqual(error as? RemoteConsoleError, .unavailable(.localNetworkOnly))
+        do { try await console.runScript(#"{"actions":[{"type":"wait","ms":10}]}"#); XCTFail() } catch {
+            XCTAssertEqual(error as? RemoteConsoleError, .unavailable(.missingScope("device.control")))
         }
         XCTAssertEqual(peer.operations, ["device.info", "device.diagnostics"])
+    }
+
+    func testConsoleRunsAutomationScriptsClientSideOverRelayAndReleasesHeldInputOnCancel() async throws {
+        let (client, peer) = RemoteFakeOperationsPeer.makeClient { _ in #"{"ok":true}"# }
+        let services = RemoteRelayTestContext.services(client)
+        var sent: [ControlMessage] = []
+        let generation: UInt64 = 1
+        let console = RelayRemoteConsoleService(
+            services: services,
+            operations: client,
+            sendControl: { message, expected in
+                guard expected == generation else { return false }
+                sent.append(message)
+                return true
+            },
+            controlGeneration: { generation },
+            sleep: { _ in }
+        )
+        let script = #"{"actions":[{"type":"tap","x":0.5,"y":0.25},{"type":"type","text":"A\r\nB"},{"type":"button","name":"home"},{"type":"button","name":"cc"},{"type":"launch","bundle":"com.example.app"}]}"#
+        try await console.runScript(script)
+        XCTAssertEqual(peer.operations, ["apps.launch"])
+        XCTAssertEqual(peer.requests.first?.args["bundle"] as? String, "com.example.app")
+        XCTAssertTrue(sent.contains(.touch(phase: 0, finger: 0, x: 0.5, y: 0.25)))
+        XCTAssertTrue(sent.contains(.touch(phase: 2, finger: 0, x: 0.5, y: 0.25)))
+        // CRLF in `type` must emit Return (0x28), never be silently dropped.
+        XCTAssertTrue(sent.contains(.keyTap(page: HIDKeyboard.page, usage: 0x28)))
+        XCTAssertTrue(sent.contains(.key(page: 0x0C, usage: 0x40, down: true)))
+        XCTAssertTrue(sent.contains(.key(page: 0x0C, usage: 0x40, down: false)))
+        XCTAssertTrue(sent.contains(.key(page: 0xF0, usage: 1, down: true)))
+        XCTAssertFalse(sent.contains(.key(page: 0xF0, usage: 1, down: false)), "Toggle shortcuts must not emit key-up")
+
+        // Cancellation mid-script on the same peer releases every held touch and key.
+        var cancelledSent: [ControlMessage] = []
+        let cancellingConsole = RelayRemoteConsoleService(
+            services: services,
+            operations: client,
+            sendControl: { message, expected in
+                guard expected == generation else { return false }
+                cancelledSent.append(message)
+                return true
+            },
+            controlGeneration: { generation },
+            sleep: { _ in throw CancellationError() }
+        )
+        let heldScript = #"{"actions":[{"type":"input","phase":0,"id":3,"x":0.2,"y":0.8},{"type":"input_key","p":7,"u":4,"d":1},{"type":"wait","ms":500}]}"#
+        do {
+            try await cancellingConsole.runScript(heldScript)
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {}
+        XCTAssertTrue(cancelledSent.contains(.touch(phase: 2, finger: 3, x: 0.2, y: 0.8)))
+        XCTAssertTrue(cancelledSent.contains(.key(page: 7, usage: 4, down: false)))
+
+        // Transitioning WebRTC to disconnected (`connected == false`) during `wait`
+        // must cancel immediately even while `control` is still `.open` and
+        // `controlGeneration` has not advanced yet, and never send anything further
+        // (including `defer` releases) if the session reconnects or settles.
+        var afterDisconnectSent: [ControlMessage] = []
+        let disconnectPeerGen: UInt64 = 10
+        let disconnectServices = RemoteRelayTestContext.services(client)
+        let disconnectingConsole = RelayRemoteConsoleService(
+            services: disconnectServices,
+            operations: client,
+            sendControl: { message, expected in
+                guard expected == disconnectPeerGen else { return false }
+                if !disconnectServices.featureContext.connected { afterDisconnectSent.append(message) }
+                return true
+            },
+            controlGeneration: { disconnectPeerGen },
+            sleep: { _ in
+                await MainActor.run {
+                    var disconnected = disconnectServices.featureContext
+                    disconnected.connected = false
+                    // Deliberately keep `control` open and `disconnectPeerGen` unchanged.
+                    disconnectServices.updateFeatureContext(disconnected)
+                }
+                try await Task.sleep(seconds: 5)
+            }
+        )
+        let waitScript = #"{"actions":[{"type":"input","phase":0,"id":1,"x":0.4,"y":0.4},{"type":"wait","ms":5000},{"type":"tap","x":0.9,"y":0.9}]}"#
+        do {
+            try await disconnectingConsole.runScript(waitScript)
+            XCTFail("Expected controlInterrupted immediately on connected == false")
+        } catch {
+            XCTAssertEqual(error as? RemoteConsoleError, .controlInterrupted)
+        }
+        XCTAssertTrue(afterDisconnectSent.isEmpty, "Nothing may be sent after connected becomes false")
+
+        // Disconnect and reconnect onto a replacement peer during `wait` must
+        // abort immediately and never send remaining actions or `defer` releases
+        // onto the replacement peer.
+        var replacementPeerSent: [ControlMessage] = []
+        var peerGen: UInt64 = 10
+        let reconnectServices = RemoteRelayTestContext.services(client)
+        let reconnectingConsole = RelayRemoteConsoleService(
+            services: reconnectServices,
+            operations: client,
+            sendControl: { message, expected in
+                guard expected == peerGen else { return false }
+                if peerGen != 10 { replacementPeerSent.append(message) }
+                return true
+            },
+            controlGeneration: { peerGen },
+            sleep: { _ in
+                // Simulate disconnect -> reconnect (new generation) while waiting.
+                await MainActor.run {
+                    peerGen = 11
+                    var closed = reconnectServices.featureContext
+                    closed.channels["control"] = .closed
+                    reconnectServices.updateFeatureContext(closed)
+                    var reopened = closed
+                    reopened.channels["control"] = .open
+                    reconnectServices.updateFeatureContext(reopened)
+                }
+                try await Task.sleep(seconds: 5)
+            }
+        )
+        do {
+            try await reconnectingConsole.runScript(waitScript)
+            XCTFail("Expected controlInterrupted after peer replacement")
+        } catch {
+            XCTAssertEqual(error as? RemoteConsoleError, .controlInterrupted)
+        }
+        XCTAssertTrue(replacementPeerSent.isEmpty, "No action or release may reach a replacement peer")
+
+        // Open URL form validation follows the active transport limit (2048 B on Relay vs 1023 B on LAN).
+        let exactRelayMaxURL = "https://example.com/" + String(repeating: "a", count: 2_048 - 20)
+        XCTAssertEqual(exactRelayMaxURL.utf8.count, 2_048)
+        let relayModel = RemoteConsoleModel(services: services, service: console)
+        XCTAssertNil(relayModel.validateOpenURL(exactRelayMaxURL))
+        XCTAssertNotNil(relayModel.validateOpenURL(exactRelayMaxURL + "b"), "Relay URLs above 2048 bytes must fail")
+        try await relayModel.openURL(exactRelayMaxURL)
+        XCTAssertEqual(peer.requests.last?.op, "apps.open_url")
+        let lanServices = RemoteDeviceServices(
+            http: LocalDeviceHTTP(address: try LocalDeviceAddress("192.168.1.2:8080")),
+            realtime: RctlRealtimeSession { _ in },
+            deviceName: "LAN iPad",
+            featureContext: RemoteFeatureContext(isLocal: true, scopes: nil, deviceFeatures: nil, channels: [:], connected: true)
+        )
+        let lanModel = RemoteConsoleModel(services: lanServices, service: LiveRemoteConsoleService(services: lanServices))
+        XCTAssertNotNil(lanModel.validateOpenURL(exactRelayMaxURL), "LAN Open URL form keeps the 1023-byte limit")
+
+        // Exercise the Open URL prompt sheet end-to-end through RemoteConsoleViewController
+        // so the UI form itself submits a 2048-byte URL over Relay without clamping to LAN limits.
+        let controller = RemoteConsoleViewController(model: relayModel)
+        let hostWindow: UIWindow = if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+            UIWindow(windowScene: scene)
+        } else {
+            UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        }
+        hostWindow.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        let nav = UINavigationController(rootViewController: controller)
+        hostWindow.rootViewController = nav
+        hostWindow.isHidden = false
+        defer {
+            nav.dismiss(animated: false)
+            hostWindow.isHidden = true
+            hostWindow.rootViewController = nil
+        }
+        controller.loadViewIfNeeded()
+        hostWindow.layoutIfNeeded()
+        func allViews(in root: UIView) -> [UIView] { [root] + root.subviews.flatMap(allViews(in:)) }
+        let openURLRow = try XCTUnwrap(allViews(in: controller.view).first { $0.accessibilityIdentifier == "console-open-url" } as? RCListRow)
+        openURLRow.onTap?()
+        let presentDeadline = ProcessInfo.processInfo.systemUptime + 2
+        while controller.presentedViewController == nil, ProcessInfo.processInfo.systemUptime < presentDeadline {
+            try await Task.sleep(seconds: 0.01)
+        }
+        let presented = try XCTUnwrap(controller.presentedViewController)
+        presented.loadViewIfNeeded()
+        let urlField = try XCTUnwrap(allViews(in: presented.view).first { $0.accessibilityIdentifier == "console-open-url-field" } as? UITextField)
+        urlField.text = exactRelayMaxURL
+        urlField.sendActions(for: .editingChanged)
+        let submit = try XCTUnwrap(allViews(in: presented.view).first { $0.accessibilityIdentifier == "console-sheet-submit" } as? RCButton)
+        let priorOpenURLCount = peer.requests.filter { $0.op == "apps.open_url" }.count
+        submit.onTap?()
+        let submitDeadline = ProcessInfo.processInfo.systemUptime + 2
+        while peer.requests.filter({ $0.op == "apps.open_url" }).count == priorOpenURLCount,
+              ProcessInfo.processInfo.systemUptime < submitDeadline {
+            try await Task.sleep(seconds: 0.01)
+        }
+        let openURLRequests = peer.requests.filter { $0.op == "apps.open_url" }
+        XCTAssertEqual(openURLRequests.count, priorOpenURLCount + 1, "Open URL sheet must submit a 2048-byte Relay URL")
+        XCTAssertEqual(openURLRequests.last?.args["url"] as? String, exactRelayMaxURL)
+
+        // Invalid script actions fail validation before sending anything.
+        var badSent: [ControlMessage] = []
+        let strictConsole = RelayRemoteConsoleService(
+            services: services,
+            operations: client,
+            sendControl: { message, _ in badSent.append(message); return true },
+            controlGeneration: { generation },
+            sleep: { _ in }
+        )
+        do {
+            try await strictConsole.runScript(#"{"actions":[{"type":"wait","ms":true}]}"#)
+            XCTFail("Booleans must be rejected as numbers")
+        } catch is DeviceConsoleInputError {}
+        XCTAssertTrue(badSent.isEmpty)
     }
 
     func testConsoleActionsMapToOperations() async throws {
@@ -269,8 +469,8 @@ final class RemoteRelayServicesTests: XCTestCase {
         XCTAssertTrue(vm.isLocalCameraControlAvailable)
         XCTAssertFalse(vm.controlsLiveCapture)
         // This device does not advertise the transfer feature.
-        XCTAssertEqual(vm.recordingExportAvailability, .unavailable(.localNetworkOnly))
-        XCTAssertEqual(vm.stillAvailability, .unavailable(.localNetworkOnly))
+        XCTAssertEqual(vm.recordingExportAvailability, .unavailable(.deviceUpdateRequired(ControllerOperationsContract.transferFeature)))
+        XCTAssertEqual(vm.stillAvailability, .unavailable(.deviceUpdateRequired(ControllerOperationsContract.transferFeature)))
         vm.toggleLiveCamera()
         XCTAssertEqual(selected, [.camera])
         XCTAssertTrue(peer.requests.isEmpty, "Watching the camera is the media switch, not an operation")
@@ -315,14 +515,14 @@ final class RemoteRelayServicesTests: XCTestCase {
                                        leaseController: nil, currentMedia: .camera, photoSaver: DemoRemotePhotoLibrarySaver(),
                                        onSelectMedia: { _ in })
         XCTAssertEqual(vm.recordingAvailability, .available)
-        XCTAssertEqual(vm.recordingExportAvailability, .unavailable(.localNetworkOnly))
+        XCTAssertEqual(vm.recordingExportAvailability, .unavailable(.deviceUpdateRequired(ControllerOperationsContract.transferFeature)))
         vm.onAppear()
         try await waitUntil { vm.status != nil }
         vm.toggleRecording()
         try await waitUntil { vm.status?.recording == true }
         XCTAssertTrue(peer.operations.contains("camera.record.start"))
         services.updateFeatureContext(RemoteRelayTestContext.relay(showsCamera: true))
-        XCTAssertEqual(vm.recordingAvailability, .unavailable(.relayLater))
+        XCTAssertEqual(vm.recordingAvailability, .unavailable(.relayUpdateRequired(RemoteFeatureContext.controllerIdentityFeature)))
         vm.cleanup()
     }
 
@@ -342,7 +542,7 @@ final class RemoteRelayServicesTests: XCTestCase {
         _ = try await system.tweaks()
         _ = try await system.dylibs()
         do { _ = try await system.removePackage(id: "com.example.tool"); XCTFail() } catch {
-            XCTAssertEqual(error as? RemoteSystemError, .unavailable(.localNetworkOnly))
+            XCTAssertEqual(error as? RemoteSystemError, .unavailable(.deviceUpdateRequired(ControllerOperationsContract.transferFeature)))
         }
         do { try await system.respring(); XCTFail() } catch {}
         XCTAssertEqual(peer.operations, ["system.inventory", "system.inventory", "system.inventory"])

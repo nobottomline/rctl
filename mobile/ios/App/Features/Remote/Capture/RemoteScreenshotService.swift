@@ -223,7 +223,7 @@ final class RemoteScreenshotCapturer {
             return frame
         }
 
-        let block = fullAvailability.block ?? frameAvailability.block ?? .notConnected
+        let block = services.availability(of: RemoteTool.screenshot).block ?? frameAvailability.block ?? fullAvailability.block ?? .notConnected
         throw RemoteScreenshotCaptureError.unavailable(block)
     }
 

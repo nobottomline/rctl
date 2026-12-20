@@ -92,6 +92,25 @@ func (s *server) streamStartTimeout() time.Duration {
 	return 15 * time.Second
 }
 
+// normalizeDeviceFeatures trims, bounds, and deduplicates device feature names
+// while always returning a non-nil slice so JSON never emits null or duplicates.
+func normalizeDeviceFeatures(raw []string) []string {
+	clean := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, feature := range raw {
+		feature = strings.TrimSpace(feature)
+		if feature == "" || len(feature) > 96 {
+			continue
+		}
+		if _, dup := seen[feature]; dup {
+			continue
+		}
+		seen[feature] = struct{}{}
+		clean = append(clean, feature)
+	}
+	return clean
+}
+
 func (s *server) handleDeviceWS(w http.ResponseWriter, r *http.Request) {
 	token := bearerToken(r)
 	if token == "" {
@@ -135,14 +154,7 @@ func (s *server) handleDeviceWS(w http.ResponseWriter, r *http.Request) {
 		// spoke protocol 1; this lets operators upgrade the relay first.
 		hello.Protocol.Major = protocolMajor
 	}
-	cleanFeatures := make([]string, 0, len(hello.Features))
-	for _, feature := range hello.Features {
-		feature = strings.TrimSpace(feature)
-		if feature != "" && len(feature) <= 96 {
-			cleanFeatures = append(cleanFeatures, feature)
-		}
-	}
-	hello.Features = cleanFeatures
+	hello.Features = normalizeDeviceFeatures(hello.Features)
 	capabilitiesJSON, _ := json.Marshal(hello.Features)
 	if !protocolCompatible(hello.Protocol.Major) {
 		// Never consume a one-time enrollment token for a daemon this relay cannot
@@ -171,12 +183,14 @@ WHERE id=?`, hello.DaemonVersion, hello.BrowserVersion, hello.Protocol.Major,
 		ws.Close(websocket.StatusPolicyViolation, "auth rejected")
 		return
 	}
-	_, _ = s.db.ExecContext(r.Context(), `
+	if _, err := s.db.ExecContext(r.Context(), `
 UPDATE devices
 SET daemon_version=?, browser_version=?, protocol_major=?, protocol_minor=?,
     capabilities_json=?, compatibility_error=?, updated_at=?
 WHERE id=?`, hello.DaemonVersion, hello.BrowserVersion, hello.Protocol.Major,
-		hello.Protocol.Minor, string(capabilitiesJSON), "", time.Now().Unix(), deviceID)
+		hello.Protocol.Minor, string(capabilitiesJSON), "", time.Now().Unix(), deviceID); err != nil {
+		s.log.Warn("device capabilities update failed", "error", err)
+	}
 
 	dc := &deviceConn{
 		id:             deviceID,

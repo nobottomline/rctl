@@ -53,11 +53,24 @@ public struct ControllerPackageRemoval: Equatable, Sendable, Decodable {
     }
 }
 
+/// One page of `media.browse` alongside whether the device filtered `q`
+/// server-side (older devices ignore unknown arguments and omit `filtered`).
+public struct ControllerMediaBrowsePage: Equatable, Sendable {
+    public let page: DeviceMediaPage
+    public let serverFiltered: Bool
+
+    public init(page: DeviceMediaPage, serverFiltered: Bool) {
+        self.page = page
+        self.serverFiltered = serverFiltered
+    }
+}
+
 public extension ControllerOperationsClient {
     // MARK: files.read
 
-    /// One page of a directory. Entries that are not valid names (the
-    /// device omits non-UTF-8 ones already) fail the page.
+    /// One page of a directory. Unrenderable control-character names (such as
+    /// `Icon\r` from older devices) are skipped; structural/path violations
+    /// still fail the page.
     func listFiles(at path: String, cursor: Int = 0) async throws -> ControllerFilePage {
         struct Wire: Decodable {
             struct Item: Decodable {
@@ -74,31 +87,78 @@ public extension ControllerOperationsClient {
         guard wire.items.count <= 1_000, (wire.next ?? 0) >= 0, (wire.next.map { $0 > cursor } ?? true) else {
             throw ControllerOperationError.invalidReply
         }
-        do {
-            let entries = try wire.items.map { try DeviceFileEntry(name: $0.name, isDirectory: $0.directory, size: max(0, $0.size)) }
-            return ControllerFilePage(entries: entries, next: wire.next, truncated: wire.truncated ?? false)
-        } catch {
-            throw ControllerOperationError.invalidReply
+        var entries: [DeviceFileEntry] = []
+        entries.reserveCapacity(wire.items.count)
+        for item in wire.items {
+            guard !item.name.isEmpty, item.name != ".", item.name != "..", !item.name.contains("/"), item.size >= 0 else {
+                throw ControllerOperationError.invalidReply
+            }
+            if item.name.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
+                continue
+            }
+            do {
+                entries.append(try DeviceFileEntry(name: item.name, isDirectory: item.directory, size: item.size))
+            } catch {
+                throw ControllerOperationError.invalidReply
+            }
         }
+        return ControllerFilePage(entries: entries, next: wire.next, truncated: wire.truncated ?? false)
     }
 
     func fileStat(at path: String) async throws -> ControllerFileStat {
         try await perform("files.stat", ["path": .string(path)], as: ControllerFileStat.self, retryingBusy: true)
     }
 
-    /// One page of the Photos library (`media.browse`). The device has no
-    /// search here; callers filter by name.
-    func mediaPage(filter: DeviceMediaFilter, cursor: Int) async throws -> DeviceMediaPage {
+    /// One page of the Photos library (`media.browse`). Optional `query` and
+    /// `refresh` are applied server-side when the device supports them; older
+    /// devices ignore unknown arguments and omit `filtered`.
+    func browseMedia(filter: DeviceMediaFilter, query: String = "", cursor: Int,
+                     refresh: Bool = false) async throws -> ControllerMediaBrowsePage {
+        struct Wire: Decodable {
+            let items: [DeviceMediaAsset]
+            let total: Int
+            let next: Int?
+            let filtered: Bool?
+        }
+        var arguments: ControllerOperationArguments = [
+            "type": .string(filter.rawValue),
+            "cursor": .integer(Int64(max(0, cursor))),
+        ]
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            let clean = String(trimmed.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7F })
+            if !clean.isEmpty {
+                var bounded = ""
+                var utf8Bytes = 0
+                for scalar in clean.unicodeScalars {
+                    let scalarBytes = String(scalar).utf8.count
+                    guard utf8Bytes + scalarBytes <= 256 else { break }
+                    bounded.unicodeScalars.append(scalar)
+                    utf8Bytes += scalarBytes
+                }
+                if !bounded.isEmpty {
+                    arguments["q"] = .string(bounded)
+                }
+            }
+        }
+        if refresh {
+            arguments["refresh"] = .bool(true)
+        }
         do {
-            let page = try await perform("media.browse", ["type": .string(filter.rawValue), "cursor": .integer(Int64(max(0, cursor)))],
-                                         as: DeviceMediaPage.self, retryingBusy: true)
+            let wire = try await perform("media.browse", arguments, as: Wire.self, retryingBusy: true)
+            let page = try DeviceMediaPage(items: wire.items, total: wire.total, next: wire.next)
             if let next = page.next, next <= cursor { throw ControllerOperationError.invalidReply }
-            return page
+            return ControllerMediaBrowsePage(page: page, serverFiltered: wire.filtered ?? false)
         } catch let error as ControllerOperationError {
             throw error
         } catch {
             throw ControllerOperationError.invalidReply
         }
+    }
+
+    /// One page of the Photos library (`media.browse`).
+    func mediaPage(filter: DeviceMediaFilter, cursor: Int) async throws -> DeviceMediaPage {
+        try await browseMedia(filter: filter, cursor: cursor).page
     }
 
     // MARK: files.write (confirmed)

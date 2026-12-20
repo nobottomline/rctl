@@ -84,7 +84,7 @@ final class TerminalScreenTests: XCTestCase {
         guard case let .unavailable(message) = controller.status else {
             return XCTFail("expected unavailable, got \(controller.status)")
         }
-        XCTAssertEqual(message, RemoteFeatureBlock.localNetworkOnly.message)
+        XCTAssertEqual(message, RemoteFeatureBlock.deviceUpdateRequired("controller.operations_v1").message)
         XCTAssertNil(controller.statusView.status.actionTitle, "no way around the relay boundary")
         window.isHidden = true
     }

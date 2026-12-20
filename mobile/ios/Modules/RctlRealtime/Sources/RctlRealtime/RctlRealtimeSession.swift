@@ -20,9 +20,9 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
     private let controlBuffer = RealtimeControlBuffer()
     private let auxiliary = RealtimeAuxiliaryChannels()
     /// RPC over the current peer's `controller-operations` channel. It
-    /// exists only for scoped relay controllers, never on LAN or camera
-    /// peers; requests fail with `channelClosed` until the device opens it,
-    /// and every pending request fails when the peer stops or is replaced.
+    /// exists only for scoped relay controllers (on screen and camera peers),
+    /// never on LAN; requests fail with `channelClosed` until the device opens
+    /// it, and every pending request fails when the peer stops or is replaced.
     public let controllerOperations: ControllerOperationsClient
     /// Bulk bytes over the current peer's `controller-transfer` channel,
     /// opened and finished through `controllerOperations`. Like it, the
@@ -255,14 +255,29 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
         }
     }
 
+    /// Monotonic token of the currently open `control` DataChannel. Changes on
+    /// every peer start, stop, handover, and control channel reopen so multi-step
+    /// callers can bind work and cleanup strictly to the originating peer.
+    public var controlGeneration: UInt64 {
+        controlBuffer.currentGeneration
+    }
+
     @discardableResult
     public func enqueueControl(_ message: ControlMessage, after delay: TimeInterval = 0) -> Bool {
-        enqueueControl(message, after: delay, cancellableKeyboardInput: false)
+        enqueueControl(message, after: delay, cancellableKeyboardInput: false, expectedGeneration: nil)
+    }
+
+    /// Enqueues a control message only while `controlGeneration` still matches
+    /// `expectedGeneration`, preventing delayed steps or cleanup from leaking
+    /// onto a replacement peer after reconnect.
+    @discardableResult
+    public func enqueueControl(_ message: ControlMessage, expectedGeneration: UInt64) -> Bool {
+        enqueueControl(message, after: 0, cancellableKeyboardInput: false, expectedGeneration: expectedGeneration)
     }
 
     @discardableResult
     public func enqueueKeyboardControl(_ message: ControlMessage, after delay: TimeInterval = 0) -> Bool {
-        enqueueControl(message, after: delay, cancellableKeyboardInput: true)
+        enqueueControl(message, after: delay, cancellableKeyboardInput: true, expectedGeneration: nil)
     }
 
     @discardableResult
@@ -275,9 +290,11 @@ public final class RctlRealtimeSession: NSObject, @unchecked Sendable {
     private func enqueueControl(
         _ message: ControlMessage,
         after delay: TimeInterval,
-        cancellableKeyboardInput: Bool
+        cancellableKeyboardInput: Bool,
+        expectedGeneration: UInt64?
     ) -> Bool {
-        guard controlBuffer.append(message, delay: delay, keyboard: cancellableKeyboardInput) else { return false }
+        guard controlBuffer.append(message, delay: delay, keyboard: cancellableKeyboardInput,
+                                   expectedGeneration: expectedGeneration) else { return false }
         scheduleControlDrain()
         return true
     }

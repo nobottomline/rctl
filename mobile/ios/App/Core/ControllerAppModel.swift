@@ -34,6 +34,8 @@ final class ControllerAppModel: ObservableObject {
     private var restored = false
     private var profileRevision: UInt64 = 0
     nonisolated(unsafe) private var refreshOperation: (id: UUID, task: Task<AccessSession, Error>)?
+    nonisolated(unsafe) private var refreshDevicesTask: (id: UUID, revision: UInt64, task: Task<Error?, Never>)?
+    nonisolated(unsafe) private var devicesRefreshOperation: (id: UUID, token: String, task: Task<[ControllerDevice], Error>)?
     private let networkPath = NetworkPathObserver()
     nonisolated(unsafe) private var profileSyncTask: Task<Void, Never>?
     /// Signing keys per relay, loaded once. Without this every heartbeat and
@@ -49,6 +51,8 @@ final class ControllerAppModel: ObservableObject {
 
     deinit {
         refreshOperation?.task.cancel()
+        refreshDevicesTask?.task.cancel()
+        devicesRefreshOperation?.task.cancel()
         profileSyncTask?.cancel()
         capabilitiesTask?.cancel()
     }
@@ -156,33 +160,104 @@ final class ControllerAppModel: ObservableObject {
         await refreshDevices()
     }
 
-    func refreshDevices() async {
-        guard profile != nil, !isBusy else { return }
+    func refreshDevices(silent: Bool = false) async {
+        guard profile != nil else { return }
+        if let active = refreshDevicesTask, active.revision == profileRevision {
+            let error = await active.task.value
+            if !silent, let error, profileRevision == active.revision,
+               !(error is CancellationError), !Task.isCancelled {
+                presentedError = Self.message(for: error)
+            }
+            return
+        }
+        guard !isBusy else { return }
         refreshRelayCapabilities()
         let revision = profileRevision
         isBusy = true
-        defer { if profileRevision == revision { isBusy = false } }
-        do {
-            let session = try await ensureAccessSession(forceRefresh: accessToken == nil)
+        let task = Task<Error?, Never> { @MainActor in
+            defer { if profileRevision == revision { isBusy = false } }
             do {
-                try await loadDevices(session: session, revision: revision)
-            } catch ControllerClientError.http(status: 401, code: _) {
-                try requireCurrentProfile(revision)
-                let refreshed = try await ensureAccessSession(replacing: session.token)
-                try await loadDevices(session: refreshed, revision: revision)
+                let session = try await ensureAccessSession(forceRefresh: accessToken == nil)
+                do {
+                    try await loadDevices(session: session, revision: revision)
+                } catch ControllerClientError.http(status: 401, code: _) {
+                    try requireCurrentProfile(revision)
+                    let refreshed = try await ensureAccessSession(replacing: session.token)
+                    try await loadDevices(session: refreshed, revision: revision)
+                } catch ControllerClientError.invalidToken {
+                    try requireCurrentProfile(revision)
+                    let refreshed = try await ensureAccessSession(forceRefresh: false)
+                    try await loadDevices(session: refreshed, revision: revision)
+                }
+                return nil
+            } catch {
+                return error
             }
-        } catch {
-            if profileRevision == revision, !(error is CancellationError), !Task.isCancelled {
-                presentedError = Self.message(for: error)
-            }
+        }
+        let id = UUID()
+        refreshDevicesTask = (id, revision, task)
+        let error = await task.value
+        if refreshDevicesTask?.id == id { refreshDevicesTask = nil }
+        if !silent, let error, profileRevision == revision,
+           !(error is CancellationError), !Task.isCancelled {
+            presentedError = Self.message(for: error)
         }
     }
 
     func signalingRequest(deviceID: String, media: ControllerMediaRole, expectedProfile: ControllerProfile? = nil) async throws -> URLRequest {
         if let expectedProfile, profile?.hasSameIdentity(as: expectedProfile) != true { throw CancellationError() }
+        guard profile != nil else { throw SessionPreflightError.deviceUnavailable }
         let revision = profileRevision
-        guard let device = devices.first(where: { $0.id == deviceID }) else {
-            throw SessionPreflightError.deviceUnavailable
+        refreshRelayCapabilities(force: true)
+        var session = try await ensureAccessSession(forceRefresh: false)
+        do {
+            try await synchronizeController(session: session, revision: revision)
+        } catch ControllerClientError.http(status: 401, code: _) {
+            try requireCurrentProfile(revision)
+            session = try await ensureAccessSession(replacing: session.token)
+            try await synchronizeController(session: session, revision: revision)
+        }
+        let loaded: [ControllerDevice]?
+        do {
+            loaded = try await refreshDevicesCoalesced(session: session, revision: revision)
+        } catch ControllerClientError.http(status: 401, code: _) {
+            try requireCurrentProfile(revision)
+            session = try await ensureAccessSession(replacing: session.token)
+            do {
+                loaded = try await refreshDevicesCoalesced(session: session, revision: revision)
+            } catch let error as ControllerClientError {
+                if case .http(status: 401, code: _) = error { throw error }
+                loaded = nil
+            } catch {
+                loaded = nil
+            }
+        } catch ControllerClientError.invalidToken {
+            try requireCurrentProfile(revision)
+            session = try await ensureAccessSession(forceRefresh: false)
+            do {
+                loaded = try await refreshDevicesCoalesced(session: session, revision: revision)
+            } catch let error as ControllerClientError {
+                if case .http(status: 401, code: _) = error { throw error }
+                loaded = nil
+            } catch {
+                loaded = nil
+            }
+        } catch {
+            loaded = nil
+        }
+        let device: ControllerDevice
+        if let loaded {
+            try requireCurrentProfile(revision)
+            guard let refreshed = loaded.first(where: { $0.id == deviceID }) else {
+                throw SessionPreflightError.deviceUnavailable
+            }
+            device = refreshed
+        } else {
+            try requireCurrentProfile(revision)
+            guard let cached = devices.first(where: { $0.id == deviceID }) else {
+                throw SessionPreflightError.deviceUnavailable
+            }
+            device = cached
         }
         guard device.online else {
             throw SessionPreflightError.deviceOffline
@@ -196,13 +271,16 @@ final class ControllerAppModel: ObservableObject {
         guard device.supports(media) else {
             throw SessionPreflightError.unsupportedMedia(media)
         }
-        let session = try await ensureAccessSession(forceRefresh: false)
-        try await synchronizeController(session: session, revision: revision)
         let requiredScope: ControllerScope = media == .camera ? .camera : .screenView
         guard profile?.controller.scopes.contains(requiredScope) == true else {
             throw SessionPreflightError.missingScope(requiredScope)
         }
 
+        try requireCurrentProfile(revision)
+        // Re-read the active access session right before signing so a concurrent
+        // token rotation that completed during `/me` or `/devices` never signs
+        // signaling with an already-revoked token.
+        session = try await ensureAccessSession(forceRefresh: false)
         try requireCurrentProfile(revision)
         do {
             return try api.makeSignalingRequest(
@@ -331,15 +409,16 @@ final class ControllerAppModel: ObservableObject {
     }
 
     /// Re-reads the selected relay's public capabilities in the background.
-    /// Routine refreshes reuse a recent answer; a failure keeps the last one
-    /// for the same relay. A profile change cancels the read.
+    /// Concurrent callers share one in-flight fetch. Routine refreshes reuse a
+    /// recent answer; `force: true` always starts a new read when none is in
+    /// flight so reconnects pick up an upgraded relay right away. A failure
+    /// keeps the last answer for the same relay; a profile change cancels it.
     func refreshRelayCapabilities(force: Bool = false) {
         guard let selected = profile else { return }
-        if !force, capabilitiesTask != nil { return }
+        if capabilitiesTask != nil { return }
         if !force, let fetched = capabilitiesFetchedAt,
            Date().timeIntervalSince(fetched) < Self.capabilitiesRefreshInterval { return }
         let revision = profileRevision
-        capabilitiesTask?.cancel()
         capabilitiesTask = Task { [weak self, api, allowInsecureLoopback] in
             let result: RelayCapabilities?
             do {
@@ -553,7 +632,10 @@ final class ControllerAppModel: ObservableObject {
         let revision = profileRevision
         let key = try signingKey(relayID: profile.relayID)
         let minimumLifetime = Int64(Date().timeIntervalSince1970) + 30
-        if !forceRefresh, let accessToken, let accessExpiresAt, accessExpiresAt > minimumLifetime {
+        // If a refresh is already in flight, the relay is rotating/revoking the
+        // old token; wait for that refresh rather than handing out the old token.
+        if !forceRefresh, refreshOperation == nil,
+           let accessToken, let accessExpiresAt, accessExpiresAt > minimumLifetime {
             return AccessSession(profile: profile, token: accessToken, key: key)
         }
         if refreshOperation == nil {
@@ -598,14 +680,50 @@ final class ControllerAppModel: ObservableObject {
     private func loadDevices(session: AccessSession, revision: UInt64) async throws {
         try requireCurrentProfile(revision)
         try await synchronizeController(session: session, revision: revision)
-        let loaded = try await api.devices(
-            origin: session.profile.origin,
-            accessToken: session.token,
-            signingKey: session.key,
-            allowInsecureLoopback: allowInsecureLoopback
-        )
+        _ = try await refreshDevicesCoalesced(session: session, revision: revision)
+    }
+
+    /// Reads `/api/controller/devices` once for concurrent callers sharing the
+    /// same profile revision and access token, publishing the result to `devices`.
+    /// Rejects stale completions if the token rotated (or started rotating)
+    /// while the read was in flight so an older-token response never overwrites
+    /// a newer list or drives signaling decisions.
+    private func refreshDevicesCoalesced(session: AccessSession, revision: UInt64) async throws -> [ControllerDevice] {
         try requireCurrentProfile(revision)
-        devices = loaded
+        guard refreshOperation == nil, accessToken == session.token else {
+            throw ControllerClientError.invalidToken
+        }
+        let operation: (id: UUID, token: String, task: Task<[ControllerDevice], Error>)
+        if let active = devicesRefreshOperation, active.token == session.token {
+            operation = active
+        } else {
+            let task = Task { @MainActor [api, allowInsecureLoopback] in
+                let loaded = try await api.devices(
+                    origin: session.profile.origin,
+                    accessToken: session.token,
+                    signingKey: session.key,
+                    allowInsecureLoopback: allowInsecureLoopback
+                )
+                try self.requireCurrentProfile(revision)
+                guard self.refreshOperation == nil, self.accessToken == session.token else {
+                    throw ControllerClientError.invalidToken
+                }
+                self.devices = loaded
+                return loaded
+            }
+            let created = (UUID(), session.token, task)
+            devicesRefreshOperation = created
+            operation = created
+        }
+        defer {
+            if devicesRefreshOperation?.id == operation.id { devicesRefreshOperation = nil }
+        }
+        let loaded = try await operation.task.value
+        try requireCurrentProfile(revision)
+        guard refreshOperation == nil, accessToken == session.token else {
+            throw ControllerClientError.invalidToken
+        }
+        return loaded
     }
 
     private func signingKey(relayID: String) throws -> ControllerSigningKey {
@@ -627,6 +745,10 @@ final class ControllerAppModel: ObservableObject {
         profileRevision &+= 1
         refreshOperation?.task.cancel()
         refreshOperation = nil
+        refreshDevicesTask?.task.cancel()
+        refreshDevicesTask = nil
+        devicesRefreshOperation?.task.cancel()
+        devicesRefreshOperation = nil
         profileSyncTask?.cancel()
         profileSyncTask = nil
         capabilitiesTask?.cancel()

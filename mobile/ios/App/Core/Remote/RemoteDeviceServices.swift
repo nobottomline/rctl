@@ -9,8 +9,8 @@ import RctlRealtime
 ///   generic device tunnel (docs/CONTROLLER-AUTH.md), so relay features that
 ///   need it are unavailable rather than routed elsewhere.
 /// - `operations` exists only for relay sessions: typed, scope-checked
-///   requests on the screen peer's `controller-operations` channel
-///   (protocol/controller-operations-v1.md). Never set for LAN.
+///   requests on the current peer's `controller-operations` channel (screen
+///   or camera, protocol/controller-operations-v1.md). Never set for LAN.
 /// - `transfers` exists only for relay sessions: file bytes on the screen
 ///   peer's `controller-transfer` channel, opened through `operations`.
 /// - `realtime` is the screen peer. Media lanes (audio, Talk, pointer) attach

@@ -326,6 +326,7 @@ final class RemoteSessionModel: ObservableObject {
         let selectedMedia = media
         if case let .relay(deviceID) = target {
             refreshRelayDevice(from: appModel.devices, id: deviceID)
+            appModel.refreshRelayCapabilities(force: true)
         }
         let preparation = Task { [weak self, appModel, target, localClient, relayProfile] in
             switch target {
@@ -535,9 +536,13 @@ final class RemoteSessionModel: ObservableObject {
             case let .tooLong(maximumCharacters):
                 return .rejected(message: "Text is limited to \(maximumCharacters) characters per send.")
             case let .unsupportedCharacter(character):
-                return .rejected(message: accessPath.label == "LAN"
-                    ? "The character '\(character)' cannot be typed as a key press."
-                    : "The character '\(character)' can only be sent over a local network connection.")
+                if accessPath.label == "LAN" {
+                    return .rejected(message: "The character '\(character)' cannot be typed as a key press.")
+                }
+                if let block = services.availability(of: RemoteCapability.clipboard).block {
+                    return .rejected(message: "The character '\(character)' cannot be typed as a key press. \(block.message)")
+                }
+                return .rejected(message: "The character '\(character)' cannot be typed as a key press.")
             }
         } catch {
             return .rejected(message: "The text could not be converted to keyboard input.")

@@ -50,7 +50,7 @@ final class RemotePhotosModelTests: XCTestCase {
         let model = RemotePhotosModel(services: services, service: spy, fileStore: RemoteTransferFileStore(root: tempRoot))
 
         model.start()
-        XCTAssertEqual(model.phase, .unavailable(.localNetworkOnly))
+        XCTAssertEqual(model.phase, .unavailable(.deviceUpdateRequired("controller.operations_v1")))
         XCTAssertFalse(model.canDelete)
         XCTAssertEqual(spy.listCount, 0)
 
@@ -62,7 +62,7 @@ final class RemotePhotosModelTests: XCTestCase {
             try await model.deleteConfirmed(asset)
             XCTFail("Relay delete must fail closed")
         } catch let error as RemotePhotosError {
-            XCTAssertEqual(error, .unavailable(.localNetworkOnly))
+            XCTAssertEqual(error, .unavailable(.deviceUpdateRequired("controller.operations_v1")))
         } catch {
             XCTFail("Unexpected error: \(error)")
         }

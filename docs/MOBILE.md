@@ -456,14 +456,14 @@ the screen, decides what a tool may do:
 | Camera stills | yes | `camera`: `camera.snapshot` on the transfer channel; refused while the camera is live |
 | Console: device info, diagnostics | yes | `screen.view` |
 | Console: apps, URLs, typed text, alerts, effects, brightness | yes | `device.control`; typed text is US-ASCII only |
-| Console scripts (`/v1/script`) | yes | never |
+| Console scripts (`/v1/script`) | yes | `device.control` over `control` (plus `apps.launch` on `controller-operations` when launching apps), executed step-by-step on the controller so revocation or disconnect stops immediately; never `/v1/script` |
 | Clipboard, orientation, pasted Unicode text | yes | `device.control`; clipboard text up to 32 KiB |
 | Quality | yes | `screen.view`; refused while a LAN `/stream` viewer is connected |
 | System inventory (packages, tweaks, libraries, owners) | yes | `device.control`, read-only |
 | Tweak toggle, package removal, respring | yes | `system.destructive`: confirmed operations, one single-use token each; rctl and protected packages are refused |
 | Files: browse, download | yes | `files.read`: the whole filesystem except protected paths |
 | Files: upload, replace, delete | yes | `files.write`, inside /var/mobile; replace and delete need a token. Outside /var/mobile also `terminal`, then Face ID or the passcode (a phone passcode is required) before the token |
-| Photos | yes | `files.read`: browse, thumbnails, previews, originals; search matches names on the phone. `files.write`: delete with a token |
+| Photos | yes | `files.read`: browse, server-side search (`q`) and cache refresh (`refresh`) on current devices (client-side name filter fallback on older devices), thumbnails, previews, originals. `files.write`: delete with a token |
 | Terminal | yes (`/ws/term`) | `terminal` on `controller-terminal`; every open needs Face ID, Touch ID or the passcode, then a single-use token |
 | Screenshot | full-resolution PNG | full-resolution PNG (`screen.snapshot`); the latest decoded frame on devices without the transfer channel |
 
@@ -481,9 +481,11 @@ capability is offered only when the relay device list advertises
 `controller.operations_v1` (and `controller.transfer_v2` for those rows), the
 channels are open on the current peer and the controller holds the scope the
 generated operation table names for each of its operations
-(`capture.download` takes the scope of its `kind`); otherwise it stays "Local
-network only", and there is no fallback route. Rows marked "no" are shown as
-unavailable with that reason. The transfer rows are implemented in the app
+(`capture.download` takes the scope of its `kind`); when the device list lacks
+`controller.operations_v1`, `controller.transfer_v2`, or
+`controller.terminal_v1`, those controls report "Update device" rather than
+claiming the feature is local-network only, and there is no fallback to an HTTP
+tunnel. The transfer rows are implemented in the app
 and host-tested against an in-memory device; they are not yet qualified on a
 physical iPad over a real relay.
 
@@ -525,9 +527,9 @@ Invariants:
   and the device (relay device list) both advertise `controller.identity_v1`:
   the relay then names this controller to the device, and the recording
   belongs to the controller across its screen and camera peers. Otherwise
-  camera recording over the relay says it is not on the relay yet (older
-  relay) or not supported (older device), and microphone recording stays on
-  the screen peer. The device releases a controller's recording when its last
+  camera recording over the relay reports "Update relay" (older relay) or
+  "Update device" (older device), and microphone recording stays on the screen
+  peer. The device releases a controller's recording when its last
   peer closes, so switching between screen and camera connects the new peer
   before the old one is stopped (make before break). Only a connected peer is
   kept, at most one and never past the switch (25 s at most); a second switch

@@ -88,14 +88,16 @@ final class RemoteRelayOperationsGatingTests: XCTestCase {
         for capability in Self.operationCapabilities {
             let transfer = Self.transferCapabilities.contains(capability)
             XCTAssertEqual(Self.relay(features: olderDevice).availability(of: capability),
-                           transfer ? .unavailable(.localNetworkOnly) : .available, "\(capability) on an older device")
+                           transfer ? .unavailable(.deviceUpdateRequired(ControllerOperationsContract.transferFeature)) : .available,
+                           "\(capability) on an older device")
             XCTAssertEqual(Self.relay(channels: closed).availability(of: capability),
                            transfer ? .unavailable(.notConnected) : .available, "\(capability) while the channel opens")
             XCTAssertEqual(Self.relay(channels: missing).availability(of: capability),
                            transfer ? .unavailable(.notConnected) : .available, "\(capability) without the channel")
         }
         for tool: RemoteTool in [.files, .photos] {
-            XCTAssertEqual(Self.relay(features: olderDevice).availability(of: tool), .unavailable(.localNetworkOnly))
+            XCTAssertEqual(Self.relay(features: olderDevice).availability(of: tool),
+                           .unavailable(.deviceUpdateRequired(ControllerOperationsContract.transferFeature)))
         }
     }
 
@@ -121,14 +123,15 @@ final class RemoteRelayOperationsGatingTests: XCTestCase {
         }
     }
 
-    func testMissingFeatureOrUnknownFeaturesStayLocalNetworkOnly() {
+    func testMissingFeatureOrUnknownFeaturesRequestDeviceUpdate() {
         var withoutFeature = Self.features
         withoutFeature.remove(ControllerOperationsContract.operationsFeature)
         for capability in Self.operationCapabilities {
             XCTAssertEqual(Self.relay(features: withoutFeature).availability(of: capability),
-                           .unavailable(.localNetworkOnly), "\(capability)")
+                           .unavailable(.deviceUpdateRequired(ControllerOperationsContract.operationsFeature)), "\(capability)")
             XCTAssertEqual(Self.relay(features: nil).availability(of: capability),
-                           .unavailable(.localNetworkOnly), "Unknown features fail closed for \(capability)")
+                           .unavailable(.deviceUpdateRequired(ControllerOperationsContract.operationsFeature)),
+                           "Unknown features fail closed for \(capability)")
         }
     }
 
@@ -189,7 +192,8 @@ final class RemoteRelayOperationsGatingTests: XCTestCase {
         // Without identity a recording made there could never be exported.
         let olderRelay = Self.relay(showsCamera: true, relayFeatures: [])
         XCTAssertEqual(olderRelay.availability(of: .microphoneRecording), .unavailable(.screenViewOnly))
-        XCTAssertEqual(olderRelay.availability(of: .cameraRecording), .unavailable(.relayLater))
+        XCTAssertEqual(olderRelay.availability(of: .cameraRecording),
+                       .unavailable(.relayUpdateRequired(RemoteFeatureContext.controllerIdentityFeature)))
         // Older devices keep the screen-only rule.
         var channels = Self.channels
         channels.removeValue(forKey: ControllerOperationsContract.operationsChannel)
@@ -199,15 +203,18 @@ final class RemoteRelayOperationsGatingTests: XCTestCase {
     /// Camera recording over the relay needs the relay and the device to
     /// agree on controller identity; each side's absence explains itself.
     func testCameraRecordingNeedsControllerIdentityOnBothSides() {
+        let identity = RemoteFeatureContext.controllerIdentityFeature
         for showsCamera in [false, true] {
             XCTAssertEqual(Self.relay(showsCamera: showsCamera).availability(of: .cameraRecording), .available)
-            XCTAssertEqual(Self.relay(showsCamera: showsCamera, relayFeatures: []).availability(of: .cameraRecording), .unavailable(.relayLater))
-            XCTAssertEqual(Self.relay(showsCamera: showsCamera, relayFeatures: nil).availability(of: .cameraRecording), .unavailable(.relayLater),
+            XCTAssertEqual(Self.relay(showsCamera: showsCamera, relayFeatures: []).availability(of: .cameraRecording),
+                           .unavailable(.relayUpdateRequired(identity)))
+            XCTAssertEqual(Self.relay(showsCamera: showsCamera, relayFeatures: nil).availability(of: .cameraRecording),
+                           .unavailable(.relayUpdateRequired(identity)),
                            "Unknown relay features fail closed")
             var olderDevice = Self.features
-            olderDevice.remove(RemoteFeatureContext.controllerIdentityFeature)
+            olderDevice.remove(identity)
             XCTAssertEqual(Self.relay(features: olderDevice, showsCamera: showsCamera).availability(of: .cameraRecording),
-                           .unavailable(.deviceUnsupported(RemoteFeatureContext.controllerIdentityFeature)))
+                           .unavailable(.deviceUpdateRequired(identity)))
         }
         XCTAssertTrue(Self.relay().sharesControllerResources)
         XCTAssertFalse(Self.relay(relayFeatures: []).sharesControllerResources)
@@ -220,11 +227,12 @@ final class RemoteRelayOperationsGatingTests: XCTestCase {
         // Export is capture.download on the screen peer's transfer channel,
         // with the same identity rule; a direct connection is unaffected.
         XCTAssertEqual(Self.relay().availability(of: .cameraRecordingExport), .available)
-        XCTAssertEqual(Self.relay(relayFeatures: []).availability(of: .cameraRecordingExport), .unavailable(.relayLater))
+        XCTAssertEqual(Self.relay(relayFeatures: []).availability(of: .cameraRecordingExport),
+                       .unavailable(.relayUpdateRequired(identity)))
         var withoutIdentity = Self.features
-        withoutIdentity.remove(RemoteFeatureContext.controllerIdentityFeature)
+        withoutIdentity.remove(identity)
         XCTAssertEqual(Self.relay(features: withoutIdentity).availability(of: .cameraRecordingExport),
-                       .unavailable(.deviceUnsupported(RemoteFeatureContext.controllerIdentityFeature)))
+                       .unavailable(.deviceUpdateRequired(identity)))
         XCTAssertEqual(Self.relay(showsCamera: true).availability(of: .cameraRecordingExport), .unavailable(.screenViewOnly))
         XCTAssertEqual(Self.relay(scopes: Self.scopes.subtracting(["camera"])).availability(of: .cameraRecordingExport),
                        .unavailable(.missingScope("camera")))
@@ -265,9 +273,14 @@ final class RemoteRelayOperationsGatingTests: XCTestCase {
         XCTAssertEqual(Self.relay(channels: channels).availability(of: .listen), .unavailable(.notConnected))
     }
 
-    func testLANOnlyCapabilitiesStayOffTheRelay() {
+    func testAutomationAndAllToolsWorkOnFullRelay() {
         let full = Self.relay()
-        XCTAssertEqual(full.availability(of: .automation), .unavailable(.localNetworkOnly))
+        XCTAssertEqual(full.availability(of: .automation), .available)
+        XCTAssertEqual(Self.relay(scopes: ["screen.view"]).availability(of: .automation), .unavailable(.missingScope("device.control")))
+        var noControl = Self.channels
+        noControl.removeValue(forKey: "control")
+        XCTAssertEqual(Self.relay(channels: noControl).availability(of: .automation), .unavailable(.notConnected))
+        XCTAssertEqual(Self.relay(channels: noControl, showsCamera: true).availability(of: .automation), .unavailable(.screenViewOnly))
         for tool: RemoteTool in [.console, .system, .clipboard, .quality, .audio, .camera, .files, .photos, .screenshot] {
             XCTAssertEqual(full.availability(of: tool), .available, "\(tool)")
         }
@@ -284,7 +297,14 @@ final class RemoteRelayOperationsGatingTests: XCTestCase {
     }
 
     func testBlockCopyIsShortAndPlain() {
-        for block: RemoteFeatureBlock in [.relayLater, .screenViewOnly, .localNetworkOnly] {
+        let blocks: [RemoteFeatureBlock] = [
+            .relayLater,
+            .relayUpdateRequired("controller.identity_v1"),
+            .deviceUpdateRequired("controller.operations_v1"),
+            .screenViewOnly,
+            .localNetworkOnly,
+        ]
+        for block in blocks {
             XCTAssertFalse(block.message.contains("!"))
             XCTAssertLessThanOrEqual(block.shortLabel.count, 24)
         }

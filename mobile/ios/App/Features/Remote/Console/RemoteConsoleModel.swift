@@ -312,9 +312,17 @@ final class RemoteConsoleModel: ObservableObject {
         try await service.launchApp(bundleID: bundleID)
     }
 
+    func validateOpenURL(_ raw: String) -> String? {
+        do {
+            _ = try service.validateOpenURL(raw)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
     func openURL(_ raw: String) async throws {
-        let valid = try DeviceConsoleValidation.validateOpenURL(raw)
-        try await service.openURL(valid)
+        try await service.openURL(raw)
     }
 
     func typeText(_ text: String) async throws {

@@ -32,6 +32,12 @@ final class RealtimeControlBuffer: @unchecked Sendable {
     private var open = false
     private var scheduledDrain: UInt64?
 
+    var currentGeneration: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return generation
+    }
+
     func scheduleDrain() -> UInt64? {
         lock.lock()
         defer { lock.unlock() }
@@ -67,6 +73,7 @@ final class RealtimeControlBuffer: @unchecked Sendable {
     }
 
     func append(_ message: ControlMessage, delay: TimeInterval, keyboard: Bool,
+                expectedGeneration: UInt64? = nil,
                 now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         guard delay.isFinite, (0...Self.maximumDelay).contains(delay),
               let data = try? WireJSON.encode(message),
@@ -74,6 +81,7 @@ final class RealtimeControlBuffer: @unchecked Sendable {
         let deadline = now + delay
         lock.lock()
         defer { lock.unlock() }
+        if let expectedGeneration, generation != expectedGeneration { return false }
         guard open, entries.count < Self.maximumCount,
               data.count <= Self.maximumBytes - bytes else { return false }
         let entry = Entry(message: message, data: data, deadline: deadline,
@@ -366,6 +374,9 @@ struct PressedControlState {
                 overflowTouches?.removeValue(forKey: finger)
             }
         case let .key(page, usage, down):
+            // Pages 0xF0 (toggles), 0xF1 (brightness) and 0xF2 (volume) are
+            // stateless SpringBoard commands, not releasable held keys.
+            guard page != 0xF0, page != 0xF1, page != 0xF2 else { break }
             let key = Key(page: page, usage: usage)
             if down { keys.insert(key) } else { keys.remove(key) }
         case .keyTap: break

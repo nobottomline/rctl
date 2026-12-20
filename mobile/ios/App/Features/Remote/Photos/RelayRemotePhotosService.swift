@@ -6,15 +6,16 @@ import RctlRealtime
 /// from `media.original` (a Live Photo's video by its device path through
 /// `files.open`), deletes as the confirmed `media.delete`.
 ///
-/// `media.browse` has no search. A query is matched against names here,
-/// reading up to `searchPagesPerCall` device pages per call; the next call
-/// continues from the device cursor where this one stopped.
+/// Current devices apply `q` and `refresh` server-side and set `filtered: true`
+/// on search responses. Older devices ignore unknown arguments; for those, a
+/// query falls back to client-side name filtering up to `searchPagesPerCall`
+/// device pages per call.
 final class RelayRemotePhotosService: RemotePhotosService, @unchecked Sendable {
     private let services: RemoteDeviceServices
     private let operations: ControllerOperationsClient
     private let transfers: ControllerTransferClient
     private let lock = NSLock()
-    /// Matches found so far for the running search, for the page total.
+    /// Matches found so far for the client-side fallback search.
     private var search: (filter: DeviceMediaFilter, query: String, matches: Int)?
 
     static let searchPagesPerCall = 10
@@ -31,14 +32,27 @@ final class RelayRemotePhotosService: RemotePhotosService, @unchecked Sendable {
         try await require(.photos)
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
-            guard !trimmed.isEmpty else { return try await operations.mediaPage(filter: filter, cursor: cursor) }
+            guard !trimmed.isEmpty else {
+                return try await operations.browseMedia(filter: filter, cursor: cursor, refresh: refresh).page
+            }
+            let first = try await operations.browseMedia(filter: filter, query: trimmed, cursor: cursor, refresh: refresh)
+            if first.serverFiltered {
+                return first.page
+            }
             let wanted = min(max(1, limit), DeviceMediaLimits.maxPageSize)
             var matches: [DeviceMediaAsset] = []
             var next: Int? = cursor
             var pages = 0
+            var prefetched: DeviceMediaPage? = first.page
             while let current = next, pages < Self.searchPagesPerCall, matches.count < wanted {
                 try Task.checkCancellation()
-                let page = try await operations.mediaPage(filter: filter, cursor: current)
+                let page: DeviceMediaPage
+                if let cached = prefetched {
+                    page = cached
+                    prefetched = nil
+                } else {
+                    page = try await operations.browseMedia(filter: filter, cursor: current).page
+                }
                 pages += 1
                 var consumed = 0
                 for asset in page.items {

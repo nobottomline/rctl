@@ -53,7 +53,7 @@ final class RemotePhotosScreenTests: XCTestCase {
         controller.endAppearanceTransition()
         controller.view.layoutIfNeeded()
 
-        XCTAssertEqual(model.phase, .unavailable(.localNetworkOnly))
+        XCTAssertEqual(model.phase, .unavailable(.deviceUpdateRequired("controller.operations_v1")))
         let emptyViews = subviews(of: RCEmptyStateView.self, in: controller.view)
         XCTAssertEqual(emptyViews.count, 1)
         XCTAssertFalse(emptyViews[0].isHidden)

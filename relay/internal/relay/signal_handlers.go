@@ -360,7 +360,7 @@ func (s *server) handleSignalWS(w http.ResponseWriter, r *http.Request) {
 
 	// Mint the ICE servers once per session (STUN + short-lived TURN creds) and
 	// hand the same list to both ends: the device gets it in the "open" payload,
-	// the browser in "ready". Nil when TURN/STUN isn't configured (host-only ICE).
+	// the controller/browser in "ready". Empty array when TURN/STUN isn't configured.
 	ice := s.iceServersJSON(sessionID)
 
 	open := signalOpenPayload{Role: role, ICE: ice, Scopes: scopes, AuthorizationRevision: principal.AuthorizationRevision}

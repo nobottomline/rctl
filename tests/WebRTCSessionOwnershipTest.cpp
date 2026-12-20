@@ -1984,6 +1984,409 @@ static void testUnsolicitedCloseWaitsForConfirmedCleanup() {
     puts("unsolicited close waits for confirmed operations and guest-input cleanup; explicit closed ack, retries, other peers and transport loss passed");
 }
 
+static void testControllerHeldInputReleasedOnDisconnect() {
+    static std::mutex inputMutex;
+    static std::vector<std::tuple<int, int, double, double>> touches;
+    static std::vector<std::tuple<int, int, int>> keys;
+    {
+        std::lock_guard<std::mutex> lock(inputMutex);
+        touches.clear();
+        keys.clear();
+    }
+    static std::atomic<bool> deliverToSpringBoard{true};
+    static std::atomic<int> rejectedTouches{0};
+    static std::atomic<int> rejectedKeys{0};
+    deliverToSpringBoard.store(true);
+    rejectedTouches.store(0);
+    rejectedKeys.store(0);
+    rctl_webrtc_set_input_cb(
+        [](int phase, int finger, double x, double y) -> bool {
+            if (!deliverToSpringBoard.load()) { rejectedTouches.fetch_add(1); return false; }
+            std::lock_guard<std::mutex> lock(inputMutex);
+            touches.emplace_back(phase, finger, x, y);
+            return true;
+        },
+        [](int page, int usage, int down) -> bool {
+            if (!deliverToSpringBoard.load()) { rejectedKeys.fetch_add(1); return false; }
+            std::lock_guard<std::mutex> lock(inputMutex);
+            keys.emplace_back(page, usage, down);
+            return true;
+        });
+
+    int relay = 0;
+    LoopbackController peer;
+    loopback = &peer;
+    peer.id = "ctl-held-input";
+    peer.pc = std::make_shared<rtc::PeerConnection>(rtc::Configuration());
+    peer.attachAnswerSignaling();
+    peer.pc->onDataChannel([&](std::shared_ptr<rtc::DataChannel> channel) {
+        const auto label = channel->label();
+        channel->onOpen([&, label] { std::lock_guard<std::mutex> lock(peer.mutex); peer.open.insert(label); peer.changed.notify_all(); });
+        std::lock_guard<std::mutex> lock(peer.mutex);
+        peer.channels[label] = channel;
+        if (channel->isOpen()) peer.open.insert(label);
+        peer.changed.notify_all();
+    });
+
+    rctl_webrtc_route_relay_session(peer.id.c_str(), loopbackSignal, &relay);
+    // Malformed non-boolean "opened" field in payload must not throw during authorization_renew.
+    rctl_webrtc_handle_signal(R"({"id":"ctl-held-input","kind":"open","payload":{"role":"screen","scopes":["screen.view","device.control"],"authorization_revision":1,"ice":[],"opened":"not-a-bool"}})");
+    assert(waitLoopback([&] { return !peer.nonce.empty(); }));
+    rctl_webrtc_handle_signal(json{{"id", peer.id}, {"kind", "authorization_renew"}, {"payload", {{"nonce", peer.nonce}, {"authorization_revision", 1}}}}.dump().c_str());
+    assert(waitLoopback([&] { return peer.open.count("control") != 0; }, 20));
+
+    // Send real control messages: move-without-down (phase 1), standard HID key,
+    // arbitrary releasable HID page (0x01, 0x81), non-releasable 0xF0 action,
+    // and out-of-range finger 11 (must be rejected before forwarding).
+    {
+        std::shared_ptr<rtc::DataChannel> control;
+        { std::lock_guard<std::mutex> lock(peer.mutex); control = peer.channels["control"]; }
+        control->send(std::string(R"({"t":"t","p":0,"i":11,"x":0.5,"y":0.5})"));
+        control->send(std::string(R"({"t":"t","p":1,"i":2,"x":0.25,"y":0.75})"));
+        control->send(std::string(R"({"t":"k","pg":7,"u":4,"d":1})"));
+        control->send(std::string(R"({"t":"k","pg":1,"u":129,"d":1})"));
+        control->send(std::string(R"({"t":"k","pg":240,"u":1,"d":1})"));
+    }
+    for (int i = 0; i < 500; ++i) {
+        {
+            std::lock_guard<std::mutex> lock(inputMutex);
+            if (touches.size() >= 1 && keys.size() >= 3) break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        assert(g_ownerContacts.count(2) == 1 && g_ownerContacts.size() == 1);
+        assert(g_ownerKeys.count({7, 4}) == 1 && g_ownerKeys.count({1, 0x81}) == 1 && g_ownerKeys.size() == 2);
+    }
+
+    // 1) Closing ONLY the `control` DataChannel while keeping the PeerConnection
+    // open must release all held touches & keys automatically via the deferred
+    // worker (without any manual authorization_tick() or relay watchdog setup).
+    {
+        std::shared_ptr<rtc::DataChannel> control;
+        { std::lock_guard<std::mutex> lock(peer.mutex); control = peer.channels["control"]; }
+        control->close();
+    }
+    for (int i = 0; i < 500; ++i) {
+        bool released = false;
+        {
+            std::lock_guard<std::mutex> lock(inputMutex);
+            bool sawTouch = false, sawK7 = false, sawK1 = false;
+            for (const auto &t : touches) if (std::get<0>(t) == 2 && std::get<1>(t) == 2) sawTouch = true;
+            for (const auto &k : keys) {
+                if (std::get<0>(k) == 7 && std::get<1>(k) == 4 && std::get<2>(k) == 0) sawK7 = true;
+                if (std::get<0>(k) == 1 && std::get<1>(k) == 0x81 && std::get<2>(k) == 0) sawK1 = true;
+            }
+            released = sawTouch && sawK7 && sawK1;
+        }
+        if (released) {
+            std::lock_guard<std::mutex> lk(g_mtx);
+            if (g_ownerContacts.empty() && g_ownerKeys.empty()) break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        assert(g_sessions.count(peer.id) == 1);
+        assert(g_ownerContacts.empty() && g_ownerKeys.empty());
+    }
+    {
+        std::lock_guard<std::mutex> lock(inputMutex);
+        bool sawTouchRelease = false, sawKey7Release = false, sawKey1Release = false;
+        for (const auto &t : touches) {
+            assert(std::get<1>(t) != 11); // rejected before forwarding
+            if (std::get<0>(t) == 2 && std::get<1>(t) == 2) sawTouchRelease = true;
+        }
+        for (const auto &k : keys) {
+            if (std::get<0>(k) == 7 && std::get<1>(k) == 4 && std::get<2>(k) == 0) sawKey7Release = true;
+            if (std::get<0>(k) == 1 && std::get<1>(k) == 0x81 && std::get<2>(k) == 0) sawKey1Release = true;
+            assert(!(std::get<0>(k) == 0xF0 && std::get<2>(k) == 0));
+        }
+        assert(sawTouchRelease && sawKey7Release && sawKey1Release);
+    }
+
+    rctl_webrtc_handle_signal(json{{"id", peer.id}, {"kind", "close"}}.dump().c_str());
+    rctl_webrtc_unroute_session(peer.id.c_str());
+    peer.pc->close();
+    loopback = nullptr;
+    assert(g_sessions.empty() && g_ownerContacts.empty() && g_ownerKeys.empty());
+
+    // 2) LAN-only session (no relay, no rctl_webrtc_set_sender): closing only
+    // `control` while PeerConnection stays open also releases automatically.
+    {
+        std::lock_guard<std::mutex> lock(inputMutex);
+        touches.clear();
+        keys.clear();
+    }
+    int lanOwner = 0;
+    LoopbackController lanPeer;
+    loopback = &lanPeer;
+    lanPeer.id = "lan-held-input";
+    lanPeer.pc = std::make_shared<rtc::PeerConnection>(rtc::Configuration());
+    lanPeer.attachAnswerSignaling();
+    lanPeer.pc->onDataChannel([&](std::shared_ptr<rtc::DataChannel> channel) {
+        const auto label = channel->label();
+        channel->onOpen([&, label] { std::lock_guard<std::mutex> lock(lanPeer.mutex); lanPeer.open.insert(label); lanPeer.changed.notify_all(); });
+        std::lock_guard<std::mutex> lock(lanPeer.mutex);
+        lanPeer.channels[label] = channel;
+        if (channel->isOpen()) lanPeer.open.insert(label);
+        lanPeer.changed.notify_all();
+    });
+    rctl_webrtc_route_session(lanPeer.id.c_str(), loopbackSignal, &lanOwner);
+    rctl_webrtc_handle_signal(R"({"id":"lan-held-input","kind":"open","payload":[]})");
+    assert(waitLoopback([&] { return lanPeer.open.count("control") != 0; }, 20));
+    {
+        std::shared_ptr<rtc::DataChannel> control;
+        { std::lock_guard<std::mutex> lock(lanPeer.mutex); control = lanPeer.channels["control"]; }
+        control->send(std::string(R"({"t":"t","p":0,"i":3,"x":0.3,"y":0.6})"));
+        control->send(std::string(R"({"t":"k","pg":7,"u":5,"d":1})"));
+    }
+    for (int i = 0; i < 500; ++i) {
+        {
+            std::lock_guard<std::mutex> lock(inputMutex);
+            if (touches.size() >= 1 && keys.size() >= 1) break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    {
+        std::shared_ptr<rtc::DataChannel> control;
+        { std::lock_guard<std::mutex> lock(lanPeer.mutex); control = lanPeer.channels["control"]; }
+        control->close();
+    }
+    for (int i = 0; i < 500; ++i) {
+        bool released = false;
+        {
+            std::lock_guard<std::mutex> lock(inputMutex);
+            bool sawTouch = false, sawKey = false;
+            for (const auto &t : touches) if (std::get<0>(t) == 2 && std::get<1>(t) == 3) sawTouch = true;
+            for (const auto &k : keys) if (std::get<0>(k) == 7 && std::get<1>(k) == 5 && std::get<2>(k) == 0) sawKey = true;
+            released = sawTouch && sawKey;
+        }
+        if (released) {
+            std::lock_guard<std::mutex> lk(g_mtx);
+            if (g_ownerContacts.empty() && g_ownerKeys.empty()) break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        assert(g_sessions.count(lanPeer.id) == 1);
+        assert(g_ownerContacts.empty() && g_ownerKeys.empty());
+    }
+    {
+        std::lock_guard<std::mutex> lock(inputMutex);
+        bool sawTouchRelease = false, sawKeyRelease = false;
+        for (const auto &t : touches) {
+            if (std::get<0>(t) == 2 && std::get<1>(t) == 3) sawTouchRelease = true;
+        }
+        for (const auto &k : keys) {
+            if (std::get<0>(k) == 7 && std::get<1>(k) == 5 && std::get<2>(k) == 0) sawKeyRelease = true;
+        }
+        assert(sawTouchRelease && sawKeyRelease);
+    }
+    rctl_webrtc_handle_signal(json{{"id", lanPeer.id}, {"kind", "close"}}.dump().c_str());
+    rctl_webrtc_unroute_session(lanPeer.id.c_str());
+    lanPeer.pc->close();
+    loopback = nullptr;
+    assert(g_sessions.empty() && g_ownerContacts.empty() && g_ownerKeys.empty());
+
+    // 3) Full session teardown while `control` is still open also releases held input.
+    {
+        std::lock_guard<std::mutex> lock(inputMutex);
+        touches.clear();
+        keys.clear();
+    }
+    LoopbackController peer2;
+    loopback = &peer2;
+    peer2.id = "ctl-held-input-teardown";
+    peer2.pc = std::make_shared<rtc::PeerConnection>(rtc::Configuration());
+    peer2.attachAnswerSignaling();
+    peer2.pc->onDataChannel([&](std::shared_ptr<rtc::DataChannel> channel) {
+        const auto label = channel->label();
+        channel->onOpen([&, label] { std::lock_guard<std::mutex> lock(peer2.mutex); peer2.open.insert(label); peer2.changed.notify_all(); });
+        std::lock_guard<std::mutex> lock(peer2.mutex);
+        peer2.channels[label] = channel;
+        if (channel->isOpen()) peer2.open.insert(label);
+        peer2.changed.notify_all();
+    });
+    rctl_webrtc_route_relay_session(peer2.id.c_str(), loopbackSignal, &relay);
+    rctl_webrtc_handle_signal(R"({"id":"ctl-held-input-teardown","kind":"open","payload":{"role":"screen","scopes":["screen.view","device.control"],"authorization_revision":1,"ice":[]}})");
+    assert(waitLoopback([&] { return !peer2.nonce.empty(); }));
+    rctl_webrtc_handle_signal(json{{"id", peer2.id}, {"kind", "authorization_renew"}, {"payload", {{"nonce", peer2.nonce}, {"authorization_revision", 1}}}}.dump().c_str());
+    assert(waitLoopback([&] { return peer2.open.count("control") != 0; }, 20));
+    {
+        std::shared_ptr<rtc::DataChannel> control;
+        { std::lock_guard<std::mutex> lock(peer2.mutex); control = peer2.channels["control"]; }
+        control->send(std::string(R"({"t":"t","p":0,"i":4,"x":0.1,"y":0.9})"));
+        control->send(std::string(R"({"t":"k","pg":7,"u":6,"d":1})"));
+    }
+    for (int i = 0; i < 500; ++i) {
+        {
+            std::lock_guard<std::mutex> lock(inputMutex);
+            if (touches.size() >= 1 && keys.size() >= 1) break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    rctl_webrtc_handle_signal(json{{"id", peer2.id}, {"kind", "close"}}.dump().c_str());
+    rctl_webrtc_unroute_session(peer2.id.c_str());
+    peer2.pc->close();
+    loopback = nullptr;
+    assert(g_sessions.empty() && g_ownerContacts.empty() && g_ownerKeys.empty());
+    {
+        std::lock_guard<std::mutex> lock(inputMutex);
+        bool sawTouchRelease = false, sawKeyRelease = false;
+        for (const auto &t : touches) {
+            if (std::get<0>(t) == 2 && std::get<1>(t) == 4) sawTouchRelease = true;
+        }
+        for (const auto &k : keys) {
+            if (std::get<0>(k) == 7 && std::get<1>(k) == 6 && std::get<2>(k) == 0) sawKeyRelease = true;
+        }
+        assert(sawTouchRelease && sawKeyRelease);
+    }
+
+    // 4) Explicit `up` from WebRTC or HTTP while the other still holds the same
+    // finger/key must not cancel the active hold; failed HTTP emits are never
+    // tracked; SpringBoard IPC loss clears external holds too.
+    {
+        std::lock_guard<std::mutex> lock(inputMutex);
+        touches.clear();
+        keys.clear();
+    }
+    LoopbackController peer3;
+    loopback = &peer3;
+    peer3.id = "ctl-http-shared-hold";
+    peer3.pc = std::make_shared<rtc::PeerConnection>(rtc::Configuration());
+    peer3.attachAnswerSignaling();
+    peer3.pc->onDataChannel([&](std::shared_ptr<rtc::DataChannel> channel) {
+        const auto label = channel->label();
+        channel->onOpen([&, label] { std::lock_guard<std::mutex> lock(peer3.mutex); peer3.open.insert(label); peer3.changed.notify_all(); });
+        std::lock_guard<std::mutex> lock(peer3.mutex);
+        peer3.channels[label] = channel;
+        if (channel->isOpen()) peer3.open.insert(label);
+        peer3.changed.notify_all();
+    });
+    rctl_webrtc_route_relay_session(peer3.id.c_str(), loopbackSignal, &relay);
+    rctl_webrtc_handle_signal(R"({"id":"ctl-http-shared-hold","kind":"open","payload":{"role":"screen","scopes":["screen.view","device.control"],"authorization_revision":1,"ice":[]}})");
+    assert(waitLoopback([&] { return !peer3.nonce.empty(); }));
+    rctl_webrtc_handle_signal(json{{"id", peer3.id}, {"kind", "authorization_renew"}, {"payload", {{"nonce", peer3.nonce}, {"authorization_revision", 1}}}}.dump().c_str());
+    assert(waitLoopback([&] { return peer3.open.count("control") != 0; }, 20));
+    {
+        std::shared_ptr<rtc::DataChannel> control;
+        { std::lock_guard<std::mutex> lock(peer3.mutex); control = peer3.channels["control"]; }
+        control->send(std::string(R"({"t":"t","p":0,"i":5,"x":0.2,"y":0.2})"));
+        control->send(std::string(R"({"t":"k","pg":7,"u":8,"d":1})"));
+    }
+    for (int i = 0; i < 500; ++i) {
+        {
+            std::lock_guard<std::mutex> lock(inputMutex);
+            if (touches.size() >= 1 && keys.size() >= 1) break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    // Failed HTTP emit (SpringBoard unavailable) must not record external holds.
+    auto failTouch = [](void *, int, int, double, double) -> bool { return false; };
+    auto failKey = [](void *, int, int, int) -> bool { return false; };
+    rctl_webrtc_owner_input_emit_touch(0, 6, 0.5, 0.5, failTouch, nullptr);
+    rctl_webrtc_owner_input_emit_key(7, 9, 1, failKey, nullptr);
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        assert(!g_externalOwnerContacts.count(6) && !g_externalOwnerKeys.count({7, 9}));
+    }
+
+    // Active HTTP hold on finger 5 and key (7, 8); explicit WebRTC `up` and
+    // tap (`d=2`) must be suppressed while held.
+    int httpUpCalls = 0;
+    int httpTapCalls = 0;
+    auto countHttpTouch = [](void *ctx, int phase, int, double, double) -> bool {
+        if (phase == 2) ++*static_cast<int *>(ctx);
+        return true;
+    };
+    struct HttpKeyCounters { int ups = 0; int taps = 0; };
+    HttpKeyCounters httpKeyCounters;
+    auto countHttpKey = [](void *ctx, int, int, int down) -> bool {
+        auto *c = static_cast<HttpKeyCounters *>(ctx);
+        if (down == 0) ++c->ups;
+        if (down == 2) ++c->taps;
+        return true;
+    };
+    rctl_webrtc_owner_input_emit_touch(0, 5, 0.5, 0.5, countHttpTouch, &httpUpCalls);
+    rctl_webrtc_owner_input_emit_key(7, 8, 1, countHttpKey, &httpKeyCounters);
+    // Explicit HTTP `up` and `d=2` while WebRTC still holds finger 5 / key (7, 8) must be suppressed.
+    rctl_webrtc_owner_input_emit_touch(2, 5, 0.5, 0.5, countHttpTouch, &httpUpCalls);
+    rctl_webrtc_owner_input_emit_key(7, 8, 0, countHttpKey, &httpKeyCounters);
+    rctl_webrtc_owner_input_emit_key(7, 8, 2, countHttpKey, &httpKeyCounters);
+    assert(httpUpCalls == 0 && httpKeyCounters.ups == 0 && httpKeyCounters.taps == 0);
+    // Re-acquire HTTP hold, send WebRTC `d=2` (suppressed while held) + explicit WebRTC `up` (suppressed while HTTP holds).
+    rctl_webrtc_owner_input_emit_touch(0, 5, 0.5, 0.5, countHttpTouch, &httpUpCalls);
+    rctl_webrtc_owner_input_emit_key(7, 8, 1, countHttpKey, &httpKeyCounters);
+    {
+        std::shared_ptr<rtc::DataChannel> control;
+        { std::lock_guard<std::mutex> lock(peer3.mutex); control = peer3.channels["control"]; }
+        control->send(std::string(R"({"t":"k","pg":7,"u":8,"d":2})"));
+        control->send(std::string(R"({"t":"t","p":2,"i":5,"x":0.2,"y":0.2})"));
+        control->send(std::string(R"({"t":"k","pg":7,"u":8,"d":0})"));
+    }
+    for (int i = 0; i < 500; ++i) {
+        {
+            std::lock_guard<std::mutex> lk(g_mtx);
+            auto it = g_sessions.find(peer3.id);
+            if (it != g_sessions.end() && it->second->ownerContacts.empty() && it->second->ownerKeys.empty()) break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    // SpringBoard IPC disconnect clears external holds AND while SpringBoard
+    // is unavailable, new WebRTC downs must NOT be recorded as held.
+    rctl_webrtc_guest_input_unavailable();
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        assert(g_externalOwnerContacts.empty() && g_externalOwnerKeys.empty());
+        assert(g_ownerContacts.empty() && g_ownerKeys.empty());
+    }
+    deliverToSpringBoard.store(false);
+    rejectedTouches.store(0);
+    rejectedKeys.store(0);
+    {
+        std::shared_ptr<rtc::DataChannel> control;
+        { std::lock_guard<std::mutex> lock(peer3.mutex); control = peer3.channels["control"]; }
+        control->send(std::string(R"({"t":"t","p":0,"i":7,"x":0.2,"y":0.2})"));
+        control->send(std::string(R"({"t":"k","pg":7,"u":10,"d":1})"));
+    }
+    for (int i = 0; i < 500; ++i) {
+        if (rejectedTouches.load() >= 1 && rejectedKeys.load() >= 1) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(rejectedTouches.load() >= 1 && rejectedKeys.load() >= 1);
+    {
+        // Acquire g_ownerInputEmitMtx so both callbacks have exited their critical sections.
+        std::lock_guard<std::mutex> emitLk(g_ownerInputEmitMtx);
+        std::lock_guard<std::mutex> lk(g_mtx);
+        auto it = g_sessions.find(peer3.id);
+        assert(it != g_sessions.end() && it->second->ownerContacts.empty() && it->second->ownerKeys.empty());
+        assert(g_ownerContacts.empty() && g_ownerKeys.empty());
+    }
+    deliverToSpringBoard.store(true);
+    rctl_webrtc_handle_signal(json{{"id", peer3.id}, {"kind", "close"}}.dump().c_str());
+    rctl_webrtc_unroute_session(peer3.id.c_str());
+    peer3.pc->close();
+    loopback = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(inputMutex);
+        for (const auto &t : touches) assert(!(std::get<0>(t) == 2 && std::get<1>(t) == 5));
+        for (const auto &k : keys) {
+            assert(!(std::get<0>(k) == 7 && std::get<1>(k) == 8 && (std::get<2>(k) == 0 || std::get<2>(k) == 2)));
+        }
+    }
+    // Once no one holds (7, 8), HTTP `d=2` delivers normally.
+    rctl_webrtc_owner_input_emit_key(7, 8, 2, countHttpKey, &httpKeyCounters);
+    assert(httpKeyCounters.taps == 1);
+    (void)httpTapCalls;
+    assert(g_sessions.empty());
+
+    rctl_webrtc_set_input_cb(nullptr, nullptr);
+    puts("native controller held touches (incl. move-without-down) and arbitrary HID keys released on control close and teardown");
+}
+
 int main() {
     testControllerOperations();
     testControllerChannels();
@@ -1992,6 +2395,7 @@ int main() {
     testCloseRacingTeardown();
     testRouteKeptUntilClosed();
     testUnsolicitedCloseWaitsForConfirmedCleanup();
+    testControllerHeldInputReleasedOnDisconnect();
     testCameraOperationsLoopback();
     testNoOperationsBeforeDispatcher();
     testExpiryClaimsBothSessions();

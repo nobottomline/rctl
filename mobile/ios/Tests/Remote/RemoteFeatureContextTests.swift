@@ -141,9 +141,15 @@ final class RemoteFeatureContextTests: XCTestCase {
                 XCTAssertEqual(fullRelay.availability(of: capability), .available, "Full relay should allow \(capability)")
             } else if rule.relayLater {
                 XCTAssertEqual(fullRelay.availability(of: capability), .unavailable(.relayLater), "\(capability) is not on the relay yet")
+            } else if !rule.relayOperations.isEmpty {
+                // Capabilities carried by controller operations require an updated
+                // device advertising `controller.operations_v1`.
+                XCTAssertEqual(
+                    fullRelay.availability(of: capability),
+                    .unavailable(.deviceUpdateRequired("controller.operations_v1")),
+                    "Older device without controller.operations_v1 must ask to update device for \(capability)"
+                )
             } else {
-                // Includes capabilities carried by controller operations: this
-                // device does not advertise `controller.operations_v1`.
                 XCTAssertEqual(fullRelay.availability(of: capability), .unavailable(.localNetworkOnly), "Relay must reject LAN-only \(capability)")
             }
 
@@ -212,11 +218,11 @@ final class RemoteFeatureContextTests: XCTestCase {
     }
 
     func testBlockPrecedenceOrdersRelayPathBeforeScopeBeforeDeviceFeatureBeforeChannel() {
-        // LAN-only capability on relay with missing feature and closed channel -> localNetworkOnly wins.
+        // Operation-backed capability on an older relay device -> deviceUpdateRequired wins.
         let relayClosed = RemoteFeatureContext(isLocal: false, scopes: [], deviceFeatures: [], channels: [:], connected: false)
-        XCTAssertEqual(relayClosed.availability(of: RemoteCapability.listen), .unavailable(.localNetworkOnly))
-        XCTAssertEqual(relayClosed.availability(of: RemoteCapability.console), .unavailable(.localNetworkOnly))
-        XCTAssertEqual(relayClosed.availability(of: RemoteCapability.system), .unavailable(.localNetworkOnly))
+        XCTAssertEqual(relayClosed.availability(of: RemoteCapability.listen), .unavailable(.deviceUpdateRequired("controller.operations_v1")))
+        XCTAssertEqual(relayClosed.availability(of: RemoteCapability.console), .unavailable(.deviceUpdateRequired("controller.operations_v1")))
+        XCTAssertEqual(relayClosed.availability(of: RemoteCapability.system), .unavailable(.deviceUpdateRequired("controller.operations_v1")))
 
         // Relay capability missing both scope and feature/channel -> missingScope wins.
         XCTAssertEqual(relayClosed.availability(of: .cameraLive), .unavailable(.missingScope("camera")))
@@ -250,7 +256,9 @@ final class RemoteFeatureContextTests: XCTestCase {
             XCTAssertEqual(fullLAN.availability(of: tool), .available, "All tools available on full LAN: \(tool)")
         }
 
-        // Full relay: only tools with at least one relay capability are available.
+        // Full relay on an older device without controller.operations_v1: tools
+        // with at least one DataChannel-backed capability stay available;
+        // operation-only tools explain that the device needs an update.
         let fullRelay = RemoteFeatureContext(
             isLocal: false,
             scopes: Self.allScopes,
@@ -258,12 +266,16 @@ final class RemoteFeatureContextTests: XCTestCase {
             channels: Self.allChannelsOpen,
             connected: true
         )
-        let relayTools: Set<RemoteTool> = [.audio, .camera, .screenshot, .pointer, .macros]
+        let relayTools: Set<RemoteTool> = [.audio, .camera, .console, .screenshot, .pointer, .macros]
         for tool in RemoteTool.allCases {
             if relayTools.contains(tool) {
                 XCTAssertEqual(fullRelay.availability(of: tool), .available, "Expected \(tool) available on full relay")
             } else {
-                XCTAssertEqual(fullRelay.availability(of: tool), .unavailable(.localNetworkOnly), "Expected \(tool) LAN-only on relay")
+                XCTAssertEqual(
+                    fullRelay.availability(of: tool),
+                    .unavailable(.deviceUpdateRequired("controller.operations_v1")),
+                    "Expected \(tool) to report deviceUpdateRequired on older relay device"
+                )
             }
         }
 

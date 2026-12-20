@@ -46,9 +46,11 @@ camera PeerConnection only when the relay and the device both advertise
 
 A device advertises a feature only when it serves that channel. A client offers
 a relay capability only when the feature is advertised in the relay device
-list, the channel is open and the scope is held; otherwise the capability stays
-local-network only. There is no fallback to an HTTP tunnel. Older controllers
-close unknown channel labels, so offering them does not disturb older clients.
+list, the channel is open and the scope is held; when the device does not
+advertise the required controller channel feature, the client reports that a
+device update is required rather than falling back to an HTTP tunnel. Older
+controllers close unknown channel labels, so offering them does not disturb
+older clients.
 
 Scopes come only from the relay's protected open envelope. The relay needs no
 route change: scopes, not client claims, authorize. `relay.admin` and
@@ -294,7 +296,7 @@ the controller has closed (see their channel contracts).
 | `files.list` | `files.read` | `path`, `cursor` | `{items:[{name, directory, size, mtime}], next}` |
 | `files.stat` | `files.read` | `path` | `{name, directory, size, mtime, etag}` |
 | `files.open` | `files.read` | `path`, `offset`, `etag` | transfer |
-| `media.browse` | `files.read` | `type`, `cursor` | `{items, next}` |
+| `media.browse` | `files.read` | `type`, `cursor`, optional `q` (≤256 bytes), optional `refresh` (bool) | `{items, total, next, filtered?}` |
 | `media.preview` | `files.read` | `id`, `rendition` | transfer (JPEG) |
 | `media.original` | `files.read` | `id`, `offset`, `etag` | transfer |
 | `files.upload.begin` | `files.write` | `path`, `size`, `overwrite`, `token`† | transfer (write) |
@@ -346,8 +348,8 @@ bootstrap and its ancestors, like the LAN delete. `files.delete` removes the
 named entry itself (a symlink, not its target, or an empty directory) and
 refuses a link into a protected path.
 
-A file name that is not valid UTF-8 cannot be carried in a reply; listings
-omit such entries, like the LAN browser.
+A file name that is not valid UTF-8 or contains ASCII control characters cannot
+be carried in a reply; listings omit such entries.
 
 `system.tweak_toggle` refuses rctl's own tweaks, and `system.package_remove`
 refuses rctl, the package manager, firmware, the tweak loaders, OpenSSH and

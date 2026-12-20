@@ -111,9 +111,9 @@ final class RemoteCameraTests: XCTestCase {
         defer { vm.cleanup() }
 
         XCTAssertEqual(vm.liveAvailability, .available)
-        XCTAssertEqual(vm.switchAvailability, .unavailable(.localNetworkOnly))
-        XCTAssertEqual(vm.recordingAvailability, .unavailable(.localNetworkOnly), "No operations channel on this device")
-        XCTAssertEqual(vm.stillAvailability, .unavailable(.localNetworkOnly))
+        XCTAssertEqual(vm.switchAvailability, .unavailable(.deviceUpdateRequired("controller.operations_v1")))
+        XCTAssertEqual(vm.recordingAvailability, .unavailable(.deviceUpdateRequired("controller.operations_v1")), "No operations channel on this device")
+        XCTAssertEqual(vm.stillAvailability, .unavailable(.deviceUpdateRequired("controller.operations_v1")))
         XCTAssertFalse(vm.isLocalCameraControlAvailable)
 
         vm.toggleLiveCamera()

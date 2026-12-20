@@ -332,3 +332,93 @@ func TestSignalWSRejectsUnknownMediaRole(t *testing.T) {
 		t.Fatalf("invalid media status=%d, want 400", resp.StatusCode)
 	}
 }
+
+func TestICEServersJSONAlwaysEmitsArrayPayload(t *testing.T) {
+	s := &server{}
+	ice := s.iceServersJSON("sig_empty")
+	if string(ice) != "[]" {
+		t.Fatalf("iceServersJSON() = %q, want []", string(ice))
+	}
+	raw, err := json.Marshal(signalClientMessage{Kind: "ready", Payload: ice})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != `{"kind":"ready","payload":[]}` {
+		t.Fatalf("ready JSON = %s, want {\"kind\":\"ready\",\"payload\":[]}", string(raw))
+	}
+}
+
+func TestWriteDeviceListPrefersLiveFeaturesAndNeverEmitsNull(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.Close() })
+
+	s := &server{
+		db:      db,
+		devices: make(map[string]*deviceConn),
+		limiter: newRateLimiter(5 * time.Minute),
+	}
+	if err := s.migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	if _, err := db.ExecContext(context.Background(),
+		`INSERT INTO devices(id, name, status, created_at, updated_at, capabilities_json) VALUES(?,?,?,?,?,?)`,
+		"dev-online", "Online iPad", "approved", now, now, `["screen.webrtc"]`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(context.Background(),
+		`INSERT INTO devices(id, name, status, created_at, updated_at, capabilities_json) VALUES(?,?,?,?,?,?)`,
+		"dev-null", "Null DB iPad", "approved", now-1, now-1, `null`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(context.Background(),
+		`INSERT INTO devices(id, name, status, created_at, updated_at, capabilities_json) VALUES(?,?,?,?,?,?)`,
+		"dev-dups", "Offline Dup iPad", "approved", now-2, now-2, `["screen.webrtc","screen.webrtc"," camera.live ",""]`); err != nil {
+		t.Fatal(err)
+	}
+	s.devices["dev-online"] = &deviceConn{
+		id:       "dev-online",
+		features: []string{"screen.webrtc", "controller.operations_v1", "controller.operations_v1", "controller.transfer_v2"},
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/controller/devices", nil)
+	s.handleListControllerDevices(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d, want 200", rec.Code)
+	}
+	var payload struct {
+		Devices []struct {
+			ID       string          `json:"id"`
+			Features json.RawMessage `json:"features"`
+		} `json:"devices"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.Devices) != 3 {
+		t.Fatalf("got %d devices, want 3", len(payload.Devices))
+	}
+	for _, d := range payload.Devices {
+		switch d.ID {
+		case "dev-online":
+			if string(d.Features) != `["screen.webrtc","controller.operations_v1","controller.transfer_v2"]` {
+				t.Fatalf("online device features = %s, want deduplicated live connection features", string(d.Features))
+			}
+		case "dev-null":
+			if string(d.Features) != `[]` {
+				t.Fatalf("null DB features = %s, want []", string(d.Features))
+			}
+		case "dev-dups":
+			if string(d.Features) != `["screen.webrtc","camera.live"]` {
+				t.Fatalf("offline duplicate features = %s, want deduplicated normalized slice", string(d.Features))
+			}
+		default:
+			t.Fatalf("unexpected device %s", d.ID)
+		}
+	}
+}

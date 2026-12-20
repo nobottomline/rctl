@@ -1389,6 +1389,40 @@ void testChannelCloseCreationRaces() {
     std::cout << "channel-close creation races: first, concurrent, early-callback and mid-device closes never use a stale channel\n";
 }
 
+void testMediaBrowseQueryAndControlFileNames() {
+    const std::string owner = "media-query-and-files";
+    setCurrent(owner, true);
+    enableFeatures({spec::Feature::OperationsV1, spec::Feature::TransferV2});
+    // media.browse accepts optional trimmed q and boolean refresh, rejects control chars & non-bool refresh.
+    {
+        auto ok = send(owner, {"files.read"}, R"({"id":1,"op":"media.browse","args":{"type":"video","cursor":0,"q":"  clip  ","refresh":true}})");
+        assert(ok["id"] == 1 && ok.contains("result"));
+        json recorded;
+        {
+            std::lock_guard<std::mutex> lock(device.mutex);
+            recorded = json::parse(device.lastArguments.at("media.browse"));
+        }
+        assert(recorded.value("q", "") == "clip");
+        assert(recorded.value("refresh", false) == true);
+        auto badCtrl = send(owner, {"files.read"}, R"({"id":2,"op":"media.browse","args":{"q":"bad\nname"}})");
+        assert(badCtrl["id"] == 2 && badCtrl["error"] == "invalid_argument");
+        auto badRefresh = send(owner, {"files.read"}, R"({"id":3,"op":"media.browse","args":{"refresh":"yes"}})");
+        assert(badRefresh["id"] == 3 && badRefresh["error"] == "invalid_argument");
+        finish(owner);
+    }
+    // files.list omits filenames with ASCII control characters (e.g. Icon\r).
+    {
+        const std::string dir = sandbox + "/ctrl-names";
+        mkdir(dir.c_str(), 0700);
+        { std::ofstream out(dir + "/Icon\r"); out << "x"; }
+        { std::ofstream out(dir + "/normal.txt"); out << "ok"; }
+        json listed;
+        assert(rctl::files::list(dir, 0, listed) == nullptr);
+        assert(listed["items"].size() == 1 && listed["items"][0]["name"] == "normal.txt");
+    }
+    std::cout << "media.browse q/refresh normalization and files.list control-char filtering passed\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1425,6 +1459,7 @@ int main(int argc, char **argv) {
     testTransferChannelClosed();
     testTerminalChannelClosed();
     testChannelCloseCreationRaces();
+    testMediaBrowseQueryAndControlFileNames();
     (void)system(("rm -rf '" + sandbox + "'").c_str());
     std::cout << "controller dispatcher tests passed\n";
     return 0;

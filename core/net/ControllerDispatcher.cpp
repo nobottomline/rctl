@@ -332,8 +332,21 @@ json normalize(const std::string &op, const json &args) {
     if (op == "files.open")
         return {{"path", absolutePath(args, "path")}, {"offset", integer(args, "offset", 0, (int64_t)kMaxSafeInteger, true, 0)},
                 {"etag", text(args, "etag", 0, 128, true)}};
-    if (op == "media.browse")
-        return {{"type", choice(args, "type", {"all", "photo", "video"}, true, "all")}, {"cursor", integer(args, "cursor", 0, 1000000, true, 0)}};
+    if (op == "media.browse") {
+        json normalized = {{"type", choice(args, "type", {"all", "photo", "video"}, true, "all")},
+                           {"cursor", integer(args, "cursor", 0, 1000000, true, 0)}};
+        std::string query = text(args, "q", 0, 256, true);
+        auto isSpace = [](unsigned char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+        while (!query.empty() && isSpace((unsigned char)query.front())) query.erase(query.begin());
+        while (!query.empty() && isSpace((unsigned char)query.back())) query.pop_back();
+        for (unsigned char c : query) if (c < 0x20 || c == 0x7F) fail("invalid_argument");
+        if (!query.empty()) normalized["q"] = std::move(query);
+        if (args.contains("refresh")) {
+            if (!args["refresh"].is_boolean()) fail("invalid_argument");
+            if (args["refresh"].get<bool>()) normalized["refresh"] = true;
+        }
+        return normalized;
+    }
     if (op == "media.preview") return {{"id", text(args, "id", 1, 128)}, {"rendition", choice(args, "rendition", {"preview", "thumb"}, true, "preview")}};
     if (op == "media.original")
         return {{"id", text(args, "id", 1, 128)}, {"offset", integer(args, "offset", 0, (int64_t)kMaxSafeInteger, true, 0)},

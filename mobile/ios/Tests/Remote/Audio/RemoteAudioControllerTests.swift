@@ -188,14 +188,14 @@ final class RemoteAudioControllerTests: XCTestCase {
 
     func testRelayOffersTalkOnly() async {
         let controller = makeController(AudioTestContext.relay, api: .some(nil))
-        XCTAssertEqual(controller.availability(of: .listen), .unavailable(.localNetworkOnly))
-        XCTAssertEqual(controller.availability(of: .roomMicrophone), .unavailable(.localNetworkOnly))
-        XCTAssertEqual(controller.availability(of: .talkRoute), .unavailable(.localNetworkOnly))
-        XCTAssertEqual(controller.availability(of: .deviceSpeaker), .unavailable(.localNetworkOnly))
-        XCTAssertEqual(controller.availability(of: .microphoneRecording), .unavailable(.localNetworkOnly))
+        XCTAssertEqual(controller.availability(of: .listen), .unavailable(.deviceUpdateRequired("controller.operations_v1")))
+        XCTAssertEqual(controller.availability(of: .roomMicrophone), .unavailable(.deviceUpdateRequired("controller.operations_v1")))
+        XCTAssertEqual(controller.availability(of: .talkRoute), .unavailable(.deviceUpdateRequired("controller.operations_v1")))
+        XCTAssertEqual(controller.availability(of: .deviceSpeaker), .unavailable(.deviceUpdateRequired("controller.operations_v1")))
+        XCTAssertEqual(controller.availability(of: .microphoneRecording), .unavailable(.deviceUpdateRequired("controller.operations_v1")))
         controller.setListen(true)
         XCTAssertEqual(controller.listen, .off)
-        XCTAssertEqual(controller.message, RemoteFeatureBlock.localNetworkOnly.message)
+        XCTAssertEqual(controller.message, RemoteFeatureBlock.deviceUpdateRequired("controller.operations_v1").message)
         XCTAssertTrue(hardware.playing.isEmpty)
 
         let result = await controller.startTalk(mode: .latched)

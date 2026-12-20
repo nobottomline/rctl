@@ -208,10 +208,10 @@ final class RemoteInputGatingTests: XCTestCase {
                        "An older device without the pointer channel has no trackpad")
     }
 
-    func testOrientationIsLocalNetworkOnly() {
+    func testOrientationRequestsDeviceUpdateWithoutControllerOperations() {
         XCTAssertEqual(context(local: true).availability(of: .orientation), .available)
         XCTAssertEqual(context(local: false, scopes: ["screen.view", "device.control"]).availability(of: .orientation),
-                       .unavailable(.localNetworkOnly))
+                       .unavailable(.deviceUpdateRequired("controller.operations_v1")))
     }
 
     func testPasteTextIsBounded() {
