@@ -139,8 +139,10 @@ if the exact model is unavailable, say so rather than guess. This disclosure
 belongs in the PR body, not a commit message or attribution trailer. It does not
 replace verification or the contributor's responsibility for the change.
 
-Do not create PRs, push, publish, deploy to a VPS, or replace release artifacts
-unless the user requests that step. The owner has granted standing permission
+In the owner's sessions, push verified work to `main` without asking; a visible
+UI change waits for the owner's verdict first. Do not create PRs, publish,
+deploy to a VPS, or replace release artifacts unless the user requests that
+step. The owner has granted standing permission
 to deploy verified device-side changes to the configured test iPad unless they
 opt out. Use `scripts/deploy.sh` with operator-configured `RCTL_SSH` for its
 supported rootful lane, never `make package install`. For rootless, follow
